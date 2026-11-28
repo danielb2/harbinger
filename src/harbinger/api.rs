@@ -147,6 +147,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         )
         .route("/settings/media/scan", post(scan_media_metadata))
         .route("/settings/browse", get(settings_browse))
+        .merge(crate::books::routes())
 }
 
 pub(crate) async fn users_settings_page() -> Response {
@@ -991,6 +992,7 @@ pub(crate) async fn update_web_progress(
 
 pub(crate) async fn web_watch_action(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(update): Json<WebWatchActionUpdate>,
 ) -> Response {
     let Some(relative) = clean_relative_path(&update.path) else {
@@ -998,6 +1000,31 @@ pub(crate) async fn web_watch_action(
     };
     if contains_hidden_component(&relative) {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let book_library = update.library.and_then(|index| {
+        state.config.lock().ok().and_then(|config| {
+            config
+                .libraries
+                .get(index)
+                .map(|library| library.kind.clone())
+        })
+    });
+    if book_library
+        .as_deref()
+        .is_some_and(crate::harbinger::is_book_library)
+    {
+        let library = update.library.unwrap_or_default();
+        let key = crate::books::catalog::book_key(library, &relative.to_string_lossy());
+        let user_id = crate::books::progress::web_user_id(&state, &headers);
+        let finished = match update.action.as_str() {
+            "watched" => true,
+            "unwatched" => false,
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        return match crate::books::progress::set_finished(&state, &user_id, &key, finished) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(()) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
     }
     let root = selected_library_folder_root(&state, update.library, update.folder);
     let audiobook_media_key =
@@ -2561,7 +2588,7 @@ button, .button-link {{ display: inline-flex; min-height: 2.65rem; align-items: 
 <section class="settings-card" aria-labelledby="plex-heading"><div class="section-heading"><div><h2 id="plex-heading">Plex account</h2><p class="section-description">Connect harbinger to Plex so compatible clients can discover and authenticate with this server.</p></div></div>{}<form method="post" action="/settings/server-name" class="settings-form server-name-form"><label class="field"><span>Server name</span><input name="server_name" type="text" value="{}" maxlength="64" required><small class="note">This is the name Plex clients see. It defaults to harbinger.</small></label><div><button class="button-secondary" type="submit">Save server name</button></div></form></section>
 <section class="settings-card" aria-labelledby="metadata-heading"><div class="section-heading"><div><h2 id="metadata-heading">Metadata storage</h2><p class="section-description">Both options use the same .hbgr sidecar format. Reads prefer the selected location and fall back to the other. New metadata, artwork, and skip markers are written only to the selected location. Config mode never writes to media folders.</p></div></div><form method="post" action="/settings/preferences" class="settings-form" id="metadata-storage-form"><div class="metadata-options"><label class="metadata-option"><input type="radio" name="metadata_storage" value="config" {}><span class="option-copy"><strong>Store metadata in config folder {}</strong><span class="note">Files are stored under the server config folder.</span></span></label><label class="metadata-option"><input type="radio" name="metadata_storage" value="media" {}><span class="option-copy"><strong>Store metadata with media {}</strong><span class="note">Files are stored in each media folder’s <code>.hbgr</code> directory.</span></span></label></div><label class="field"><span>TMDB bearer token</span><input name="tmdb_bearer_token" type="password" autocomplete="new-password" placeholder="Enter a token to save or replace it"></label><input type="hidden" name="copy_existing" id="copy-existing" value="false">{}<div><button type="submit">Save metadata settings</button></div></form><dialog id="metadata-storage-dialog" aria-labelledby="metadata-storage-dialog-title"><form method="dialog"><button type="submit" aria-label="Close storage dialog" title="Close">×</button></form><h2 id="metadata-storage-dialog-title">Change metadata storage?</h2><p>Existing metadata and artwork stay in their current location unless you choose to copy them. Copying adds files to the new location and does not delete the originals or overwrite files already there.</p><div class="action-row"><button type="button" class="button-secondary" id="storage-switch-only">Switch without copying</button><button type="button" id="storage-switch-copy">Switch and copy existing data</button></div></dialog></section>
 {}{}
-<section class="settings-card" aria-labelledby="libraries-heading"><div class="section-heading"><div><h2 id="libraries-heading">Libraries</h2><p class="section-description">A library groups media of one type from one or more monitored folders. Add a folder to an existing library when the same collection spans multiple locations.</p></div></div><details class="add-library"><summary>Add a library</summary><form method="post" action="/settings/libraries" class="settings-form"><div class="form-grid"><label class="field"><span>Library name</span><input name="name" type="text" placeholder="e.g. Films" required></label><label class="field"><span>Content type</span><select name="kind"><option value="movie">Movies</option><option value="tv">TV Shows</option><option value="audiobooks">Audiobooks</option><option value="other">Other</option></select></label></div><div class="field"><span>Media folders</span><div class="path-list" id="new-library-paths"><div class="path-row"><label class="sr-only" for="new-path-0">Folder path</label><input id="new-path-0" name="path[]" type="text" placeholder="/path/to/folder" value="{}" required><a class="button-link button-secondary" href="/settings/browse">Browse</a><button type="button" class="button-quiet remove-path" aria-label="Remove folder path" title="Remove folder path" disabled>−</button></div></div></div><div class="action-row path-actions"><button type="button" class="button-secondary" id="add-path" aria-label="Add another folder path" title="Add another folder path">＋ Add folder</button><button type="submit">Create library</button></div></form></details>
+<section class="settings-card" aria-labelledby="libraries-heading"><div class="section-heading"><div><h2 id="libraries-heading">Libraries</h2><p class="section-description">A library groups media of one type from one or more monitored folders. Add a folder to an existing library when the same collection spans multiple locations.</p></div></div><details class="add-library"><summary>Add a library</summary><form method="post" action="/settings/libraries" class="settings-form"><div class="form-grid"><label class="field"><span>Library name</span><input name="name" type="text" placeholder="e.g. Films" required></label><label class="field"><span>Content type</span><select name="kind"><option value="movie">Movies</option><option value="tv">TV Shows</option><option value="audiobooks">Audiobooks</option><option value="books">Books</option><option value="other">Other</option></select></label></div><div class="field"><span>Media folders</span><div class="path-list" id="new-library-paths"><div class="path-row"><label class="sr-only" for="new-path-0">Folder path</label><input id="new-path-0" name="path[]" type="text" placeholder="/path/to/folder" value="{}" required><a class="button-link button-secondary" href="/settings/browse">Browse</a><button type="button" class="button-quiet remove-path" aria-label="Remove folder path" title="Remove folder path" disabled>−</button></div></div></div><div class="action-row path-actions"><button type="button" class="button-secondary" id="add-path" aria-label="Add another folder path" title="Add another folder path">＋ Add folder</button><button type="submit">Create library</button></div></form></details>
 <div class="library-list">{}</div></section>
 </div>{}{dashboard_content_html}
 {users_content_html} </main></div><script>
@@ -3500,7 +3527,7 @@ pub(crate) async fn create_library(
         }
     }
     let kind = match kind.as_str() {
-        "movie" | "tv" | "audiobooks" | "other" => kind,
+        "movie" | "tv" | "audiobooks" | "books" | "other" => kind,
         _ => return library_form_error("Invalid library type"),
     };
     let name = name.trim();
@@ -4143,10 +4170,23 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
         ));
         recent_count += 1;
     }
+    if recent_count < 12 {
+        recent.push_str(&crate::books::api::recent_cards(
+            &state,
+            USER_ID,
+            (12 - recent_count) as usize,
+        ));
+    }
     if recent.is_empty() {
         recent = "<p class=\"note empty-state\">No recently added media yet.</p>".to_owned();
     }
     let search_term = search.as_deref().unwrap_or_default().trim();
+    let book_cards = if search_term.is_empty() {
+        String::new()
+    } else {
+        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        crate::books::api::search_cards(&state, &catalog, USER_ID, search_term)
+    };
     let search_section = if search_term.is_empty() {
         String::new()
     } else {
@@ -4157,6 +4197,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
                 &config.libraries,
                 &metadata_by_library,
                 &media_index,
+                &book_cards,
             )
         )
     };
@@ -4229,6 +4270,7 @@ fn global_search_top_style() -> &'static str {
 
 pub(crate) async fn web_search(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<WebSearchQuery>,
 ) -> Response {
     let Ok(config) = state.config.lock().map(|config| config.clone()) else {
@@ -4241,11 +4283,16 @@ pub(crate) async fn web_search(
         .map(|(index, _)| plex_section_metadata(&state, index + 1))
         .collect::<Vec<_>>();
     let media = media_snapshot(&state);
+    let query_text = query.query.as_deref().unwrap_or_default().trim();
+    let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+    let user_id = crate::books::progress::web_user_id(&state, &headers);
+    let book_cards = crate::books::api::search_cards(&state, &catalog, &user_id, query_text);
     Html(web_search_results_markup(
-        query.query.as_deref().unwrap_or_default().trim(),
+        query_text,
         &config.libraries,
         &metadata,
         &media,
+        &book_cards,
     ))
     .into_response()
 }
@@ -4255,6 +4302,7 @@ fn web_search_results_markup(
     libraries: &[ConfigLibrary],
     metadata_by_library: &[HashMap<String, serde_json::Value>],
     media_index: &[Media],
+    book_cards: &str,
 ) -> String {
     if query.is_empty() {
         return String::new();
@@ -4325,6 +4373,7 @@ fn web_search_results_markup(
             false,
         ));
     }
+    cards.push_str(book_cards);
     if cards.is_empty() {
         format!(
             "<p class=\"note empty-state\" role=\"status\">No matching media found for “{}”.</p>",
@@ -4406,6 +4455,7 @@ fn library_page_bounds(total: usize, offset: usize) -> (std::ops::Range<usize>, 
 pub(crate) async fn web_client(
     State(s): State<AppState>,
     Query(mut query): Query<WebPath>,
+    headers: HeaderMap,
 ) -> Response {
     let library_offset = query.offset.unwrap_or(0);
     let mut library_has_more = false;
@@ -4451,6 +4501,13 @@ pub(crate) async fn web_client(
                 .map(|library| library.kind.clone())
         })
     });
+    if library_kind
+        .as_deref()
+        .is_some_and(crate::harbinger::is_book_library)
+    {
+        let user_id = crate::books::progress::web_user_id(&s, &headers);
+        return crate::books::api::books_web_client(s, query, user_id).await;
+    }
     let sidecar_mode = s
         .config
         .lock()
@@ -8713,6 +8770,7 @@ if (!window.__mplexSpaBound) {
 window.__mplexSpaBound = true;
 let navigationSequence = 0;
 async function navigateMplex(url, addHistory) {
+  window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
   const sequence = ++navigationSequence;
   const response = await fetch(url, { headers: { "X-Mplex-Web-Navigation": "1" }, cache: "no-store" });
   if (!response.ok) { window.location.assign(url); return; }
@@ -9829,9 +9887,14 @@ pub(crate) async fn web_index_redirect(
     Redirect::temporary(&format!("http://{host}:{WEB_UI_PORT}/")).into_response()
 }
 
-async fn timed_web_client(state: AppState, query: WebPath, request_path: String) -> Response {
+async fn timed_web_client(
+    state: AppState,
+    query: WebPath,
+    request_path: String,
+    headers: HeaderMap,
+) -> Response {
     let started = Instant::now();
-    let response = web_client(State(state), Query(query)).await;
+    let response = web_client(State(state), Query(query), headers).await;
     let elapsed_ms = started.elapsed().as_millis();
     if elapsed_ms > 250 {
         info!(tag = "hb", path = %request_path, elapsed_ms, "web client request completed");
@@ -9855,7 +9918,7 @@ pub(crate) async fn root_handler(
             || query.play.is_some()
             || query.episode.is_some()
         {
-            timed_web_client(s, query, uri.to_string()).await
+            timed_web_client(s, query, uri.to_string(), headers).await
         } else {
             home_client(State(s), query.search).await
         };
@@ -9873,7 +9936,7 @@ pub(crate) async fn root_handler(
         || query.play.is_some()
         || query.episode.is_some()
     {
-        timed_web_client(s, query, uri.to_string()).await
+        timed_web_client(s, query, uri.to_string(), headers).await
     } else {
         home_client(State(s), query.search).await
     }

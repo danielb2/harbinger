@@ -51,6 +51,7 @@ rust_h265 = "=0.4.1"
 rusty_h264-common = "=0.16.1"
 rusty_h264-encoder = "=0.16.1"
 ammonia = "4.2.5"
+rbook = { version = "0.7.13", default-features = false, features = ["threadsafe", "write"] }
 
 [profile.dev]
 opt-level = 3

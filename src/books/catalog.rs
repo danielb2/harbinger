@@ -1,0 +1,407 @@
+use crate::harbinger::{AppState, Config};
+use rbook::epub::Epub;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+const CATALOG_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Debug)]
+pub(crate) struct Chapter {
+    pub(crate) title: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Book {
+    pub(crate) id: String,
+    pub(crate) key: String,
+    pub(crate) library_index: usize,
+    pub(crate) rel_path: String,
+    pub(crate) path: PathBuf,
+    pub(crate) format: String,
+    pub(crate) title: String,
+    pub(crate) author: Option<String>,
+    pub(crate) chapters: Vec<Chapter>,
+    pub(crate) cover_path: Option<PathBuf>,
+    pub(crate) modified: u64,
+    pub(crate) error: Option<String>,
+}
+
+impl Book {
+    pub(crate) fn href(&self, chapter: Option<usize>) -> String {
+        let mut href = format!(
+            "/?library={}&path={}",
+            self.library_index,
+            crate::harbinger::url_encode(&self.rel_path)
+        );
+        if let Some(chapter) = chapter {
+            href.push_str(&format!("&chapter={chapter}"));
+        }
+        href
+    }
+
+    pub(crate) fn href_at(&self, chapter: Option<usize>, offset: Option<f64>) -> String {
+        let mut href = self.href(chapter);
+        if let Some(offset) = offset {
+            href.push_str(&format!("&at={:.4}", offset.clamp(0.0, 1.0)));
+        }
+        href
+    }
+
+    pub(crate) fn cover_url(&self) -> Option<String> {
+        self.cover_path
+            .as_ref()
+            .map(|_| format!("/web/book-cover/{}", self.id))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Catalog {
+    pub(crate) books: Vec<Book>,
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    key: String,
+    created: Instant,
+    catalog: Arc<Catalog>,
+}
+
+static CATALOG_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+static BUILD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+pub(crate) fn clear_cache() {
+    if let Ok(mut cache) = CATALOG_CACHE.get_or_init(Default::default).lock() {
+        *cache = None;
+    }
+}
+
+pub(crate) fn invalidate_cache() {
+    clear_cache();
+}
+
+fn cached_catalog(state: &AppState) -> Option<Arc<Catalog>> {
+    let config = state.config.lock().ok()?.clone();
+    let key = cache_key(&config);
+    cached_for(&key)
+}
+
+pub(crate) async fn load_async_catalog(state: &AppState) -> Arc<Catalog> {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return Arc::new(Catalog::default());
+    };
+    let key = cache_key(&config);
+    if let Some(catalog) = cached_for(&key) {
+        return catalog;
+    }
+    let _guard = BUILD_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    if let Some(catalog) = cached_for(&key) {
+        return catalog;
+    }
+    let config_dir = state
+        .config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let build_config = config.clone();
+    let catalog = tokio::task::spawn_blocking(move || Catalog::build(&build_config, &config_dir))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "book catalog build task failed");
+            Catalog::default()
+        });
+    let catalog = Arc::new(catalog);
+    if let Ok(mut cache) = CATALOG_CACHE.get_or_init(Default::default).lock() {
+        *cache = Some(CacheEntry {
+            key,
+            created: Instant::now(),
+            catalog: catalog.clone(),
+        });
+    }
+    catalog
+}
+
+fn cached_for(key: &str) -> Option<Arc<Catalog>> {
+    let guard = CATALOG_CACHE.get_or_init(Default::default).lock().ok()?;
+    guard.as_ref().and_then(|entry| {
+        (entry.key == key && entry.created.elapsed() < CATALOG_TTL).then(|| entry.catalog.clone())
+    })
+}
+
+fn cache_key(config: &Config) -> String {
+    let mut key = String::new();
+    for (index, library) in config.libraries.iter().enumerate() {
+        if library.kind != "books" {
+            continue;
+        }
+        key.push_str(&format!("{index}|{}|", library.name));
+        for folder in &library.folders {
+            key.push_str(&folder.to_string_lossy());
+            key.push('|');
+        }
+    }
+    key
+}
+
+impl Catalog {
+    pub(crate) fn cached(state: &AppState) -> Option<Arc<Self>> {
+        cached_catalog(state)
+    }
+
+    pub(crate) async fn load_async(state: &AppState) -> Arc<Self> {
+        load_async_catalog(state).await
+    }
+
+    fn build(config: &Config, config_dir: &Path) -> Self {
+        let started = Instant::now();
+        let cover_dir = config_dir.join("book-covers");
+        let mut books = Vec::new();
+        for (library_index, library) in config.libraries.iter().enumerate() {
+            if library.kind != "books" {
+                continue;
+            }
+            for root in &library.folders {
+                let mut files = Vec::new();
+                collect_books(root, &mut files);
+                files.sort();
+                for path in files {
+                    let Ok(rel_path) = path.strip_prefix(root) else {
+                        continue;
+                    };
+                    let rel_path = rel_path.to_string_lossy().into_owned();
+                    books.push(load_book(library_index, &rel_path, &path, &cover_dir));
+                }
+            }
+        }
+        books.sort_by(|left, right| {
+            crate::harbinger::web_title_sort_key(&left.title)
+                .cmp(&crate::harbinger::web_title_sort_key(&right.title))
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        tracing::info!(
+            books = books.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "book catalog scanned"
+        );
+        Self { books }
+    }
+
+    pub(crate) fn for_library(&self, library_index: usize) -> impl Iterator<Item = &Book> {
+        self.books
+            .iter()
+            .filter(move |book| book.library_index == library_index)
+    }
+
+    pub(crate) fn find(&self, library_index: usize, rel_path: &str) -> Option<&Book> {
+        self.books
+            .iter()
+            .find(|book| book.library_index == library_index && book.rel_path == rel_path)
+    }
+
+    pub(crate) fn find_id(&self, id: &str) -> Option<&Book> {
+        self.books.iter().find(|book| book.id == id)
+    }
+}
+
+fn collect_books(directory: &Path, output: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_books(&entry.path(), output);
+        } else if file_type.is_file() && is_book_file(&entry.path()) {
+            output.push(entry.path());
+        }
+    }
+}
+
+fn load_book(library_index: usize, rel_path: &str, path: &Path, cover_dir: &Path) -> Book {
+    let format = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("ebook")
+        .to_ascii_uppercase();
+    let metadata = std::fs::metadata(path).ok();
+    let modified = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let size = metadata
+        .as_ref()
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let id = book_id(library_index, rel_path, modified, size);
+    let key = book_key(library_index, rel_path);
+    let fallback_title = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(rel_path)
+        .to_owned();
+    if !format.eq_ignore_ascii_case("EPUB") {
+        return Book {
+            id,
+            key,
+            library_index,
+            rel_path: rel_path.to_owned(),
+            path: path.to_path_buf(),
+            format,
+            title: fallback_title,
+            author: None,
+            chapters: Vec::new(),
+            cover_path: None,
+            modified,
+            error: Some("This format is not supported yet.".to_owned()),
+        };
+    }
+    match Epub::open(path) {
+        Ok(epub) => {
+            let title = epub
+                .metadata()
+                .title()
+                .map(|title| title.value().to_owned())
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or(fallback_title);
+            let author = epub
+                .metadata()
+                .creators()
+                .next()
+                .map(|creator| creator.value().to_owned())
+                .filter(|author| !author.trim().is_empty());
+            let chapters = chapters(&epub);
+            let cover_path = extract_cover(&epub, &id, cover_dir);
+            Book {
+                id,
+                key,
+                library_index,
+                rel_path: rel_path.to_owned(),
+                path: path.to_path_buf(),
+                format,
+                title,
+                author,
+                chapters,
+                cover_path,
+                modified,
+                error: None,
+            }
+        }
+        Err(error) => Book {
+            id,
+            key,
+            library_index,
+            rel_path: rel_path.to_owned(),
+            path: path.to_path_buf(),
+            format,
+            title: fallback_title,
+            author: None,
+            chapters: Vec::new(),
+            cover_path: None,
+            modified,
+            error: Some(error.to_string()),
+        },
+    }
+}
+
+fn chapters(epub: &Epub) -> Vec<Chapter> {
+    let mut labels = HashMap::new();
+    if let Some(contents) = epub.toc().contents() {
+        for entry in contents.flatten() {
+            if let Some(href) = entry.href() {
+                let path = normalize_href(&href.path().to_string());
+                labels
+                    .entry(path)
+                    .or_insert_with(|| entry.label().to_owned());
+            }
+        }
+    }
+    let mut chapters = Vec::new();
+    for entry in epub.spine().iter() {
+        let Some(manifest_entry) = entry.manifest_entry() else {
+            continue;
+        };
+        let href = manifest_entry.href().path().to_string();
+        let normalized = normalize_href(&href);
+        let title = labels
+            .iter()
+            .find(|(candidate, _)| {
+                *candidate == &normalized
+                    || candidate.ends_with(&normalized)
+                    || normalized.ends_with(candidate.as_str())
+            })
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| format!("Chapter {}", chapters.len() + 1));
+        chapters.push(Chapter { title });
+    }
+    chapters
+}
+
+fn normalize_href(href: &str) -> String {
+    let mut parts = Vec::new();
+    for part in href.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+fn extract_cover(epub: &Epub, id: &str, cover_dir: &Path) -> Option<PathBuf> {
+    let cover = epub.manifest().cover_image()?;
+    let bytes = cover.read_bytes().ok()?;
+    let extension = crate::audiobookshelf::scanner::image_extension(&bytes)?;
+    let directory = cover_dir.join(&id[..2.min(id.len())]);
+    std::fs::create_dir_all(&directory).ok()?;
+    let path = directory.join(format!("{id}.{extension}"));
+    if !path.is_file() {
+        std::fs::write(&path, bytes).ok()?;
+    }
+    Some(path)
+}
+
+fn book_id(library_index: usize, rel_path: &str, modified: u64, size: u64) -> String {
+    let hash = Sha256::digest(format!("{library_index}\n{rel_path}\n{modified}\n{size}"));
+    format!("{hash:x}").chars().take(32).collect()
+}
+
+pub(crate) fn book_key(library_index: usize, rel_path: &str) -> String {
+    format!("{}:{rel_path}", library_index + 1)
+}
+
+pub(crate) fn count_books(library: &crate::harbinger::ConfigLibrary) -> usize {
+    let mut files = Vec::new();
+    for root in &library.folders {
+        collect_books(root, &mut files);
+    }
+    files.len()
+}
+
+fn is_book_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "epub" | "pdf" | "cbz" | "cbr" | "cb7" | "mobi" | "azw" | "azw3" | "fb2"
+            )
+        })
+}

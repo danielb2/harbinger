@@ -2,6 +2,8 @@
 
 #[path = "audiobookshelf/main.rs"]
 mod audiobookshelf;
+#[path = "books/main.rs"]
+mod books;
 #[path = "harbinger/main.rs"]
 mod harbinger;
 #[path = "plex/main.rs"]

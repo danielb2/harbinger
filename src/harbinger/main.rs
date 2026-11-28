@@ -7,15 +7,15 @@ pub(crate) mod metrics;
 mod subtitles;
 
 pub(crate) use api::{
-    clean_relative_path, image_response, is_hidden_path, media_cover_url, media_progress_markup,
-    settings_error, stream_for_id, web_auth_gate,
+    clean_relative_path, image_response, is_hidden_path, media_card_action_script, media_cover_url,
+    media_progress_markup, settings_error, spa_navigation_script, stream_for_id, web_auth_gate,
+    web_title_sort_key,
 };
 #[cfg(test)]
 pub(crate) use api::{
-    contains_hidden_component, media_card, media_card_action_script, ordered_continue_paths,
-    render_metadata_info_panel, render_season_description_panel, render_toml_details,
-    render_tv_show_metadata_details, sidebar_nav_with_library_links, sidebar_nav_with_settings,
-    unwatched_episode_count, web_title_sort_key,
+    contains_hidden_component, media_card, ordered_continue_paths, render_metadata_info_panel,
+    render_season_description_panel, render_toml_details, render_tv_show_metadata_details,
+    sidebar_nav_with_library_links, sidebar_nav_with_settings, unwatched_episode_count,
 };
 
 pub(crate) use crate::plex::api::{
@@ -1175,6 +1175,18 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             let _ = crate::audiobookshelf::catalog::Catalog::load(&warm_state);
         });
     }
+    let has_books = state.config.lock().is_ok_and(|config| {
+        config
+            .libraries
+            .iter()
+            .any(|library| is_book_library(&library.kind))
+    });
+    if has_books {
+        let warm_state = state.clone();
+        tokio::spawn(async move {
+            let _ = crate::books::catalog::Catalog::load_async(&warm_state).await;
+        });
+    }
     let plex_app = build_plex_listener_app(state.clone());
     let web_app = build_web_listener_app(state.clone());
     let abs_app = crate::audiobookshelf::router(state.clone());
@@ -1871,6 +1883,22 @@ pub(crate) async fn scan_library_inventory(
             crate::audiobookshelf::catalog::invalidate_cache();
         }
         info!(library = %library.name, count, matched, "audiobook file scan completed");
+        return Ok(count);
+    }
+    if is_book_library(&library.kind) {
+        let count_library = library.clone();
+        let count =
+            tokio::task::spawn_blocking(move || crate::books::catalog::count_books(&count_library))
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(%error, "book file count failed");
+                    0
+                });
+        crate::books::catalog::invalidate_cache();
+        if let Ok(connection) = state.db.lock() {
+            let _ = mark_library_updated(&connection, &library.name, true);
+        }
+        info!(library = %library.name, count, "book file scan completed");
         return Ok(count);
     }
     let mut roots = Vec::with_capacity(library.folders.len());
@@ -2630,6 +2658,26 @@ fn open_database(
              created_at INTEGER NOT NULL,
              updated_at INTEGER NOT NULL,
              UNIQUE (user_id, item_id, time)
+         );
+         CREATE TABLE IF NOT EXISTS book_reading_progress (
+             user_id TEXT NOT NULL,
+             book_key TEXT NOT NULL,
+             chapter INTEGER NOT NULL DEFAULT 0,
+             offset_ratio REAL NOT NULL DEFAULT 0,
+             percent REAL NOT NULL DEFAULT 0,
+             finished INTEGER NOT NULL DEFAULT 0,
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY (user_id, book_key)
+         );
+         CREATE TABLE IF NOT EXISTS book_bookmarks (
+             id TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL,
+             book_key TEXT NOT NULL,
+             chapter INTEGER NOT NULL,
+             offset_ratio REAL NOT NULL,
+             label TEXT NOT NULL DEFAULT '',
+             created_at INTEGER NOT NULL,
+             UNIQUE (user_id, book_key, chapter, offset_ratio)
          );",
     )?;
     markers::ensure_marker_schema(&connection)?;
@@ -2786,11 +2834,16 @@ pub(crate) fn is_audiobook_library(kind: &str) -> bool {
     kind == "audiobooks"
 }
 
+pub(crate) fn is_book_library(kind: &str) -> bool {
+    kind == "books"
+}
+
 fn library_kind_label(kind: &str) -> &str {
     match kind {
         "movie" => "Movies",
         "tv" => "TV Shows",
         "audiobooks" => "Audiobooks",
+        "books" => "Books",
         _ => "Other",
     }
 }
@@ -2799,6 +2852,7 @@ fn library_kind_emoji(kind: &str) -> &'static str {
     match kind {
         "tv" => "📺",
         "audiobooks" => "🎧",
+        "books" => "📚",
         _ => "🎬",
     }
 }
@@ -2807,6 +2861,7 @@ fn library_kind_glyph(kind: &str) -> &'static str {
     match kind {
         "tv" => "▣",
         "audiobooks" => "♪",
+        "books" => "▥",
         _ => "▤",
     }
 }
@@ -7342,6 +7397,8 @@ pub(crate) struct WebPath {
     pub(crate) play: Option<String>,
     pub(crate) episode: Option<String>,
     pub(crate) season: Option<u32>,
+    pub(crate) chapter: Option<usize>,
+    pub(crate) at: Option<f64>,
     pub(crate) bilingual: Option<bool>,
 }
 
@@ -8705,7 +8762,7 @@ pub(crate) fn media_card_with_options(
             path.clone()
         }
     });
-    let book_card = watch_scope == "audiobook";
+    let book_card = matches!(watch_scope, "audiobook" | "book");
     let card_class = if episode_card {
         "media-card media-card-tv media-card-episode"
     } else if tv_card {
@@ -8774,7 +8831,7 @@ pub(crate) fn media_card_with_options(
     } else {
         ("Mark as watched", "Mark as unwatched")
     };
-    let set_cover_action = if book_card {
+    let set_cover_action = if watch_scope == "audiobook" {
         r#"<button type="button" data-set-cover>Set cover image</button><button type="button" data-book-match>Match audiobook</button>"#
     } else if allow_cover_upload {
         r#"<button type="button" data-set-cover>Set cover image</button>"#
@@ -11073,7 +11130,7 @@ fn parse_range(value: Option<&str>, size: u64) -> Result<(u64, u64), ()> {
     Ok((start, end))
 }
 
-fn html(value: &str) -> String {
+pub(crate) fn html(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")

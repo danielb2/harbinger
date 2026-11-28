@@ -11981,3 +11981,285 @@ async fn introdb_fallback_does_not_refetch_after_fresh_host_sidecar_import() {
         false,
     ));
 }
+
+async fn send_json(app: &Router, uri: &str, value: serde_json::Value) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(value.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+fn write_test_epub(path: &Path) {
+    use rbook::epub::{Epub, EpubChapter};
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    Epub::builder()
+        .identifier("urn:test:book")
+        .title("Cross Reference Test")
+        .author("Test Author")
+        .language("en")
+        .chapter(vec![
+            EpubChapter::new("Chapter One")
+                .href("c1.xhtml")
+                .xhtml_body("<h1>One</h1><p>Hello world.</p>"),
+            EpubChapter::new("Chapter Two")
+                .href("c2.xhtml")
+                .xhtml_body("<h1>Two</h1><p>Second chapter.</p>"),
+        ])
+        .write()
+        .compression(0)
+        .save(path)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/books");
+    let book_path = books_dir.join("Author/Book.epub");
+    write_test_epub(&book_path);
+    std::fs::write(books_dir.join("Author/Notes.pdf"), b"%PDF-1.4\n").unwrap();
+    let canonical_books = std::fs::canonicalize(&books_dir).unwrap();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries.push(ConfigLibrary {
+            name: "Ebooks".to_owned(),
+            kind: "books".to_owned(),
+            folders: vec![canonical_books],
+            show_recently_added: true,
+            show_continue_watching: true,
+            scan_enabled: true,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        });
+        sync_config_libraries(&fixture.db.lock().unwrap(), &config).unwrap();
+    }
+    crate::books::catalog::clear_cache();
+
+    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Cross Reference Test"));
+    assert!(body.contains("Test Author"));
+    assert!(body.contains("Notes"));
+    assert!(body.contains("PDF · This format is not supported yet."));
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/search?query=Cross",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
+    let response = send(&fixture.app, Method::GET, "/?search=Cross", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
+    let response = send(&fixture.app, Method::GET, "/", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
+
+    let unsupported_uri = format!("/?library=1&path={}", super::url_encode("Author/Notes.pdf"));
+    let response = send(&fixture.app, Method::GET, &unsupported_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let reader_uri = format!("/?library=1&path={}", super::url_encode("Author/Book.epub"));
+    let response = send(&fixture.app, Method::GET, &reader_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Hello world."));
+    assert!(body.contains("Chapter One"));
+    assert!(body.contains("data-chapter=\"0\""));
+
+    let response = send_json(
+        &fixture.app,
+        "/web/book-progress",
+        serde_json::json!({
+            "library": 1,
+            "path": "Author/Book.epub",
+            "chapter": 1,
+            "offset": 0.25
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (chapter, offset): (i64, f64) = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT chapter, offset_ratio FROM book_reading_progress WHERE user_id = 'admin' AND book_key = '2:Author/Book.epub'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(chapter, 1);
+    assert!((offset - 0.25).abs() < 0.0001);
+
+    let response = send(&fixture.app, Method::GET, &reader_uri, Body::empty()).await;
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Second chapter."));
+    assert!(body.contains("data-chapter=\"1\""));
+    assert!(body.contains("data-offset=\"0.25\""));
+
+    let jump_uri = format!("{reader_uri}&at=0.5");
+    let response = send(&fixture.app, Method::GET, &jump_uri, Body::empty()).await;
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("data-offset=\"0.5\""));
+
+    let response = send_json(
+        &fixture.app,
+        "/web/book-bookmarks",
+        serde_json::json!({
+            "library": 1,
+            "path": "Author/Book.epub",
+            "chapter": 1,
+            "offset": 0.5,
+            "label": "Halfway"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+    let bookmark: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let bookmark_id = bookmark["id"].as_str().unwrap().to_owned();
+
+    let bookmarks_uri = format!(
+        "/web/book-bookmarks?library=1&path={}",
+        super::url_encode("Author/Book.epub")
+    );
+    let response = send(&fixture.app, Method::GET, &bookmarks_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Halfway"));
+    assert!(body.contains("at=0.5000"));
+
+    let response = send_json(
+        &fixture.app,
+        "/web/book-bookmarks/delete",
+        serde_json::json!({
+            "library": 1,
+            "path": "Author/Book.epub",
+            "id": bookmark_id
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = send(&fixture.app, Method::GET, &bookmarks_uri, Body::empty()).await;
+    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("Halfway"));
+
+    let response = send_json(
+        &fixture.app,
+        "/web/book-progress",
+        serde_json::json!({
+            "library": 1,
+            "path": "Author/Book.epub",
+            "chapter": 1,
+            "offset": 1.0
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let finished: bool = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT finished FROM book_reading_progress WHERE user_id = 'admin' AND book_key = '2:Author/Book.epub'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(finished);
+    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("aria-label=\"Read\""));
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/library/sections",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("Ebooks"));
+}
+
+#[test]
+fn book_progress_and_bookmarks_are_scoped_per_user() {
+    let fixture = fixture();
+    crate::books::progress::save_progress(
+        &fixture.state,
+        "admin",
+        "2:Author/Book.epub",
+        1,
+        0.4,
+        0.7,
+        None,
+    )
+    .unwrap();
+    crate::books::progress::save_progress(
+        &fixture.state,
+        "guest",
+        "2:Author/Book.epub",
+        0,
+        0.0,
+        0.0,
+        None,
+    )
+    .unwrap();
+    let admin = crate::books::progress::get_progress(&fixture.state, "admin", "2:Author/Book.epub")
+        .unwrap();
+    let guest = crate::books::progress::get_progress(&fixture.state, "guest", "2:Author/Book.epub")
+        .unwrap();
+    assert_eq!(admin.chapter, 1);
+    assert!((admin.offset - 0.4).abs() < 0.0001);
+    assert_eq!(guest.chapter, 0);
+    assert_eq!(guest.offset, 0.0);
+
+    let id = crate::books::progress::add_bookmark(
+        &fixture.state,
+        "admin",
+        "2:Author/Book.epub",
+        1,
+        0.5,
+        "Admin bookmark",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::books::progress::bookmarks(&fixture.state, "guest", "2:Author/Book.epub").len(),
+        0
+    );
+    assert_eq!(
+        crate::books::progress::bookmarks(&fixture.state, "admin", "2:Author/Book.epub").len(),
+        1
+    );
+    crate::books::progress::delete_bookmark(&fixture.state, "guest", "2:Author/Book.epub", &id)
+        .unwrap();
+    assert_eq!(
+        crate::books::progress::bookmarks(&fixture.state, "admin", "2:Author/Book.epub").len(),
+        1
+    );
+}

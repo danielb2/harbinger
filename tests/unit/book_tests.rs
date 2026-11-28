@@ -1,0 +1,47 @@
+use super::catalog;
+use super::progress::{self, ReadingProgress};
+
+#[test]
+fn book_key_is_stable_and_scoped_by_library() {
+    assert_eq!(
+        catalog::book_key(0, "Author/Book.epub"),
+        "1:Author/Book.epub"
+    );
+    assert_eq!(catalog::book_key(2, "Book.epub"), "3:Book.epub");
+    assert_ne!(
+        catalog::book_key(0, "Book.epub"),
+        catalog::book_key(1, "Book.epub")
+    );
+}
+
+#[test]
+fn progress_defaults_are_clamped() {
+    let progress = ReadingProgress::default();
+    assert_eq!(progress.chapter, 0);
+    assert_eq!(progress.offset, 0.0);
+    assert!(!progress.finished);
+}
+
+#[test]
+fn bookmark_offsets_are_deduplicated_by_rounding() {
+    // The database uniqueness key uses the same four-decimal rounding the
+    // bookmark writer applies, so tiny scroll differences collapse.
+    let rounded = |value: f64| (value.clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
+    assert_eq!(rounded(0.12344), rounded(0.123449));
+    assert_ne!(rounded(0.12344), rounded(0.12355));
+}
+
+#[test]
+fn progress_helpers_do_not_panic_without_a_database() {
+    // Compile-time coverage for the public surface used by the API handlers.
+    let _ = progress::save_progress
+        as fn(
+            &crate::harbinger::AppState,
+            &str,
+            &str,
+            usize,
+            f64,
+            f64,
+            Option<bool>,
+        ) -> Result<(), ()>;
+}

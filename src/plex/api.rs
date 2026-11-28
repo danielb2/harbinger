@@ -808,7 +808,12 @@ pub(crate) fn plex_server_registration_xml(
         .libraries
         .clone();
     let mut directories = String::new();
+    let mut listed = 0usize;
     for (index, library) in libraries.iter().enumerate() {
+        if crate::harbinger::is_book_library(&library.kind) {
+            continue;
+        }
+        listed += 1;
         let section = index + 1;
         directories.push_str(&format!(
             "<Directory key=\"{section}\" type=\"{}\" title=\"{}\" uuid=\"mplex-{section}\" />",
@@ -825,7 +830,7 @@ pub(crate) fn plex_server_registration_xml(
     registration_date ^= (registration_date >> 3) & 0x7;
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><MediaContainer size=\"{}\"><Server name=\"{}\" host=\"\" localAddresses=\"{}\" machineIdentifier=\"{}\" version=\"1.43.4.10903-e5521bd8c\" date=\"{}\" relay=\"0\" />{directories}</MediaContainer>",
-        libraries.len() + 1,
+        listed + 1,
         xml_escape(configured_server_name),
         xml_escape(&local_addresses),
         xml_escape(&state.machine_identifier),
@@ -4304,6 +4309,9 @@ pub(crate) fn plex_section_metadata(
     let Some(library) = config.libraries.get(section.saturating_sub(1)).cloned() else {
         return metadata;
     };
+    if crate::harbinger::is_book_library(&library.kind) {
+        return metadata;
+    }
     let media_index = media_snapshot(state);
     let config_mode = config.metadata_storage == "config";
     let mut group_metadata = HashMap::<PathBuf, Option<serde_json::Value>>::new();
@@ -5206,6 +5214,9 @@ pub(crate) async fn plex_section(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if crate::harbinger::is_book_library(&library.kind) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let uuid = plex_library_uuid(&state, &library.name, section);
     let (_, scanned_at, updated_at) = library_publication_state(&state, &library.name, section);
     plex_json(serde_json::json!({
@@ -5232,7 +5243,10 @@ pub(crate) fn plex_section_update_response(
     headers: &HeaderMap,
 ) -> Response {
     let directories = plex_section_directories(state).1;
-    let Some(directory) = directories.get(index) else {
+    let key = (index + 1).to_string();
+    let Some(directory) = directories.iter().find(|directory| {
+        directory.get("key").and_then(serde_json::Value::as_str) == Some(key.as_str())
+    }) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     plex_create_section_response(directory, headers)
@@ -6212,6 +6226,9 @@ pub(crate) async fn plex_library_all(
     let mut items = Vec::new();
     let media_index = media_snapshot(&state);
     for (index, library) in config.libraries.iter().enumerate() {
+        if crate::harbinger::is_book_library(&library.kind) {
+            continue;
+        }
         let section = index + 1;
         let metadata = plex_section_metadata(&state, section);
         if library.kind == "tv" {
@@ -9131,6 +9148,7 @@ pub(crate) fn plex_section_directories(state: &AppState) -> (usize, Vec<serde_js
     let directories_json = libraries
         .iter()
         .enumerate()
+        .filter(|(_, library)| !crate::harbinger::is_book_library(&library.kind))
         .map(|(index, library)| {
             let section = index + 1;
             let (stable_id, scanned_at, updated_at) =
@@ -9161,7 +9179,7 @@ pub(crate) fn plex_section_directories(state: &AppState) -> (usize, Vec<serde_js
             })
         })
         .collect::<Vec<_>>();
-    (libraries.len(), directories_json)
+    (directories_json.len(), directories_json)
 }
 
 pub(crate) fn plex_kind(kind: &str) -> &'static str {
