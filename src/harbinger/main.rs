@@ -2663,6 +2663,7 @@ fn open_database(
              user_id TEXT NOT NULL,
              book_key TEXT NOT NULL,
              chapter INTEGER NOT NULL DEFAULT 0,
+             char_offset INTEGER NOT NULL DEFAULT 0,
              offset_ratio REAL NOT NULL DEFAULT 0,
              percent REAL NOT NULL DEFAULT 0,
              finished INTEGER NOT NULL DEFAULT 0,
@@ -2674,6 +2675,7 @@ fn open_database(
              user_id TEXT NOT NULL,
              book_key TEXT NOT NULL,
              chapter INTEGER NOT NULL,
+             char_offset INTEGER NOT NULL DEFAULT 0,
              offset_ratio REAL NOT NULL,
              label TEXT NOT NULL DEFAULT '',
              created_at INTEGER NOT NULL,
@@ -2737,6 +2739,14 @@ fn open_database(
         [],
     );
     let _ = connection.execute("ALTER TABLE web_sessions ADD COLUMN user_id TEXT", []);
+    let _ = connection.execute(
+        "ALTER TABLE book_reading_progress ADD COLUMN char_offset INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = connection.execute(
+        "ALTER TABLE book_bookmarks ADD COLUMN char_offset INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     let _ = connection.execute(
         "INSERT OR IGNORE INTO users (id, name, username, password_hash, user_type)
          SELECT 'admin', 'Administrator', 'admin', password_hash, 'admin'
@@ -7398,7 +7408,10 @@ pub(crate) struct WebPath {
     pub(crate) episode: Option<String>,
     pub(crate) season: Option<u32>,
     pub(crate) chapter: Option<usize>,
+    #[serde(alias = "char")]
+    pub(crate) char_offset: Option<usize>,
     pub(crate) at: Option<f64>,
+    pub(crate) last: Option<bool>,
     pub(crate) bilingual: Option<bool>,
 }
 

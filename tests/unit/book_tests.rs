@@ -49,6 +49,7 @@ fn progress_helpers_do_not_panic_without_a_database() {
             &str,
             &str,
             usize,
+            usize,
             f64,
             f64,
             Option<bool>,

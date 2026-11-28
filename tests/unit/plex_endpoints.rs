@@ -12095,8 +12095,10 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("data-book-font-smaller"));
     assert!(body.contains("data-book-font-larger"));
     assert!(body.contains("data-book-chapter"));
-    assert!(body.contains("data-reader-prev") || body.contains("reader-arrow-left is-disabled"));
+    assert!(body.contains("data-reader-prev"));
     assert!(body.contains("data-reader-next"));
+    assert!(body.contains("data-reader-viewport"));
+    assert!(body.contains("data-page-label"));
 
     let response = send_json(
         &fixture.app,
@@ -12205,6 +12207,58 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("aria-label=\"Read\""));
 
+    let response = send_json(
+        &fixture.app,
+        "/web/book-progress",
+        serde_json::json!({
+            "library": 1,
+            "path": "Author/Book.epub",
+            "chapter": 1,
+            "char_offset": 42,
+            "offset": 0.5,
+            "percent": 0.75
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (char_offset, percent): (i64, f64) = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT char_offset, percent FROM book_reading_progress WHERE user_id = 'admin' AND book_key = '2:Author/Book.epub'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(char_offset, 42);
+    assert!((percent - 0.75).abs() < 0.0001);
+    let response = send(&fixture.app, Method::GET, &reader_uri, Body::empty()).await;
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("data-char-offset=\"42\""));
+    let locator_uri = format!("{reader_uri}&char=42");
+    let response = send(&fixture.app, Method::GET, &locator_uri, Body::empty()).await;
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("data-char-offset=\"42\""));
+
+    let response = send_json(
+        &fixture.app,
+        "/web/book-bookmarks",
+        serde_json::json!({
+            "library": 1,
+            "path": "Author/Book.epub",
+            "chapter": 1,
+            "char_offset": 64,
+            "offset": 0.5,
+            "label": "Locator bookmark"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = send(&fixture.app, Method::GET, &bookmarks_uri, Body::empty()).await;
+    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("char=64"));
+
     let mut matched = crate::audiobookshelf::providers::MatchedBook::default();
     matched.provider = "google".to_owned();
     matched.provider_id = "google-book-1".to_owned();
@@ -12245,6 +12299,7 @@ fn book_progress_and_bookmarks_are_scoped_per_user() {
         "admin",
         "2:Author/Book.epub",
         1,
+        120,
         0.4,
         0.7,
         None,
@@ -12254,6 +12309,7 @@ fn book_progress_and_bookmarks_are_scoped_per_user() {
         &fixture.state,
         "guest",
         "2:Author/Book.epub",
+        0,
         0,
         0.0,
         0.0,
@@ -12265,6 +12321,7 @@ fn book_progress_and_bookmarks_are_scoped_per_user() {
     let guest = crate::books::progress::get_progress(&fixture.state, "guest", "2:Author/Book.epub")
         .unwrap();
     assert_eq!(admin.chapter, 1);
+    assert_eq!(admin.char_offset, 120);
     assert!((admin.offset - 0.4).abs() < 0.0001);
     assert_eq!(guest.chapter, 0);
     assert_eq!(guest.offset, 0.0);
@@ -12274,6 +12331,7 @@ fn book_progress_and_bookmarks_are_scoped_per_user() {
         "admin",
         "2:Author/Book.epub",
         1,
+        220,
         0.5,
         "Admin bookmark",
     )

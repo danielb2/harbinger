@@ -43,6 +43,8 @@ pub(crate) async fn books_web_client(state: AppState, query: WebPath, user_id: S
                 relative,
                 query.chapter,
                 query.at,
+                query.char_offset,
+                query.last,
             )
             .await;
         }
@@ -215,6 +217,8 @@ async fn reader_response(
     relative: &Path,
     requested_chapter: Option<usize>,
     requested_offset: Option<f64>,
+    requested_char: Option<usize>,
+    open_last: Option<bool>,
 ) -> Response {
     let rel_path = relative.to_string_lossy().replace('\\', "/");
     let Some(book) = catalog.find(library_index, &rel_path) else {
@@ -237,6 +241,12 @@ async fn reader_response(
         })
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
+    let restore_char = requested_char
+        .or_else(|| {
+            (requested_chapter.is_none() || requested_chapter == Some(saved.chapter))
+                .then_some(saved.char_offset)
+        })
+        .unwrap_or(0);
     let asset_base = format!("/web/book-asset/{}", book.id);
     let (chapter_html, chapter_count) = {
         let render_book = book.clone();
@@ -274,24 +284,24 @@ async fn reader_response(
     let bookmarks = progress::bookmarks(state, user_id, &key);
     let bookmarks_markup = bookmarks_list(book, &bookmarks);
     let chapter_options = chapter_options(book, chapter);
-    let previous = if chapter > 0 {
-        format!(
-            r#"<a class="reader-arrow reader-arrow-left" data-reader-prev data-spa-link href="{}" aria-label="Previous chapter" title="Previous chapter">‹</a>"#,
-            html(&book.href(Some(chapter - 1)))
-        )
-    } else {
-        r#"<span class="reader-arrow reader-arrow-left is-disabled" aria-hidden="true">‹</span>"#
-            .to_owned()
-    };
-    let next = if chapter + 1 < chapter_count {
-        format!(
-            r#"<a class="reader-arrow reader-arrow-right" data-reader-next data-spa-link href="{}" aria-label="Next chapter" title="Next chapter">›</a>"#,
-            html(&book.href(Some(chapter + 1)))
-        )
-    } else {
-        r#"<span class="reader-arrow reader-arrow-right is-disabled" aria-hidden="true">›</span>"#
-            .to_owned()
-    };
+    let previous_chapter = (chapter > 0).then(|| book.href(Some(chapter - 1)));
+    let next_chapter = (chapter + 1 < chapter_count).then(|| book.href(Some(chapter + 1)));
+    let previous = format!(
+        r#"<button type="button" class="reader-arrow reader-arrow-left" data-reader-prev aria-label="Previous page" title="Previous page"{}>‹</button>"#,
+        if previous_chapter.is_some() {
+            ""
+        } else {
+            " disabled"
+        }
+    );
+    let next = format!(
+        r#"<button type="button" class="reader-arrow reader-arrow-right" data-reader-next aria-label="Next page" title="Next page"{}>›</button>"#,
+        if next_chapter.is_some() {
+            ""
+        } else {
+            " disabled"
+        }
+    );
     let read_action = if saved.finished {
         "Mark as unread"
     } else {
@@ -305,7 +315,7 @@ async fn reader_response(
         percent * 100.0
     );
     let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body class="reader-body"><main class="reader-page" id="book-reader" data-library="{library}" data-path="{path}" data-chapter="{chapter}" data-chapters="{chapters}" data-chapter-title="{chapter_title}" data-offset="{offset}" data-finished="{finished}"><header class="reader-bar"><div class="reader-bar-info"><a class="reader-back" data-spa-link href="/?library={library}" aria-label="Back to library" title="Back to library">←</a><div class="reader-heading"><strong>{title}</strong><span>{byline}</span></div></div><div class="reader-controls"><label class="reader-chapter-select"><span class="sr-only">Chapter</span><select data-book-chapter aria-label="Choose chapter">{chapter_options}</select></label><div class="reader-font" role="group" aria-label="Text size"><button type="button" data-book-font-smaller aria-label="Decrease text size" title="Decrease text size">A−</button><button type="button" data-book-font-larger aria-label="Increase text size" title="Increase text size">A+</button></div><button type="button" data-book-bookmark-add aria-label="Bookmark this place" title="Bookmark this place">Bookmark</button><button type="button" data-book-read-toggle>{read_action}</button></div></header><div class="reader-meter" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent_int}"><span style="width:{percent_meter:.2}%"></span></div><div class="reader-stage">{previous}<article class="book-content">{content}</article>{next}</div><details class="reader-bookmarks"><summary>Bookmarks ({bookmark_count})</summary>{bookmarks_markup}</details><script>{script}</script>{spa}</main></body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body class="reader-body"><main class="reader-page" id="book-reader" data-library="{library}" data-path="{path}" data-chapter="{chapter}" data-chapters="{chapters}" data-chapter-title="{chapter_title}" data-offset="{offset}" data-char-offset="{char_offset}" data-open-last="{open_last}" data-finished="{finished}" data-prev-chapter="{prev_chapter}" data-next-chapter="{next_chapter}"><header class="reader-bar"><div class="reader-bar-info"><a class="reader-back" data-spa-link href="/?library={library}" aria-label="Back to library" title="Back to library">←</a><div class="reader-heading"><strong>{title}</strong><span>{byline}</span></div></div><div class="reader-controls"><span class="reader-page-label" data-page-label>1 / 1</span><label class="reader-chapter-select"><span class="sr-only">Chapter</span><select data-book-chapter aria-label="Choose chapter">{chapter_options}</select></label><div class="reader-font" role="group" aria-label="Text size"><button type="button" data-book-font-smaller aria-label="Decrease text size" title="Decrease text size">A−</button><button type="button" data-book-font-larger aria-label="Increase text size" title="Increase text size">A+</button></div><button type="button" data-book-bookmark-add aria-label="Bookmark this place" title="Bookmark this place">Bookmark</button><button type="button" data-book-read-toggle>{read_action}</button></div></header><div class="reader-meter" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent_int}"><span style="width:{percent_meter:.2}%"></span></div>{previous}<div class="reader-viewport" data-reader-viewport><article class="book-content" data-reader-content>{content}</article></div>{next}<details class="reader-bookmarks"><summary>Bookmarks ({bookmark_count})</summary>{bookmarks_markup}</details><script>{script}</script>{spa}</main></body></html>"#,
         title = html(&book.title),
         name = html(library_name),
         style = reader_style(),
@@ -315,7 +325,11 @@ async fn reader_response(
         chapters = chapter_count,
         chapter_title = html(&chapter_title),
         offset = restore_offset,
+        char_offset = restore_char,
+        open_last = if open_last.unwrap_or(false) { "1" } else { "0" },
         finished = if saved.finished { "1" } else { "0" },
+        prev_chapter = html(previous_chapter.as_deref().unwrap_or("")),
+        next_chapter = html(next_chapter.as_deref().unwrap_or("")),
         byline = byline,
         percent_int = (percent * 100.0).round() as i64,
         percent_meter = percent * 100.0,
@@ -372,7 +386,11 @@ fn bookmarks_list(book: &super::catalog::Book, bookmarks: &[Bookmark]) -> String
             };
             format!(
                 r#"<li><a data-spa-link href="{}">{} · {:.0}%</a> <button type="button" class="button-quiet" data-book-bookmark-delete="{}" aria-label="Delete bookmark" title="Delete bookmark">✕</button></li>"#,
-                html(&book.href_at(Some(bookmark.chapter), Some(bookmark.offset))),
+                html(&if bookmark.char_offset > 0 {
+                    book.href_char(Some(bookmark.chapter), Some(bookmark.char_offset))
+                } else {
+                    book.href_at(Some(bookmark.chapter), Some(bookmark.offset))
+                }),
                 html(&label),
                 percent,
                 html(&bookmark.id)
@@ -387,7 +405,12 @@ pub(crate) struct BookProgressUpdate {
     library: usize,
     path: String,
     chapter: usize,
+    #[serde(default)]
+    char_offset: usize,
+    #[serde(default)]
     offset: f64,
+    #[serde(default)]
+    percent: Option<f64>,
     finished: Option<bool>,
 }
 
@@ -409,14 +432,29 @@ pub(crate) async fn save_book_progress(
     let percent = if update.finished == Some(true) {
         1.0
     } else {
-        ((chapter as f64 + offset) / book.chapters.len().max(1) as f64).clamp(0.0, 1.0)
+        update
+            .percent
+            .map(|percent| percent.clamp(0.0, 1.0))
+            .unwrap_or_else(|| {
+                ((chapter as f64 + offset) / book.chapters.len().max(1) as f64).clamp(0.0, 1.0)
+            })
     };
     let user_id = progress::web_user_id(&state, &headers);
     let key = book_key(update.library, &rel_path);
     let finished = update
         .finished
         .or_else(|| (percent >= 0.995).then_some(true));
-    if progress::save_progress(&state, &user_id, &key, chapter, offset, percent, finished).is_err()
+    if progress::save_progress(
+        &state,
+        &user_id,
+        &key,
+        chapter,
+        update.char_offset,
+        offset,
+        percent,
+        finished,
+    )
+    .is_err()
     {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -456,6 +494,9 @@ pub(crate) struct BookmarkCreate {
     library: usize,
     path: String,
     chapter: usize,
+    #[serde(default)]
+    char_offset: usize,
+    #[serde(default)]
     offset: f64,
     #[serde(default)]
     label: String,
@@ -485,7 +526,15 @@ pub(crate) async fn create_bookmark(
     };
     let user_id = progress::web_user_id(&state, &headers);
     let key = book_key(update.library, &rel_path);
-    match progress::add_bookmark(&state, &user_id, &key, chapter, update.offset, &label) {
+    match progress::add_bookmark(
+        &state,
+        &user_id,
+        &key,
+        chapter,
+        update.char_offset,
+        update.offset,
+        &label,
+    ) {
         Some(id) => Json(serde_json::json!({ "id": id })).into_response(),
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -597,36 +646,118 @@ pub(crate) fn books_style() -> &'static str {
 }
 
 fn reader_style() -> &'static str {
-    r#":root{color-scheme:dark}body.reader-body{margin:0;background:#0b1020;color:#e5e7eb;font:16px system-ui,sans-serif}.reader-page{min-height:100vh;display:flex;flex-direction:column;background:radial-gradient(ellipse at 50% -20%,#1b3151 0,transparent 42rem),#0b1020}.reader-bar{position:sticky;top:0;z-index:30;display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap;padding:.55rem .8rem;border-bottom:1px solid #263244;background:rgba(11,16,32,.94);backdrop-filter:blur(10px)}.reader-bar-info{display:flex;align-items:center;gap:.7rem;min-width:0}.reader-back{display:grid;place-items:center;width:2.2rem;height:2.2rem;border:1px solid #374151;border-radius:.5rem;color:#e5e7eb;text-decoration:none;font-size:1.2rem;flex:0 0 auto}.reader-back:hover{background:#1f2937}.reader-heading{display:grid;min-width:0}.reader-heading strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.95rem}.reader-heading span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af;font-size:.75rem}.reader-controls{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}.reader-controls button,.reader-controls select{box-sizing:border-box;min-height:2.2rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#e5e7eb;font:inherit;font-size:.78rem;cursor:pointer}.reader-controls button{padding:.35rem .6rem}.reader-controls button:hover{background:#1f2937}.reader-chapter-select select{max-width:16rem;padding:.35rem 1.8rem .35rem .55rem}.reader-font{display:flex;gap:.2rem}.reader-font button{min-width:2.2rem;font-weight:700}.reader-meter{height:3px;background:#1f2937}.reader-meter span{display:block;height:100%;background:#3b82f6;transition:width .2s}.reader-stage{flex:1;width:min(100%,90rem);margin:0 auto;padding:2rem 4.5rem 4rem;box-sizing:border-box}.book-content{max-width:52rem;margin:0 auto;font-size:var(--reader-font-size,1.125rem);line-height:1.8;font-family:"Iowan Old Style",Georgia,"Times New Roman",serif;overflow-wrap:anywhere}.book-content p,.book-content div,.book-content section{margin:0 0 1em}.book-content img{max-width:100%;height:auto;border-radius:.35rem}.book-content h1,.book-content h2,.book-content h3{line-height:1.25;margin:1.4em 0 .6em}.book-content h1:first-child,.book-content h2:first-child,.book-content h3:first-child{margin-top:0}.book-content blockquote{margin:1em 0;padding-left:1rem;border-left:3px solid #475569;color:#cbd5e1}.book-content a{color:#93c5fd}.reader-arrow{position:fixed;top:50%;transform:translateY(-50%);z-index:20;display:grid;place-items:center;width:2.8rem;height:4.4rem;border:1px solid #374151;border-radius:.7rem;background:rgba(17,24,39,.88);color:#e5e7eb;text-decoration:none;font-size:2.2rem;line-height:1;backdrop-filter:blur(8px)}.reader-arrow:hover{background:#1f2937}.reader-arrow-left{left:.7rem}.reader-arrow-right{right:.7rem}.reader-arrow.is-disabled{opacity:.25;pointer-events:none}.reader-bookmarks{width:min(52rem,100%);margin:0 auto;padding:1rem .8rem 3rem;color:#cbd5e1}.reader-bookmarks summary{cursor:pointer;color:#93c5fd}.bookmark-list{padding-left:1.2rem}.bookmark-list li{margin:.35rem 0}.bookmark-list a{color:#93c5fd;text-decoration:none}.button-quiet{border:0;background:none;color:#9ca3af;cursor:pointer}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}@media(max-width:760px){.reader-stage{padding:1.2rem 1rem 6rem}.reader-arrow{top:auto;bottom:1rem;width:3rem;height:3rem;font-size:1.7rem}.reader-arrow-left{left:1rem}.reader-arrow-right{right:1rem}.reader-bar-info{width:100%}.reader-controls{width:100%;justify-content:flex-start;overflow-x:auto}.reader-chapter-select{flex:1 1 12rem}.reader-chapter-select select{width:100%;max-width:none}.reader-heading strong{white-space:normal}}"#
+    r#":root{color-scheme:dark}html,body.reader-body{height:100%}body.reader-body{margin:0;overflow:hidden;background:#0b1020;color:#e5e7eb;font:16px system-ui,sans-serif}.reader-page{height:100vh;display:flex;flex-direction:column;overflow:hidden;background:radial-gradient(ellipse at 50% -20%,#1b3151 0,transparent 42rem),#0b1020}.reader-bar{flex:0 0 auto;position:relative;z-index:30;display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap;padding:.55rem .8rem;border-bottom:1px solid #263244;background:rgba(11,16,32,.94)}.reader-bar-info{display:flex;align-items:center;gap:.7rem;min-width:0}.reader-back{display:grid;place-items:center;width:2.2rem;height:2.2rem;border:1px solid #374151;border-radius:.5rem;color:#e5e7eb;text-decoration:none;font-size:1.2rem;flex:0 0 auto}.reader-back:hover{background:#1f2937}.reader-heading{display:grid;min-width:0}.reader-heading strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.95rem}.reader-heading span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af;font-size:.75rem}.reader-controls{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}.reader-controls button,.reader-controls select{box-sizing:border-box;min-height:2.2rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#e5e7eb;font:inherit;font-size:.78rem;cursor:pointer}.reader-controls button{padding:.35rem .6rem}.reader-controls button:hover{background:#1f2937}.reader-page-label{min-width:4.5rem;text-align:center;color:#9ca3af;font-size:.75rem;font-variant-numeric:tabular-nums}.reader-chapter-select select{max-width:16rem;padding:.35rem 1.8rem .35rem .55rem}.reader-font{display:flex;gap:.2rem}.reader-font button{min-width:2.2rem;font-weight:700}.reader-meter{flex:0 0 3px;height:3px;background:#1f2937}.reader-meter span{display:block;height:100%;background:#3b82f6;transition:width .2s}.reader-viewport{flex:1 1 auto;overflow:hidden;position:relative;padding:2rem 4.5rem;box-sizing:border-box}.book-content{width:100%;height:100%;column-width:100%;column-gap:48px;column-fill:auto;font-size:var(--reader-font-size,1.125rem);line-height:1.75;font-family:"Iowan Old Style",Georgia,"Times New Roman",serif;overflow-wrap:anywhere}.book-content p,.book-content div,.book-content section{margin:0 0 1em}.book-content img{max-width:100%;height:auto;border-radius:.35rem}.book-content h1,.book-content h2,.book-content h3{line-height:1.25;margin:1.4em 0 .6em}.book-content h1:first-child,.book-content h2:first-child,.book-content h3:first-child{margin-top:0}.book-content blockquote{margin:1em 0;padding-left:1rem;border-left:3px solid #475569;color:#cbd5e1}.book-content a{color:#93c5fd}.reader-arrow{position:fixed;top:50%;transform:translateY(-50%);z-index:20;display:grid;place-items:center;width:2.8rem;height:4.4rem;border:1px solid #374151;border-radius:.7rem;background:rgba(17,24,39,.9);color:#e5e7eb;cursor:pointer;font:inherit;font-size:2.2rem;line-height:1;backdrop-filter:blur(8px)}.reader-arrow:hover{background:#1f2937}.reader-arrow-left{left:.7rem}.reader-arrow-right{right:.7rem}.reader-arrow:disabled{opacity:.25;cursor:default}.reader-bookmarks{position:fixed;right:1rem;bottom:1rem;z-index:35;width:min(20rem,calc(100vw - 2rem));max-height:50vh;overflow:auto;padding:.65rem .8rem;border:1px solid #374151;border-radius:.6rem;background:rgba(11,16,32,.96);color:#cbd5e1;box-shadow:0 12px 40px rgba(0,0,0,.45)}.reader-bookmarks summary{cursor:pointer;color:#93c5fd}.bookmark-list{padding-left:1.2rem}.bookmark-list li{margin:.35rem 0}.bookmark-list a{color:#93c5fd;text-decoration:none}.button-quiet{border:0;background:none;color:#9ca3af;cursor:pointer}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}@media(max-width:760px){.reader-viewport{padding:1rem 1rem 6rem}.reader-arrow{top:auto;bottom:1rem;width:3rem;height:3rem;font-size:1.7rem}.reader-arrow-left{left:1rem}.reader-arrow-right{right:1rem}.reader-bar-info{width:100%}.reader-controls{width:100%;justify-content:flex-start;overflow-x:auto}.reader-chapter-select{flex:1 1 12rem}.reader-chapter-select select{width:100%;max-width:none}.reader-heading strong{white-space:normal}.reader-bookmarks{bottom:4.5rem}}"#
 }
 
 fn reader_script() -> &'static str {
     r#"(function(){
   const root = document.getElementById("book-reader");
   if (!root) return;
+  const viewport = root.querySelector("[data-reader-viewport]");
+  const content = root.querySelector("[data-reader-content]");
+  if (!viewport || !content) return;
   const generation = (window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1);
   const library = Number(root.dataset.library);
   const path = root.dataset.path;
   const chapter = Number(root.dataset.chapter);
   const chapters = Math.max(1, Number(root.dataset.chapters));
-  const fontKey = "harbingerReaderFontSize";
-  const applyFont = value => {
-    const size = Math.min(30, Math.max(14, Math.round(value)));
-    document.documentElement.style.setProperty("--reader-font-size", size + "px");
-    try { localStorage.setItem(fontKey, String(size)); } catch (_) {}
+  const prevChapter = root.dataset.prevChapter || "";
+  const nextChapter = root.dataset.nextChapter || "";
+  const pageLabel = root.querySelector("[data-page-label]");
+  const meter = root.querySelector(".reader-meter");
+  const meterFill = meter?.querySelector("span");
+  const gap = Math.max(0, parseFloat(getComputedStyle(content).columnGap) || 48);
+  let pageStep = 1;
+  let pageCount = 1;
+  let page = 0;
+
+  const navigate = url => {
+    if (!url) return;
+    if (window.__mplexNavigate) window.__mplexNavigate(url);
+    else window.location.assign(url);
   };
-  let savedFont = 18;
-  try { savedFont = Number(localStorage.getItem(fontKey)) || 18; } catch (_) {}
-  applyFont(savedFont);
-  const currentOffset = () => {
-    const el = document.scrollingElement || document.documentElement;
-    const max = el.scrollHeight - window.innerHeight;
-    return max > 0 ? Math.min(1, Math.max(0, el.scrollTop / max)) : 0;
+  const layout = () => {
+    viewport.scrollLeft = 0;
+    const width = Math.max(1, content.clientWidth);
+    content.style.columnWidth = width + "px";
+    pageStep = width + gap;
+    pageCount = Math.max(1, Math.round((content.scrollWidth + gap) / pageStep));
   };
-  const save = (finished) => {
+  const pageRatio = () => (pageCount > 1 ? page / (pageCount - 1) : 1);
+  const globalPercent = () => Math.min(1, Math.max(0, (chapter + pageRatio()) / chapters));
+  const updateStatus = () => {
+    if (pageLabel) pageLabel.textContent = (page + 1) + " / " + pageCount;
+    if (meter) meter.setAttribute("aria-valuenow", String(Math.round(globalPercent() * 100)));
+    if (meterFill) meterFill.style.width = (globalPercent() * 100).toFixed(2) + "%";
+    const prevButton = root.querySelector("[data-reader-prev]");
+    const nextButton = root.querySelector("[data-reader-next]");
+    if (prevButton) prevButton.disabled = page === 0 && !prevChapter;
+    if (nextButton) nextButton.disabled = page === pageCount - 1 && !nextChapter;
+  };
+  const charOffsetAtPoint = () => {
+    const rect = viewport.getBoundingClientRect();
+    const x = rect.left + Math.min(rect.width / 2, 80);
+    const y = rect.top + Math.min(rect.height / 2, 48);
+    let position = null;
+    if (document.caretPositionFromPoint) {
+      const found = document.caretPositionFromPoint(x, y);
+      if (found) position = { node: found.offsetNode, offset: found.offset };
+    } else if (document.caretRangeFromPoint) {
+      const range = document.caretRangeFromPoint(x, y);
+      if (range) position = { node: range.startContainer, offset: range.startOffset };
+    }
+    if (!position) return 0;
+    let node = position.node;
+    if (node.nodeType !== Node.TEXT_NODE) {
+      const first = document.createTreeWalker(node, NodeFilter.SHOW_TEXT).nextNode();
+      if (!first) return 0;
+      node = first;
+      position.offset = 0;
+    }
+    if (!content.contains(node)) return 0;
+    let total = 0;
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const current = walker.currentNode;
+      if (current === node) return total + Math.min(position.offset, current.nodeValue.length);
+      total += current.nodeValue.length;
+    }
+    return 0;
+  };
+  const pageForCharOffset = target => {
+    if (target <= 0) return 0;
+    let total = 0;
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      const length = node.nodeValue.length;
+      if (total + length >= target) {
+        const local = Math.max(0, Math.min(length, target - total));
+        try {
+          const range = document.createRange();
+          range.setStart(node, local);
+          range.setEnd(node, Math.min(length, local + 1));
+          const textRect = range.getBoundingClientRect();
+          const contentRect = content.getBoundingClientRect();
+          return Math.min(pageCount - 1, Math.max(0, Math.round((textRect.left - contentRect.left) / pageStep)));
+        } catch (_) {
+          return 0;
+        }
+      }
+      total += length;
+    }
+    return pageCount - 1;
+  };
+  const save = () => {
     if (generation !== window.__mplexBookGeneration) return;
-    const body = { library, path, chapter, offset: currentOffset() };
-    if (typeof finished === "boolean") body.finished = finished;
+    const body = {
+      library,
+      path,
+      chapter,
+      char_offset: charOffsetAtPoint(),
+      offset: pageRatio(),
+      percent: globalPercent()
+    };
     fetch("/web/book-progress", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -634,70 +765,120 @@ fn reader_script() -> &'static str {
       keepalive: true
     }).catch(() => {});
   };
-  const restore = Number(root.dataset.offset || 0);
-  if (restore > 0) {
-    requestAnimationFrame(() => {
-      const el = document.scrollingElement || document.documentElement;
-      const max = el.scrollHeight - window.innerHeight;
-      if (max > 0) window.scrollTo(0, restore * max);
-    });
-  }
-  let timer = 0;
-  window.addEventListener("scroll", () => {
-    if (generation !== window.__mplexBookGeneration) return;
-    clearTimeout(timer);
-    timer = setTimeout(() => save(), 800);
-  }, { passive: true });
-  window.addEventListener("pagehide", () => save());
-  root.addEventListener("click", event => {
-    if (event.target.closest("a[data-spa-link]")) save();
+  const showPage = (target, persist) => {
+    page = Math.min(pageCount - 1, Math.max(0, Math.round(target)));
+    viewport.scrollLeft = page * pageStep;
+    updateStatus();
+    if (persist) save();
+  };
+  const restore = () => {
+    const charOffset = Number(root.dataset.charOffset || 0);
+    const ratio = Number(root.dataset.offset || 0);
+    if (root.dataset.openLast === "1") return pageCount - 1;
+    if (charOffset > 0) return pageForCharOffset(charOffset);
+    if (ratio > 0) return Math.round(ratio * (pageCount - 1));
+    return 0;
+  };
+  const repaginate = charOffset => {
+    layout();
+    showPage(charOffset > 0 ? pageForCharOffset(charOffset) : page, false);
+    save();
+  };
+  const nextPage = () => {
+    if (page + 1 < pageCount) {
+      showPage(page + 1, true);
+    } else if (nextChapter) {
+      save();
+      navigate(nextChapter);
+    }
+  };
+  const prevPage = () => {
+    if (page > 0) {
+      showPage(page - 1, true);
+    } else if (prevChapter) {
+      save();
+      navigate(prevChapter + (prevChapter.includes("?") ? "&" : "?") + "last=true");
+    }
+  };
+
+  layout();
+  showPage(restore(), false);
+  requestAnimationFrame(() => {
+    layout();
+    showPage(restore(), false);
   });
-  const smaller = root.querySelector("[data-book-font-smaller]");
-  const larger = root.querySelector("[data-book-font-larger]");
-  const stored = () => {
+
+  const fontKey = "harbingerReaderFontSize";
+  const applyFont = value => {
+    const anchor = charOffsetAtPoint();
+    const size = Math.min(30, Math.max(14, Math.round(value)));
+    document.documentElement.style.setProperty("--reader-font-size", size + "px");
+    try { localStorage.setItem(fontKey, String(size)); } catch (_) {}
+    requestAnimationFrame(() => repaginate(anchor));
+  };
+  const storedFont = () => {
     try { return Number(localStorage.getItem(fontKey)) || 18; } catch (_) { return 18; }
   };
-  if (smaller) smaller.addEventListener("click", () => applyFont(stored() - 2));
-  if (larger) larger.addEventListener("click", () => applyFont(stored() + 2));
-  const select = root.querySelector("[data-book-chapter]");
-  if (select) select.addEventListener("change", () => {
-    save();
-    const url = select.value;
-    if (!url) return;
-    if (window.__mplexNavigate) window.__mplexNavigate(url);
-    else window.location.assign(url);
+  applyFont(storedFont());
+
+  window.addEventListener("resize", () => {
+    const anchor = charOffsetAtPoint();
+    requestAnimationFrame(() => repaginate(anchor));
   });
-  const prev = root.querySelector("[data-reader-prev]");
+  window.addEventListener("pagehide", () => save());
+  const previous = root.querySelector("[data-reader-prev]");
   const next = root.querySelector("[data-reader-next]");
+  if (previous) previous.addEventListener("click", prevPage);
+  if (next) next.addEventListener("click", nextPage);
   document.addEventListener("keydown", event => {
     if (generation !== window.__mplexBookGeneration) return;
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
     const target = event.target;
-    if (target && target.closest && target.closest("input,select,textarea,button,a")) return;
-    if (event.key === "ArrowLeft" && prev) {
+    if (target && target.closest && target.closest("input,select,textarea")) return;
+    if (event.key === "ArrowLeft") {
       event.preventDefault();
-      save();
-      prev.click();
-    } else if (event.key === "ArrowRight" && next) {
+      prevPage();
+    } else if (event.key === "ArrowRight") {
       event.preventDefault();
-      save();
-      next.click();
+      nextPage();
     }
+  });
+  const smaller = root.querySelector("[data-book-font-smaller]");
+  const larger = root.querySelector("[data-book-font-larger]");
+  if (smaller) smaller.addEventListener("click", () => applyFont(storedFont() - 2));
+  if (larger) larger.addEventListener("click", () => applyFont(storedFont() + 2));
+  const select = root.querySelector("[data-book-chapter]");
+  if (select) select.addEventListener("change", () => {
+    save();
+    navigate(select.value);
   });
   const readToggle = root.querySelector("[data-book-read-toggle]");
   if (readToggle) readToggle.addEventListener("click", async () => {
-    await save(root.dataset.finished !== "1");
+    const finished = root.dataset.finished !== "1";
+    await fetch("/web/book-progress", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        library,
+        path,
+        chapter,
+        char_offset: charOffsetAtPoint(),
+        offset: pageRatio(),
+        percent: globalPercent(),
+        finished
+      })
+    });
     window.__mplexRefresh();
   });
   const addBookmark = root.querySelector("[data-book-bookmark-add]");
   if (addBookmark) addBookmark.addEventListener("click", async () => {
-    const offset = currentOffset();
-    const percent = Math.round(((chapter + offset) / chapters) * 100);
+    const charOffset = charOffsetAtPoint();
+    const percent = Math.round(globalPercent() * 100);
     const label = (root.dataset.chapterTitle || "Bookmark") + " · " + percent + "%";
     await fetch("/web/book-bookmarks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ library, path, chapter, offset, label })
+      body: JSON.stringify({ library, path, chapter, char_offset: charOffset, offset: pageRatio(), label })
     });
     window.__mplexRefresh();
   });

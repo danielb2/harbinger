@@ -44,6 +44,14 @@ impl Book {
         href
     }
 
+    pub(crate) fn href_char(&self, chapter: Option<usize>, char_offset: Option<usize>) -> String {
+        let mut href = self.href(chapter);
+        if let Some(char_offset) = char_offset.filter(|offset| *offset > 0) {
+            href.push_str(&format!("&char={char_offset}"));
+        }
+        href
+    }
+
     pub(crate) fn href_at(&self, chapter: Option<usize>, offset: Option<f64>) -> String {
         let mut href = self.href(chapter);
         if let Some(offset) = offset {
