@@ -15,6 +15,15 @@ fn book_key_is_stable_and_scoped_by_library() {
 }
 
 #[test]
+fn book_placeholder_uses_the_same_square_box_as_a_cover() {
+    let style = super::api::books_style();
+    assert!(style.contains(".media-card-book .media-card-cover{aspect-ratio:1/1}"));
+    assert!(style.contains(
+        ".media-cover-placeholder{display:grid;place-items:center;width:100%;height:100%;"
+    ));
+}
+
+#[test]
 fn progress_defaults_are_clamped() {
     let progress = ReadingProgress::default();
     assert_eq!(progress.chapter, 0);

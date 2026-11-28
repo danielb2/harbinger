@@ -2895,6 +2895,14 @@ async fn audiobook_item_for_match(
         .cloned()
 }
 
+fn book_match_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()
+}
+
 pub(crate) async fn book_match_search(
     State(state): State<AppState>,
     Query(query): Query<BookMatchQuery>,
@@ -2905,6 +2913,55 @@ pub(crate) async fn book_match_search(
     let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let library_kind = state.config.lock().ok().and_then(|config| {
+        config
+            .libraries
+            .get(library_index)
+            .map(|library| library.kind.clone())
+    });
+    if library_kind
+        .as_deref()
+        .is_some_and(crate::harbinger::is_book_library)
+    {
+        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        let rel_path = relative.to_string_lossy().replace('\\', "/");
+        let Some(book) = catalog.find(library_index, &rel_path) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let title = query
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| book.title.clone());
+        let author = query
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|author| !author.is_empty())
+            .map(str::to_owned)
+            .or_else(|| book.author.clone())
+            .unwrap_or_default();
+        let Some(client) = book_match_client() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let provider = query
+            .provider
+            .as_deref()
+            .and_then(crate::audiobookshelf::providers::Provider::from_key)
+            .unwrap_or(crate::audiobookshelf::providers::Provider::GoogleBooks);
+        let results =
+            crate::audiobookshelf::providers::search(provider, &client, &title, &author).await;
+        info!(
+            provider = provider.key(),
+            title = %title,
+            author = %author,
+            result_count = results.len(),
+            "Ebook match search finished"
+        );
+        return Json(serde_json::json!({ "results": results })).into_response();
+    }
     let Some(item) = audiobook_item_for_match(&state, library_index, query.folder, &relative).await
     else {
         return StatusCode::NOT_FOUND.into_response();
@@ -2930,13 +2987,8 @@ pub(crate) async fn book_match_search(
     {
         author.clear();
     }
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let Some(client) = book_match_client() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let provider = query
         .provider
@@ -2993,6 +3045,51 @@ pub(crate) async fn book_match_select(
             Json(serde_json::json!({ "error": "A valid Audible ASIN is required." })),
         )
             .into_response();
+    }
+    let library_kind = state.config.lock().ok().and_then(|config| {
+        config
+            .libraries
+            .get(library_index)
+            .map(|library| library.kind.clone())
+    });
+    if library_kind
+        .as_deref()
+        .is_some_and(crate::harbinger::is_book_library)
+    {
+        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        let rel_path = relative.to_string_lossy().replace('\\', "/");
+        let Some(book) = catalog.find(library_index, &rel_path) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let Some(client) = book_match_client() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let Some(matched) =
+            crate::audiobookshelf::providers::lookup(provider, &client, provider_id).await
+        else {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": "The provider could not load that book." })),
+            )
+                .into_response();
+        };
+        if !crate::books::metadata::persist_match(&state, library_index, book, &matched, &client)
+            .await
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Could not save the matched metadata." })),
+            )
+                .into_response();
+        }
+        crate::books::catalog::invalidate_cache();
+        info!(
+            library = library_index,
+            title = %matched.title,
+            provider = provider.key(),
+            "Ebook match saved"
+        );
+        return Json(serde_json::json!({ "ok": true, "title": matched.title })).into_response();
     }
     let Some(item) =
         audiobook_item_for_match(&state, library_index, selection.folder, &relative).await
@@ -8576,6 +8673,7 @@ bindCardAction(document, "click", async event => {
   const button = event.target.closest("[data-watch-action]");
   const setCoverButton = event.target.closest("[data-set-cover]");
   const bookMatchButton = event.target.closest("[data-book-match]");
+  const ebookMatchButton = event.target.closest("[data-ebook-match]");
   const fixMatchButton = event.target.closest("[data-fix-match]");
   const refreshMetadataButton = event.target.closest("[data-refresh-metadata]");
   if (setCoverButton) {
@@ -8615,7 +8713,7 @@ bindCardAction(document, "click", async event => {
     return;
   }
 
-  if (bookMatchButton || fixMatchButton) {
+  if (bookMatchButton || ebookMatchButton || fixMatchButton) {
     event.preventDefault();
     const fixMatchHeading = document.querySelector("#tv-fix-match-heading");
     const fixMatchDescription = document.querySelector("#tv-fix-match-show");
@@ -8630,25 +8728,29 @@ bindCardAction(document, "click", async event => {
     const title = card?.querySelector(".media-card-title")?.textContent.trim()
       || document.querySelector("main h1")?.textContent.trim()
       || "Media item";
-    const isBook = Boolean(bookMatchButton);
+    const isAudiobook = Boolean(bookMatchButton);
+    const isEbook = Boolean(ebookMatchButton);
+    const isBook = isAudiobook || isEbook;
     fixMatchDialog.dataset.kind = isBook ? "book" : "tv";
     if (fixMatchProvider) {
       fixMatchProvider.hidden = !isBook;
-      fixMatchProvider.value = "audible";
+      fixMatchProvider.value = isEbook ? "google" : "audible";
     }
     if (fixMatchAuthor) {
       fixMatchAuthor.hidden = !isBook;
       const cardAuthor = card?.querySelector(".media-card-subtitle")?.textContent.trim() || "";
       fixMatchAuthor.value = isBook && cardAuthor.toLowerCase() !== "unknown" ? cardAuthor : "";
     }
-    fixMatchHeading.textContent = isBook ? "Match Audiobook" : "Fix Match";
-    fixMatchQuery.setAttribute("aria-label", isBook ? "Search Audible audiobooks" : "Search movies and TV shows");
+    fixMatchHeading.textContent = isEbook ? "Match Book" : isAudiobook ? "Match Audiobook" : "Fix Match";
+    fixMatchQuery.setAttribute("aria-label", isEbook ? "Search books" : isAudiobook ? "Search Audible audiobooks" : "Search movies and TV shows");
     fixMatchDialog.dataset.library = scope?.dataset.library || "";
     fixMatchDialog.dataset.folder = scope?.dataset.folder || "0";
     fixMatchDialog.dataset.path = card?.dataset.mediaPath || detail?.dataset.path || "";
-    fixMatchDescription.textContent = isBook
-      ? `Search Audible for ${title}.`
-      : `Search for the correct match for ${title}.`;
+    fixMatchDescription.textContent = isEbook
+      ? `Search Google Books for ${title}.`
+      : isAudiobook
+        ? `Search Audible for ${title}.`
+        : `Search for the correct match for ${title}.`;
     fixMatchQuery.value = title;
     fixMatchDialog.dataset.defaultTitle = title;
     fixMatchDialog.dataset.defaultAuthor = fixMatchAuthor?.value.trim() || "";
@@ -8794,6 +8896,7 @@ async function navigateMplex(url, addHistory) {
   window.scrollTo(0, 0);
 }
 window.__mplexRefresh = () => navigateMplex(location.pathname + location.search + location.hash, false);
+window.__mplexNavigate = url => navigateMplex(url, true);
 document.addEventListener("click", event => {
   const link = event.target.closest("a[data-spa-link]");
   if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

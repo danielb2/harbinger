@@ -104,7 +104,11 @@ fn library_response(
         plural = if count == 1 { "" } else { "s" },
         cards = cards,
         spa = crate::harbinger::spa_navigation_script(),
-        actions = crate::harbinger::media_card_action_script(),
+        actions = format!(
+            "{}{}",
+            crate::harbinger::media_card_action_script(),
+            crate::harbinger::fix_match_dialog_markup()
+        ),
     );
     Html(body).into_response()
 }
@@ -269,30 +273,39 @@ async fn reader_response(
     let percent = ((chapter as f64 + restore_offset) / chapter_count.max(1) as f64).clamp(0.0, 1.0);
     let bookmarks = progress::bookmarks(state, user_id, &key);
     let bookmarks_markup = bookmarks_list(book, &bookmarks);
-    let toc = toc_markup(book, chapter);
+    let chapter_options = chapter_options(book, chapter);
     let previous = if chapter > 0 {
         format!(
-            r#"<a class="button-link button-secondary" data-spa-link href="{}">← Previous</a>"#,
+            r#"<a class="reader-arrow reader-arrow-left" data-reader-prev data-spa-link href="{}" aria-label="Previous chapter" title="Previous chapter">‹</a>"#,
             html(&book.href(Some(chapter - 1)))
         )
     } else {
-        String::new()
+        r#"<span class="reader-arrow reader-arrow-left is-disabled" aria-hidden="true">‹</span>"#
+            .to_owned()
     };
     let next = if chapter + 1 < chapter_count {
         format!(
-            r#"<a class="button-link button-secondary" data-spa-link href="{}">Next →</a>"#,
+            r#"<a class="reader-arrow reader-arrow-right" data-reader-next data-spa-link href="{}" aria-label="Next chapter" title="Next chapter">›</a>"#,
             html(&book.href(Some(chapter + 1)))
         )
     } else {
-        String::new()
+        r#"<span class="reader-arrow reader-arrow-right is-disabled" aria-hidden="true">›</span>"#
+            .to_owned()
     };
     let read_action = if saved.finished {
         "Mark as unread"
     } else {
         "Mark as read"
     };
+    let byline = format!(
+        "{}{}{} · {:.0}%",
+        html(book.author.as_deref().unwrap_or("")),
+        if book.author.is_some() { " · " } else { "" },
+        html(&chapter_title),
+        percent * 100.0
+    );
     let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><main class="reader-page" id="book-reader" data-library="{library}" data-path="{path}" data-chapter="{chapter}" data-chapters="{chapters}" data-chapter-title="{chapter_title}" data-offset="{offset}" data-finished="{finished}"><header class="reader-header"><div><a data-spa-link href="/?library={library}">← {name}</a><h1>{title}</h1><p class="reader-byline">{author}{author_sep}{chapter_title} · {percent:.0}%</p></div><div class="reader-actions"><button type="button" data-book-read-toggle>{read_action}</button><button type="button" data-book-bookmark-add>Bookmark</button></div></header><nav class="reader-nav" aria-label="Reader navigation">{previous}{next}</nav><details class="reader-toc"><summary>Contents</summary><ol>{toc}</ol></details><article class="book-content">{content}</article><nav class="reader-nav" aria-label="Reader navigation">{previous}{next}</nav><section class="reader-bookmarks"><h2>Bookmarks</h2>{bookmarks_markup}</section><script>{script}</script>{spa}</main></body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body class="reader-body"><main class="reader-page" id="book-reader" data-library="{library}" data-path="{path}" data-chapter="{chapter}" data-chapters="{chapters}" data-chapter-title="{chapter_title}" data-offset="{offset}" data-finished="{finished}"><header class="reader-bar"><div class="reader-bar-info"><a class="reader-back" data-spa-link href="/?library={library}" aria-label="Back to library" title="Back to library">←</a><div class="reader-heading"><strong>{title}</strong><span>{byline}</span></div></div><div class="reader-controls"><label class="reader-chapter-select"><span class="sr-only">Chapter</span><select data-book-chapter aria-label="Choose chapter">{chapter_options}</select></label><div class="reader-font" role="group" aria-label="Text size"><button type="button" data-book-font-smaller aria-label="Decrease text size" title="Decrease text size">A−</button><button type="button" data-book-font-larger aria-label="Increase text size" title="Increase text size">A+</button></div><button type="button" data-book-bookmark-add aria-label="Bookmark this place" title="Bookmark this place">Bookmark</button><button type="button" data-book-read-toggle>{read_action}</button></div></header><div class="reader-meter" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent_int}"><span style="width:{percent_meter:.2}%"></span></div><div class="reader-stage">{previous}<article class="book-content">{content}</article>{next}</div><details class="reader-bookmarks"><summary>Bookmarks ({bookmark_count})</summary>{bookmarks_markup}</details><script>{script}</script>{spa}</main></body></html>"#,
         title = html(&book.title),
         name = html(library_name),
         style = reader_style(),
@@ -303,14 +316,15 @@ async fn reader_response(
         chapter_title = html(&chapter_title),
         offset = restore_offset,
         finished = if saved.finished { "1" } else { "0" },
-        author = html(book.author.as_deref().unwrap_or("")),
-        author_sep = if book.author.is_some() { " · " } else { "" },
-        percent = percent * 100.0,
+        byline = byline,
+        percent_int = (percent * 100.0).round() as i64,
+        percent_meter = percent * 100.0,
         read_action = read_action,
+        chapter_options = chapter_options,
         previous = previous,
         next = next,
-        toc = toc,
         content = chapter_html,
+        bookmark_count = bookmarks.len(),
         bookmarks_markup = bookmarks_markup,
         script = reader_script(),
         spa = crate::harbinger::spa_navigation_script(),
@@ -318,20 +332,16 @@ async fn reader_response(
     Html(body).into_response()
 }
 
-fn toc_markup(book: &super::catalog::Book, current: usize) -> String {
+fn chapter_options(book: &super::catalog::Book, current: usize) -> String {
     book.chapters
         .iter()
         .enumerate()
         .map(|(index, chapter)| {
-            let class = if index == current {
-                r#" class="current" aria-current="page""#
-            } else {
-                ""
-            };
             format!(
-                r#"<li><a data-spa-link href="{}"{}>{}</a></li>"#,
+                r#"<option value="{}"{}>{}. {}</option>"#,
                 html(&book.href(Some(index))),
-                class,
+                if index == current { " selected" } else { "" },
+                index + 1,
                 html(&chapter.title)
             )
         })
@@ -582,12 +592,12 @@ pub(crate) fn routes() -> axum::Router<AppState> {
         .route("/web/book-bookmarks/delete", post(delete_bookmark))
 }
 
-fn books_style() -> &'static str {
-    r#"body{margin:0;background:#0b1020;color:#f9fafb;font:16px system-ui,sans-serif}.books-page{max-width:1180px;margin:0 auto;padding:1.5rem 1rem 4rem}.books-header a{color:#93c5fd;text-decoration:none}.books-header h1{margin:.6rem 0 .2rem;font-size:1.7rem}.books-header p{margin:0;color:#9ca3af}.books-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(9rem,1fr));gap:.9rem;margin-top:1.4rem}.media-card{position:relative;display:block;border-radius:.6rem;background:rgba(31,41,55,.3);padding:.7rem;color:inherit;text-decoration:none}.media-card-artwork{position:relative}.media-card-cover{display:block}.media-card-cover img{display:block;width:100%;aspect-ratio:1/2;border-radius:.35rem;object-fit:cover;background:#111827}.media-card-book .media-card-cover img{aspect-ratio:1/1}.media-cover-placeholder{display:grid;place-items:center;width:100%;aspect-ratio:1/2;border-radius:.35rem;background:linear-gradient(135deg,#1e3a8a,#312e81);font-size:.8rem;text-align:center;padding:.5rem}.media-card-info{display:grid;gap:.15rem;padding-top:.55rem;color:inherit;text-decoration:none}.media-card-title{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:600}.media-card-subtitle,.media-card-details{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:#9ca3af;font-size:.78rem}.media-card-menu{position:absolute;right:.8rem;top:.8rem}.media-card-menu summary{list-style:none;cursor:pointer;padding:.2rem .35rem;border-radius:.3rem;background:rgba(17,24,39,.82);color:#e5e7eb}.media-card-menu-items{position:absolute;right:0;z-index:5;display:none;min-width:10rem;padding:.35rem;border:1px solid #374151;border-radius:.45rem;background:#111827}.media-card-menu[open] .media-card-menu-items{display:grid}.media-card-menu-items button{text-align:left;padding:.4rem .5rem;border:0;border-radius:.3rem;background:none;color:#e5e7eb;cursor:pointer}.media-card-menu-items button:hover{background:#1f2937}.media-card-unwatched{position:absolute;right:0;top:0;z-index:2;padding:.2rem .4rem;border-radius:0 0 0 .35rem;background:rgba(17,24,39,.8);font-size:.85rem;font-weight:700}.empty-state{grid-column:1/-1;color:#9ca3af}"#
+pub(crate) fn books_style() -> &'static str {
+    r#"body{margin:0;background:#0b1020;color:#f9fafb;font:16px system-ui,sans-serif}.books-page{max-width:1180px;margin:0 auto;padding:1.5rem 1rem 4rem}.books-header a{color:#93c5fd;text-decoration:none}.books-header h1{margin:.6rem 0 .2rem;font-size:1.7rem}.books-header p{margin:0;color:#9ca3af}.books-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(9rem,1fr));gap:.9rem;margin-top:1.4rem}.media-card{position:relative;display:block;border-radius:.6rem;background:rgba(31,41,55,.3);padding:.7rem;color:inherit;text-decoration:none}.media-card-artwork{position:relative}.media-card-cover{display:block;width:100%;aspect-ratio:1/2}.media-card-book .media-card-cover{aspect-ratio:1/1}.media-card-cover img{display:block;width:100%;height:100%;border-radius:.35rem;object-fit:cover;background:#111827}.media-cover-placeholder{display:grid;place-items:center;width:100%;height:100%;border-radius:.35rem;background:linear-gradient(135deg,#1e3a8a,#312e81);font-size:.8rem;line-height:1.25;text-align:center;padding:.5rem}.media-card-info{display:grid;gap:.15rem;padding-top:.55rem;color:inherit;text-decoration:none}.media-card-title{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:600}.media-card-subtitle,.media-card-details{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:#9ca3af;font-size:.78rem}.media-card-menu{position:absolute;right:.8rem;top:.8rem}.media-card-menu summary{list-style:none;cursor:pointer;padding:.2rem .35rem;border-radius:.3rem;background:rgba(17,24,39,.82);color:#e5e7eb}.media-card-menu-items{position:absolute;right:0;z-index:5;display:none;min-width:10rem;padding:.35rem;border:1px solid #374151;border-radius:.45rem;background:#111827}.media-card-menu[open] .media-card-menu-items{display:grid}.media-card-menu-items button{text-align:left;padding:.4rem .5rem;border:0;border-radius:.3rem;background:none;color:#e5e7eb;cursor:pointer}.media-card-menu-items button:hover{background:#1f2937}.media-card-unwatched{position:absolute;right:0;top:0;z-index:2;padding:.2rem .4rem;border-radius:0 0 0 .35rem;background:rgba(17,24,39,.8);font-size:.85rem;font-weight:700}.empty-state{grid-column:1/-1;color:#9ca3af}"#
 }
 
 fn reader_style() -> &'static str {
-    r#"body{margin:0;background:#0b1020;color:#f9fafb;font:16px system-ui,sans-serif}.reader-page{max-width:64rem;margin:0 auto;padding:1.2rem 1rem 5rem}.reader-header{display:flex;gap:1rem;justify-content:space-between;align-items:flex-start;flex-wrap:wrap}.reader-header a{color:#93c5fd;text-decoration:none}.reader-header h1{margin:.5rem 0 .2rem;font-size:1.6rem}.reader-byline{margin:0;color:#9ca3af}.reader-actions{display:flex;gap:.5rem;flex-wrap:wrap}.reader-actions button,.reader-nav a{border:1px solid #374151;border-radius:.45rem;padding:.5rem .7rem;background:#111827;color:#e5e7eb;text-decoration:none;cursor:pointer;font:inherit}.reader-nav{display:flex;gap:.6rem;justify-content:space-between;margin:1.2rem 0}.reader-toc{margin:1rem 0;padding:.7rem .9rem;border:1px solid #263244;border-radius:.55rem;background:#0f172a}.reader-toc summary{cursor:pointer;color:#cbd5e1}.reader-toc ol{margin:.6rem 0 0;padding-left:1.4rem}.reader-toc li{margin:.2rem 0}.reader-toc a{color:#93c5fd;text-decoration:none}.reader-toc a.current{color:#fff;font-weight:700}.book-content{max-width:46rem;margin:1.4rem auto;line-height:1.75;font-family:Georgia,serif;font-size:1.06rem}.book-content p,.book-content div,.book-content section{margin:0 0 1em}.book-content img{max-width:100%;height:auto;border-radius:.35rem}.book-content h1,.book-content h2,.book-content h3{line-height:1.3}.book-content blockquote{margin:1em 0;padding-left:1rem;border-left:3px solid #475569;color:#cbd5e1}.reader-bookmarks{max-width:46rem;margin:2rem auto 0;padding-top:1rem;border-top:1px solid #263244}.bookmark-list{padding-left:1.2rem}.bookmark-list li{margin:.35rem 0}.bookmark-list a{color:#93c5fd;text-decoration:none}.button-quiet{border:0;background:none;color:#9ca3af;cursor:pointer}@media(max-width:600px){.reader-page{padding:1rem .8rem 4rem}.book-content{font-size:1rem}}"#
+    r#":root{color-scheme:dark}body.reader-body{margin:0;background:#0b1020;color:#e5e7eb;font:16px system-ui,sans-serif}.reader-page{min-height:100vh;display:flex;flex-direction:column;background:radial-gradient(ellipse at 50% -20%,#1b3151 0,transparent 42rem),#0b1020}.reader-bar{position:sticky;top:0;z-index:30;display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap;padding:.55rem .8rem;border-bottom:1px solid #263244;background:rgba(11,16,32,.94);backdrop-filter:blur(10px)}.reader-bar-info{display:flex;align-items:center;gap:.7rem;min-width:0}.reader-back{display:grid;place-items:center;width:2.2rem;height:2.2rem;border:1px solid #374151;border-radius:.5rem;color:#e5e7eb;text-decoration:none;font-size:1.2rem;flex:0 0 auto}.reader-back:hover{background:#1f2937}.reader-heading{display:grid;min-width:0}.reader-heading strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.95rem}.reader-heading span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af;font-size:.75rem}.reader-controls{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}.reader-controls button,.reader-controls select{box-sizing:border-box;min-height:2.2rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#e5e7eb;font:inherit;font-size:.78rem;cursor:pointer}.reader-controls button{padding:.35rem .6rem}.reader-controls button:hover{background:#1f2937}.reader-chapter-select select{max-width:16rem;padding:.35rem 1.8rem .35rem .55rem}.reader-font{display:flex;gap:.2rem}.reader-font button{min-width:2.2rem;font-weight:700}.reader-meter{height:3px;background:#1f2937}.reader-meter span{display:block;height:100%;background:#3b82f6;transition:width .2s}.reader-stage{flex:1;width:min(100%,90rem);margin:0 auto;padding:2rem 4.5rem 4rem;box-sizing:border-box}.book-content{max-width:52rem;margin:0 auto;font-size:var(--reader-font-size,1.125rem);line-height:1.8;font-family:"Iowan Old Style",Georgia,"Times New Roman",serif;overflow-wrap:anywhere}.book-content p,.book-content div,.book-content section{margin:0 0 1em}.book-content img{max-width:100%;height:auto;border-radius:.35rem}.book-content h1,.book-content h2,.book-content h3{line-height:1.25;margin:1.4em 0 .6em}.book-content h1:first-child,.book-content h2:first-child,.book-content h3:first-child{margin-top:0}.book-content blockquote{margin:1em 0;padding-left:1rem;border-left:3px solid #475569;color:#cbd5e1}.book-content a{color:#93c5fd}.reader-arrow{position:fixed;top:50%;transform:translateY(-50%);z-index:20;display:grid;place-items:center;width:2.8rem;height:4.4rem;border:1px solid #374151;border-radius:.7rem;background:rgba(17,24,39,.88);color:#e5e7eb;text-decoration:none;font-size:2.2rem;line-height:1;backdrop-filter:blur(8px)}.reader-arrow:hover{background:#1f2937}.reader-arrow-left{left:.7rem}.reader-arrow-right{right:.7rem}.reader-arrow.is-disabled{opacity:.25;pointer-events:none}.reader-bookmarks{width:min(52rem,100%);margin:0 auto;padding:1rem .8rem 3rem;color:#cbd5e1}.reader-bookmarks summary{cursor:pointer;color:#93c5fd}.bookmark-list{padding-left:1.2rem}.bookmark-list li{margin:.35rem 0}.bookmark-list a{color:#93c5fd;text-decoration:none}.button-quiet{border:0;background:none;color:#9ca3af;cursor:pointer}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}@media(max-width:760px){.reader-stage{padding:1.2rem 1rem 6rem}.reader-arrow{top:auto;bottom:1rem;width:3rem;height:3rem;font-size:1.7rem}.reader-arrow-left{left:1rem}.reader-arrow-right{right:1rem}.reader-bar-info{width:100%}.reader-controls{width:100%;justify-content:flex-start;overflow-x:auto}.reader-chapter-select{flex:1 1 12rem}.reader-chapter-select select{width:100%;max-width:none}.reader-heading strong{white-space:normal}}"#
 }
 
 fn reader_script() -> &'static str {
@@ -599,6 +609,15 @@ fn reader_script() -> &'static str {
   const path = root.dataset.path;
   const chapter = Number(root.dataset.chapter);
   const chapters = Math.max(1, Number(root.dataset.chapters));
+  const fontKey = "harbingerReaderFontSize";
+  const applyFont = value => {
+    const size = Math.min(30, Math.max(14, Math.round(value)));
+    document.documentElement.style.setProperty("--reader-font-size", size + "px");
+    try { localStorage.setItem(fontKey, String(size)); } catch (_) {}
+  };
+  let savedFont = 18;
+  try { savedFont = Number(localStorage.getItem(fontKey)) || 18; } catch (_) {}
+  applyFont(savedFont);
   const currentOffset = () => {
     const el = document.scrollingElement || document.documentElement;
     const max = el.scrollHeight - window.innerHeight;
@@ -632,6 +651,38 @@ fn reader_script() -> &'static str {
   window.addEventListener("pagehide", () => save());
   root.addEventListener("click", event => {
     if (event.target.closest("a[data-spa-link]")) save();
+  });
+  const smaller = root.querySelector("[data-book-font-smaller]");
+  const larger = root.querySelector("[data-book-font-larger]");
+  const stored = () => {
+    try { return Number(localStorage.getItem(fontKey)) || 18; } catch (_) { return 18; }
+  };
+  if (smaller) smaller.addEventListener("click", () => applyFont(stored() - 2));
+  if (larger) larger.addEventListener("click", () => applyFont(stored() + 2));
+  const select = root.querySelector("[data-book-chapter]");
+  if (select) select.addEventListener("change", () => {
+    save();
+    const url = select.value;
+    if (!url) return;
+    if (window.__mplexNavigate) window.__mplexNavigate(url);
+    else window.location.assign(url);
+  });
+  const prev = root.querySelector("[data-reader-prev]");
+  const next = root.querySelector("[data-reader-next]");
+  document.addEventListener("keydown", event => {
+    if (generation !== window.__mplexBookGeneration) return;
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    const target = event.target;
+    if (target && target.closest && target.closest("input,select,textarea,button,a")) return;
+    if (event.key === "ArrowLeft" && prev) {
+      event.preventDefault();
+      save();
+      prev.click();
+    } else if (event.key === "ArrowRight" && next) {
+      event.preventDefault();
+      save();
+      next.click();
+    }
   });
   const readToggle = root.querySelector("[data-book-read-toggle]");
   if (readToggle) readToggle.addEventListener("click", async () => {

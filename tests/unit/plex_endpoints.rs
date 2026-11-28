@@ -2844,7 +2844,10 @@ async fn web_library_root_shows_audiobook_cards() {
     assert!(body.contains("option value=\"google\""));
     assert!(body.contains("option value=\"openlibrary\""));
     assert!(body.contains("option value=\"fantlab\""));
-    assert!(body.contains(".media-card-book .media-card-cover,.media-card-book .media-card-cover img{aspect-ratio:1/1}"));
+    assert!(body.contains(".media-card-book .media-card-cover{aspect-ratio:1/1}"));
+    assert!(body.contains(
+        ".media-cover-placeholder{display:grid;box-sizing:border-box;width:100%;height:100%;"
+    ));
     assert!(!body.contains("class=\"folder-card\""));
     assert!(!body.contains("No supported media or subfolders here."));
     assert!(body.contains("image.complete && image.naturalWidth === 0"));
@@ -12053,6 +12056,8 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("Cross Reference Test"));
     assert!(body.contains("Test Author"));
+    assert!(body.contains("data-ebook-match"));
+    assert!(body.contains("tv-fix-match-dialog"));
     assert!(body.contains("Notes"));
     assert!(body.contains("PDF · This format is not supported yet."));
 
@@ -12087,6 +12092,11 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("Hello world."));
     assert!(body.contains("Chapter One"));
     assert!(body.contains("data-chapter=\"0\""));
+    assert!(body.contains("data-book-font-smaller"));
+    assert!(body.contains("data-book-font-larger"));
+    assert!(body.contains("data-book-chapter"));
+    assert!(body.contains("data-reader-prev") || body.contains("reader-arrow-left is-disabled"));
+    assert!(body.contains("data-reader-next"));
 
     let response = send_json(
         &fixture.app,
@@ -12194,6 +12204,26 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("aria-label=\"Read\""));
+
+    let mut matched = crate::audiobookshelf::providers::MatchedBook::default();
+    matched.provider = "google".to_owned();
+    matched.provider_id = "google-book-1".to_owned();
+    matched.title = "Matched Book Title".to_owned();
+    matched.authors = vec!["Matched Author".to_owned()];
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog.find(1, "Author/Book.epub").cloned().unwrap();
+    let client = reqwest::Client::new();
+    assert!(
+        crate::books::metadata::persist_match(&fixture.state, 1, &book, &matched, &client,).await
+    );
+    crate::books::catalog::clear_cache();
+    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Matched Book Title"));
+    assert!(body.contains("Matched Author"));
+    assert!(body.contains("data-ebook-match"));
 
     let response = send(
         &fixture.app,

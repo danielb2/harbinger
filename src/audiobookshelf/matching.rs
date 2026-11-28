@@ -149,7 +149,7 @@ fn record_attempt(sidecar: &std::path::Path) {
     );
 }
 
-async fn download_image(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+pub(crate) async fn download_image(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     let response = client.get(url).send().await.ok()?;
     if !response.status().is_success() {
         tracing::debug!(

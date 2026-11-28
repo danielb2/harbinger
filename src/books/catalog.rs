@@ -176,7 +176,14 @@ impl Catalog {
                         continue;
                     };
                     let rel_path = rel_path.to_string_lossy().into_owned();
-                    books.push(load_book(library_index, &rel_path, &path, &cover_dir));
+                    books.push(load_book(
+                        library_index,
+                        &rel_path,
+                        &path,
+                        &cover_dir,
+                        config_dir,
+                        &config.metadata_storage,
+                    ));
                 }
             }
         }
@@ -230,7 +237,19 @@ fn collect_books(directory: &Path, output: &mut Vec<PathBuf>) {
     }
 }
 
-fn load_book(library_index: usize, rel_path: &str, path: &Path, cover_dir: &Path) -> Book {
+fn load_book(
+    library_index: usize,
+    rel_path: &str,
+    path: &Path,
+    cover_dir: &Path,
+    config_dir: &Path,
+    storage: &str,
+) -> Book {
+    let sidecar =
+        super::metadata::sidecar_dir_for(config_dir, storage, library_index, path, rel_path);
+    let stored = super::metadata::read(&sidecar);
+    let stored_title = super::metadata::title(stored.as_ref());
+    let stored_author = super::metadata::authors(stored.as_ref());
     let format = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -249,11 +268,12 @@ fn load_book(library_index: usize, rel_path: &str, path: &Path, cover_dir: &Path
         .unwrap_or(0);
     let id = book_id(library_index, rel_path, modified, size);
     let key = book_key(library_index, rel_path);
-    let fallback_title = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or(rel_path)
-        .to_owned();
+    let fallback_title = stored_title.clone().unwrap_or_else(|| {
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(rel_path)
+            .to_owned()
+    });
     if !format.eq_ignore_ascii_case("EPUB") {
         return Book {
             id,
@@ -263,29 +283,33 @@ fn load_book(library_index: usize, rel_path: &str, path: &Path, cover_dir: &Path
             path: path.to_path_buf(),
             format,
             title: fallback_title,
-            author: None,
+            author: stored_author,
             chapters: Vec::new(),
-            cover_path: None,
+            cover_path: super::metadata::cover(&sidecar),
             modified,
             error: Some("This format is not supported yet.".to_owned()),
         };
     }
     match Epub::open(path) {
         Ok(epub) => {
-            let title = epub
-                .metadata()
-                .title()
-                .map(|title| title.value().to_owned())
-                .filter(|title| !title.trim().is_empty())
+            let title = stored_title
+                .or_else(|| {
+                    epub.metadata()
+                        .title()
+                        .map(|title| title.value().to_owned())
+                        .filter(|title| !title.trim().is_empty())
+                })
                 .unwrap_or(fallback_title);
-            let author = epub
-                .metadata()
-                .creators()
-                .next()
-                .map(|creator| creator.value().to_owned())
-                .filter(|author| !author.trim().is_empty());
+            let author = stored_author.or_else(|| {
+                epub.metadata()
+                    .creators()
+                    .next()
+                    .map(|creator| creator.value().to_owned())
+                    .filter(|author| !author.trim().is_empty())
+            });
             let chapters = chapters(&epub);
-            let cover_path = extract_cover(&epub, &id, cover_dir);
+            let cover_path =
+                super::metadata::cover(&sidecar).or_else(|| extract_cover(&epub, &id, cover_dir));
             Book {
                 id,
                 key,
@@ -309,9 +333,9 @@ fn load_book(library_index: usize, rel_path: &str, path: &Path, cover_dir: &Path
             path: path.to_path_buf(),
             format,
             title: fallback_title,
-            author: None,
+            author: stored_author,
             chapters: Vec::new(),
-            cover_path: None,
+            cover_path: super::metadata::cover(&sidecar),
             modified,
             error: Some(error.to_string()),
         },

@@ -1,0 +1,137 @@
+use super::catalog::{book_key, Book};
+use crate::audiobookshelf::providers::MatchedBook;
+use crate::harbinger::AppState;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+pub(crate) fn sidecar_dir(state: &AppState, library_index: usize, book: &Book) -> PathBuf {
+    let storage = state
+        .config
+        .lock()
+        .map(|config| config.metadata_storage.clone())
+        .unwrap_or_else(|_| "config".to_owned());
+    let config_dir = state
+        .config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    sidecar_dir_for(
+        &config_dir,
+        &storage,
+        library_index,
+        &book.path,
+        &book.rel_path,
+    )
+}
+
+pub(crate) fn sidecar_dir_for(
+    config_dir: &Path,
+    storage: &str,
+    library_index: usize,
+    path: &Path,
+    rel_path: &str,
+) -> PathBuf {
+    if storage == "media" {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().replace(['/', '\\'], "_"))
+            .unwrap_or_else(|| "book".to_owned());
+        parent.join(".hbgr").join("books").join(name)
+    } else {
+        let key = book_key(library_index, rel_path);
+        let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+        config_dir
+            .join("book-metadata")
+            .join((library_index + 1).to_string())
+            .join(&hash[..24])
+    }
+}
+
+pub(crate) fn read(dir: &Path) -> Option<serde_json::Value> {
+    let bytes = std::fs::read(dir.join("metadata.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn title(metadata: Option<&serde_json::Value>) -> Option<String> {
+    metadata
+        .and_then(|metadata| metadata.get("title"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn authors(metadata: Option<&serde_json::Value>) -> Option<String> {
+    let authors = metadata?
+        .get("authors")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|author| !author.is_empty())
+        .collect::<Vec<_>>();
+    (!authors.is_empty()).then(|| authors.join(", "))
+}
+
+pub(crate) fn cover(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    entries.flatten().find_map(|entry| {
+        let path = entry.path();
+        let stem = path.file_stem()?.to_str()?;
+        if !stem.eq_ignore_ascii_case("cover") {
+            return None;
+        }
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        matches!(
+            extension.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif"
+        )
+        .then_some(path)
+    })
+}
+
+pub(crate) async fn persist_match(
+    state: &AppState,
+    library_index: usize,
+    book: &Book,
+    matched: &MatchedBook,
+    client: &reqwest::Client,
+) -> bool {
+    let dir = sidecar_dir(state, library_index, book);
+    if std::fs::create_dir_all(&dir).is_err() {
+        tracing::warn!(path = %dir.display(), "Book metadata folder could not be created");
+        return false;
+    }
+    let metadata = match serde_json::to_vec_pretty(&matched.metadata_json()) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            tracing::warn!(title = %book.title, %error, "Book metadata could not be serialized");
+            return false;
+        }
+    };
+    if let Err(error) = std::fs::write(dir.join("metadata.json"), metadata) {
+        tracing::warn!(path = %dir.display(), %error, "Book metadata could not be saved");
+        return false;
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case("cover"))
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    if let Some(url) = matched.cover_url.as_deref() {
+        if let Some(bytes) = crate::audiobookshelf::matching::download_image(client, url).await {
+            if let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) {
+                let _ = std::fs::write(dir.join(format!("cover.{extension}")), bytes);
+            }
+        }
+    }
+    true
+}
