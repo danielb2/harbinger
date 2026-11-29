@@ -37,6 +37,39 @@ fn library_sort_uses_shared_ordering_rules() {
 }
 
 #[test]
+fn embedded_series_wins_and_missing_index_is_filled() {
+    use super::catalog::merge_series;
+    assert_eq!(
+        merge_series(
+            Some("Dungeon Crawler Carl #2".to_owned()),
+            Some("Dungeon Crawler Carl #9".to_owned()),
+            Some("Dungeon Crawler Carl #5".to_owned())
+        ),
+        Some("Dungeon Crawler Carl #2".to_owned())
+    );
+    assert_eq!(
+        merge_series(
+            Some("Dungeon Crawler Carl".to_owned()),
+            Some("Dungeon Crawler Carl #9".to_owned()),
+            None
+        ),
+        Some("Dungeon Crawler Carl #9".to_owned())
+    );
+    assert_eq!(
+        merge_series(
+            None,
+            Some("Matched Series".to_owned()),
+            Some("Other #3".to_owned())
+        ),
+        Some("Matched Series".to_owned())
+    );
+    assert_eq!(
+        merge_series(None, None, Some("Dungeon Crawler Carl #5".to_owned())),
+        Some("Dungeon Crawler Carl #5".to_owned())
+    );
+}
+
+#[test]
 fn related_titles_are_fuzzy_but_not_reckless() {
     assert!(super::api::related_title(
         "The Frugal Wizard's Handbook for Surviving Medieval England",

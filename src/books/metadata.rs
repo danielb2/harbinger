@@ -48,6 +48,28 @@ pub(crate) fn sidecar_dir_for(
     }
 }
 
+pub(crate) fn recently_attempted(dir: &Path) -> bool {
+    std::fs::metadata(dir.join("match.json"))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|elapsed| elapsed < std::time::Duration::from_secs(7 * 24 * 60 * 60))
+}
+
+pub(crate) fn record_attempt(dir: &Path) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let attempted_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let _ = std::fs::write(
+        dir.join("match.json"),
+        serde_json::json!({ "attemptedAt": attempted_at }).to_string(),
+    );
+}
+
 pub(crate) fn read(dir: &Path) -> Option<serde_json::Value> {
     let bytes = std::fs::read(dir.join("metadata.json")).ok()?;
     serde_json::from_slice(&bytes).ok()

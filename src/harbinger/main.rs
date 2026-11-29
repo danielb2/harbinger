@@ -11,10 +11,11 @@ pub(crate) mod metrics;
 mod subtitles;
 
 pub(crate) use api::{
-    app_shell_script, app_shell_style, audiobook_description_html, clean_relative_path,
-    fix_match_dialog_markup, image_response, is_hidden_path, library_page_bounds,
-    media_card_action_script, media_cover_url, media_progress_markup, settings_error,
-    sidebar_nav_for, spa_navigation_script, stream_for_id, web_auth_gate, web_title_sort_key,
+    app_shell_script, app_shell_style, artwork_url_with_version, audiobook_description_html,
+    clean_relative_path, fix_match_dialog_markup, image_response, is_hidden_path,
+    library_page_bounds, media_card_action_script, media_cover_url, media_progress_markup,
+    settings_error, sidebar_nav_for, spa_navigation_script, stream_for_id, web_auth_gate,
+    web_title_sort_key,
 };
 #[cfg(test)]
 pub(crate) use api::{
@@ -1902,10 +1903,18 @@ pub(crate) async fn scan_library_inventory(
                     0
                 });
         crate::books::catalog::invalidate_cache();
+        let matched = if match_unmatched {
+            crate::books::matching::match_library(state, library_id, &library, manual).await
+        } else {
+            0
+        };
+        if matched > 0 {
+            crate::books::catalog::invalidate_cache();
+        }
         if let Ok(connection) = state.db.lock() {
             let _ = mark_library_updated(&connection, &library.name, true);
         }
-        info!(library = %library.name, count, "book file scan completed");
+        info!(library = %library.name, count, matched, "book file scan completed");
         return Ok(count);
     }
     let mut roots = Vec::with_capacity(library.folders.len());
@@ -2197,7 +2206,7 @@ async fn library_scan_scheduler(state: AppState) {
             if let Err(error) = scan_library_inventory(
                 &state,
                 index,
-                is_audiobook_library(&library.kind),
+                is_audiobook_library(&library.kind) || is_book_library(&library.kind),
                 false,
                 false,
             )
@@ -7421,6 +7430,9 @@ pub(crate) struct WebPath {
     pub(crate) last: Option<bool>,
     pub(crate) view: Option<String>,
     pub(crate) sort: Option<String>,
+    pub(crate) author: Option<String>,
+    pub(crate) series: Option<String>,
+    pub(crate) genre: Option<String>,
     pub(crate) bilingual: Option<bool>,
 }
 
@@ -10146,7 +10158,7 @@ async fn store_introdb_segments(
                     start_ms: range.start_ms,
                     end_ms: range.end_ms,
                 };
-                markers::replace_detected_markers(
+                markers::replace_introdb_markers(
                     &db,
                     &file.id,
                     kind,

@@ -268,12 +268,32 @@ async fn overview_response(
         .series
         .as_deref()
         .map(|series| {
+            let (name, sequence) = crate::audiobookshelf::scanner::split_series_label(series);
+            let label = match sequence {
+                Some(sequence) => format!("Book {sequence} in "),
+                None => String::new(),
+            };
             format!(
-                r#"<p class="overview-series">Series: <strong>{}</strong></p>"#,
-                html(series)
+                r#"<p class="overview-series">{}<a data-spa-link href="/?library={}&series={}">{}</a></p>"#,
+                html(&label),
+                library_index,
+                html(&crate::harbinger::url_encode(&series_base(series))),
+                html(name)
             )
         })
         .unwrap_or_default();
+    let author_markup = book
+        .author
+        .as_deref()
+        .map(|author| {
+            format!(
+                r#"<a data-spa-link href="/?library={}&author={}">{}</a>"#,
+                library_index,
+                html(&crate::harbinger::url_encode(author)),
+                html(author)
+            )
+        })
+        .unwrap_or_else(|| "Unknown author".to_owned());
     let rating = book.rating.map(|rating| {
         let count = book
             .ratings_count
@@ -315,7 +335,14 @@ async fn overview_response(
         let chips = tags
             .iter()
             .take(16)
-            .map(|tag| format!(r#"<span class="overview-tag">{}</span>"#, html(tag)))
+            .map(|tag| {
+                format!(
+                    r#"<a class="overview-tag" data-spa-link href="/?library={}&genre={}">{}</a>"#,
+                    library_index,
+                    html(&crate::harbinger::url_encode(tag)),
+                    html(tag)
+                )
+            })
             .collect::<String>();
         format!(r#"<div class="overview-tags">{chips}</div>"#)
     });
@@ -356,19 +383,11 @@ async fn overview_response(
     let audiobooks = audiobook_links(state, book).await;
     let movies = movie_links(state, book);
     let mut related_links = String::new();
-    for (href, label) in audiobooks {
-        related_links.push_str(&format!(
-            r#"<a class="related-link" data-spa-link href="{}">{}</a>"#,
-            html(&href),
-            html(&label)
-        ));
+    for link in &audiobooks {
+        related_links.push_str(&related_link_markup(link));
     }
-    for (href, label) in movies {
-        related_links.push_str(&format!(
-            r#"<a class="related-link" data-spa-link href="{}">{}</a>"#,
-            html(&href),
-            html(&label)
-        ));
+    for link in &movies {
+        related_links.push_str(&related_link_markup(link));
     }
     let related = (!related_links.is_empty()).then(|| {
         format!(
@@ -381,7 +400,7 @@ async fn overview_response(
         crate::harbinger::fix_match_dialog_markup()
     );
     let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page overview-page" data-library="{library}" data-path="{path}"><header class="books-header"><a data-spa-link href="/?library={library}">← {name}</a></header><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">{author}</p>{series}{rating}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-set-cover>Set cover</button><button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page overview-page" data-library="{library}" data-path="{path}"><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">by {author}</p>{series}{rating}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-set-cover>Set cover</button><button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
         title = html(&book.title),
         name = html(library_name),
         style = format!(
@@ -394,7 +413,7 @@ async fn overview_response(
         shell = crate::harbinger::app_shell_script(),
         library = library_index,
         cover = cover_markup,
-        author = html(book.author.as_deref().unwrap_or("Unknown author")),
+        author = author_markup,
         series = series,
         rating = rating.unwrap_or_default(),
         meta = meta_markup,
@@ -486,7 +505,13 @@ pub(crate) fn related_author(left: Option<&str>, right: Option<&str>) -> bool {
     left.is_empty() || right.is_empty() || left.contains(&right) || right.contains(&left)
 }
 
-async fn audiobook_links(state: &AppState, book: &super::catalog::Book) -> Vec<(String, String)> {
+struct RelatedLink {
+    href: String,
+    label: String,
+    cover: Option<String>,
+}
+
+async fn audiobook_links(state: &AppState, book: &super::catalog::Book) -> Vec<RelatedLink> {
     let catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
     let mut links = Vec::new();
     for library in &catalog.libraries {
@@ -494,24 +519,45 @@ async fn audiobook_links(state: &AppState, book: &super::catalog::Book) -> Vec<(
             if related_title(&book.title, &item.title)
                 && related_author(book.author.as_deref(), Some(item.author.as_str()))
             {
-                links.push((
-                    format!(
+                let (folder_index, relative) = library
+                    .folders
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, folder)| {
+                        item.path
+                            .strip_prefix(std::path::Path::new(&folder.full_path))
+                            .ok()
+                            .map(|relative| (index, relative.to_path_buf()))
+                    })
+                    .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
+                let cover = item.cover_path.as_ref().map(|_| {
+                    crate::harbinger::artwork_url_with_version(
+                        &relative,
+                        Some(library.source_index),
+                        (folder_index > 0).then_some(folder_index),
+                        "cover",
+                        item.cover_version,
+                    )
+                });
+                links.push(RelatedLink {
+                    href: format!(
                         "/?library={}&path={}",
                         library.source_index,
                         crate::harbinger::url_encode(&item.rel_path)
                     ),
-                    format!("Audiobook · {}", library.name),
-                ));
+                    label: format!("Audiobook · {}", library.name),
+                    cover,
+                });
             }
         }
     }
-    links.sort();
-    links.dedup();
+    links.sort_by(|left, right| left.href.cmp(&right.href));
+    links.dedup_by(|left, right| left.href == right.href);
     links.truncate(3);
     links
 }
 
-fn movie_links(state: &AppState, book: &super::catalog::Book) -> Vec<(String, String)> {
+fn movie_links(state: &AppState, book: &super::catalog::Book) -> Vec<RelatedLink> {
     let Ok(config) = state.config.lock().map(|config| config.clone()) else {
         return Vec::new();
     };
@@ -544,24 +590,44 @@ fn movie_links(state: &AppState, book: &super::catalog::Book) -> Vec<(String, St
             let Ok(relative) = media.path.strip_prefix(root) else {
                 continue;
             };
-            links.push((
-                format!(
+            links.push(RelatedLink {
+                href: format!(
                     "/?library={}&path={}",
                     index,
                     crate::harbinger::url_encode(&relative.to_string_lossy())
                 ),
-                format!("Movie · {}", library.name),
-            ));
+                label: format!("Movie · {}", library.name),
+                cover: None,
+            });
         }
     }
-    links.sort();
-    links.dedup();
+    links.sort_by(|left, right| left.href.cmp(&right.href));
+    links.dedup_by(|left, right| left.href == right.href);
     links.truncate(3);
     links
 }
 
+fn related_link_markup(link: &RelatedLink) -> String {
+    let cover = link
+        .cover
+        .as_deref()
+        .map(|cover| {
+            format!(
+                r#"<img class="related-cover" src="{}" alt="" loading="lazy">"#,
+                html(cover)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"<a class="related-link" data-spa-link href="{}">{}{}</a>"#,
+        html(&link.href),
+        cover,
+        html(&link.label)
+    )
+}
+
 fn overview_style() -> &'static str {
-    r#".overview-page{max-width:1080px}.overview-grid{display:grid;grid-template-columns:minmax(180px,260px) minmax(0,1fr);gap:2rem;margin-top:1.2rem;align-items:start}.overview-cover img,.overview-cover-placeholder{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:.6rem;background:#111827}.overview-cover-placeholder{display:grid;place-items:center;padding:1rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);text-align:center}.overview-info h1{margin:.1rem 0 .3rem;font-size:2rem;line-height:1.2}.overview-author{margin:0 0 .6rem;color:#cbd5e1;font-size:1.05rem}.overview-series,.overview-rating,.overview-meta{margin:.45rem 0;color:#cbd5e1}.overview-rating{color:#fbbf24;font-weight:600}.overview-meta{color:#9ca3af;font-size:.9rem}.overview-tags{display:flex;flex-wrap:wrap;gap:.35rem;margin:.8rem 0}.overview-tag{padding:.25rem .55rem;border:1px solid #374151;border-radius:999px;color:#cbd5e1;background:#111827;font-size:.75rem}.overview-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}.overview-read{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 1.1rem;border-radius:.5rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:700}.overview-section{margin-top:2rem}.overview-section h2{margin:0 0 .7rem;font-size:1.15rem}.book-description{max-width:70ch;color:#cbd5e1;line-height:1.7}.book-description p{margin:0 0 1em}.format-list{display:grid;gap:.5rem;margin:0;padding:0;list-style:none}.format-list li{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;padding:.65rem .75rem;border:1px solid #263244;border-radius:.45rem;background:rgba(31,41,55,.25)}.format-name{min-width:3.2rem;font-weight:700}.format-detail,.format-library{color:#9ca3af;font-size:.85rem}.format-actions{display:flex;gap:.4rem;margin-left:auto}.related-links{display:flex;flex-wrap:wrap;gap:.5rem}.related-link{display:inline-flex;padding:.55rem .75rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#93c5fd;text-decoration:none}.button-secondary{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 .9rem;border:1px solid #374151;border-radius:.5rem;background:#111827;color:#e5e7eb;text-decoration:none;cursor:pointer}.button-link{text-decoration:none}@media(max-width:700px){.overview-grid{grid-template-columns:1fr}.overview-cover{max-width:240px}.overview-info h1{font-size:1.6rem}}"#
+    r#".overview-page{max-width:1080px}.overview-grid{display:grid;grid-template-columns:minmax(180px,260px) minmax(0,1fr);gap:2rem;margin-top:1.2rem;align-items:start}.overview-cover img,.overview-cover-placeholder{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:.6rem;background:#111827}.overview-cover-placeholder{display:grid;place-items:center;padding:1rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);text-align:center}.overview-info h1{margin:.1rem 0 .3rem;font-size:2rem;line-height:1.2}.overview-author{margin:0 0 .6rem;color:#cbd5e1;font-size:1.05rem}.overview-series{margin:.15rem 0 .8rem;color:#bfdbfe;font-size:1.05rem;font-weight:650}.overview-series a{color:#93c5fd;text-decoration:none}.overview-rating,.overview-meta{margin:.45rem 0;color:#cbd5e1}.overview-rating{color:#fbbf24;font-weight:600}.overview-meta{color:#9ca3af;font-size:.9rem}.overview-tags{display:flex;flex-wrap:wrap;gap:.35rem;margin:.8rem 0}.overview-tag{text-decoration:none;padding:.25rem .55rem;border:1px solid #374151;border-radius:999px;color:#cbd5e1;background:#111827;font-size:.75rem}.overview-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}.overview-read{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 1.1rem;border-radius:.5rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:700}.overview-section{margin-top:2rem}.overview-section h2{margin:0 0 .7rem;font-size:1.15rem}.book-description{max-width:70ch;color:#cbd5e1;line-height:1.7}.book-description p{margin:0 0 1em}.format-list{display:grid;gap:.5rem;margin:0;padding:0;list-style:none}.format-list li{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;padding:.65rem .75rem;border:1px solid #263244;border-radius:.45rem;background:rgba(31,41,55,.25)}.format-name{min-width:3.2rem;font-weight:700}.format-detail,.format-library{color:#9ca3af;font-size:.85rem}.format-actions{display:flex;gap:.4rem;margin-left:auto}.related-links{display:flex;flex-wrap:wrap;gap:.5rem}.related-link{display:inline-flex;align-items:center;gap:.6rem;padding:.55rem .75rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#93c5fd;text-decoration:none}.related-cover{width:2.4rem;height:3.4rem;object-fit:cover;border-radius:.25rem;background:#0b1020}.button-secondary{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 .9rem;border:1px solid #374151;border-radius:.5rem;background:#111827;color:#e5e7eb;text-decoration:none;cursor:pointer}.button-link{text-decoration:none}@media(max-width:700px){.overview-grid{grid-template-columns:1fr}.overview-cover{max-width:240px}.overview-info h1{font-size:1.6rem}}"#
 }
 
 fn work_progress(
@@ -589,6 +655,78 @@ fn work_progress(
     result
 }
 
+fn matches_filter(value: Option<&str>, filter: Option<&str>) -> bool {
+    filter.is_none_or(|filter| {
+        let filter = filter.trim().to_lowercase();
+        filter.is_empty()
+            || value.is_some_and(|value| {
+                value.to_lowercase().contains(&filter)
+                    || series_base(value)
+                        .to_lowercase()
+                        .contains(&series_base(&filter).to_lowercase())
+            })
+    })
+}
+
+fn book_matches_filters(
+    book: &super::catalog::Book,
+    author: Option<&str>,
+    series: Option<&str>,
+    genre: Option<&str>,
+) -> bool {
+    let author_ok = author.is_none_or(|author| {
+        author.trim().is_empty()
+            || book.author.as_deref().is_some_and(|value| {
+                crate::books::catalog::normalize_work_text(value)
+                    .contains(&crate::books::catalog::normalize_work_text(author))
+            })
+    });
+    let series_ok = series.is_none_or(|series| {
+        series.trim().is_empty()
+            || book
+                .series
+                .as_deref()
+                .is_some_and(|value| matches_filter(Some(value), Some(series)))
+    });
+    let genre_ok = genre.is_none_or(|genre| {
+        let genre = genre.trim().to_lowercase();
+        genre.is_empty()
+            || book
+                .genres
+                .iter()
+                .chain(book.tags.iter())
+                .any(|tag| tag.to_lowercase().contains(&genre))
+    });
+    author_ok && series_ok && genre_ok
+}
+
+pub(crate) fn series_card_label(value: &str) -> String {
+    let (name, sequence) = crate::audiobookshelf::scanner::split_series_label(value);
+    match sequence {
+        Some(sequence) => format!("#{sequence} · {name}"),
+        None => name.to_owned(),
+    }
+}
+
+pub(crate) fn series_base(value: &str) -> String {
+    let mut base = value.trim();
+    if let Some(index) = base.find('#') {
+        base = &base[..index];
+    }
+    let lower = base.to_lowercase();
+    if let Some(index) = lower.find(" book ") {
+        let tail = &base[index + 6..];
+        if tail
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_digit())
+        {
+            base = &base[..index];
+        }
+    }
+    base.trim().to_owned()
+}
+
 pub(crate) fn library_cards(
     catalog: &Catalog,
     state: &AppState,
@@ -596,8 +734,19 @@ pub(crate) fn library_cards(
     library_index: usize,
     offset: usize,
     sort: crate::harbinger::library_sort::LibrarySort,
+    author: Option<&str>,
+    series: Option<&str>,
+    genre: Option<&str>,
 ) -> (String, bool) {
-    let mut works = catalog.works_for_library(library_index);
+    let mut works = catalog
+        .works_for_library(library_index)
+        .into_iter()
+        .filter(|editions| {
+            editions
+                .iter()
+                .any(|book| book_matches_filters(book, author, series, genre))
+        })
+        .collect::<Vec<_>>();
     let progress = progress::progress_map(state, user_id);
     crate::harbinger::library_sort::sort_items(&mut works, sort, |editions| {
         let book = preferred_edition(editions);
@@ -651,7 +800,7 @@ fn book_card(
             .as_deref()
             .filter(|series| !series.trim().is_empty())
         {
-            parts.push(series.to_owned());
+            parts.push(series_card_label(series));
         }
         if edition_count > 1 {
             parts.push(format!("{edition_count} editions"));
@@ -791,7 +940,7 @@ async fn reader_response(
         percent * 100.0
     );
     let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body class="reader-body"><main class="reader-page" id="book-reader" data-library="{library}" data-path="{path}" data-chapter="{chapter}" data-chapters="{chapters}" data-chapter-title="{chapter_title}" data-offset="{offset}" data-char-offset="{char_offset}" data-open-last="{open_last}" data-finished="{finished}" data-prev-chapter="{prev_chapter}" data-next-chapter="{next_chapter}"><header class="reader-bar"><div class="reader-bar-info"><a class="reader-back" data-spa-link href="/?library={library}" aria-label="Back to library" title="Back to library">←</a><div class="reader-heading"><strong>{title}</strong><span>{byline}</span></div></div><div class="reader-controls"><span class="reader-page-label" data-page-label>1 / 1</span><button type="button" class="reader-icon-button" data-reader-chapters aria-label="Choose chapter" title="Choose chapter"><span aria-hidden="true">☰</span></button><button type="button" class="reader-icon-button" data-reader-font aria-label="Reading settings" title="Reading settings"><span class="reader-aa" aria-hidden="true">Aa</span></button><button type="button" class="reader-icon-button" data-book-bookmark-add aria-label="Bookmark this page" title="Bookmark this page"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4z"/></svg></button><button type="button" class="reader-icon-button" data-book-read-toggle aria-label="{read_action}" title="{read_action}"><span aria-hidden="true">{read_icon}</span></button></div></header><div class="reader-meter" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent_int}"><span style="width:{percent_meter:.2}%"></span></div>{previous}<div class="reader-frame"><div class="reader-viewport" data-reader-viewport><article class="book-content" data-reader-content>{content}</article></div></div>{next}<details class="reader-bookmarks"><summary>Bookmarks ({bookmark_count})</summary>{bookmarks_markup}</details><dialog id="reader-font-dialog" class="reader-dialog" aria-labelledby="reader-font-heading"><button type="button" class="reader-dialog-close" aria-label="Close reading settings" title="Close">×</button><h2 id="reader-font-heading">Reading settings</h2><p class="reader-dialog-label">Font</p><div class="font-grid">{font_options}</div><p class="reader-dialog-label">Text size</p><div class="reader-size-controls"><button type="button" class="reader-icon-button" data-book-font-smaller aria-label="Decrease text size" title="Decrease text size">A−</button><span data-font-size-value>18 px</span><button type="button" class="reader-icon-button" data-book-font-larger aria-label="Increase text size" title="Increase text size">A+</button></div><form method="dialog" class="reader-dialog-actions"><button type="submit">Done</button></form></dialog><dialog id="reader-chapter-dialog" class="reader-dialog" aria-labelledby="reader-chapter-heading"><button type="button" class="reader-dialog-close" aria-label="Close chapter list" title="Close">×</button><h2 id="reader-chapter-heading">Chapters</h2><div class="chapter-list">{chapter_links}</div></dialog><script>{script}</script>{spa}</main></body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body class="reader-body"><main class="reader-page" id="book-reader" data-library="{library}" data-path="{path}" data-chapter="{chapter}" data-chapters="{chapters}" data-chapter-title="{chapter_title}" data-offset="{offset}" data-char-offset="{char_offset}" data-open-last="{open_last}" data-finished="{finished}" data-prev-chapter="{prev_chapter}" data-next-chapter="{next_chapter}"><header class="reader-bar"><div class="reader-bar-info"><a class="reader-back" data-spa-link href="/?library={library}" aria-label="Back to library" title="Back to library">←</a><div class="reader-heading"><strong>{title}</strong><span>{byline}</span></div></div><div class="reader-controls"><span class="reader-page-label" data-page-label>1 / 1</span><button type="button" class="reader-icon-button" data-reader-chapters aria-label="Choose chapter" title="Choose chapter"><span aria-hidden="true">☰</span></button><button type="button" class="reader-icon-button" data-reader-font aria-label="Reading settings" title="Reading settings"><span class="reader-aa" aria-hidden="true">Aa</span></button><button type="button" class="reader-icon-button" data-reader-bookmarks aria-label="Bookmarks" title="Bookmarks"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4z"/></svg></button><button type="button" class="reader-icon-button" data-book-read-toggle aria-label="{read_action}" title="{read_action}"><span aria-hidden="true">{read_icon}</span></button></div></header><div class="reader-meter" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent_int}"><span style="width:{percent_meter:.2}%"></span></div>{previous}<div class="reader-frame"><div class="reader-viewport" data-reader-viewport><article class="book-content" data-reader-content>{content}</article></div></div>{next}<dialog id="reader-font-dialog" class="reader-dialog" aria-labelledby="reader-font-heading"><button type="button" class="reader-dialog-close" aria-label="Close reading settings" title="Close">×</button><h2 id="reader-font-heading">Reading settings</h2><p class="reader-dialog-label">Font</p><div class="font-grid">{font_options}</div><p class="reader-dialog-label">Text size</p><div class="reader-size-controls"><button type="button" class="reader-icon-button" data-book-font-smaller aria-label="Decrease text size" title="Decrease text size">A−</button><span data-font-size-value>18 px</span><button type="button" class="reader-icon-button" data-book-font-larger aria-label="Increase text size" title="Increase text size">A+</button></div><form method="dialog" class="reader-dialog-actions"><button type="submit">Done</button></form></dialog><dialog id="reader-chapter-dialog" class="reader-dialog" aria-labelledby="reader-chapter-heading"><button type="button" class="reader-dialog-close" aria-label="Close chapter list" title="Close">×</button><h2 id="reader-chapter-heading">Chapters</h2><div class="chapter-list">{chapter_links}</div></dialog><dialog id="reader-bookmark-dialog" class="reader-dialog" aria-labelledby="reader-bookmark-heading"><button type="button" class="reader-dialog-close" aria-label="Close bookmarks" title="Close">×</button><h2 id="reader-bookmark-heading">Bookmarks ({bookmark_count})</h2><p><button type="button" class="button-secondary reader-add-bookmark" data-book-bookmark-add>Add bookmark at this page</button></p>{bookmarks_markup}</dialog><script>{script}</script>{spa}</main></body></html>"#,
         title = html(&book.title),
         name = html(library_name),
         style = format!("{}{}", reader_font_faces(state), reader_style()),
@@ -961,7 +1110,10 @@ fn bookmarks_list(book: &super::catalog::Book, bookmarks: &[Bookmark]) -> String
             format!(
                 r#"<li><a data-spa-link href="{}">{} · {:.0}%</a> <button type="button" class="button-quiet" data-book-bookmark-delete="{}" aria-label="Delete bookmark" title="Delete bookmark">✕</button></li>"#,
                 html(&if bookmark.char_offset > 0 {
-                    book.href_char(Some(bookmark.chapter), Some(bookmark.char_offset))
+                    let mut href =
+                        book.href_char(Some(bookmark.chapter), Some(bookmark.char_offset));
+                    href.push_str(&format!("&at={:.4}", bookmark.offset));
+                    href
                 } else {
                     book.href_at(Some(bookmark.chapter), Some(bookmark.offset))
                 }),
@@ -1390,7 +1542,7 @@ pub(crate) fn books_style() -> &'static str {
 }
 
 fn reader_style() -> &'static str {
-    r#":root{color-scheme:dark}html,body.reader-body{height:100%}body.reader-body{margin:0;overflow:hidden;background:#0b1020;color:#e5e7eb;font:16px system-ui,sans-serif}.reader-page{height:100vh;display:flex;flex-direction:column;overflow:hidden;background:radial-gradient(ellipse at 50% -20%,#1b3151 0,transparent 42rem),#0b1020}.reader-bar{flex:0 0 auto;position:relative;z-index:30;display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap;padding:.55rem .8rem;border-bottom:1px solid #263244;background:rgba(11,16,32,.94)}.reader-bar-info{display:flex;align-items:center;gap:.7rem;min-width:0}.reader-back{display:grid;place-items:center;width:2.2rem;height:2.2rem;border:1px solid #374151;border-radius:.5rem;color:#e5e7eb;text-decoration:none;font-size:1.2rem;flex:0 0 auto}.reader-back:hover{background:#1f2937}.reader-heading{display:grid;min-width:0}.reader-heading strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.95rem}.reader-heading span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af;font-size:.75rem}.reader-controls{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}.reader-controls button,.reader-controls select{box-sizing:border-box;min-height:2.2rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#e5e7eb;font:inherit;font-size:.78rem;cursor:pointer}.reader-controls button{padding:.35rem .6rem}.reader-controls button:hover{background:#1f2937}.reader-page-label{min-width:4.5rem;text-align:center;color:#9ca3af;font-size:.75rem;font-variant-numeric:tabular-nums}.reader-icon-button{display:grid;place-items:center;width:2.35rem!important;height:2.35rem;min-height:2.35rem!important;padding:0!important;font-size:1rem!important}.reader-icon-button svg{display:block}.reader-icon-button span{line-height:1}.reader-aa{font-family:Georgia,serif;font-size:1rem;font-weight:700}.reader-meter{flex:0 0 3px;height:3px;background:#1f2937}.reader-meter span{display:block;height:100%;background:#3b82f6;transition:width .2s}.reader-frame{flex:1 1 auto;min-height:0;display:flex;padding:2rem 4.5rem;box-sizing:border-box}.reader-viewport{flex:1;min-width:0;height:100%;overflow:hidden;position:relative;padding:0}.book-content{width:100%;height:100%;column-width:100%;column-gap:48px;column-fill:auto;font-size:var(--reader-font-size,1.125rem);line-height:1.75;font-family:var(--reader-font-family,"Bookerly","Literata",Georgia,"Times New Roman",serif);overflow-wrap:anywhere}.book-content p,.book-content div,.book-content section{margin:0 0 1em}.book-content img{max-width:100%;height:auto;border-radius:.35rem}.book-content h1,.book-content h2,.book-content h3{line-height:1.25;margin:1.4em 0 .6em}.book-content h1:first-child,.book-content h2:first-child,.book-content h3:first-child{margin-top:0}.book-content blockquote{margin:1em 0;padding-left:1rem;border-left:3px solid #475569;color:#cbd5e1}.book-content a{color:#93c5fd}.reader-arrow{position:fixed;top:50%;transform:translateY(-50%);z-index:20;display:grid;place-items:center;width:2.8rem;height:4.4rem;border:1px solid #374151;border-radius:.7rem;background:rgba(17,24,39,.9);color:#e5e7eb;cursor:pointer;font:inherit;font-size:2.2rem;line-height:1;backdrop-filter:blur(8px)}.reader-arrow:hover{background:#1f2937}.reader-arrow-left{left:.7rem}.reader-arrow-right{right:.7rem}.reader-arrow:disabled{opacity:.25;cursor:default}.reader-bookmarks{position:fixed;right:1rem;bottom:1rem;z-index:35;width:min(20rem,calc(100vw - 2rem));max-height:50vh;overflow:auto;padding:.65rem .8rem;border:1px solid #374151;border-radius:.6rem;background:rgba(11,16,32,.96);color:#cbd5e1;box-shadow:0 12px 40px rgba(0,0,0,.45)}.reader-bookmarks summary{cursor:pointer;color:#93c5fd}.bookmark-list{padding-left:1.2rem}.bookmark-list li{margin:.35rem 0}.bookmark-list a{color:#93c5fd;text-decoration:none}.button-quiet{border:0;background:none;color:#9ca3af;cursor:pointer}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.reader-dialog{position:fixed;inset:0;width:min(680px,calc(100vw - 2rem));max-height:calc(100vh - 2rem);margin:auto;padding:1.25rem;overflow:auto;color:#f9fafb;border:1px solid #4b5563;border-radius:.75rem;background:#111827}.reader-dialog::backdrop{background:rgba(0,0,0,.72)}.reader-dialog h2{margin:0 2.5rem .9rem 0}.reader-dialog-close{position:absolute;top:.65rem;right:.65rem;display:grid;place-items:center;width:2.3rem;height:2.3rem;border:1px solid #4b5563;border-radius:.4rem;color:#e5e7eb;background:#1f2937;font:inherit;font-size:1.1rem;cursor:pointer}.reader-dialog-label{margin:1rem 0 .45rem;color:#9ca3af;font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase}.font-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(13rem,1fr));gap:.5rem;max-height:48vh;overflow:auto;padding:.15rem}.font-choice{display:grid;gap:.2rem;padding:.65rem .75rem;border:1px solid #374151;border-radius:.5rem;color:#e5e7eb;background:#0b1020;text-align:left;cursor:pointer;font:inherit}.font-choice:hover{border-color:#64748b}.font-choice.is-selected{border-color:#3b82f6;background:rgba(37,99,235,.18)}.font-choice-name{font-family:system-ui,sans-serif;font-size:.7rem;color:#9ca3af}.font-choice-sample{font-size:1.05rem;line-height:1.4}.reader-size-controls{display:flex;align-items:center;gap:.7rem}.reader-size-controls span{min-width:4rem;text-align:center;color:#cbd5e1;font-variant-numeric:tabular-nums}.reader-dialog-actions{display:flex;justify-content:flex-end;margin:1.2rem 0 0}.reader-dialog-actions button{min-height:2.6rem;padding:0 1.1rem;border:0;border-radius:.45rem;background:#2563eb;color:#fff;font:inherit;font-weight:700;cursor:pointer}.chapter-list{display:grid;gap:.25rem;max-height:60vh;overflow:auto}.chapter-link{display:flex;gap:.7rem;padding:.55rem .65rem;border-radius:.4rem;color:#cbd5e1;text-decoration:none}.chapter-link:hover{background:#1f2937}.chapter-link.is-current{background:#1e3a8a;color:#fff}.chapter-number{min-width:2rem;color:#9ca3af;text-align:right}.chapter-link.is-current .chapter-number{color:#bfdbfe}@media(max-width:760px){.reader-frame{padding:1rem 1rem 6rem}.reader-arrow{top:auto;bottom:1rem;width:3rem;height:3rem;font-size:1.7rem}.reader-arrow-left{left:1rem}.reader-arrow-right{right:1rem}.reader-bar-info{width:100%}.reader-controls{width:100%;justify-content:flex-start}.reader-heading strong{white-space:normal}.reader-bookmarks{bottom:4.5rem}.reader-dialog{padding:1rem}.font-grid{grid-template-columns:1fr}}"#
+    r#":root{color-scheme:dark}html,body.reader-body{height:100%}body.reader-body{margin:0;overflow:hidden;background:#0b1020;color:#e5e7eb;font:16px system-ui,sans-serif}.reader-page{height:100vh;display:flex;flex-direction:column;overflow:hidden;background:radial-gradient(ellipse at 50% -20%,#1b3151 0,transparent 42rem),#0b1020}.reader-bar{flex:0 0 auto;position:relative;z-index:30;display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap;padding:.55rem .8rem;border-bottom:1px solid #263244;background:rgba(11,16,32,.94)}.reader-bar-info{display:flex;align-items:center;gap:.7rem;min-width:0}.reader-back{display:grid;place-items:center;width:2.2rem;height:2.2rem;border:1px solid #374151;border-radius:.5rem;color:#e5e7eb;text-decoration:none;font-size:1.2rem;flex:0 0 auto}.reader-back:hover{background:#1f2937}.reader-heading{display:grid;min-width:0}.reader-heading strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.95rem}.reader-heading span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af;font-size:.75rem}.reader-controls{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}.reader-controls button,.reader-controls select{box-sizing:border-box;min-height:2.2rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#e5e7eb;font:inherit;font-size:.78rem;cursor:pointer}.reader-controls button{padding:.35rem .6rem}.reader-controls button:hover{background:#1f2937}.reader-page-label{min-width:4.5rem;text-align:center;color:#9ca3af;font-size:.75rem;font-variant-numeric:tabular-nums}.reader-icon-button{display:grid;place-items:center;width:2.35rem!important;height:2.35rem;min-height:2.35rem!important;padding:0!important;font-size:1rem!important}.reader-icon-button svg{display:block}.reader-icon-button span{line-height:1}.reader-aa{font-family:Georgia,serif;font-size:1rem;font-weight:700}.reader-meter{flex:0 0 3px;height:3px;background:#1f2937}.reader-meter span{display:block;height:100%;background:#3b82f6;transition:width .2s}.reader-frame{flex:1 1 auto;min-height:0;display:flex;padding:2rem 4.5rem;box-sizing:border-box}.reader-viewport{flex:1;min-width:0;height:100%;overflow:hidden;position:relative;padding:0}.book-content{width:100%;height:100%;column-width:100%;column-gap:48px;column-fill:auto;font-size:var(--reader-font-size,1.125rem);line-height:1.75;font-family:var(--reader-font-family,"Bookerly","Literata",Georgia,"Times New Roman",serif);overflow-wrap:anywhere}.book-content p,.book-content div,.book-content section{margin:0 0 1em}.book-content img{max-width:100%;height:auto;border-radius:.35rem}.book-content h1,.book-content h2,.book-content h3{line-height:1.25;margin:1.4em 0 .6em}.book-content h1:first-child,.book-content h2:first-child,.book-content h3:first-child{margin-top:0}.book-content blockquote{margin:1em 0;padding-left:1rem;border-left:3px solid #475569;color:#cbd5e1}.book-content a{color:#93c5fd}.reader-arrow{position:fixed;top:50%;transform:translateY(-50%);z-index:20;display:grid;place-items:center;width:2.8rem;height:4.4rem;border:1px solid #374151;border-radius:.7rem;background:rgba(17,24,39,.9);color:#e5e7eb;cursor:pointer;font:inherit;font-size:2.2rem;line-height:1;backdrop-filter:blur(8px)}.reader-arrow:hover{background:#1f2937}.reader-arrow-left{left:.7rem}.reader-arrow-right{right:.7rem}.reader-arrow:disabled{opacity:.25;cursor:default}.reader-bookmarks{position:fixed;right:1rem;bottom:1rem;z-index:35;width:min(20rem,calc(100vw - 2rem));max-height:50vh;overflow:auto;padding:.65rem .8rem;border:1px solid #374151;border-radius:.6rem;background:rgba(11,16,32,.96);color:#cbd5e1;box-shadow:0 12px 40px rgba(0,0,0,.45)}.reader-bookmarks summary{cursor:pointer;color:#93c5fd}.bookmark-list{padding-left:1.2rem}.bookmark-list li{margin:.35rem 0}.bookmark-list a{color:#93c5fd;text-decoration:none}.button-quiet{border:0;background:none;color:#9ca3af;cursor:pointer}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.reader-dialog{position:fixed;inset:0;width:min(680px,calc(100vw - 2rem));max-height:calc(100vh - 2rem);margin:auto;padding:1.25rem;overflow:auto;color:#f9fafb;border:1px solid #4b5563;border-radius:.75rem;background:#111827}.reader-dialog::backdrop{background:rgba(0,0,0,.72)}.reader-dialog h2{margin:0 2.5rem .9rem 0}.reader-dialog-close{position:absolute;top:.65rem;right:.65rem;display:grid;place-items:center;width:2.3rem;height:2.3rem;border:1px solid #4b5563;border-radius:.4rem;color:#e5e7eb;background:#1f2937;font:inherit;font-size:1.1rem;cursor:pointer}.reader-dialog-label{margin:1rem 0 .45rem;color:#9ca3af;font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase}.font-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(13rem,1fr));gap:.5rem;max-height:48vh;overflow:auto;padding:.15rem}.font-choice{display:grid;gap:.2rem;padding:.65rem .75rem;border:1px solid #374151;border-radius:.5rem;color:#e5e7eb;background:#0b1020;text-align:left;cursor:pointer;font:inherit}.font-choice:hover{border-color:#64748b}.font-choice.is-selected{border-color:#3b82f6;background:rgba(37,99,235,.18)}.font-choice-name{font-family:system-ui,sans-serif;font-size:.7rem;color:#9ca3af}.font-choice-sample{font-size:1.05rem;line-height:1.4}.reader-add-bookmark{display:inline-flex;align-items:center;min-height:2.5rem;padding:0 .9rem;border:1px solid #374151;border-radius:.5rem;background:#111827;color:#e5e7eb;font:inherit;cursor:pointer}.reader-size-controls{display:flex;align-items:center;gap:.7rem}.reader-size-controls span{min-width:4rem;text-align:center;color:#cbd5e1;font-variant-numeric:tabular-nums}.reader-dialog-actions{display:flex;justify-content:flex-end;margin:1.2rem 0 0}.reader-dialog-actions button{min-height:2.6rem;padding:0 1.1rem;border:0;border-radius:.45rem;background:#2563eb;color:#fff;font:inherit;font-weight:700;cursor:pointer}.chapter-list{display:grid;gap:.25rem;max-height:60vh;overflow:auto}.chapter-link{display:flex;gap:.7rem;padding:.55rem .65rem;border-radius:.4rem;color:#cbd5e1;text-decoration:none}.chapter-link:hover{background:#1f2937}.chapter-link.is-current{background:#1e3a8a;color:#fff}.chapter-number{min-width:2rem;color:#9ca3af;text-align:right}.chapter-link.is-current .chapter-number{color:#bfdbfe}@media(max-width:760px){.reader-frame{padding:1rem 1rem 6rem}.reader-arrow{top:auto;bottom:1rem;width:3rem;height:3rem;font-size:1.7rem}.reader-arrow-left{left:1rem}.reader-arrow-right{right:1rem}.reader-bar-info{width:100%}.reader-controls{width:100%;justify-content:flex-start}.reader-heading strong{white-space:normal}.reader-bookmarks{bottom:4.5rem}.reader-dialog{padding:1rem}.font-grid{grid-template-columns:1fr}}"#
 }
 
 fn reader_script() -> &'static str {
@@ -1519,7 +1671,10 @@ fn reader_script() -> &'static str {
     const charOffset = Number(root.dataset.charOffset || 0);
     const ratio = Number(root.dataset.offset || 0);
     if (root.dataset.openLast === "1") return pageCount - 1;
-    if (charOffset > 0) return pageForCharOffset(charOffset);
+    if (charOffset > 0) {
+      const target = pageForCharOffset(charOffset);
+      if (target > 0 || ratio <= 0) return target;
+    }
     if (ratio > 0) return Math.round(ratio * (pageCount - 1));
     return 0;
   };
@@ -1557,6 +1712,7 @@ fn reader_script() -> &'static str {
   const fontChoices = [...root.querySelectorAll("[data-font-key]")];
   const fontDialog = document.getElementById("reader-font-dialog");
   const chapterDialog = document.getElementById("reader-chapter-dialog");
+  const bookmarkDialog = document.getElementById("reader-bookmark-dialog");
   const applyFamily = value => {
     const chosen = fontChoices.find(choice => choice.dataset.fontKey === value) || fontChoices[0];
     if (!chosen) return;
@@ -1596,8 +1752,10 @@ fn reader_script() -> &'static str {
   };
   bindDialog(fontDialog);
   bindDialog(chapterDialog);
+  bindDialog(bookmarkDialog);
   root.querySelector("[data-reader-font]")?.addEventListener("click", () => openDialog(fontDialog));
   root.querySelector("[data-reader-chapters]")?.addEventListener("click", () => openDialog(chapterDialog));
+  root.querySelector("[data-reader-bookmarks]")?.addEventListener("click", () => openDialog(bookmarkDialog));
 
   window.addEventListener("resize", () => {
     const anchor = charOffsetAtPoint();

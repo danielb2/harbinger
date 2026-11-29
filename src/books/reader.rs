@@ -1,4 +1,6 @@
 use super::catalog::Book;
+use quick_xml::events::Event;
+use quick_xml::Reader as XmlReader;
 use rbook::epub::rewrite::{EpubRewriteOptions, PathRewrite};
 use rbook::epub::Epub;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -103,6 +105,141 @@ fn body_fragment(content: &str) -> &str {
         return content;
     };
     &content[content_start..content_start + end]
+}
+
+pub(crate) fn epub_series(epub: &Epub) -> Option<String> {
+    let location = epub.package().location().to_string();
+    let xml = epub.read_resource_str(&location).ok()?;
+    let mut reader = XmlReader::from_str(&xml);
+    reader.config_mut().trim_text(true);
+    let mut calibre_series = None;
+    let mut calibre_index = None;
+    let mut collections: Vec<(String, String)> = Vec::new();
+    let mut positions: Vec<(String, String)> = Vec::new();
+    let mut collecting: Option<(bool, String, String)> = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                if event.local_name().as_ref() == "meta" {
+                    let (name, content, property, refines, id) = meta_attributes(&event);
+                    if name.as_deref() == Some("calibre:series") {
+                        calibre_series = content.clone();
+                    } else if name.as_deref() == Some("calibre:series_index") {
+                        calibre_index = content.clone();
+                    }
+                    if let Some(property) = property {
+                        if property == "belongs-to-collection" {
+                            if let Some(id) = id {
+                                collecting = Some((true, id, String::new()));
+                            }
+                        } else if property == "group-position" {
+                            if let Some(refines) = refines {
+                                collecting = Some((false, refines, String::new()));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                if event.local_name().as_ref() == "meta" {
+                    let (name, content, property, refines, id) = meta_attributes(&event);
+                    if name.as_deref() == Some("calibre:series") {
+                        calibre_series = content.clone();
+                    } else if name.as_deref() == Some("calibre:series_index") {
+                        calibre_index = content.clone();
+                    }
+                    if property.as_deref() == Some("belongs-to-collection") {
+                        if let (Some(id), Some(content)) = (id, content) {
+                            collections.push((id, content));
+                        }
+                    } else if property.as_deref() == Some("group-position") {
+                        if let (Some(refines), Some(content)) = (refines, content) {
+                            positions.push((refines, content));
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(text)) => {
+                if let Some((_, _, value)) = collecting.as_mut() {
+                    value.push_str(&text);
+                }
+            }
+            Ok(Event::End(event)) => {
+                if event.local_name().as_ref() == "meta" {
+                    if let Some((is_collection, id, value)) = collecting.take() {
+                        if !value.trim().is_empty() {
+                            if is_collection {
+                                collections.push((id, value.trim().to_owned()));
+                            } else {
+                                positions.push((id, value.trim().to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    if let Some(name) = calibre_series {
+        let index = calibre_index
+            .filter(|index| !index.trim().is_empty())
+            .map(|index| format!("#{}", normalize_series_index(index.trim())));
+        return Some(match index {
+            Some(index) => format!("{name} {index}"),
+            None => name,
+        });
+    }
+    for (id, name) in collections {
+        let position = positions
+            .iter()
+            .find(|(refines, _)| refines.trim_start_matches('#') == id)
+            .map(|(_, position)| position.trim())
+            .filter(|position| !position.is_empty());
+        return Some(match position {
+            Some(position) => format!("{name} #{}", normalize_series_index(position)),
+            None => name,
+        });
+    }
+    None
+}
+
+fn meta_attributes(
+    event: &quick_xml::events::BytesStart<'_>,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let mut name = None;
+    let mut content = None;
+    let mut property = None;
+    let mut refines = None;
+    let mut id = None;
+    for attribute in event.attributes().flatten() {
+        let value = attribute.value.to_string();
+        match attribute.key.local_name().as_ref() {
+            "name" => name = Some(value),
+            "content" => content = Some(value),
+            "property" => property = Some(value),
+            "refines" => refines = Some(value),
+            "id" => id = Some(value),
+            _ => {}
+        }
+    }
+    (name, content, property, refines, id)
+}
+
+fn normalize_series_index(value: &str) -> String {
+    let trimmed = value.trim().trim_start_matches('#');
+    if let Ok(number) = trimmed.parse::<f64>() {
+        if number.fract() == 0.0 {
+            return format!("{}", number as i64);
+        }
+    }
+    trimmed.to_owned()
 }
 
 pub(crate) fn embedded_cover(book: &Book) -> Option<Vec<u8>> {

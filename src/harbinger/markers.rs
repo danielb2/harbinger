@@ -73,6 +73,7 @@ impl MarkerKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MarkerSource {
     Detected,
+    IntroDb,
     User,
 }
 
@@ -80,15 +81,16 @@ impl MarkerSource {
     fn as_str(self) -> &'static str {
         match self {
             Self::Detected => "detected",
+            Self::IntroDb => "introdb",
             Self::User => "user",
         }
     }
 
     fn from_str(value: &str) -> Self {
-        if value == "user" {
-            Self::User
-        } else {
-            Self::Detected
+        match value {
+            "user" => Self::User,
+            "introdb" => Self::IntroDb,
+            _ => Self::Detected,
         }
     }
 }
@@ -127,8 +129,13 @@ pub(crate) fn markers_for_media(
 ) -> Result<Vec<SkipMarker>, rusqlite::Error> {
     let mut statement = connection.prepare(
         "SELECT marker_id, marker_type, start_ms, end_ms, final_marker
-           FROM media_markers
+           FROM media_markers m
           WHERE media_key = ?1
+            AND (m.source != 'introdb' OR NOT EXISTS (
+                SELECT 1 FROM media_markers d
+                 WHERE d.media_key = m.media_key
+                   AND d.marker_type = m.marker_type
+                   AND d.source = 'detected'))
           ORDER BY start_ms, marker_id",
     )?;
     let rows = statement.query_map([media_key], |row| {
@@ -149,6 +156,45 @@ fn parse_marker_kind(value: &str) -> MarkerKind {
     } else {
         MarkerKind::Intro
     }
+}
+
+pub(crate) fn replace_introdb_markers(
+    connection: &Connection,
+    media_key: &str,
+    kind: MarkerKind,
+    range: Option<&DetectedRange>,
+    media_fingerprint: &str,
+    group_fingerprint: &str,
+    duration_ms: i64,
+) -> Result<(), rusqlite::Error> {
+    let transaction = connection.unchecked_transaction()?;
+    let detected_exists: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM media_markers
+          WHERE media_key = ?1 AND marker_type = ?2 AND source = 'detected')",
+        params![media_key, kind.as_str()],
+        |row| row.get(0),
+    )?;
+    transaction.execute(
+        "DELETE FROM media_markers
+          WHERE media_key = ?1 AND marker_type = ?2 AND source = 'introdb'",
+        params![media_key, kind.as_str()],
+    )?;
+    if !detected_exists {
+        if let Some(range) = range {
+            insert_marker(
+                &transaction,
+                media_key,
+                kind,
+                range.start_ms,
+                range.end_ms,
+                MarkerSource::IntroDb,
+                media_fingerprint,
+                group_fingerprint,
+                duration_ms,
+            )?;
+        }
+    }
+    transaction.commit()
 }
 
 pub(crate) fn marker_fingerprints(
@@ -180,7 +226,7 @@ pub(crate) fn replace_detected_markers(
     let transaction = connection.unchecked_transaction()?;
     transaction.execute(
         "DELETE FROM media_markers
-          WHERE media_key = ?1 AND marker_type = ?2 AND source = 'detected'",
+          WHERE media_key = ?1 AND marker_type = ?2 AND source IN ('detected', 'introdb')",
         params![media_key, kind.as_str()],
     )?;
     if let Some(range) = range {
@@ -476,8 +522,13 @@ pub(crate) fn database_markers_for_sidecar(
     let mut statement = connection.prepare(
         "SELECT marker_type, start_ms, end_ms, final_marker, source,
                 media_fingerprint, group_fingerprint
-           FROM media_markers
+           FROM media_markers m
           WHERE media_key = ?1
+            AND (m.source != 'introdb' OR NOT EXISTS (
+                SELECT 1 FROM media_markers d
+                 WHERE d.media_key = m.media_key
+                   AND d.marker_type = m.marker_type
+                   AND d.source = 'detected'))
           ORDER BY start_ms, marker_id",
     )?;
     let rows = statement.query_map([media_key], |row| {
@@ -1130,6 +1181,47 @@ impl AudioFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detected_markers_take_priority_over_introdb_fallback() {
+        let db = Connection::open_in_memory().unwrap();
+        ensure_marker_schema(&db).unwrap();
+        let fallback = DetectedRange {
+            start_ms: 1_000,
+            end_ms: 20_000,
+        };
+        replace_introdb_markers(
+            &db,
+            "media",
+            MarkerKind::Intro,
+            Some(&fallback),
+            "media-fp",
+            "group-fp",
+            60_000,
+        )
+        .unwrap();
+        let markers = markers_for_media(&db, "media").unwrap();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].start_ms, 1_000);
+
+        let detected = DetectedRange {
+            start_ms: 2_000,
+            end_ms: 19_000,
+        };
+        replace_detected_markers(
+            &db,
+            "media",
+            MarkerKind::Intro,
+            Some(&detected),
+            "media-fp",
+            "group-fp",
+            60_000,
+        )
+        .unwrap();
+        let markers = markers_for_media(&db, "media").unwrap();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].start_ms, 2_000);
+    }
 
     fn synthetic_frame(seed: usize) -> AudioFrame {
         let mut bands = [0.0f32; BAND_COUNT];

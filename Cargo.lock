@@ -990,6 +990,7 @@ dependencies = [
  "oxideav-aac",
  "oxideav-ac3",
  "oxideav-core",
+ "quick-xml",
  "rand_core 0.6.4",
  "rbook",
  "rcgen",

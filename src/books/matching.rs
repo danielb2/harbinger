@@ -1,0 +1,76 @@
+use super::catalog::{Book, Catalog};
+use super::metadata;
+use crate::audiobookshelf::providers::{self, MatchedBook, Provider};
+use crate::harbinger::AppState;
+
+pub(crate) async fn match_library(
+    state: &AppState,
+    library_index: usize,
+    library: &crate::harbinger::ConfigLibrary,
+    manual: bool,
+) -> usize {
+    let catalog = Catalog::load_async(state).await;
+    let Some(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()
+    else {
+        return 0;
+    };
+    let mut matched_count = 0usize;
+    for book in catalog.for_library(library_index) {
+        if book.error.is_some() || !book.format.eq_ignore_ascii_case("EPUB") {
+            continue;
+        }
+        let dir = metadata::sidecar_dir(state, library_index, book);
+        if metadata::read(&dir).is_some() {
+            continue;
+        }
+        if !manual && metadata::recently_attempted(&dir) {
+            continue;
+        }
+        let matched = match_book(&client, book).await;
+        match matched {
+            Some(matched) => {
+                if metadata::persist_match(
+                    state,
+                    library_index,
+                    book,
+                    &matched,
+                    &client,
+                    book.cover_path.is_none(),
+                )
+                .await
+                {
+                    matched_count += 1;
+                    metadata::record_attempt(&dir);
+                    tracing::info!(
+                        library = %library.name,
+                        title = %book.title,
+                        provider = %matched.provider,
+                        "Book metadata automatically matched"
+                    );
+                }
+            }
+            None => metadata::record_attempt(&dir),
+        }
+    }
+    matched_count
+}
+
+async fn match_book(client: &reqwest::Client, book: &Book) -> Option<MatchedBook> {
+    let title = book.title.as_str();
+    let author = book.author.as_deref().unwrap_or_default();
+    let mut results = providers::search(Provider::GoogleBooks, client, title, author).await;
+    if results.is_empty() {
+        results = providers::search(Provider::OpenLibrary, client, title, author).await;
+    }
+    results.into_iter().find(|candidate| {
+        crate::books::api::related_title(title, &candidate.title)
+            && crate::books::api::related_author(
+                author.is_empty().then_some("").as_deref(),
+                candidate.authors.first().map(String::as_str),
+            )
+    })
+}

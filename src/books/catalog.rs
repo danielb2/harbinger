@@ -312,10 +312,11 @@ fn load_book(
     let stored_title = super::metadata::title(stored.as_ref());
     let stored_author = super::metadata::authors(stored.as_ref());
     let description = super::metadata::text(stored.as_ref(), "description");
-    let series = {
+    let stored_series = {
         let parts = super::metadata::strings(stored.as_ref(), "series");
         (!parts.is_empty()).then(|| parts.join(" · "))
     };
+    let filename_series = series_from_filename(path);
     let genres = super::metadata::strings(stored.as_ref(), "genres");
     let tags = super::metadata::strings(stored.as_ref(), "tags");
     let published_year = super::metadata::text(stored.as_ref(), "publishedYear");
@@ -364,7 +365,7 @@ fn load_book(
             modified,
             size,
             description,
-            series,
+            series: merge_series(None, stored_series, filename_series),
             genres,
             tags,
             published_year,
@@ -394,6 +395,8 @@ fn load_book(
                     .filter(|author| !author.trim().is_empty())
             });
             let chapters = chapters(&epub);
+            let embedded_series = super::reader::epub_series(&epub);
+            let series = merge_series(embedded_series, stored_series, filename_series);
             let cover_path =
                 super::metadata::cover(&sidecar).or_else(|| extract_cover(&epub, &id, cover_dir));
             Book {
@@ -438,7 +441,7 @@ fn load_book(
             modified,
             size,
             description,
-            series,
+            series: merge_series(None, stored_series, filename_series),
             genres,
             tags,
             published_year,
@@ -550,6 +553,108 @@ pub(crate) fn count_books(library: &crate::harbinger::ConfigLibrary) -> usize {
         collect_books(root, &mut files);
     }
     files.len()
+}
+
+fn series_from_filename(path: &Path) -> Option<String> {
+    let stem = path.file_stem().and_then(|stem| stem.to_str())?;
+    if let Some(start) = stem.find('[') {
+        if let Some(end) = stem[start + 1..].find(']') {
+            if let Some(series) = parse_series_text(&stem[start + 1..start + 1 + end]) {
+                return Some(series);
+            }
+        }
+    }
+    let folder = path.parent()?.file_name()?.to_str()?;
+    if folder.contains('#') || folder.to_ascii_lowercase().contains(" book ") {
+        return parse_series_text(folder);
+    }
+    None
+}
+
+fn parse_series_text(value: &str) -> Option<String> {
+    let value = value.trim().trim_matches(['[', ']', '(', ')']);
+    if value.is_empty() {
+        return None;
+    }
+    let lower = value.to_ascii_lowercase();
+    if let Some(index) = lower.rfind(" book ") {
+        let name = value[..index].trim_end_matches([',', ' ']);
+        let sequence = value[index + 6..].trim();
+        if !name.is_empty()
+            && sequence
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == '#')
+        {
+            return Some(format!("{name} #{}", normalize_series_number(sequence)));
+        }
+    }
+    let mut parts = value.rsplitn(2, char::is_whitespace);
+    let last = parts.next().unwrap_or_default();
+    let name = parts
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([',', ' ']);
+    let sequence = last.trim_start_matches('#');
+    if !name.is_empty()
+        && !sequence.is_empty()
+        && sequence.chars().all(|character| character.is_ascii_digit())
+    {
+        return Some(format!("{name} #{}", normalize_series_number(sequence)));
+    }
+    Some(value.to_owned())
+}
+
+fn normalize_series_number(value: &str) -> String {
+    let value = value.trim().trim_start_matches('#');
+    if let Ok(number) = value.parse::<f64>() {
+        if number.fract() == 0.0 {
+            return format!("{}", number as i64);
+        }
+    }
+    value.to_owned()
+}
+
+pub(crate) fn merge_series(
+    embedded: Option<String>,
+    stored: Option<String>,
+    filename: Option<String>,
+) -> Option<String> {
+    let with_missing_index = |base: String, extra: Option<String>| {
+        let (name, sequence) = crate::audiobookshelf::scanner::split_series_label(&base);
+        if sequence.is_some() {
+            return base;
+        }
+        let Some(extra) = extra else {
+            return base;
+        };
+        let (extra_name, extra_sequence) =
+            crate::audiobookshelf::scanner::split_series_label(&extra);
+        if extra_sequence.is_none() || !same_series_name(name, extra_name) {
+            return base;
+        }
+        format!("{name} #{}", extra_sequence.unwrap_or_default())
+    };
+    if let Some(embedded) = embedded {
+        return Some(with_missing_index(embedded, stored.or(filename)));
+    }
+    if let Some(stored) = stored {
+        return Some(with_missing_index(stored, filename));
+    }
+    filename
+}
+
+fn same_series_name(left: &str, right: &str) -> bool {
+    let left = normalize_series_name(left);
+    let right = normalize_series_name(right);
+    !left.is_empty() && !right.is_empty() && (left.contains(&right) || right.contains(&left))
+}
+
+fn normalize_series_name(value: &str) -> String {
+    value
+        .to_lowercase()
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .collect()
 }
 
 fn is_book_file(path: &Path) -> bool {

@@ -5428,6 +5428,37 @@ pub(crate) async fn web_client(
                     {
                         let saved_progress = audiobook_progress_map(&s);
                         let mut items = abs_library.items.iter().collect::<Vec<_>>();
+                        items.retain(|item| {
+                            let author_ok = query.author.as_deref().is_none_or(|author| {
+                                author.trim().is_empty()
+                                    || crate::books::catalog::normalize_work_text(&item.author)
+                                        .contains(&crate::books::catalog::normalize_work_text(
+                                            author,
+                                        ))
+                            });
+                            let series_ok = query.series.as_deref().is_none_or(|series| {
+                                series.trim().is_empty()
+                                    || item.metadata.series.iter().any(|value| {
+                                        crate::books::api::series_base(value)
+                                            .to_lowercase()
+                                            .contains(
+                                                &crate::books::api::series_base(series)
+                                                    .to_lowercase(),
+                                            )
+                                    })
+                            });
+                            let genre_ok = query.genre.as_deref().is_none_or(|genre| {
+                                let genre = genre.trim().to_lowercase();
+                                genre.is_empty()
+                                    || item
+                                        .metadata
+                                        .genres
+                                        .iter()
+                                        .chain(item.metadata.tags.iter())
+                                        .any(|tag| tag.to_lowercase().contains(&genre))
+                            });
+                            author_ok && series_ok && genre_ok
+                        });
                         crate::harbinger::library_sort::sort_items(&mut items, sort_mode, |item| {
                             crate::harbinger::library_sort::LibrarySortKey::new(
                                 &item.title,
@@ -5482,6 +5513,9 @@ pub(crate) async fn web_client(
                     library_index,
                     library_offset,
                     sort_mode,
+                    query.author.as_deref(),
+                    query.series.as_deref(),
+                    query.genre.as_deref(),
                 );
                 library_has_more = more;
                 folder_cards.push_str(&cards);
@@ -6012,7 +6046,9 @@ pub(crate) async fn web_client(
     .audiobook-match-detail dt {{ color: #9ca3af; font-size: .7rem; letter-spacing: .06em; text-transform: uppercase; }}
     .audiobook-match-detail dd {{ margin: .15rem 0 0; overflow-wrap: anywhere; }}
     .audiobook-description {{ max-width: 85ch; margin: 0; color: #d7dde7; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; }}
-    .audiobook-facts {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .75rem 1rem; margin: 1rem 0 0; padding-top: .85rem; border-top: 1px solid rgba(148,163,184,.18); }}
+    .audiobook-taxonomy {{ display: flex; flex-wrap: wrap; gap: .35rem .8rem; margin: .65rem 0; color: #cbd5e1; }}
+.audiobook-taxonomy a {{ color: #93c5fd; text-decoration: none; }}
+.audiobook-facts {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .75rem 1rem; margin: 1rem 0 0; padding-top: .85rem; border-top: 1px solid rgba(148,163,184,.18); }}
     .audiobook-fact dt {{ color: #9ca3af; font-size: .7rem; letter-spacing: .06em; text-transform: uppercase; }}
     .audiobook-fact dd {{ margin: .15rem 0 0; overflow-wrap: anywhere; }}
     .audiobook-track-fact {{ grid-column: 1 / -1; }}
@@ -7814,7 +7850,7 @@ pub(crate) fn artwork_url(
     artwork_url_with_folder(relative, library, None, kind)
 }
 
-fn artwork_url_with_version(
+pub(crate) fn artwork_url_with_version(
     relative: &std::path::Path,
     library: Option<usize>,
     folder: Option<usize>,
@@ -9735,14 +9771,8 @@ fn audiobook_detail(
     if !book.subtitle.trim().is_empty() {
         facts.push(("Subtitle", book.subtitle.clone()));
     }
-    if !item.author.is_empty() {
-        facts.push(("Author", item.author.clone()));
-    }
     if !book.narrators.is_empty() {
         facts.push(("Narrator", book.narrators.join(", ")));
-    }
-    if !book.series.is_empty() {
-        facts.push(("Series", book.series.join(", ")));
     }
     if !book.publisher.is_empty() {
         facts.push(("Publisher", book.publisher.clone()));
@@ -9754,9 +9784,6 @@ fn audiobook_detail(
     };
     if !published.is_empty() {
         facts.push(("Published", published.to_owned()));
-    }
-    if !book.genres.is_empty() {
-        facts.push(("Genres", book.genres.join(", ")));
     }
     if !book.language.is_empty() {
         facts.push(("Language", book.language.clone()));
@@ -9843,6 +9870,36 @@ fn audiobook_detail(
             )
         })
         .unwrap_or_default();
+    let mut taxonomy = Vec::new();
+    if !item.author.is_empty() {
+        taxonomy.push(format!(
+            r#"by <a data-spa-link href="/?library={library}&author={}">{}</a>"#,
+            html(&url_encode(&item.author)),
+            html(&item.author)
+        ));
+    }
+    for series in &book.series {
+        taxonomy.push(format!(
+            r#"<a data-spa-link href="/?library={library}&series={}">{}</a>"#,
+            html(&url_encode(&crate::books::api::series_base(series))),
+            html(series)
+        ));
+    }
+    for genre in book.genres.iter().chain(book.tags.iter()) {
+        taxonomy.push(format!(
+            r#"<a data-spa-link href="/?library={library}&genre={}">{}</a>"#,
+            html(&url_encode(genre)),
+            html(genre)
+        ));
+    }
+    let taxonomy = (!taxonomy.is_empty())
+        .then(|| {
+            format!(
+                r#"<p class="audiobook-taxonomy">{}</p>"#,
+                taxonomy.join(" · ")
+            )
+        })
+        .unwrap_or_default();
     let description_source = if item.description.trim().is_empty() {
         "No book description is available in metadata.json."
     } else {
@@ -9886,6 +9943,7 @@ fn audiobook_detail(
   </section>
   <section class="audiobook-info">
     <h3>About this book</h3>
+    {taxonomy}
     <div class="audiobook-description">{description}</div>
     <dl class="audiobook-facts">{fact_markup}</dl>
     <div class="audiobook-actions">
@@ -9909,6 +9967,7 @@ fn audiobook_detail(
         first_track = html(first_track),
         chapter_options = chapter_options,
         description = description,
+        taxonomy = taxonomy,
         fact_markup = fact_markup,
         matched_markup = matched_markup,
     )

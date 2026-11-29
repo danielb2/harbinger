@@ -12038,6 +12038,13 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         b"\x89PNG\r\n\x1a\ncover-bytes",
     )
     .unwrap();
+    write_test_epub_named(
+        &books_dir.join(
+            "matt_dinniman/Matt Dinniman - [Dungeon Crawler Carl 05] The Butcher's Masquerade (2022).epub",
+        ),
+        "The Butcher's Masquerade",
+        "Matt Dinniman",
+    );
     let canonical_books = std::fs::canonicalize(&books_dir).unwrap();
     {
         let mut config = fixture.config.lock().unwrap();
@@ -12113,6 +12120,9 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("data-reader-font"));
     assert!(body.contains("reader-font-dialog"));
     assert!(body.contains("reader-chapter-dialog"));
+    assert!(body.contains("reader-bookmark-dialog"));
+    assert!(body.contains("data-reader-bookmarks"));
+    assert!(body.contains("Add bookmark at this page"));
     assert!(body.contains("data-font-key=\"bookerly\""));
     assert!(body.contains("Bookerly"));
     assert!(body.contains("data-reader-chapters"));
@@ -12286,7 +12296,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     matched.title = "Cross Reference Test".to_owned();
     matched.authors = vec!["Test Author".to_owned()];
     matched.description = Some("A matched book description.".to_owned());
-    matched.series = vec!["Matched Series".to_owned()];
+    matched.series = vec!["Matched Series #2".to_owned()];
     matched.genres = vec!["Science Fiction".to_owned()];
     matched.rating = Some(4.5);
     matched.ratings_count = Some(120);
@@ -12332,8 +12342,38 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Matched Series"));
+    assert!(body.contains("#2 · Matched Series"));
     assert!(!body.contains("2 chapters"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=1&series=Matched%20Series",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=1&author=Test%20Author",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=1&genre=Science%20Fiction",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
     let overview_uri = format!(
         "/?library=1&path={}&view=overview",
         super::url_encode("Author/Book.epub")
@@ -12343,9 +12383,13 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("A matched book description."));
+    assert!(body.contains("Book 2 in"));
     assert!(body.contains("Matched Series"));
     assert!(body.contains("Science Fiction"));
     assert!(body.contains("4.5"));
+    assert!(body.contains("author=Test"));
+    assert!(body.contains("series=Matched"));
+    assert!(body.contains("genre=Science"));
     assert!(body.contains("book-download"));
     assert!(body.matches("Download").count() >= 2);
     assert!(body.contains("app-shell"));
@@ -12444,6 +12488,16 @@ async fn book_related_endpoint_finds_matching_audiobook() {
     assert!(body.contains("audiobook"));
     assert!(body.contains("library=0"));
     assert!(body.contains("The Silent Harbor"));
+    let overview_uri = format!(
+        "/?library=1&path={}&view=overview",
+        super::url_encode("Nora Vale/The Silent Harbor.epub")
+    );
+    let response = send(&fixture.app, Method::GET, &overview_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("related-cover"));
+    assert!(body.contains("/web/artwork"));
 }
 
 #[test]

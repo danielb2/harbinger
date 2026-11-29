@@ -2,6 +2,8 @@
 pub(crate) mod api;
 #[path = "catalog.rs"]
 pub(crate) mod catalog;
+#[path = "matching.rs"]
+pub(crate) mod matching;
 #[path = "metadata.rs"]
 pub(crate) mod metadata;
 #[path = "progress.rs"]
