@@ -687,7 +687,8 @@ async fn reader_response(
     let percent = ((chapter as f64 + restore_offset) / chapter_count.max(1) as f64).clamp(0.0, 1.0);
     let bookmarks = progress::bookmarks(state, user_id, &key);
     let bookmarks_markup = bookmarks_list(book, &bookmarks);
-    let chapter_options = chapter_options(book, chapter);
+    let chapter_links_markup = chapter_links(book, chapter);
+    let font_options = reader_font_options();
     let previous_chapter = (chapter > 0).then(|| book.href(Some(chapter - 1)));
     let next_chapter = (chapter + 1 < chapter_count).then(|| book.href(Some(chapter + 1)));
     let previous = format!(
@@ -711,6 +712,7 @@ async fn reader_response(
     } else {
         "Mark as read"
     };
+    let read_icon = if saved.finished { "↺" } else { "✓" };
     let byline = format!(
         "{}{}{} · {:.0}%",
         html(book.author.as_deref().unwrap_or("")),
@@ -719,10 +721,10 @@ async fn reader_response(
         percent * 100.0
     );
     let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body class="reader-body"><main class="reader-page" id="book-reader" data-library="{library}" data-path="{path}" data-chapter="{chapter}" data-chapters="{chapters}" data-chapter-title="{chapter_title}" data-offset="{offset}" data-char-offset="{char_offset}" data-open-last="{open_last}" data-finished="{finished}" data-prev-chapter="{prev_chapter}" data-next-chapter="{next_chapter}"><header class="reader-bar"><div class="reader-bar-info"><a class="reader-back" data-spa-link href="/?library={library}" aria-label="Back to library" title="Back to library">←</a><div class="reader-heading"><strong>{title}</strong><span>{byline}</span></div></div><div class="reader-controls"><span class="reader-page-label" data-page-label>1 / 1</span><label class="reader-chapter-select"><span class="sr-only">Chapter</span><select data-book-chapter aria-label="Choose chapter">{chapter_options}</select></label><label class="reader-font-family"><span class="sr-only">Font</span><select data-book-font-family aria-label="Font"><option value="bookerly">Bookerly</option><option value="literata">Literata</option><option value="georgia">Georgia</option><option value="sans">Sans</option></select></label><div class="reader-font" role="group" aria-label="Text size"><button type="button" data-book-font-smaller aria-label="Decrease text size" title="Decrease text size">A−</button><button type="button" data-book-font-larger aria-label="Increase text size" title="Increase text size">A+</button></div><button type="button" data-book-bookmark-add aria-label="Bookmark this place" title="Bookmark this place">Bookmark</button><button type="button" data-book-read-toggle>{read_action}</button></div></header><div class="reader-meter" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent_int}"><span style="width:{percent_meter:.2}%"></span></div>{previous}<div class="reader-frame"><div class="reader-viewport" data-reader-viewport><article class="book-content" data-reader-content>{content}</article></div></div>{next}<details class="reader-bookmarks"><summary>Bookmarks ({bookmark_count})</summary>{bookmarks_markup}</details><script>{script}</script>{spa}</main></body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body class="reader-body"><main class="reader-page" id="book-reader" data-library="{library}" data-path="{path}" data-chapter="{chapter}" data-chapters="{chapters}" data-chapter-title="{chapter_title}" data-offset="{offset}" data-char-offset="{char_offset}" data-open-last="{open_last}" data-finished="{finished}" data-prev-chapter="{prev_chapter}" data-next-chapter="{next_chapter}"><header class="reader-bar"><div class="reader-bar-info"><a class="reader-back" data-spa-link href="/?library={library}" aria-label="Back to library" title="Back to library">←</a><div class="reader-heading"><strong>{title}</strong><span>{byline}</span></div></div><div class="reader-controls"><span class="reader-page-label" data-page-label>1 / 1</span><button type="button" class="reader-icon-button" data-reader-chapters aria-label="Choose chapter" title="Choose chapter"><span aria-hidden="true">☰</span></button><button type="button" class="reader-icon-button" data-reader-font aria-label="Reading settings" title="Reading settings"><span class="reader-aa" aria-hidden="true">Aa</span></button><button type="button" class="reader-icon-button" data-book-bookmark-add aria-label="Bookmark this page" title="Bookmark this page"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4z"/></svg></button><button type="button" class="reader-icon-button" data-book-read-toggle aria-label="{read_action}" title="{read_action}"><span aria-hidden="true">{read_icon}</span></button></div></header><div class="reader-meter" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent_int}"><span style="width:{percent_meter:.2}%"></span></div>{previous}<div class="reader-frame"><div class="reader-viewport" data-reader-viewport><article class="book-content" data-reader-content>{content}</article></div></div>{next}<details class="reader-bookmarks"><summary>Bookmarks ({bookmark_count})</summary>{bookmarks_markup}</details><dialog id="reader-font-dialog" class="reader-dialog" aria-labelledby="reader-font-heading"><button type="button" class="reader-dialog-close" aria-label="Close reading settings" title="Close">×</button><h2 id="reader-font-heading">Reading settings</h2><p class="reader-dialog-label">Font</p><div class="font-grid">{font_options}</div><p class="reader-dialog-label">Text size</p><div class="reader-size-controls"><button type="button" class="reader-icon-button" data-book-font-smaller aria-label="Decrease text size" title="Decrease text size">A−</button><span data-font-size-value>18 px</span><button type="button" class="reader-icon-button" data-book-font-larger aria-label="Increase text size" title="Increase text size">A+</button></div><form method="dialog" class="reader-dialog-actions"><button type="submit">Done</button></form></dialog><dialog id="reader-chapter-dialog" class="reader-dialog" aria-labelledby="reader-chapter-heading"><button type="button" class="reader-dialog-close" aria-label="Close chapter list" title="Close">×</button><h2 id="reader-chapter-heading">Chapters</h2><div class="chapter-list">{chapter_links}</div></dialog><script>{script}</script>{spa}</main></body></html>"#,
         title = html(&book.title),
         name = html(library_name),
-        style = reader_style(),
+        style = format!("{}{}", reader_font_faces(state), reader_style()),
         library = library_index,
         path = html(&book.rel_path),
         chapter = chapter,
@@ -737,8 +739,10 @@ async fn reader_response(
         byline = byline,
         percent_int = (percent * 100.0).round() as i64,
         percent_meter = percent * 100.0,
-        read_action = read_action,
-        chapter_options = chapter_options,
+        read_action = html(read_action),
+        read_icon = read_icon,
+        chapter_links = chapter_links_markup,
+        font_options = font_options,
         previous = previous,
         next = next,
         content = chapter_html,
@@ -750,17 +754,113 @@ async fn reader_response(
     Html(body).into_response()
 }
 
-fn chapter_options(book: &super::catalog::Book, current: usize) -> String {
+fn chapter_links(book: &super::catalog::Book, current: usize) -> String {
     book.chapters
         .iter()
         .enumerate()
         .map(|(index, chapter)| {
             format!(
-                r#"<option value="{}"{}>{}. {}</option>"#,
+                r#"<a class="chapter-link{}" data-spa-link href="{}"{}><span class="chapter-number">{}</span><span>{}</span></a>"#,
+                if index == current { " is-current" } else { "" },
                 html(&book.href(Some(index))),
-                if index == current { " selected" } else { "" },
+                if index == current {
+                    r#" aria-current="page""#
+                } else {
+                    ""
+                },
                 index + 1,
                 html(&chapter.title)
+            )
+        })
+        .collect()
+}
+
+const READER_FONTS: &[(&str, &str, &str)] = &[
+    (
+        "bookerly",
+        "Bookerly",
+        "'Bookerly', 'Literata', Georgia, serif",
+    ),
+    ("literata", "Literata", "'Literata', Georgia, serif"),
+    ("georgia", "Georgia", "Georgia, 'Times New Roman', serif"),
+    (
+        "palatino",
+        "Palatino",
+        "'Palatino Linotype', 'Book Antiqua', Palatino, 'URW Palladio L', serif",
+    ),
+    (
+        "baskerville",
+        "Baskerville",
+        "Baskerville, 'Libre Baskerville', Georgia, serif",
+    ),
+    (
+        "iowan",
+        "Iowan Old Style",
+        "'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif",
+    ),
+    (
+        "charter",
+        "Charter",
+        "Charter, 'Bitstream Charter', 'Sitka Text', Georgia, serif",
+    ),
+    (
+        "hoefler",
+        "Hoefler Text",
+        "'Hoefler Text', Baskerville, Georgia, serif",
+    ),
+    (
+        "garamond",
+        "Garamond",
+        "Garamond, 'EB Garamond', 'Cormorant Garamond', Georgia, serif",
+    ),
+    (
+        "times",
+        "Times New Roman",
+        "'Times New Roman', Times, serif",
+    ),
+    (
+        "system",
+        "System UI",
+        "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
+    ),
+    (
+        "helvetica",
+        "Helvetica",
+        "'Helvetica Neue', Helvetica, Arial, sans-serif",
+    ),
+    (
+        "arial",
+        "Arial",
+        "Arial, 'Helvetica Neue', Helvetica, sans-serif",
+    ),
+    ("verdana", "Verdana", "Verdana, Geneva, sans-serif"),
+    (
+        "trebuchet",
+        "Trebuchet MS",
+        "'Trebuchet MS', Tahoma, sans-serif",
+    ),
+    (
+        "segoe",
+        "Segoe UI",
+        "'Segoe UI', Tahoma, Geneva, sans-serif",
+    ),
+    (
+        "calibri",
+        "Calibri",
+        "Calibri, Candara, 'Segoe UI', sans-serif",
+    ),
+];
+
+fn reader_font_options() -> String {
+    READER_FONTS
+        .iter()
+        .map(|(key, label, family)| {
+            format!(
+                r#"<button type="button" class="font-choice" data-font-key="{}" data-font-css="{}" style="font-family:{}"><span class="font-choice-name">{}</span><span class="font-choice-sample">The quick brown fox</span></button>"#,
+                html(key),
+                html(family),
+                html(family),
+                html(label)
             )
         })
         .collect()
@@ -1046,6 +1146,96 @@ pub(crate) async fn download_book(
         .into_response()
 }
 
+fn reader_font_faces(state: &AppState) -> String {
+    let directory = state
+        .config_path
+        .parent()
+        .map(|path| path.join("fonts"))
+        .unwrap_or_else(|| Path::new("fonts").to_path_buf());
+    let faces = [
+        ("Bookerly-Regular", "400", "normal"),
+        ("Bookerly-Italic", "400", "italic"),
+        ("Bookerly-Bold", "700", "normal"),
+        ("Bookerly-BoldItalic", "700", "italic"),
+    ];
+    let mut css = String::new();
+    for (stem, weight, style) in faces {
+        for extension in ["woff2", "woff", "ttf", "otf"] {
+            let filename = format!("{stem}.{extension}");
+            if !directory.join(&filename).is_file() {
+                continue;
+            }
+            let format = match extension {
+                "woff2" => "woff2",
+                "woff" => "woff",
+                "ttf" => "truetype",
+                _ => "opentype",
+            };
+            css.push_str(&format!(
+                "@font-face{{font-family:\"Bookerly\";src:url(\"/web/reader-font/{}\") format(\"{}\");font-weight:{};font-style:{};font-display:swap}}",
+                crate::harbinger::url_encode(&filename),
+                format,
+                weight,
+                style
+            ));
+            break;
+        }
+    }
+    css
+}
+
+pub(crate) async fn reader_font(
+    State(state): State<AppState>,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    if file.is_empty()
+        || file.contains('/')
+        || file.contains('\\')
+        || file.contains("..")
+        || !file.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let directory = state
+        .config_path
+        .parent()
+        .map(|path| path.join("fonts"))
+        .unwrap_or_else(|| Path::new("fonts").to_path_buf());
+    let path = directory.join(&file);
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let content_type = match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        _ => "application/octet-stream",
+    };
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static(content_type),
+            ),
+            (
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("private, max-age=86400"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 pub(crate) async fn book_cover(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1115,6 +1305,7 @@ pub(crate) fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/web/book-cover/:id", get(book_cover))
         .route("/web/book-download", get(download_book))
+        .route("/web/reader-font/:file", get(reader_font))
         .route("/web/book-asset/:id/*asset", get(book_asset))
         .route("/web/book-progress", post(save_book_progress))
         .route(
@@ -1129,7 +1320,7 @@ pub(crate) fn books_style() -> &'static str {
 }
 
 fn reader_style() -> &'static str {
-    r#":root{color-scheme:dark}html,body.reader-body{height:100%}body.reader-body{margin:0;overflow:hidden;background:#0b1020;color:#e5e7eb;font:16px system-ui,sans-serif}.reader-page{height:100vh;display:flex;flex-direction:column;overflow:hidden;background:radial-gradient(ellipse at 50% -20%,#1b3151 0,transparent 42rem),#0b1020}.reader-bar{flex:0 0 auto;position:relative;z-index:30;display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap;padding:.55rem .8rem;border-bottom:1px solid #263244;background:rgba(11,16,32,.94)}.reader-bar-info{display:flex;align-items:center;gap:.7rem;min-width:0}.reader-back{display:grid;place-items:center;width:2.2rem;height:2.2rem;border:1px solid #374151;border-radius:.5rem;color:#e5e7eb;text-decoration:none;font-size:1.2rem;flex:0 0 auto}.reader-back:hover{background:#1f2937}.reader-heading{display:grid;min-width:0}.reader-heading strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.95rem}.reader-heading span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af;font-size:.75rem}.reader-controls{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}.reader-controls button,.reader-controls select{box-sizing:border-box;min-height:2.2rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#e5e7eb;font:inherit;font-size:.78rem;cursor:pointer}.reader-controls button{padding:.35rem .6rem}.reader-controls button:hover{background:#1f2937}.reader-page-label{min-width:4.5rem;text-align:center;color:#9ca3af;font-size:.75rem;font-variant-numeric:tabular-nums}.reader-chapter-select select{max-width:16rem;padding:.35rem 1.8rem .35rem .55rem}.reader-font-family select{max-width:9rem;padding:.35rem 1.8rem .35rem .55rem}.reader-font{display:flex;gap:.2rem}.reader-font button{min-width:2.2rem;font-weight:700}.reader-meter{flex:0 0 3px;height:3px;background:#1f2937}.reader-meter span{display:block;height:100%;background:#3b82f6;transition:width .2s}.reader-frame{flex:1 1 auto;min-height:0;display:flex;padding:2rem 4.5rem;box-sizing:border-box}.reader-viewport{flex:1;min-width:0;height:100%;overflow:hidden;position:relative;padding:0}.book-content{width:100%;height:100%;column-width:100%;column-gap:48px;column-fill:auto;font-size:var(--reader-font-size,1.125rem);line-height:1.75;font-family:var(--reader-font-family,"Bookerly","Literata",Georgia,"Times New Roman",serif);overflow-wrap:anywhere}.book-content p,.book-content div,.book-content section{margin:0 0 1em}.book-content img{max-width:100%;height:auto;border-radius:.35rem}.book-content h1,.book-content h2,.book-content h3{line-height:1.25;margin:1.4em 0 .6em}.book-content h1:first-child,.book-content h2:first-child,.book-content h3:first-child{margin-top:0}.book-content blockquote{margin:1em 0;padding-left:1rem;border-left:3px solid #475569;color:#cbd5e1}.book-content a{color:#93c5fd}.reader-arrow{position:fixed;top:50%;transform:translateY(-50%);z-index:20;display:grid;place-items:center;width:2.8rem;height:4.4rem;border:1px solid #374151;border-radius:.7rem;background:rgba(17,24,39,.9);color:#e5e7eb;cursor:pointer;font:inherit;font-size:2.2rem;line-height:1;backdrop-filter:blur(8px)}.reader-arrow:hover{background:#1f2937}.reader-arrow-left{left:.7rem}.reader-arrow-right{right:.7rem}.reader-arrow:disabled{opacity:.25;cursor:default}.reader-bookmarks{position:fixed;right:1rem;bottom:1rem;z-index:35;width:min(20rem,calc(100vw - 2rem));max-height:50vh;overflow:auto;padding:.65rem .8rem;border:1px solid #374151;border-radius:.6rem;background:rgba(11,16,32,.96);color:#cbd5e1;box-shadow:0 12px 40px rgba(0,0,0,.45)}.reader-bookmarks summary{cursor:pointer;color:#93c5fd}.bookmark-list{padding-left:1.2rem}.bookmark-list li{margin:.35rem 0}.bookmark-list a{color:#93c5fd;text-decoration:none}.button-quiet{border:0;background:none;color:#9ca3af;cursor:pointer}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}@media(max-width:760px){.reader-frame{padding:1rem 1rem 6rem}.reader-arrow{top:auto;bottom:1rem;width:3rem;height:3rem;font-size:1.7rem}.reader-arrow-left{left:1rem}.reader-arrow-right{right:1rem}.reader-bar-info{width:100%}.reader-controls{width:100%;justify-content:flex-start;overflow-x:auto}.reader-chapter-select{flex:1 1 12rem}.reader-chapter-select select{width:100%;max-width:none}.reader-heading strong{white-space:normal}.reader-bookmarks{bottom:4.5rem}}"#
+    r#":root{color-scheme:dark}html,body.reader-body{height:100%}body.reader-body{margin:0;overflow:hidden;background:#0b1020;color:#e5e7eb;font:16px system-ui,sans-serif}.reader-page{height:100vh;display:flex;flex-direction:column;overflow:hidden;background:radial-gradient(ellipse at 50% -20%,#1b3151 0,transparent 42rem),#0b1020}.reader-bar{flex:0 0 auto;position:relative;z-index:30;display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap;padding:.55rem .8rem;border-bottom:1px solid #263244;background:rgba(11,16,32,.94)}.reader-bar-info{display:flex;align-items:center;gap:.7rem;min-width:0}.reader-back{display:grid;place-items:center;width:2.2rem;height:2.2rem;border:1px solid #374151;border-radius:.5rem;color:#e5e7eb;text-decoration:none;font-size:1.2rem;flex:0 0 auto}.reader-back:hover{background:#1f2937}.reader-heading{display:grid;min-width:0}.reader-heading strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.95rem}.reader-heading span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af;font-size:.75rem}.reader-controls{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}.reader-controls button,.reader-controls select{box-sizing:border-box;min-height:2.2rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#e5e7eb;font:inherit;font-size:.78rem;cursor:pointer}.reader-controls button{padding:.35rem .6rem}.reader-controls button:hover{background:#1f2937}.reader-page-label{min-width:4.5rem;text-align:center;color:#9ca3af;font-size:.75rem;font-variant-numeric:tabular-nums}.reader-icon-button{display:grid;place-items:center;width:2.35rem!important;height:2.35rem;min-height:2.35rem!important;padding:0!important;font-size:1rem!important}.reader-icon-button svg{display:block}.reader-icon-button span{line-height:1}.reader-aa{font-family:Georgia,serif;font-size:1rem;font-weight:700}.reader-meter{flex:0 0 3px;height:3px;background:#1f2937}.reader-meter span{display:block;height:100%;background:#3b82f6;transition:width .2s}.reader-frame{flex:1 1 auto;min-height:0;display:flex;padding:2rem 4.5rem;box-sizing:border-box}.reader-viewport{flex:1;min-width:0;height:100%;overflow:hidden;position:relative;padding:0}.book-content{width:100%;height:100%;column-width:100%;column-gap:48px;column-fill:auto;font-size:var(--reader-font-size,1.125rem);line-height:1.75;font-family:var(--reader-font-family,"Bookerly","Literata",Georgia,"Times New Roman",serif);overflow-wrap:anywhere}.book-content p,.book-content div,.book-content section{margin:0 0 1em}.book-content img{max-width:100%;height:auto;border-radius:.35rem}.book-content h1,.book-content h2,.book-content h3{line-height:1.25;margin:1.4em 0 .6em}.book-content h1:first-child,.book-content h2:first-child,.book-content h3:first-child{margin-top:0}.book-content blockquote{margin:1em 0;padding-left:1rem;border-left:3px solid #475569;color:#cbd5e1}.book-content a{color:#93c5fd}.reader-arrow{position:fixed;top:50%;transform:translateY(-50%);z-index:20;display:grid;place-items:center;width:2.8rem;height:4.4rem;border:1px solid #374151;border-radius:.7rem;background:rgba(17,24,39,.9);color:#e5e7eb;cursor:pointer;font:inherit;font-size:2.2rem;line-height:1;backdrop-filter:blur(8px)}.reader-arrow:hover{background:#1f2937}.reader-arrow-left{left:.7rem}.reader-arrow-right{right:.7rem}.reader-arrow:disabled{opacity:.25;cursor:default}.reader-bookmarks{position:fixed;right:1rem;bottom:1rem;z-index:35;width:min(20rem,calc(100vw - 2rem));max-height:50vh;overflow:auto;padding:.65rem .8rem;border:1px solid #374151;border-radius:.6rem;background:rgba(11,16,32,.96);color:#cbd5e1;box-shadow:0 12px 40px rgba(0,0,0,.45)}.reader-bookmarks summary{cursor:pointer;color:#93c5fd}.bookmark-list{padding-left:1.2rem}.bookmark-list li{margin:.35rem 0}.bookmark-list a{color:#93c5fd;text-decoration:none}.button-quiet{border:0;background:none;color:#9ca3af;cursor:pointer}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.reader-dialog{position:fixed;inset:0;width:min(680px,calc(100vw - 2rem));max-height:calc(100vh - 2rem);margin:auto;padding:1.25rem;overflow:auto;color:#f9fafb;border:1px solid #4b5563;border-radius:.75rem;background:#111827}.reader-dialog::backdrop{background:rgba(0,0,0,.72)}.reader-dialog h2{margin:0 2.5rem .9rem 0}.reader-dialog-close{position:absolute;top:.65rem;right:.65rem;display:grid;place-items:center;width:2.3rem;height:2.3rem;border:1px solid #4b5563;border-radius:.4rem;color:#e5e7eb;background:#1f2937;font:inherit;font-size:1.1rem;cursor:pointer}.reader-dialog-label{margin:1rem 0 .45rem;color:#9ca3af;font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase}.font-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(13rem,1fr));gap:.5rem;max-height:48vh;overflow:auto;padding:.15rem}.font-choice{display:grid;gap:.2rem;padding:.65rem .75rem;border:1px solid #374151;border-radius:.5rem;color:#e5e7eb;background:#0b1020;text-align:left;cursor:pointer;font:inherit}.font-choice:hover{border-color:#64748b}.font-choice.is-selected{border-color:#3b82f6;background:rgba(37,99,235,.18)}.font-choice-name{font-family:system-ui,sans-serif;font-size:.7rem;color:#9ca3af}.font-choice-sample{font-size:1.05rem;line-height:1.4}.reader-size-controls{display:flex;align-items:center;gap:.7rem}.reader-size-controls span{min-width:4rem;text-align:center;color:#cbd5e1;font-variant-numeric:tabular-nums}.reader-dialog-actions{display:flex;justify-content:flex-end;margin:1.2rem 0 0}.reader-dialog-actions button{min-height:2.6rem;padding:0 1.1rem;border:0;border-radius:.45rem;background:#2563eb;color:#fff;font:inherit;font-weight:700;cursor:pointer}.chapter-list{display:grid;gap:.25rem;max-height:60vh;overflow:auto}.chapter-link{display:flex;gap:.7rem;padding:.55rem .65rem;border-radius:.4rem;color:#cbd5e1;text-decoration:none}.chapter-link:hover{background:#1f2937}.chapter-link.is-current{background:#1e3a8a;color:#fff}.chapter-number{min-width:2rem;color:#9ca3af;text-align:right}.chapter-link.is-current .chapter-number{color:#bfdbfe}@media(max-width:760px){.reader-frame{padding:1rem 1rem 6rem}.reader-arrow{top:auto;bottom:1rem;width:3rem;height:3rem;font-size:1.7rem}.reader-arrow-left{left:1rem}.reader-arrow-right{right:1rem}.reader-bar-info{width:100%}.reader-controls{width:100%;justify-content:flex-start}.reader-heading strong{white-space:normal}.reader-bookmarks{bottom:4.5rem}.reader-dialog{padding:1rem}.font-grid{grid-template-columns:1fr}}"#
 }
 
 fn reader_script() -> &'static str {
@@ -1293,26 +1484,25 @@ fn reader_script() -> &'static str {
 
   const fontKey = "harbingerReaderFontSize";
   const familyKey = "harbingerReaderFontFamily";
-  const families = {
-    bookerly: '"Bookerly", "Literata", Georgia, serif',
-    literata: '"Literata", Georgia, serif',
-    georgia: 'Georgia, "Times New Roman", serif',
-    sans: 'system-ui, sans-serif'
-  };
+  const fontChoices = [...root.querySelectorAll("[data-font-key]")];
+  const fontDialog = document.getElementById("reader-font-dialog");
+  const chapterDialog = document.getElementById("reader-chapter-dialog");
   const applyFamily = value => {
-    const key = families[value] ? value : "bookerly";
+    const chosen = fontChoices.find(choice => choice.dataset.fontKey === value) || fontChoices[0];
+    if (!chosen) return;
     const anchor = charOffsetAtPoint();
-    document.documentElement.style.setProperty("--reader-font-family", families[key]);
-    try { localStorage.setItem(familyKey, key); } catch (_) {}
-    const select = root.querySelector("[data-book-font-family]");
-    if (select) select.value = key;
+    document.documentElement.style.setProperty("--reader-font-family", chosen.dataset.fontCss);
+    try { localStorage.setItem(familyKey, chosen.dataset.fontKey); } catch (_) {}
+    fontChoices.forEach(choice => choice.classList.toggle("is-selected", choice === chosen));
     requestAnimationFrame(() => repaginate(anchor));
   };
   const applyFont = value => {
     const anchor = charOffsetAtPoint();
-    const size = Math.min(30, Math.max(14, Math.round(value)));
+    const size = Math.min(36, Math.max(14, Math.round(value)));
     document.documentElement.style.setProperty("--reader-font-size", size + "px");
     try { localStorage.setItem(fontKey, String(size)); } catch (_) {}
+    const label = root.querySelector("[data-font-size-value]");
+    if (label) label.textContent = size + " px";
     requestAnimationFrame(() => repaginate(anchor));
   };
   const storedFont = () => {
@@ -1322,8 +1512,22 @@ fn reader_script() -> &'static str {
   let storedFamily = "bookerly";
   try { storedFamily = localStorage.getItem(familyKey) || "bookerly"; } catch (_) {}
   applyFamily(storedFamily);
-  const familySelect = root.querySelector("[data-book-font-family]");
-  if (familySelect) familySelect.addEventListener("change", () => applyFamily(familySelect.value));
+  fontChoices.forEach(choice => choice.addEventListener("click", () => applyFamily(choice.dataset.fontKey)));
+  const openDialog = dialog => {
+    if (!dialog || dialog.open) return;
+    dialog.showModal();
+  };
+  const bindDialog = dialog => {
+    if (!dialog) return;
+    dialog.querySelector(".reader-dialog-close")?.addEventListener("click", () => dialog.close());
+    dialog.addEventListener("click", event => {
+      if (event.target === dialog) dialog.close();
+    });
+  };
+  bindDialog(fontDialog);
+  bindDialog(chapterDialog);
+  root.querySelector("[data-reader-font]")?.addEventListener("click", () => openDialog(fontDialog));
+  root.querySelector("[data-reader-chapters]")?.addEventListener("click", () => openDialog(chapterDialog));
 
   window.addEventListener("resize", () => {
     const anchor = charOffsetAtPoint();
@@ -1351,11 +1555,6 @@ fn reader_script() -> &'static str {
   const larger = root.querySelector("[data-book-font-larger]");
   if (smaller) smaller.addEventListener("click", () => applyFont(storedFont() - 2));
   if (larger) larger.addEventListener("click", () => applyFont(storedFont() + 2));
-  const select = root.querySelector("[data-book-chapter]");
-  if (select) select.addEventListener("change", () => {
-    save();
-    navigate(select.value);
-  });
   const readToggle = root.querySelector("[data-book-read-toggle]");
   if (readToggle) readToggle.addEventListener("click", async () => {
     const finished = root.dataset.finished !== "1";

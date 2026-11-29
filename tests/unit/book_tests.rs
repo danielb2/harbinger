@@ -15,6 +15,21 @@ fn book_key_is_stable_and_scoped_by_library() {
 }
 
 #[test]
+fn ebook_match_button_is_included_in_the_dialog_trigger() {
+    let script = crate::harbinger::media_card_action_script();
+    assert!(script.contains("bookMatchButton || ebookMatchButton || fixMatchButton"));
+    assert!(script.contains("trigger.dataset.path"));
+}
+
+#[test]
+fn ebook_match_status_and_provider_follow_the_selection() {
+    let script = crate::harbinger::media_card_action_script();
+    assert!(!script.contains("Searching Audible…"));
+    assert!(script.contains("providerLabels[selectedProvider]"));
+    assert!(script.contains("select.dataset.matchProvider = result.provider"));
+}
+
+#[test]
 fn book_placeholder_uses_the_same_square_box_as_a_cover() {
     let style = super::api::books_style();
     assert!(style.contains(".media-card-book .media-card-cover{aspect-ratio:1/1}"));

@@ -12101,9 +12101,12 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("data-chapter=\"0\""));
     assert!(body.contains("data-book-font-smaller"));
     assert!(body.contains("data-book-font-larger"));
-    assert!(body.contains("data-book-font-family"));
+    assert!(body.contains("data-reader-font"));
+    assert!(body.contains("reader-font-dialog"));
+    assert!(body.contains("reader-chapter-dialog"));
+    assert!(body.contains("data-font-key=\"bookerly\""));
     assert!(body.contains("Bookerly"));
-    assert!(body.contains("data-book-chapter"));
+    assert!(body.contains("data-reader-chapters"));
     assert!(body.contains("data-reader-prev"));
     assert!(body.contains("data-reader-next"));
     assert!(body.contains("data-reader-viewport"));

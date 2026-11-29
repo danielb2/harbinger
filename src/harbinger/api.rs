@@ -2946,13 +2946,34 @@ pub(crate) async fn book_match_search(
         let Some(client) = book_match_client() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        let provider = query
+        let mut provider = query
             .provider
             .as_deref()
             .and_then(crate::audiobookshelf::providers::Provider::from_key)
             .unwrap_or(crate::audiobookshelf::providers::Provider::GoogleBooks);
-        let results =
+        let mut results =
             crate::audiobookshelf::providers::search(provider, &client, &title, &author).await;
+        let mut warning = None;
+        if results.is_empty() && provider == crate::audiobookshelf::providers::Provider::GoogleBooks
+        {
+            let fallback = crate::audiobookshelf::providers::search(
+                crate::audiobookshelf::providers::Provider::OpenLibrary,
+                &client,
+                &title,
+                &author,
+            )
+            .await;
+            if fallback.is_empty() {
+                warning = Some(
+                    "Google Books returned no results. It may be rate-limited; try Open Library or another provider.",
+                );
+            } else {
+                provider = crate::audiobookshelf::providers::Provider::OpenLibrary;
+                results = fallback;
+                warning =
+                    Some("Google Books returned no results; showing Open Library results instead.");
+            }
+        }
         info!(
             provider = provider.key(),
             title = %title,
@@ -2960,7 +2981,12 @@ pub(crate) async fn book_match_search(
             result_count = results.len(),
             "Ebook match search finished"
         );
-        return Json(serde_json::json!({ "results": results })).into_response();
+        return Json(serde_json::json!({
+            "results": results,
+            "provider": provider.key(),
+            "warning": warning
+        }))
+        .into_response();
     }
     let Some(item) = audiobook_item_for_match(&state, library_index, query.folder, &relative).await
     else {
@@ -8454,7 +8480,17 @@ const searchTvMatches = async () => {
     return;
   }
   matchSearchPending = true;
-  fixMatchStatus.textContent = isBook ? "Searching Audible…" : "Searching TMDB…";
+  const providerLabels = {
+    audible: "Audible",
+    google: "Google Books",
+    openlibrary: "Open Library",
+    itunes: "iTunes",
+    fantlab: "FantLab"
+  };
+  const selectedProvider = fixMatchProvider?.value || "google";
+  fixMatchStatus.textContent = isBook
+    ? `Searching ${providerLabels[selectedProvider] || "provider"}…`
+    : "Searching TMDB…";
   fixMatchSearchButton.disabled = true;
   try {
     const params = new URLSearchParams({
@@ -8473,10 +8509,10 @@ const searchTvMatches = async () => {
     }
     if (!response.ok) throw new Error(payload.error || `Match search failed (HTTP ${response.status}).`);
     if (!payload.results.length) {
-      fixMatchStatus.textContent = "No matches found. Try another search.";
+      fixMatchStatus.textContent = payload.warning || "No matches found. Try another search.";
       return;
     }
-    fixMatchStatus.textContent = `${payload.results.length} results. Select the correct match.`;
+    fixMatchStatus.textContent = `${payload.warning ? payload.warning + " " : ""}${payload.results.length} results. Select the correct match.`;
     payload.results.forEach(result => {
       const item = document.createElement("div");
       item.className = "fix-match-result";
@@ -8501,6 +8537,7 @@ const searchTvMatches = async () => {
         if (result.duration_minutes) details.push(`${Math.round(result.duration_minutes / 60)}h ${result.duration_minutes % 60}m`);
         overview.textContent = details.join(" · ") || "No details available.";
         select.dataset.matchBookId = result.provider_id;
+        select.dataset.matchProvider = result.provider || selectedProvider;
         content.append(heading, overview, select);
       } else {
         if (result.poster_path) cover.src = `https://image.tmdb.org/t/p/w185${result.poster_path}`;
@@ -8554,7 +8591,7 @@ bindCardAction(fixMatchResults, "click", async event => {
           library: Number(fixMatchDialog.dataset.library),
           folder: Number(fixMatchDialog.dataset.folder || 0),
           path: fixMatchDialog.dataset.path,
-          provider: fixMatchProvider?.value || "audible",
+          provider: select.dataset.matchProvider || fixMatchProvider?.value || "audible",
           id: select.dataset.matchBookId
         }
       : {
@@ -8791,7 +8828,8 @@ bindCardAction(document, "click", async event => {
       return;
     }
     document.querySelectorAll(".media-card-menu[open]").forEach(openMenu => openMenu.removeAttribute("open"));
-    const trigger = bookMatchButton || fixMatchButton;
+    const trigger = bookMatchButton || ebookMatchButton || fixMatchButton;
+    if (!trigger) return;
     const card = trigger.closest(".media-card");
     const detail = trigger.closest(".audiobook-detail");
     const scope = card || detail;

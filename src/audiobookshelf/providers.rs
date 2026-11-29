@@ -417,12 +417,15 @@ async fn google_books_search(
     if !author.trim().is_empty() {
         query.push_str(&format!(" inauthor:{author}"));
     }
-    let response = match client
+    let mut request = client
         .get("https://www.googleapis.com/books/v1/volumes")
-        .query(&[("q", query), ("maxResults", "10".to_owned())])
-        .send()
-        .await
-    {
+        .query(&[("q", query), ("maxResults", "10".to_owned())]);
+    if let Ok(key) = std::env::var("GOOGLE_BOOKS_API_KEY") {
+        if !key.trim().is_empty() {
+            request = request.query(&[("key", key.trim())]);
+        }
+    }
+    let response = match request.send().await {
         Ok(response) => response,
         Err(_) => return Vec::new(),
     };
