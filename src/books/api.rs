@@ -213,9 +213,10 @@ fn library_response(
         cards = cards,
         spa = crate::harbinger::spa_navigation_script(),
         actions = format!(
-            "{}{}",
-            crate::harbinger::media_card_action_script(),
-            crate::harbinger::fix_match_dialog_markup()
+            "{}{}{}",
+            crate::harbinger::fix_match_dialog_markup(),
+            crate::harbinger::book_cover_dialog_markup(),
+            crate::harbinger::media_card_action_script()
         ),
     );
     Html(body).into_response()
@@ -475,9 +476,10 @@ async fn overview_response(
         )
     }).unwrap_or_default();
     let actions = format!(
-        "{}{}",
-        crate::harbinger::media_card_action_script(),
-        crate::harbinger::fix_match_dialog_markup()
+        "{}{}{}",
+        crate::harbinger::fix_match_dialog_markup(),
+        crate::harbinger::book_cover_dialog_markup(),
+        crate::harbinger::media_card_action_script()
     );
     let body = format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page overview-page" data-item-id="{item_id}" data-library="{library}" data-path="{path}"><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">by {author}</p>{series}{rating}{matched}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-set-cover>Set cover</button><button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
@@ -549,9 +551,14 @@ fn matched_source_markup(book: &super::catalog::Book) -> String {
     } else {
         "Automatic match"
     };
+    let cover = if book.cover_kept {
+        "Kept current cover"
+    } else {
+        "Replaced with matched cover"
+    };
     let title = book.matched_title.as_deref().unwrap_or(&book.title);
     format!(
-        r#"<details class="book-matched"><summary title="Matched from {provider_name}"><span class="book-matched-check" aria-hidden="true">✓</span><span>Matched from {provider_name}</span></summary><div class="book-match-detail"><dl><div><dt>Provider</dt><dd>{provider_name}</dd></div>{provider_id}<div><dt>Matched title</dt><dd>{title}</dd></div><div><dt>Match</dt><dd>{mode}</dd></div></dl></div></details>"#,
+        r#"<details class="book-matched"><summary title="Matched from {provider_name}"><span class="book-matched-check" aria-hidden="true">✓</span><span>Matched from {provider_name}</span></summary><div class="book-match-detail"><dl><div><dt>Provider</dt><dd>{provider_name}</dd></div>{provider_id}<div><dt>Matched title</dt><dd>{title}</dd></div><div><dt>Match</dt><dd>{mode}</dd></div><div><dt>Cover</dt><dd>{cover}</dd></div></dl></div></details>"#,
         provider_name = html(provider_name),
         title = html(title),
     )

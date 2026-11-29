@@ -67,11 +67,27 @@ async fn match_book(client: &reqwest::Client, book: &Book) -> Option<MatchedBook
     if results.is_empty() {
         results = providers::search(Provider::OpenLibrary, client, title, author).await;
     }
-    results.into_iter().find(|candidate| {
+    let mut candidate = results.into_iter().find(|candidate| {
         crate::books::api::related_title(title, &candidate.title)
             && crate::books::api::related_author(
                 author.is_empty().then_some("").as_deref(),
                 candidate.authors.first().map(String::as_str),
             )
-    })
+    })?;
+    if candidate.provider == Provider::OpenLibrary.key()
+        && candidate.series.iter().all(|series| {
+            crate::audiobookshelf::scanner::split_series_label(series)
+                .1
+                .is_none()
+        })
+    {
+        if let Some(enriched) =
+            providers::lookup(Provider::OpenLibrary, client, &candidate.provider_id).await
+        {
+            if !enriched.series.is_empty() {
+                candidate.series = enriched.series;
+            }
+        }
+    }
+    Some(candidate)
 }

@@ -55,7 +55,7 @@ pub(crate) async fn match_library(
             continue;
         }
         if let Some(book) = find_match(&client, &item).await {
-            if persist_match(&client, state, library_index, &item, &book, false).await {
+            if persist_match(&client, state, library_index, &item, &book, false, false).await {
                 matched += 1;
                 tracing::info!(
                     library = %library.name,
@@ -95,13 +95,26 @@ pub(crate) async fn persist_match(
     item: &Item,
     book: &MatchedBook,
     overwrite_cover: bool,
+    manual: bool,
 ) -> bool {
     let sidecar = super::catalog::item_sidecar_dir(state, library_index, item);
     if fs::create_dir_all(&sidecar).is_err() {
         tracing::warn!(path = %sidecar.display(), "Audiobook metadata folder could not be created");
         return false;
     }
-    let metadata = match serde_json::to_vec_pretty(&book.metadata_json()) {
+    let existing_cover = fs::read_to_string(sidecar.join("metadata.json"))
+        .ok()
+        .and_then(|metadata| serde_json::from_str::<serde_json::Value>(&metadata).ok())
+        .and_then(|metadata| metadata.get("cover").cloned());
+    let mut matched_metadata = book.metadata_json();
+    if let Some(object) = matched_metadata.as_object_mut() {
+        object.insert("matchManual".to_owned(), serde_json::json!(manual));
+        object.insert("coverKept".to_owned(), serde_json::json!(!overwrite_cover));
+        if let Some(cover) = existing_cover {
+            object.insert("cover".to_owned(), cover);
+        }
+    }
+    let metadata = match serde_json::to_vec_pretty(&matched_metadata) {
         Ok(metadata) => metadata,
         Err(error) => {
             tracing::warn!(title = %item.title, error = %error, "Audiobook metadata could not be serialized");
@@ -112,7 +125,7 @@ pub(crate) async fn persist_match(
         tracing::warn!(path = %sidecar.display(), error = %error, "Audiobook metadata could not be saved");
         return false;
     }
-    if overwrite_cover || scanner::stored_cover(&sidecar).is_none() {
+    if overwrite_cover {
         if let Some(url) = book.cover_url.as_deref() {
             if let Some(bytes) = download_image(client, url).await {
                 if let Some(extension) = scanner::image_extension(&bytes) {

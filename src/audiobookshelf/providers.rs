@@ -530,6 +530,18 @@ struct OpenLibrarySearchResponse {
     docs: Vec<OpenLibraryDoc>,
 }
 
+#[derive(Deserialize, Default)]
+struct OpenLibraryEditionsResponse {
+    #[serde(default)]
+    entries: Vec<OpenLibraryEdition>,
+}
+
+#[derive(Deserialize, Default)]
+struct OpenLibraryEdition {
+    #[serde(default)]
+    series: Vec<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Default)]
 struct OpenLibraryDoc {
     key: Option<String>,
@@ -627,17 +639,173 @@ async fn open_library_lookup(client: &reqwest::Client, id: &str) -> Option<Match
             })
             .unwrap_or_default()
     };
+    let mut series_labels = open_library_edition_series(client, &key).await;
+    series_labels.extend(strings("series"));
     Some(MatchedBook {
         provider: Provider::OpenLibrary.key().to_owned(),
         provider_id: key,
         title,
         description,
         genres: strings("subjects"),
-        series: strings("series"),
+        series: consensus_series_labels(&series_labels),
         published_year,
         cover_url,
         ..Default::default()
     })
+}
+
+async fn open_library_edition_series(client: &reqwest::Client, work_key: &str) -> Vec<String> {
+    let response = match client
+        .get(format!(
+            "https://openlibrary.org{work_key}/editions.json?limit=100"
+        ))
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        _ => return Vec::new(),
+    };
+    response
+        .json::<OpenLibraryEditionsResponse>()
+        .await
+        .map(|response| {
+            response
+                .entries
+                .into_iter()
+                .flat_map(|edition| edition.series)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Pick OpenLibrary series labels that are corroborated by multiple editions.
+///
+/// OpenLibrary edition records disagree with each other, so a single edition's
+/// position is not trusted. The series name is still kept; only a position that
+/// appears in at least two records is emitted.
+pub(crate) fn consensus_series_labels(labels: &[String]) -> Vec<String> {
+    use std::collections::{BTreeMap, HashMap};
+    let mut groups: BTreeMap<String, (String, HashMap<String, usize>)> = BTreeMap::new();
+    for label in labels {
+        let Some((name, position)) = parse_series_label_value(label) else {
+            continue;
+        };
+        let key = series_name_key(&name);
+        if key.is_empty() {
+            continue;
+        }
+        let entry = groups
+            .entry(key)
+            .or_insert_with(|| (name.clone(), HashMap::new()));
+        if let Some(position) = position {
+            *entry.1.entry(position).or_default() += 1;
+        }
+    }
+    groups
+        .into_values()
+        .map(|(name, positions)| {
+            let Some((position, count)) = positions.iter().max_by_key(|(_, count)| **count) else {
+                return name;
+            };
+            let tied = positions
+                .values()
+                .filter(|candidate| *candidate == count)
+                .count()
+                > 1;
+            if *count >= 2 && !tied {
+                format!("{name} #{position}")
+            } else {
+                name
+            }
+        })
+        .collect()
+}
+
+fn parse_series_label_value(value: &str) -> Option<(String, Option<String>)> {
+    let value = value.trim().trim_matches(['[', ']', '(', ')']);
+    if value.is_empty() {
+        return None;
+    }
+    let lower = value.to_ascii_lowercase();
+    for marker in [": book ", ", book ", " book "] {
+        if let Some(index) = lower.find(marker) {
+            let name = clean_series_name(&value[..index]);
+            if !name.is_empty() {
+                let position = value[index + marker.len()..]
+                    .split([',', ';'])
+                    .next()
+                    .and_then(parse_series_position);
+                return Some((name, position));
+            }
+        }
+    }
+    if let Some(index) = value.find(" #") {
+        let name = clean_series_name(&value[..index]);
+        if !name.is_empty() {
+            let position = value[index + 2..]
+                .split([',', ';'])
+                .next()
+                .and_then(parse_series_position);
+            return Some((name, position));
+        }
+    }
+    Some((clean_series_name(value), None))
+}
+
+fn parse_series_position(value: &str) -> Option<String> {
+    let value = value.trim().trim_start_matches('#').trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(number) = value.parse::<f64>() {
+        if number.is_finite() && number >= 0.0 {
+            if number.fract() == 0.0 {
+                return Some((number as u64).to_string());
+            }
+            return Some(number.to_string());
+        }
+    }
+    let lower = value.to_ascii_lowercase();
+    let number = match lower.as_str() {
+        "one" | "first" => "1",
+        "two" | "second" => "2",
+        "three" | "third" => "3",
+        "four" | "fourth" => "4",
+        "five" | "fifth" => "5",
+        "six" | "sixth" => "6",
+        "seven" | "seventh" => "7",
+        "eight" | "eighth" => "8",
+        "nine" | "ninth" => "9",
+        "ten" | "tenth" => "10",
+        "eleven" | "eleventh" => "11",
+        "twelve" | "twelfth" => "12",
+        "thirteen" | "thirteenth" => "13",
+        "fourteen" | "fourteenth" => "14",
+        "fifteen" | "fifteenth" => "15",
+        "sixteen" | "sixteenth" => "16",
+        "seventeen" | "seventeenth" => "17",
+        "eighteen" | "eighteenth" => "18",
+        "nineteen" | "nineteenth" => "19",
+        "twenty" | "twentieth" => "20",
+        _ => return None,
+    };
+    Some(number.to_owned())
+}
+
+fn clean_series_name(value: &str) -> String {
+    value
+        .trim()
+        .trim_end_matches([':', ',', ';', ' '])
+        .trim()
+        .to_owned()
+}
+
+fn series_name_key(value: &str) -> String {
+    value
+        .to_lowercase()
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .collect()
 }
 
 fn open_library_book(doc: OpenLibraryDoc) -> Option<MatchedBook> {
@@ -656,7 +824,7 @@ fn open_library_book(doc: OpenLibraryDoc) -> Option<MatchedBook> {
         title,
         authors: doc.author_name.unwrap_or_default(),
         genres: doc.subject,
-        series: doc.series,
+        series: consensus_series_labels(&doc.series),
         published_year: doc.first_publish_year.map(|year| year.to_string()),
         isbn: doc.isbn.and_then(|isbn| isbn.into_iter().next()),
         publisher: doc
@@ -891,6 +1059,43 @@ mod tests {
         assert_eq!(
             book.cover_url.as_deref(),
             Some("https://example.com/cover.jpg")
+        );
+    }
+
+    #[test]
+    fn open_library_series_requires_edition_consensus() {
+        let labels = vec![
+            "The First Law: Book One".to_owned(),
+            "The First Law: Book 2".to_owned(),
+            "The First Law #2, The First Law World #2".to_owned(),
+            "The First Law".to_owned(),
+        ];
+        assert_eq!(
+            consensus_series_labels(&labels),
+            vec!["The First Law #2".to_owned()]
+        );
+    }
+
+    #[test]
+    fn open_library_single_edition_index_is_not_trusted() {
+        assert_eq!(
+            consensus_series_labels(&["Dungeon Crawler Carl, Book 5".to_owned()]),
+            vec!["Dungeon Crawler Carl".to_owned()]
+        );
+        assert_eq!(
+            consensus_series_labels(&["The First Law: Book One".to_owned()]),
+            vec!["The First Law".to_owned()]
+        );
+    }
+
+    #[test]
+    fn open_library_conflicting_positions_are_not_trusted() {
+        assert_eq!(
+            consensus_series_labels(&[
+                "The First Law: Book One".to_owned(),
+                "The First Law: Book 2".to_owned(),
+            ]),
+            vec!["The First Law".to_owned()]
         );
     }
 

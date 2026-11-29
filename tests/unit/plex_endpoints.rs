@@ -3354,7 +3354,9 @@ async fn web_audiobook_detail_shows_provider_match_indicator() {
             "title": "The Silent Harbor",
             "authors": ["Nora Vale"],
             "matchProvider": "audible",
-            "matchProviderId": "B002V0QK4C"
+            "matchProviderId": "B002V0QK4C",
+            "matchManual": true,
+            "coverKept": true
         })
         .to_string(),
     )
@@ -3379,6 +3381,8 @@ async fn web_audiobook_detail_shows_provider_match_indicator() {
     assert!(body.contains("Matched from Audible"));
     assert!(body.contains("B002V0QK4C"));
     assert!(body.contains("<dt>Matched title</dt><dd>The Silent Harbor</dd>"));
+    assert!(body.contains("<dt>Match</dt><dd>Manual match</dd>"));
+    assert!(body.contains("<dt>Cover</dt><dd>Kept current cover</dd>"));
 }
 
 #[tokio::test]
@@ -12086,6 +12090,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("Test Author"));
     assert!(body.contains("data-ebook-match"));
     assert!(body.contains("tv-fix-match-dialog"));
+    assert!(body.contains("book-cover-dialog"));
     assert!(body.contains("app-shell"));
     assert!(body.contains("sidebar-link"));
     assert!(body.contains("media-card-ebook"));
@@ -12455,6 +12460,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("Provider ID"));
     assert!(body.contains("google-book-1"));
     assert!(body.contains("Automatic match"));
+    assert!(body.contains("Replaced with matched cover"));
     assert!(body.contains("Science Fiction"));
     assert!(body.contains("4.5"));
     assert!(body.contains("author=Test"));
@@ -12499,6 +12505,11 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         .await
     );
     assert!(cover.is_file());
+    assert_eq!(std::fs::read(&cover).unwrap(), b"keep-me");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(sidecar.join("metadata.json")).unwrap()).unwrap();
+    assert_eq!(metadata["coverKept"], true);
+    assert_eq!(metadata["matchManual"], true);
     crate::books::catalog::clear_cache();
     let response = send(&fixture.app, Method::GET, &overview_uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -12506,6 +12517,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("Movie · Movies"));
     assert!(body.contains("Manual match"));
+    assert!(body.contains("Kept current cover"));
     let response = send(
         &fixture.app,
         Method::GET,

@@ -42,6 +42,7 @@ pub(crate) struct Book {
     pub(crate) provider_id: Option<String>,
     pub(crate) matched_title: Option<String>,
     pub(crate) manual_match: bool,
+    pub(crate) cover_kept: bool,
     pub(crate) isbn: Option<String>,
     pub(crate) cover_modified: u64,
     pub(crate) error: Option<String>,
@@ -331,6 +332,11 @@ fn load_book(
         .and_then(|metadata| metadata.get("matchManual"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let cover_kept = stored
+        .as_ref()
+        .and_then(|metadata| metadata.get("coverKept"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let isbn = super::metadata::text(stored.as_ref(), "isbn");
     let format = path
         .extension()
@@ -386,6 +392,7 @@ fn load_book(
             provider_id,
             matched_title,
             manual_match,
+            cover_kept,
             isbn,
             cover_modified,
             error: Some("This format is not supported yet.".to_owned()),
@@ -476,6 +483,7 @@ fn load_book(
                 provider_id,
                 matched_title,
                 manual_match,
+                cover_kept,
                 isbn,
                 cover_modified,
                 error: None,
@@ -511,6 +519,7 @@ fn load_book(
                 provider_id,
                 matched_title,
                 manual_match,
+                cover_kept,
                 isbn,
                 cover_modified,
                 error: Some(error.to_string()),

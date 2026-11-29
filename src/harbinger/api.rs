@@ -3363,6 +3363,7 @@ pub(crate) async fn book_match_select(
         &item,
         &book,
         !selection.keep_cover,
+        true,
     )
     .await
     {
@@ -8770,6 +8771,13 @@ const fixMatchQuery = document.querySelector("#tv-fix-match-query");
 const fixMatchAuthor = document.querySelector("#tv-fix-match-author");
 const fixMatchKeepCover = document.querySelector("#tv-fix-match-keep-cover");
 const fixMatchKeepCoverWrap = document.querySelector("#tv-fix-match-keep-cover-wrap");
+const keepCoverPreferenceKey = "harbingerKeepCoverOnMatch";
+if (fixMatchKeepCover) {
+  try { fixMatchKeepCover.checked = localStorage.getItem(keepCoverPreferenceKey) === "true"; } catch (_) {}
+  fixMatchKeepCover.addEventListener("change", () => {
+    try { localStorage.setItem(keepCoverPreferenceKey, String(fixMatchKeepCover.checked)); } catch (_) {}
+  });
+}
 const bookCoverDialog = document.querySelector("#book-cover-dialog");
 const bookCoverStatus = document.querySelector("#book-cover-status");
 const bookCoverStored = document.querySelector("#book-cover-stored");
@@ -9222,7 +9230,6 @@ bindCardAction(document, "click", async event => {
       const cardAuthor = card?.querySelector(".media-card-subtitle")?.textContent.trim() || "";
       fixMatchAuthor.value = isBook && cardAuthor.toLowerCase() !== "unknown" ? cardAuthor : "";
     }
-    if (fixMatchKeepCover) fixMatchKeepCover.checked = false;
     if (fixMatchKeepCoverWrap) fixMatchKeepCoverWrap.hidden = !isBook;
     fixMatchHeading.textContent = isEbook ? "Match Book" : isAudiobook ? "Match Audiobook" : "Fix Match";
     fixMatchQuery.setAttribute("aria-label", isEbook ? "Search books" : isAudiobook ? "Search Audible audiobooks" : "Search movies and TV shows");
@@ -9878,6 +9885,16 @@ fn audiobook_detail(
             let provider_name = crate::audiobookshelf::providers::Provider::from_key(provider)
                 .map(|provider| provider.display_name())
                 .unwrap_or(provider);
+            let match_mode = if book.match_manual {
+                "Manual match"
+            } else {
+                "Automatic match"
+            };
+            let cover_mode = if book.cover_kept {
+                "Kept current cover"
+            } else {
+                "Replaced with matched cover"
+            };
             let provider_id = book
                 .match_provider_id
                 .as_deref()
@@ -9890,12 +9907,14 @@ fn audiobook_detail(
                 })
                 .unwrap_or_default();
             format!(
-                r#"<details class="audiobook-matched"><summary title="Matched from {}"><span class="audiobook-matched-check" aria-hidden="true">✓</span><span>Matched from {}</span></summary><div class="audiobook-match-detail"><dl><div><dt>Provider</dt><dd>{}</dd></div>{}<div><dt>Matched title</dt><dd>{}</dd></div></dl></div></details>"#,
+                r#"<details class="audiobook-matched"><summary title="Matched from {}"><span class="audiobook-matched-check" aria-hidden="true">✓</span><span>Matched from {}</span></summary><div class="audiobook-match-detail"><dl><div><dt>Provider</dt><dd>{}</dd></div>{}<div><dt>Matched title</dt><dd>{}</dd></div><div><dt>Match</dt><dd>{}</dd></div><div><dt>Cover</dt><dd>{}</dd></div></dl></div></details>"#,
                 html(provider_name),
                 html(provider_name),
                 html(provider_name),
                 provider_id,
-                html(book.title.as_deref().unwrap_or(&item.title))
+                html(book.title.as_deref().unwrap_or(&item.title)),
+                match_mode,
+                cover_mode
             )
         })
         .unwrap_or_default();

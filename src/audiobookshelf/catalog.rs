@@ -60,6 +60,8 @@ pub(crate) struct BookMetadata {
     pub(crate) cover: Option<String>,
     pub(crate) match_provider: Option<String>,
     pub(crate) match_provider_id: Option<String>,
+    pub(crate) match_manual: bool,
+    pub(crate) cover_kept: bool,
     pub(crate) chapters: Vec<BookChapter>,
 }
 
@@ -1071,6 +1073,8 @@ fn read_book_metadata(path: &Path) -> BookMetadata {
             let provider_id = string("matchProviderId");
             (!provider_id.trim().is_empty()).then_some(provider_id)
         },
+        match_manual: boolean("matchManual"),
+        cover_kept: boolean("coverKept"),
         chapters,
     }
 }
@@ -1258,6 +1262,37 @@ mod tests {
         assert!(metadata.narrators.is_empty());
         assert!(metadata.chapters.is_empty());
         assert!(metadata.description.is_empty());
+    }
+
+    #[test]
+    fn metadata_reads_match_source_and_cover_choice() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "mplex-book-match-metadata-{}-{nonce}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            serde_json::json!({
+                "title": "Matched",
+                "matchProvider": "audible",
+                "matchProviderId": "B002V0QK4C",
+                "matchManual": true,
+                "coverKept": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let metadata = read_book_metadata(&path);
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(metadata.match_provider.as_deref(), Some("audible"));
+        assert_eq!(metadata.match_provider_id.as_deref(), Some("B002V0QK4C"));
+        assert!(metadata.match_manual);
+        assert!(metadata.cover_kept);
     }
 
     const EMBEDDED_COVER_MP3: &str = "SUQzAwAAAAACLFRTU0UAAAAPAAAATGF2ZjYzLjE2LjEwMABBUElDAAAA/wAAAGltYWdlL2pwZWcAA0FsYnVtIGNvdmVyAP/Y/+AAEEpGSUYAAQIAAAEAAQAA//4AEExhdmM2My4yNC4xMDAA/9sAQwAIBAQEBAQFBQUFBQUGBgYGBgYGBgYGBgYGBwcHCAgIBwcHBgYHBwgICAgJCQkICAgICQkKCgoMDAsLDg4OEREU/8QATQABAQAAAAAAAAAAAAAAAAAAAAYBAQEBAAAAAAAAAAAAAAAAAAAGBxABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIACAAIAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AIsBJt/AAAAAAf/ZAAAAAAAAAAAAAP/jOMQAAAAAAAAAAABJbmZvAAAADwAAAAQAAAH4AJKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkra2tra2tra2tra2tra2tra2tra2tra2trbb29vb29vb29vb29vb29vb29vb29vb29vb/////////////////////////////////wAAAABMYXZjNjMuMjQAAAAAAAAAAAAAAAAC86AAAAAAAAAB+KYmbGoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/jGMQACviOxblDAAKqBSi20B3d3dz+IiIn7u7v/9cDAwNzUEDiIPg+/BB13+GOA36Qxy7+c6fd0iaHOFnEN/xlRCUcoQt/g//jGMQPEJlCkAGUUABvB+oHuQAZcRJwD4mA5kdYHeph74BoAkAqKwiguv/yEeiqRD4fGm//+QoDQlCQNf+JToNV5Xt8lMtmpf/jGMQHDnkKoAGZQAA///T29xuWx59Yr//8+/5w9MEX0IAzIJBwOv/2DgyEoBITg6LWT//CVCejWSxVn/OlZ1ZMQU1FNC4wqv/jGMQIAAADSAHAAACqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqg==";

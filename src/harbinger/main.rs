@@ -12,10 +12,10 @@ mod subtitles;
 
 pub(crate) use api::{
     app_shell_script, app_shell_style, artwork_url_with_version, audiobook_description_html,
-    clean_relative_path, fix_match_dialog_markup, image_response, is_hidden_path,
-    library_page_bounds, media_card_action_script, media_cover_url, media_progress_markup,
-    settings_error, sidebar_nav_for, spa_navigation_script, stream_for_id, web_auth_gate,
-    web_title_sort_key,
+    book_cover_dialog_markup, clean_relative_path, fix_match_dialog_markup, image_response,
+    is_hidden_path, library_page_bounds, media_card_action_script, media_cover_url,
+    media_progress_markup, settings_error, sidebar_nav_for, spa_navigation_script, stream_for_id,
+    web_auth_gate, web_title_sort_key,
 };
 #[cfg(test)]
 pub(crate) use api::{

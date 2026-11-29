@@ -199,9 +199,47 @@ pub(crate) async fn persist_match(
         tracing::warn!(path = %dir.display(), "Book metadata folder could not be created");
         return false;
     }
+    let existing_cover = read(&dir)
+        .and_then(|metadata| metadata.get("cover").cloned())
+        .or_else(|| {
+            cover(&dir).and_then(|path| {
+                path.file_name()
+                    .map(|name| serde_json::json!(name.to_string_lossy()))
+            })
+        });
+    let mut replacement_cover = None;
+    if overwrite_cover {
+        if let Some(url) = matched.cover_url.as_deref() {
+            if let Some(bytes) = crate::audiobookshelf::matching::download_image(client, url).await
+            {
+                if let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) {
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path
+                                .file_stem()
+                                .and_then(|stem| stem.to_str())
+                                .is_some_and(|stem| stem.eq_ignore_ascii_case("cover"))
+                            {
+                                let _ = std::fs::remove_file(path);
+                            }
+                        }
+                    }
+                    let filename = format!("cover.{extension}");
+                    if std::fs::write(dir.join(&filename), bytes).is_ok() {
+                        replacement_cover = Some(serde_json::json!(filename));
+                    }
+                }
+            }
+        }
+    }
     let mut matched_metadata = matched.metadata_json();
     if let Some(object) = matched_metadata.as_object_mut() {
         object.insert("matchManual".to_owned(), serde_json::json!(manual));
+        object.insert("coverKept".to_owned(), serde_json::json!(!overwrite_cover));
+        if let Some(cover) = replacement_cover.or(existing_cover) {
+            object.insert("cover".to_owned(), cover);
+        }
     }
     let metadata = match serde_json::to_vec_pretty(&matched_metadata) {
         Ok(metadata) => metadata,
@@ -213,28 +251,6 @@ pub(crate) async fn persist_match(
     if let Err(error) = std::fs::write(dir.join("metadata.json"), metadata) {
         tracing::warn!(path = %dir.display(), %error, "Book metadata could not be saved");
         return false;
-    }
-    if overwrite_cover {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .is_some_and(|stem| stem.eq_ignore_ascii_case("cover"))
-                {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-        }
-        if let Some(url) = matched.cover_url.as_deref() {
-            if let Some(bytes) = crate::audiobookshelf::matching::download_image(client, url).await
-            {
-                if let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) {
-                    let _ = std::fs::write(dir.join(format!("cover.{extension}")), bytes);
-                }
-            }
-        }
     }
     true
 }
