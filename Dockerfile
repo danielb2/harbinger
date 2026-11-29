@@ -55,7 +55,21 @@ case "${1:-}" in
             export "$cc_var=$cross_cc"
             export "$ar_var=$cross_ar"
         fi
-        cargo build --release --target "$rust_target"
+        # rustc's jobserver gives every parallel codegen job its own memory, and
+        # the final application crate needs well over a gigabyte per job. Cores
+        # alone therefore over-subscribe small builders: a 2 GiB Docker VM gets
+        # rustc OOM-killed (signal 9) during the binary's codegen/link. Budget
+        # ~1.5 GiB per job as well as one job per core.
+        jobs="$(nproc)"
+        memory_jobs=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) / 1572864 ))
+        if [ "$memory_jobs" -lt 1 ]; then
+            memory_jobs=1
+        fi
+        if [ "$jobs" -gt "$memory_jobs" ]; then
+            jobs="$memory_jobs"
+        fi
+        echo "harbinger-build: cargo jobs=$jobs (cores=$(nproc), memory_budget=$memory_jobs)" >&2
+        cargo build --release --target "$rust_target" --jobs "$jobs"
         cp "target/$rust_target/release/harbinger" /build/harbinger
         ;;
     *)
