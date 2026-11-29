@@ -678,14 +678,22 @@ async fn open_library_edition_series(client: &reqwest::Client, work_key: &str) -
         .unwrap_or_default()
 }
 
-/// Pick OpenLibrary series labels that are corroborated by multiple editions.
+/// Pick one OpenLibrary series label from the edition records.
 ///
-/// OpenLibrary edition records disagree with each other, so a single edition's
-/// position is not trusted. The series name is still kept; only a position that
-/// appears in at least two records is emitted.
+/// Editions disagree with each other and translations use different series
+/// names. A single edition's position is not trusted: the position is emitted
+/// only when at least two records agree. The most strongly corroborated series
+/// group wins, so a book does not end up with every translated series name.
 pub(crate) fn consensus_series_labels(labels: &[String]) -> Vec<String> {
     use std::collections::{BTreeMap, HashMap};
-    let mut groups: BTreeMap<String, (String, HashMap<String, usize>)> = BTreeMap::new();
+
+    struct Group {
+        name: String,
+        labels: usize,
+        positions: HashMap<String, usize>,
+    }
+
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for label in labels {
         let Some((name, position)) = parse_series_label_value(label) else {
             continue;
@@ -694,30 +702,55 @@ pub(crate) fn consensus_series_labels(labels: &[String]) -> Vec<String> {
         if key.is_empty() {
             continue;
         }
-        let entry = groups
-            .entry(key)
-            .or_insert_with(|| (name.clone(), HashMap::new()));
+        let entry = groups.entry(key).or_insert_with(|| Group {
+            name: name.clone(),
+            labels: 0,
+            positions: HashMap::new(),
+        });
+        entry.labels += 1;
         if let Some(position) = position {
-            *entry.1.entry(position).or_default() += 1;
+            *entry.positions.entry(position).or_default() += 1;
         }
     }
-    groups
+    let mut scored = groups
         .into_values()
-        .map(|(name, positions)| {
-            let Some((position, count)) = positions.iter().max_by_key(|(_, count)| **count) else {
-                return name;
+        .map(|group| {
+            let Some((position, count)) = group.positions.iter().max_by_key(|(_, count)| **count)
+            else {
+                return (false, group.labels, 0, group.name, None);
             };
-            let tied = positions
+            let tied = group
+                .positions
                 .values()
                 .filter(|candidate| *candidate == count)
                 .count()
                 > 1;
-            if *count >= 2 && !tied {
-                format!("{name} #{position}")
-            } else {
-                name
-            }
+            (
+                *count >= 2 && !tied,
+                group.labels,
+                *count,
+                group.name,
+                Some(position.clone()),
+            )
         })
+        .collect::<Vec<_>>();
+    scored.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| right.2.cmp(&left.2))
+            .then_with(|| left.3.cmp(&right.3))
+    });
+    scored
+        .into_iter()
+        .take(1)
+        .map(
+            |(consensus, _, _, name, position)| match (consensus, position) {
+                (true, Some(position)) => format!("{name} #{position}"),
+                _ => name,
+            },
+        )
         .collect()
 }
 
@@ -1073,6 +1106,22 @@ mod tests {
         assert_eq!(
             consensus_series_labels(&labels),
             vec!["The First Law #2".to_owned()]
+        );
+    }
+
+    #[test]
+    fn open_library_series_selects_one_series_group() {
+        let labels = vec![
+            "La primera Ley. Libro III".to_owned(),
+            "Pervyĭ zakon -- Kniga 3".to_owned(),
+            "Pierwsze prawo / Joe Abercrombie -- ks. 3".to_owned(),
+            "The First Law #3".to_owned(),
+            "The first law. Book 3".to_owned(),
+            "The first law -- bk. 3".to_owned(),
+        ];
+        assert_eq!(
+            consensus_series_labels(&labels),
+            vec!["The First Law #3".to_owned()]
         );
     }
 
