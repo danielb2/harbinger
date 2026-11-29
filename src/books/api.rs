@@ -381,7 +381,7 @@ async fn overview_response(
         crate::harbinger::fix_match_dialog_markup()
     );
     let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page overview-page"><header class="books-header"><a data-spa-link href="/?library={library}">← {name}</a></header><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">{author}</p>{series}{rating}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page overview-page" data-library="{library}" data-path="{path}"><header class="books-header"><a data-spa-link href="/?library={library}">← {name}</a></header><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">{author}</p>{series}{rating}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-set-cover>Set cover</button><button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
         title = html(&book.title),
         name = html(library_name),
         style = format!(
@@ -429,12 +429,54 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-fn related_title(left: &str, right: &str) -> bool {
-    crate::books::catalog::normalize_work_text(left)
-        == crate::books::catalog::normalize_work_text(right)
+pub(crate) fn related_title(left: &str, right: &str) -> bool {
+    let left_tokens = title_tokens(left);
+    let right_tokens = title_tokens(right);
+    let left = crate::books::catalog::normalize_work_text(left);
+    let right = crate::books::catalog::normalize_work_text(right);
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+    let shorter = left.len().min(right.len());
+    let longer = left.len().max(right.len());
+    if shorter >= 8 && longer >= 12 && (left.contains(&right) || right.contains(&left)) {
+        return true;
+    }
+    if left_tokens.is_empty() || right_tokens.is_empty() {
+        return false;
+    }
+    let intersection = left_tokens
+        .iter()
+        .filter(|token| right_tokens.contains(token))
+        .count();
+    let union = left_tokens.len() + right_tokens.len() - intersection;
+    intersection >= 2 && union > 0 && (intersection as f64 / union as f64) >= 0.6
 }
 
-fn related_author(left: Option<&str>, right: Option<&str>) -> bool {
+fn title_tokens(value: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for character in value.to_lowercase().chars() {
+        if character.is_alphanumeric() {
+            current.push(character);
+        } else if !current.is_empty() {
+            if current.len() > 2 && !matches!(current.as_str(), "the" | "and" | "for") {
+                tokens.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+    }
+    if current.len() > 2 && !matches!(current.as_str(), "the" | "and" | "for") {
+        tokens.push(current);
+    }
+    tokens
+}
+
+pub(crate) fn related_author(left: Option<&str>, right: Option<&str>) -> bool {
     let left = left
         .map(crate::books::catalog::normalize_work_text)
         .unwrap_or_default();
@@ -553,10 +595,25 @@ pub(crate) fn library_cards(
     user_id: &str,
     library_index: usize,
     offset: usize,
+    sort: crate::harbinger::library_sort::LibrarySort,
 ) -> (String, bool) {
-    let works = catalog.works_for_library(library_index);
-    let (range, more) = crate::harbinger::library_page_bounds(works.len(), offset);
+    let mut works = catalog.works_for_library(library_index);
     let progress = progress::progress_map(state, user_id);
+    crate::harbinger::library_sort::sort_items(&mut works, sort, |editions| {
+        let book = preferred_edition(editions);
+        let finished = work_progress(&progress, editions).is_some_and(|saved| saved.finished);
+        crate::harbinger::library_sort::LibrarySortKey::new(
+            &book.title,
+            editions
+                .iter()
+                .map(|edition| edition.modified as i64)
+                .max()
+                .unwrap_or_default(),
+            book.published_year.as_deref(),
+            finished,
+        )
+    });
+    let (range, more) = crate::harbinger::library_page_bounds(works.len(), offset);
     let cards = works[range]
         .iter()
         .map(|editions| {

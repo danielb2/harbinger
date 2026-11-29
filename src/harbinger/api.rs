@@ -148,6 +148,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/settings/media/scan", post(scan_media_metadata))
         .route("/settings/browse", get(settings_browse))
         .merge(crate::books::routes())
+        .merge(crate::harbinger::hb_api::router())
 }
 
 pub(crate) async fn users_settings_page() -> Response {
@@ -1129,6 +1130,18 @@ pub(crate) async fn set_audiobook_cover(
     }) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if crate::harbinger::is_book_library(&kind) {
+        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        let rel_path = relative.to_string_lossy().replace('\\', "/");
+        let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if crate::books::metadata::store_cover(&state, library_index, &book, &body).is_none() {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        }
+        crate::books::catalog::invalidate_cache();
+        return StatusCode::NO_CONTENT.into_response();
+    }
     if !crate::harbinger::is_audiobook_library(&kind) {
         return save_video_cover(&state, library_index, query.folder, &relative, &body).await;
     }
@@ -1211,6 +1224,54 @@ pub(crate) async fn audiobook_cover_options(
     }) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if crate::harbinger::is_book_library(&kind) {
+        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        let rel_path = relative.to_string_lossy().replace('\\', "/");
+        let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let sidecar = crate::books::metadata::sidecar_dir(&state, library_index, &book);
+        let stored = crate::audiobookshelf::scanner::images_in_dir(&sidecar)
+            .into_iter()
+            .filter_map(|path| {
+                let file = path.file_name()?.to_str()?.to_owned();
+                Some(serde_json::json!({
+                    "file": file,
+                    "label": format!("Stored: {file}"),
+                    "url": audiobook_cover_image_url(library_index, query.folder, &relative, "stored", Some(&file))
+                }))
+            })
+            .collect::<Vec<_>>();
+        let folder = book
+            .path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut folder_images = crate::audiobookshelf::scanner::images_in_dir(folder)
+            .into_iter()
+            .filter_map(|path| {
+                let file = path.file_name()?.to_str()?.to_owned();
+                Some(serde_json::json!({
+                    "file": file,
+                    "label": file,
+                    "url": audiobook_cover_image_url(library_index, query.folder, &relative, "folder", Some(&file))
+                }))
+            })
+            .collect::<Vec<_>>();
+        folder_images.sort_by(|left, right| left["file"].as_str().cmp(&right["file"].as_str()));
+        let embedded_book = book.clone();
+        let embedded = tokio::task::spawn_blocking(move || {
+            crate::books::reader::embedded_cover(&embedded_book).is_some()
+        })
+        .await
+        .unwrap_or(false);
+        return Json(serde_json::json!({
+            "stored": stored,
+            "folder": folder_images,
+            "embedded": embedded,
+            "embeddedUrl": embedded.then(|| audiobook_cover_image_url(library_index, query.folder, &relative, "embedded", None))
+        }))
+        .into_response();
+    }
     if !crate::harbinger::is_audiobook_library(&kind) {
         if video_cover_library_and_media(&state, library_index, query.folder, &relative)
             .await
@@ -1313,6 +1374,63 @@ pub(crate) async fn audiobook_cover_image(
     let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let kind = state.config.lock().ok().and_then(|config| {
+        config
+            .libraries
+            .get(library_index)
+            .map(|library| library.kind.clone())
+    });
+    if kind
+        .as_deref()
+        .is_some_and(crate::harbinger::is_book_library)
+    {
+        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        let rel_path = relative.to_string_lossy().replace('\\', "/");
+        let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let source = query.source.as_deref().unwrap_or_default();
+        let bytes = match source {
+            "embedded" => {
+                let embedded_book = book.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::books::reader::embedded_cover(&embedded_book)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            "stored" => query.file.as_deref().and_then(|file| {
+                safe_cover_file(file).and_then(|file| {
+                    std::fs::read(
+                        crate::books::metadata::sidecar_dir(&state, library_index, &book)
+                            .join(file),
+                    )
+                    .ok()
+                })
+            }),
+            "folder" => query.file.as_deref().and_then(|file| {
+                safe_cover_file(file).and_then(|file| {
+                    let directory = book
+                        .path
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    std::fs::read(directory.join(file)).ok()
+                })
+            }),
+            _ => None,
+        };
+        let Some(bytes) = bytes else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) else {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        };
+        let content_type = crate::audiobookshelf::catalog::image_content_type(
+            std::path::Path::new(&format!("cover.{extension}")),
+        );
+        return image_response(content_type, bytes, 60);
+    }
     let Some(item) = audiobook_item_for_match(&state, library_index, query.folder, &relative).await
     else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1385,6 +1503,60 @@ pub(crate) async fn select_audiobook_cover(
     let Some(relative) = clean_relative_path(&selection.path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let kind = state.config.lock().ok().and_then(|config| {
+        config
+            .libraries
+            .get(library_index)
+            .map(|library| library.kind.clone())
+    });
+    if kind
+        .as_deref()
+        .is_some_and(crate::harbinger::is_book_library)
+    {
+        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        let rel_path = relative.to_string_lossy().replace('\\', "/");
+        let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let bytes = match selection.source.as_str() {
+            "embedded" => {
+                let embedded_book = book.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::books::reader::embedded_cover(&embedded_book)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            "stored" => selection.file.as_deref().and_then(|file| {
+                safe_cover_file(file).and_then(|file| {
+                    std::fs::read(
+                        crate::books::metadata::sidecar_dir(&state, library_index, &book)
+                            .join(file),
+                    )
+                    .ok()
+                })
+            }),
+            "folder" => selection.file.as_deref().and_then(|file| {
+                safe_cover_file(file).and_then(|file| {
+                    let directory = book
+                        .path
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    std::fs::read(directory.join(file)).ok()
+                })
+            }),
+            _ => None,
+        };
+        let Some(bytes) = bytes else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if crate::books::metadata::store_cover(&state, library_index, &book, &bytes).is_none() {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        }
+        crate::books::catalog::invalidate_cache();
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let Some(item) =
         audiobook_item_for_match(&state, library_index, selection.folder, &relative).await
     else {
@@ -1450,6 +1622,22 @@ pub(crate) async fn set_audiobook_cover_url(
     }) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if crate::harbinger::is_book_library(&kind) {
+        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        let rel_path = relative.to_string_lossy().replace('\\', "/");
+        let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let bytes = match download_cover_image(&request.url).await {
+            Ok(bytes) => bytes,
+            Err(response) => return response,
+        };
+        if crate::books::metadata::store_cover(&state, library_index, &book, &bytes).is_none() {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        }
+        crate::books::catalog::invalidate_cache();
+        return StatusCode::NO_CONTENT.into_response();
+    }
     if !crate::harbinger::is_audiobook_library(&kind) {
         let bytes = match download_cover_image(&request.url).await {
             Ok(bytes) => bytes,
@@ -2879,6 +3067,8 @@ pub(crate) struct BookMatchSelection {
     pub(crate) path: String,
     pub(crate) provider: Option<String>,
     pub(crate) id: Option<String>,
+    #[serde(default)]
+    pub(crate) keep_cover: bool,
 }
 
 async fn audiobook_item_for_match(
@@ -3099,8 +3289,15 @@ pub(crate) async fn book_match_select(
             )
                 .into_response();
         };
-        if !crate::books::metadata::persist_match(&state, library_index, book, &matched, &client)
-            .await
+        if !crate::books::metadata::persist_match(
+            &state,
+            library_index,
+            book,
+            &matched,
+            &client,
+            !selection.keep_cover,
+        )
+        .await
         {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3144,7 +3341,7 @@ pub(crate) async fn book_match_select(
         library_index,
         &item,
         &book,
-        true,
+        !selection.keep_cover,
     )
     .await
     {
@@ -4569,6 +4766,43 @@ pub(crate) fn cover_artwork_markup(url: &str, label: &str) -> String {
     )
 }
 
+fn library_sort_markup(kind: &str, current: crate::harbinger::library_sort::LibrarySort) -> String {
+    use crate::harbinger::library_sort::LibrarySort;
+    let options = [
+        (LibrarySort::Title, "Title A–Z"),
+        (LibrarySort::Added, "Recently added"),
+        (LibrarySort::Published, "Publication date"),
+        (LibrarySort::Status, current.status_label(kind)),
+    ]
+    .into_iter()
+    .map(|(sort, label)| {
+        format!(
+            r#"<option value="{}"{}>{}</option>"#,
+            sort.value(),
+            if sort == current { " selected" } else { "" },
+            html(label)
+        )
+    })
+    .collect::<String>();
+    format!(
+        r#"<div class="library-sort-bar"><label for="library-sort">Sort</label><select id="library-sort" data-library-sort>{options}</select></div><script>
+if (!window.__mplexLibrarySortBound) {{
+  window.__mplexLibrarySortBound = true;
+  document.addEventListener("change", event => {{
+    const select = event.target.closest?.("[data-library-sort]");
+    if (!select) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set("sort", select.value);
+    url.searchParams.delete("offset");
+    const target = url.pathname + url.search + url.hash;
+    if (window.__mplexNavigate) window.__mplexNavigate(target);
+    else window.location.assign(target);
+  }});
+}}
+</script>"#
+    )
+}
+
 pub(crate) fn library_page_bounds(total: usize, offset: usize) -> (std::ops::Range<usize>, bool) {
     let start = offset.min(total);
     let end = (start + WEB_LIBRARY_PAGE_SIZE).min(total);
@@ -4581,6 +4815,7 @@ pub(crate) async fn web_client(
     headers: HeaderMap,
 ) -> Response {
     let library_offset = query.offset.unwrap_or(0);
+    let sort_mode = crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref());
     let mut library_has_more = false;
     let (_, audio_language_primary, audio_language_secondary, _, _) =
         effective_plex_language_settings(&s);
@@ -4644,6 +4879,11 @@ pub(crate) async fn web_client(
     });
     let library_top_level =
         relative.as_os_str().is_empty() && query.play.is_none() && query.episode.is_none();
+    let sort_toolbar = if library_top_level && query.library.is_some() {
+        library_sort_markup(library_kind.as_deref().unwrap_or("movie"), sort_mode)
+    } else {
+        String::new()
+    };
     let requested_path = match web_path(&s, &library_root, &relative).await {
         Ok(path) => path,
         Err(status) => return status.into_response(),
@@ -5145,11 +5385,31 @@ pub(crate) async fn web_client(
                 .iter()
                 .filter(|item| media_in_library(item, library))
                 .collect::<Vec<_>>();
-            media.sort_by(|left, right| {
-                web_title_sort_key(&left.title).cmp(&web_title_sort_key(&right.title))
-            });
             let mut seen_paths = std::collections::HashSet::new();
             media.retain(|item| seen_paths.insert(item.path.clone()));
+            crate::harbinger::library_sort::sort_items(&mut media, sort_mode, |item| {
+                let metadata = section_metadata.get(&item.id);
+                let title = metadata
+                    .and_then(|metadata| metadata.get("title").or_else(|| metadata.get("name")))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&item.title);
+                let published = metadata.and_then(|metadata| {
+                    metadata
+                        .get("year")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            metadata
+                                .get("release_date")
+                                .and_then(serde_json::Value::as_str)
+                        })
+                });
+                crate::harbinger::library_sort::LibrarySortKey::new(
+                    title,
+                    item.metadata_revision as i64,
+                    published,
+                    metadata.map(media_card_progress).unwrap_or_default() >= 0.999,
+                )
+            });
             if is_audiobook_library(&library.kind) {
                 let catalog = match crate::audiobookshelf::catalog::Catalog::cached(&s) {
                     Some(catalog) => Some(catalog),
@@ -5166,11 +5426,21 @@ pub(crate) async fn web_client(
                         .iter()
                         .find(|entry| entry.source_index == library_index)
                     {
-                        let (range, more) =
-                            library_page_bounds(abs_library.items.len(), library_offset);
-                        library_has_more = more;
                         let saved_progress = audiobook_progress_map(&s);
-                        for item in &abs_library.items[range] {
+                        let mut items = abs_library.items.iter().collect::<Vec<_>>();
+                        crate::harbinger::library_sort::sort_items(&mut items, sort_mode, |item| {
+                            crate::harbinger::library_sort::LibrarySortKey::new(
+                                &item.title,
+                                item.added_ms,
+                                Some(item.metadata.published_year.as_str()),
+                                saved_progress
+                                    .get(&item.id)
+                                    .is_some_and(|progress| progress.2),
+                            )
+                        });
+                        let (range, more) = library_page_bounds(items.len(), library_offset);
+                        library_has_more = more;
+                        for item in &items[range] {
                             let Some((folder_index, item_relative)) =
                                 abs_library.folders.iter().enumerate().find_map(
                                     |(index, folder)| {
@@ -5211,14 +5481,41 @@ pub(crate) async fn web_client(
                     &user_id,
                     library_index,
                     library_offset,
+                    sort_mode,
                 );
                 library_has_more = more;
                 folder_cards.push_str(&cards);
             } else if library.kind == "tv" {
                 let mut shows =
                     plex_tv_show_groups(library_index + 1, &library.folders, media.iter().copied());
-                shows.sort_by(|left, right| {
-                    web_title_sort_key(&left.title).cmp(&web_title_sort_key(&right.title))
+                crate::harbinger::library_sort::sort_items(&mut shows, sort_mode, |show| {
+                    let representative = show.episodes.first();
+                    let published = representative
+                        .and_then(|episode| section_metadata.get(&episode.id))
+                        .and_then(|metadata| {
+                            metadata
+                                .get("year")
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| {
+                                    metadata
+                                        .get("release_date")
+                                        .and_then(serde_json::Value::as_str)
+                                })
+                        });
+                    crate::harbinger::library_sort::LibrarySortKey::new(
+                        &show.title,
+                        show.episodes
+                            .iter()
+                            .map(|episode| episode.metadata_revision as i64)
+                            .max()
+                            .unwrap_or_default(),
+                        published,
+                        unwatched_episode_count(
+                            &show.episodes,
+                            &library.folders,
+                            &section_metadata,
+                        ) == 0,
+                    )
                 });
                 let (range, more) = library_page_bounds(shows.len(), library_offset);
                 library_has_more = more;
@@ -5607,6 +5904,9 @@ pub(crate) async fn web_client(
     h1 {{ margin-top: 0; overflow-wrap: anywhere; }}
     .brand {{ color: inherit; text-decoration: none; }}
     .library {{ display: grid; grid-template-columns: repeat(auto-fill, minmax({}px, 1fr)); align-items: start; gap: 1rem; }}
+    .library-sort-bar {{ display: flex; align-items: center; gap: .5rem; margin: 0 0 .9rem; color: #9ca3af; }}
+    .library-sort-bar select {{ padding: .45rem .65rem; border: 1px solid #374151; border-radius: .4rem; color: #f9fafb; background: #111827; font: inherit; }}
+    .library-sort-bar label {{ font-size: .8rem; }}
     .media-card {{ position: relative; min-width: 0; padding: .7rem; border: 1px solid transparent; border-radius: .6rem; background: #1f2937; transition: border-color .15s, transform .15s; }}
     .media-card:hover {{ border-color: #374151; transform: translateY(-2px); }}
     .media-card-artwork {{ position: relative; }}
@@ -5784,7 +6084,7 @@ pub(crate) async fn web_client(
     <main{}>{}
     {}
     {}
-    <section class="library">{}</section>
+    {}<section class="library">{}</section>
     <dialog id="info-modal"><form method="dialog"><button type="submit" aria-label="Close dialog" title="Close">×</button></form><h2>Technical media information</h2><div id="info-content" class="info-grid">Loading…</div></dialog>
     {}
     </main>
@@ -6843,6 +7143,7 @@ pub(crate) async fn web_client(
         format!("{}{}", global_search_markup(), global_search_top_style()),
         page_heading,
         info_panel,
+        sort_toolbar,
         items,
         format!("{}{}", fix_match_dialog_markup(), book_cover_dialog_markup()),
         media_card_action_script(),
@@ -8357,8 +8658,10 @@ pub(crate) fn fix_match_dialog_markup() -> &'static str {
 .fix-match-result h3 { margin: 0; }
 .fix-match-result p { margin: .35rem 0 .65rem; color: #cbd5e1; font-size: .85rem; line-height: 1.45; }
 .fix-match-status { min-height: 1.5rem; color: #cbd5e1; }
+.fix-match-keep-cover { display: flex; align-items: center; gap: .4rem; padding: .6rem .7rem; border: 1px solid #4b5563; border-radius: .4rem; color: #cbd5e1; background: #0b1220; font-size: .85rem; }
+.fix-match-keep-cover[hidden] { display: none; }
 @media (max-width: 420px) { .fix-match-cover { flex-basis: 60px; width: 60px; height: 90px; } .fix-match-result { gap: .6rem; } }
-</style><dialog id="tv-fix-match-dialog" aria-labelledby="tv-fix-match-heading"><button class="fix-match-close" type="button" aria-label="Close Fix Match dialog" title="Close">×</button><h2 id="tv-fix-match-heading">Fix TV Show Match</h2><p id="tv-fix-match-show" class="note"></p><div class="fix-match-search-row"><select id="tv-fix-match-provider" class="fix-match-provider" aria-label="Metadata provider" hidden><option value="audible">Audible</option><option value="itunes">iTunes</option><option value="google">Google Books</option><option value="openlibrary">OpenLibrary</option><option value="fantlab">FantLab</option></select><input id="tv-fix-match-query" type="search" aria-label="Search TV shows" autocomplete="off"><input id="tv-fix-match-author" type="search" aria-label="Author (optional)" placeholder="Author (optional)" autocomplete="off" hidden><button id="tv-fix-match-search" type="button">Search</button></div><p id="tv-fix-match-status" class="fix-match-status" role="status" aria-live="polite"></p><div id="tv-fix-match-results" class="fix-match-results"></div></dialog>"#
+</style><dialog id="tv-fix-match-dialog" aria-labelledby="tv-fix-match-heading"><button class="fix-match-close" type="button" aria-label="Close Fix Match dialog" title="Close">×</button><h2 id="tv-fix-match-heading">Fix TV Show Match</h2><p id="tv-fix-match-show" class="note"></p><div class="fix-match-search-row"><select id="tv-fix-match-provider" class="fix-match-provider" aria-label="Metadata provider" hidden><option value="audible">Audible</option><option value="itunes">iTunes</option><option value="google">Google Books</option><option value="openlibrary">OpenLibrary</option><option value="fantlab">FantLab</option></select><input id="tv-fix-match-query" type="search" aria-label="Search TV shows" autocomplete="off"><input id="tv-fix-match-author" type="search" aria-label="Author (optional)" placeholder="Author (optional)" autocomplete="off" hidden><button id="tv-fix-match-search" type="button">Search</button><label id="tv-fix-match-keep-cover-wrap" class="fix-match-keep-cover" hidden><input id="tv-fix-match-keep-cover" type="checkbox"> Keep current cover</label></div><p id="tv-fix-match-status" class="fix-match-status" role="status" aria-live="polite"></p><div id="tv-fix-match-results" class="fix-match-results"></div></dialog>"#
 }
 
 pub(crate) fn book_cover_dialog_markup() -> &'static str {
@@ -8374,7 +8677,7 @@ pub(crate) fn book_cover_dialog_markup() -> &'static str {
 .book-cover-url-row input { flex: 1 1 18rem; min-width: 0; padding: .6rem .7rem; border: 1px solid #4b5563; border-radius: .4rem; color: #fff; background: #0b1220; font: inherit; }
 #book-cover-url-use, #book-cover-upload { padding: .6rem .8rem; }
 .book-cover-status { min-height: 1.4rem; color: #cbd5e1; }
-</style><dialog id="book-cover-dialog" aria-labelledby="book-cover-heading"><button class="book-cover-close" type="button" aria-label="Close cover dialog" title="Close">×</button><h2 id="book-cover-heading">Choose cover</h2><p id="book-cover-status" class="book-cover-status" role="status" aria-live="polite"></p><h3>Stored in .hbgr</h3><div id="book-cover-stored" class="book-cover-grid"></div><h3>Embedded in audiobook</h3><div id="book-cover-embedded" class="book-cover-grid"></div><h3>Images in book folder</h3><div id="book-cover-folder" class="book-cover-grid"></div><div class="book-cover-url-row"><input id="book-cover-url" type="url" placeholder="https://example.com/cover.jpg" aria-label="Cover image URL"><button id="book-cover-url-use" type="button">Use URL</button><button id="book-cover-upload" type="button">Upload image</button></div><input id="book-cover-upload-input" type="file" accept="image/png,image/jpeg,image/webp" hidden></dialog>"#
+</style><dialog id="book-cover-dialog" aria-labelledby="book-cover-heading"><button class="book-cover-close" type="button" aria-label="Close cover dialog" title="Close">×</button><h2 id="book-cover-heading">Choose cover</h2><p id="book-cover-status" class="book-cover-status" role="status" aria-live="polite"></p><h3>Stored in .hbgr</h3><div id="book-cover-stored" class="book-cover-grid"></div><h3>Embedded cover</h3><div id="book-cover-embedded" class="book-cover-grid"></div><h3>Images in book folder</h3><div id="book-cover-folder" class="book-cover-grid"></div><div class="book-cover-url-row"><input id="book-cover-url" type="url" placeholder="https://example.com/cover.jpg" aria-label="Cover image URL"><button id="book-cover-url-use" type="button">Use URL</button><button id="book-cover-upload" type="button">Upload image</button></div><input id="book-cover-upload-input" type="file" accept="image/png,image/jpeg,image/webp" hidden></dialog>"#
 }
 
 pub(crate) fn media_card_action_script() -> &'static str {
@@ -8404,6 +8707,8 @@ const fixMatchDialog = document.querySelector("#tv-fix-match-dialog");
 const fixMatchProvider = document.querySelector("#tv-fix-match-provider");
 const fixMatchQuery = document.querySelector("#tv-fix-match-query");
 const fixMatchAuthor = document.querySelector("#tv-fix-match-author");
+const fixMatchKeepCover = document.querySelector("#tv-fix-match-keep-cover");
+const fixMatchKeepCoverWrap = document.querySelector("#tv-fix-match-keep-cover-wrap");
 const bookCoverDialog = document.querySelector("#book-cover-dialog");
 const bookCoverStatus = document.querySelector("#book-cover-status");
 const bookCoverStored = document.querySelector("#book-cover-stored");
@@ -8535,6 +8840,9 @@ const searchTvMatches = async () => {
         if (result.authors?.length) details.push(result.authors.join(", "));
         if (result.narrators?.length) details.push(`Narrated by ${result.narrators.join(", ")}`);
         if (result.duration_minutes) details.push(`${Math.round(result.duration_minutes / 60)}h ${result.duration_minutes % 60}m`);
+        if (result.series?.length) details.push(`Series: ${result.series.join(", ")}`);
+        if (result.genres?.length) details.push(`Genres: ${result.genres.join(", ")}`);
+        if (result.tags?.length) details.push(`Tags: ${result.tags.join(", ")}`);
         overview.textContent = details.join(" · ") || "No details available.";
         select.dataset.matchBookId = result.provider_id;
         select.dataset.matchProvider = result.provider || selectedProvider;
@@ -8592,6 +8900,7 @@ bindCardAction(fixMatchResults, "click", async event => {
           folder: Number(fixMatchDialog.dataset.folder || 0),
           path: fixMatchDialog.dataset.path,
           provider: select.dataset.matchProvider || fixMatchProvider?.value || "audible",
+          keep_cover: Boolean(fixMatchKeepCover?.checked),
           id: select.dataset.matchBookId
         }
       : {
@@ -8672,9 +8981,9 @@ const addCoverChoices = (container, choices, source) => {
 };
 const openBookCoverDialog = async trigger => {
   if (!bookCoverDialog) return;
-  const scope = trigger.closest(".media-card") || trigger.closest(".audiobook-detail");
-  const library = scope?.dataset.library;
-  const path = scope?.dataset.mediaPath || scope?.dataset.path;
+  const scope = trigger.closest(".media-card") || trigger.closest(".audiobook-detail") || trigger.closest(".overview-page");
+  const library = scope?.dataset.library || trigger.dataset.library;
+  const path = scope?.dataset.mediaPath || scope?.dataset.path || trigger.dataset.path;
   if (!library || !path) return;
   bookCoverDialog.dataset.library = library;
   bookCoverDialog.dataset.folder = scope?.dataset.folder || "0";
@@ -8682,6 +8991,7 @@ const openBookCoverDialog = async trigger => {
   const isBook = Boolean(
     trigger.closest(".media-card-book")
     || trigger.closest(".audiobook-detail")
+    || trigger.closest(".overview-page")
     || scope?.dataset.watchScope === "audiobook"
   );
   bookCoverDialog.dataset.mode = isBook ? "book" : "video";
@@ -8849,6 +9159,8 @@ bindCardAction(document, "click", async event => {
       const cardAuthor = card?.querySelector(".media-card-subtitle")?.textContent.trim() || "";
       fixMatchAuthor.value = isBook && cardAuthor.toLowerCase() !== "unknown" ? cardAuthor : "";
     }
+    if (fixMatchKeepCover) fixMatchKeepCover.checked = false;
+    if (fixMatchKeepCoverWrap) fixMatchKeepCoverWrap.hidden = !isBook;
     fixMatchHeading.textContent = isEbook ? "Match Book" : isAudiobook ? "Match Audiobook" : "Fix Match";
     fixMatchQuery.setAttribute("aria-label", isEbook ? "Search books" : isAudiobook ? "Search Audible audiobooks" : "Search movies and TV shows");
     fixMatchDialog.dataset.library = scope?.dataset.library || trigger.dataset.library || "";
@@ -10187,7 +10499,7 @@ pub(crate) fn users_exist(state: &AppState) -> bool {
 }
 
 pub(crate) fn web_session_valid(state: &AppState, headers: &HeaderMap) -> bool {
-    let Some(token) = headers
+    let token = headers
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .and_then(|cookie| {
@@ -10195,7 +10507,15 @@ pub(crate) fn web_session_valid(state: &AppState, headers: &HeaderMap) -> bool {
                 .split(';')
                 .find_map(|part| part.trim().strip_prefix("harbinger_session="))
         })
-    else {
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+        });
+    let Some(token) = token else {
         return false;
     };
     let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
@@ -10238,11 +10558,16 @@ pub(crate) async fn web_auth_gate(
         || path == "/web"
         || path.starts_with("/web/")
         || path == "/settings"
-        || path.starts_with("/settings/");
+        || path.starts_with("/settings/")
+        || path == "/api"
+        || path.starts_with("/api/");
     if !web_page || (path == "/" && plex_client) || path.starts_with("/auth") {
         return next.run(request).await;
     }
     if users_exist(&state) && !web_session_valid(&state, request.headers()) {
+        if path == "/api" || path.starts_with("/api/") {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         return Redirect::to("/auth").into_response();
     }
     next.run(request).await

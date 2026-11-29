@@ -111,6 +111,41 @@ pub(crate) fn authors(metadata: Option<&serde_json::Value>) -> Option<String> {
     (!authors.is_empty()).then(|| authors.join(", "))
 }
 
+pub(crate) fn store_cover(
+    state: &AppState,
+    library_index: usize,
+    book: &Book,
+    bytes: &[u8],
+) -> Option<PathBuf> {
+    let extension = crate::audiobookshelf::scanner::image_extension(bytes)?;
+    let dir = sidecar_dir(state, library_index, book);
+    std::fs::create_dir_all(&dir).ok()?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case("cover"))
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let filename = format!("cover.{extension}");
+    std::fs::write(dir.join(&filename), bytes).ok()?;
+    if let Some(mut metadata) = read(&dir) {
+        if let Some(object) = metadata.as_object_mut() {
+            object.insert("cover".to_owned(), serde_json::json!(filename));
+            let _ = std::fs::write(
+                dir.join("metadata.json"),
+                serde_json::to_vec_pretty(&metadata).unwrap_or_default(),
+            );
+        }
+    }
+    Some(dir.join(filename))
+}
+
 pub(crate) fn cover(dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     entries.flatten().find_map(|entry| {
@@ -134,6 +169,7 @@ pub(crate) async fn persist_match(
     book: &Book,
     matched: &MatchedBook,
     client: &reqwest::Client,
+    overwrite_cover: bool,
 ) -> bool {
     let dir = sidecar_dir(state, library_index, book);
     if std::fs::create_dir_all(&dir).is_err() {
@@ -151,22 +187,25 @@ pub(crate) async fn persist_match(
         tracing::warn!(path = %dir.display(), %error, "Book metadata could not be saved");
         return false;
     }
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| stem.eq_ignore_ascii_case("cover"))
-            {
-                let _ = std::fs::remove_file(path);
+    if overwrite_cover {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case("cover"))
+                {
+                    let _ = std::fs::remove_file(path);
+                }
             }
         }
-    }
-    if let Some(url) = matched.cover_url.as_deref() {
-        if let Some(bytes) = crate::audiobookshelf::matching::download_image(client, url).await {
-            if let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) {
-                let _ = std::fs::write(dir.join(format!("cover.{extension}")), bytes);
+        if let Some(url) = matched.cover_url.as_deref() {
+            if let Some(bytes) = crate::audiobookshelf::matching::download_image(client, url).await
+            {
+                if let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) {
+                    let _ = std::fs::write(dir.join(format!("cover.{extension}")), bytes);
+                }
             }
         }
     }

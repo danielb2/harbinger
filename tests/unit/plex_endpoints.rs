@@ -12000,12 +12000,16 @@ async fn send_json(app: &Router, uri: &str, value: serde_json::Value) -> axum::r
 }
 
 fn write_test_epub(path: &Path) {
+    write_test_epub_named(path, "Cross Reference Test", "Test Author");
+}
+
+fn write_test_epub_named(path: &Path, title: &str, author: &str) {
     use rbook::epub::{Epub, EpubChapter};
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     Epub::builder()
         .identifier("urn:test:book")
-        .title("Cross Reference Test")
-        .author("Test Author")
+        .title(title)
+        .author(author)
         .language("en")
         .chapter(vec![
             EpubChapter::new("Chapter One")
@@ -12029,6 +12033,11 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     write_test_epub(&book_path);
     write_test_epub(&books_dir.join("Author/Book Copy.epub"));
     std::fs::write(books_dir.join("Author/Notes.pdf"), b"%PDF-1.4\n").unwrap();
+    std::fs::write(
+        books_dir.join("Author/cover.png"),
+        b"\x89PNG\r\n\x1a\ncover-bytes",
+    )
+    .unwrap();
     let canonical_books = std::fs::canonicalize(&books_dir).unwrap();
     {
         let mut config = fixture.config.lock().unwrap();
@@ -12285,8 +12294,32 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let book = catalog.find(1, "Author/Book.epub").cloned().unwrap();
     let client = reqwest::Client::new();
     assert!(
-        crate::books::metadata::persist_match(&fixture.state, 1, &book, &matched, &client,).await
+        crate::books::metadata::persist_match(&fixture.state, 1, &book, &matched, &client, true,)
+            .await
     );
+    let options_uri = format!(
+        "/web/audiobook-cover/options?library=1&folder=0&path={}",
+        super::url_encode("Author/Book.epub")
+    );
+    let response = send(&fixture.app, Method::GET, &options_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("cover.png"));
+    let response = send_json(
+        &fixture.app,
+        "/web/audiobook-cover/select",
+        serde_json::json!({
+            "library": 1,
+            "folder": 0,
+            "path": "Author/Book.epub",
+            "source": "folder",
+            "file": "cover.png"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, 1, &book);
+    assert!(crate::books::metadata::cover(&sidecar).is_some());
     crate::books::catalog::clear_cache();
     let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -12323,6 +12356,33 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let bytes = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     assert!(bytes.starts_with(b"PK"));
 
+    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, 1, &book);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    let cover = sidecar.join("cover.png");
+    std::fs::write(&cover, b"keep-me").unwrap();
+    matched.title = "Demo".to_owned();
+    assert!(
+        crate::books::metadata::persist_match(&fixture.state, 1, &book, &matched, &client, false,)
+            .await
+    );
+    assert!(cover.is_file());
+    crate::books::catalog::clear_cache();
+    let response = send(&fixture.app, Method::GET, &overview_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Movie · Movies"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/related?title={}", super::url_encode("Demo")),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Demo.mkv"));
+
     let response = send(
         &fixture.app,
         Method::GET,
@@ -12333,6 +12393,51 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
     assert!(!String::from_utf8_lossy(&body).contains("Ebooks"));
+}
+
+#[tokio::test]
+async fn book_related_endpoint_finds_matching_audiobook() {
+    let fixture =
+        audiobook_web_fixture_with_metadata("book-related-audio", "A related description.");
+    let books_dir = fixture.root.join("books");
+    write_test_epub_named(
+        &books_dir.join("Nora Vale/The Silent Harbor.epub"),
+        "The Silent Harbor",
+        "Nora Vale",
+    );
+    let canonical_books = std::fs::canonicalize(&books_dir).unwrap();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries.push(ConfigLibrary {
+            name: "Ebooks".to_owned(),
+            kind: "books".to_owned(),
+            folders: vec![canonical_books],
+            show_recently_added: true,
+            show_continue_watching: true,
+            scan_enabled: true,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        });
+        sync_config_libraries(&fixture.db.lock().unwrap(), &config).unwrap();
+    }
+    crate::books::catalog::clear_cache();
+    let uri = format!(
+        "/web/related?title={}&author={}",
+        super::url_encode("The Silent Harbor"),
+        super::url_encode("Nora Vale")
+    );
+    let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("audiobook"));
+    assert!(body.contains("library=0"));
+    assert!(body.contains("The Silent Harbor"));
 }
 
 #[test]

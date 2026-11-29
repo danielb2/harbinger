@@ -519,6 +519,10 @@ struct OpenLibraryDoc {
     cover_i: Option<u64>,
     isbn: Option<Vec<String>>,
     publisher: Option<Vec<String>>,
+    #[serde(default)]
+    subject: Vec<String>,
+    #[serde(default)]
+    series: Vec<String>,
 }
 
 async fn open_library_search(
@@ -589,11 +593,26 @@ async fn open_library_lookup(client: &reqwest::Client, id: &str) -> Option<Match
         .and_then(serde_json::Value::as_str)
         .and_then(|date| date.get(..4))
         .map(str::to_owned);
+    let strings = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
     Some(MatchedBook {
         provider: Provider::OpenLibrary.key().to_owned(),
         provider_id: key,
         title,
         description,
+        genres: strings("subjects"),
+        series: strings("series"),
         published_year,
         cover_url,
         ..Default::default()
@@ -615,7 +634,8 @@ fn open_library_book(doc: OpenLibraryDoc) -> Option<MatchedBook> {
         provider_id: key,
         title,
         authors: doc.author_name.unwrap_or_default(),
-        genres: Vec::new(),
+        genres: doc.subject,
+        series: doc.series,
         published_year: doc.first_publish_year.map(|year| year.to_string()),
         isbn: doc.isbn.and_then(|isbn| isbn.into_iter().next()),
         publisher: doc

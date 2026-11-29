@@ -105,6 +105,11 @@ fn body_fragment(content: &str) -> &str {
     &content[content_start..content_start + end]
 }
 
+pub(crate) fn embedded_cover(book: &Book) -> Option<Vec<u8>> {
+    let epub = epub_for(book).ok()?;
+    epub.manifest().cover_image()?.read_bytes().ok()
+}
+
 pub(crate) fn read_asset(book: &Book, asset: &str) -> Option<(Vec<u8>, &'static str)> {
     let asset = asset.trim_start_matches('/');
     if asset.is_empty()

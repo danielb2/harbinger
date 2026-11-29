@@ -15,6 +15,39 @@ fn book_key_is_stable_and_scoped_by_library() {
 }
 
 #[test]
+fn library_sort_uses_shared_ordering_rules() {
+    use crate::harbinger::library_sort::{compare, LibrarySort, LibrarySortKey};
+    use std::cmp::Ordering;
+    let older = LibrarySortKey::new("The Older Book", 10, Some("2001"), false);
+    let newer = LibrarySortKey::new("Newer Book", 20, Some("2020"), true);
+    assert_eq!(
+        compare(&older, &newer, LibrarySort::Title),
+        Ordering::Greater
+    );
+    assert_eq!(
+        compare(&older, &newer, LibrarySort::Added),
+        Ordering::Greater
+    );
+    assert_eq!(
+        compare(&older, &newer, LibrarySort::Published),
+        Ordering::Greater
+    );
+    assert_eq!(compare(&older, &newer, LibrarySort::Status), Ordering::Less);
+    assert_eq!(LibrarySort::parse(Some("watched")), LibrarySort::Status);
+}
+
+#[test]
+fn related_titles_are_fuzzy_but_not_reckless() {
+    assert!(super::api::related_title(
+        "The Frugal Wizard's Handbook for Surviving Medieval England",
+        "The Frugal Wizards Handbook"
+    ));
+    assert!(super::api::related_title("The Martian", "Martian"));
+    assert!(!super::api::related_title("The Martian", "The Matrix"));
+    assert!(!super::api::related_title("It", "It Follows"));
+}
+
+#[test]
 fn ebook_match_button_is_included_in_the_dialog_trigger() {
     let script = crate::harbinger::media_card_action_script();
     assert!(script.contains("bookMatchButton || ebookMatchButton || fixMatchButton"));

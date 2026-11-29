@@ -1,7 +1,11 @@
 use crate::plex::plex_tls;
 #[path = "api.rs"]
 mod api;
+#[path = "hb_api.rs"]
+mod hb_api;
 pub(crate) mod introdb;
+#[path = "library_sort.rs"]
+pub(crate) mod library_sort;
 pub(crate) mod markers;
 pub(crate) mod metrics;
 mod subtitles;
@@ -1539,6 +1543,8 @@ fn is_web_surface_path(path: &str) -> bool {
         || path.starts_with("/web/")
         || path == "/settings"
         || path.starts_with("/settings/")
+        || path == "/api"
+        || path.starts_with("/api/")
 }
 
 async fn run_gdm_responder(
@@ -7414,6 +7420,7 @@ pub(crate) struct WebPath {
     pub(crate) at: Option<f64>,
     pub(crate) last: Option<bool>,
     pub(crate) view: Option<String>,
+    pub(crate) sort: Option<String>,
     pub(crate) bilingual: Option<bool>,
 }
 
@@ -8852,7 +8859,7 @@ pub(crate) fn media_card_with_options(
     let set_cover_action = if watch_scope == "audiobook" {
         r#"<button type="button" data-set-cover>Set cover image</button><button type="button" data-book-match>Match audiobook</button>"#
     } else if matches!(watch_scope, "book" | "ebook") {
-        r#"<button type="button" data-ebook-match>Match book</button>"#
+        r#"<button type="button" data-set-cover>Set cover image</button><button type="button" data-ebook-match>Match book</button>"#
     } else if allow_cover_upload {
         r#"<button type="button" data-set-cover>Set cover image</button>"#
     } else {
