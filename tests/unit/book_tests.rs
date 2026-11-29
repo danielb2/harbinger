@@ -15,6 +15,15 @@ fn book_key_is_stable_and_scoped_by_library() {
 }
 
 #[test]
+fn book_item_id_is_stable_and_scoped() {
+    let id = catalog::book_id(0, "Author/Book.epub");
+    assert_eq!(id, catalog::book_id(0, "Author/Book.epub"));
+    assert_eq!(id.len(), 32);
+    assert_ne!(id, catalog::book_id(0, "Author/Other.epub"));
+    assert_ne!(id, catalog::book_id(1, "Author/Book.epub"));
+}
+
+#[test]
 fn library_sort_uses_shared_ordering_rules() {
     use crate::harbinger::library_sort::{compare, LibrarySort, LibrarySortKey};
     use std::cmp::Ordering;
@@ -70,6 +79,20 @@ fn embedded_series_wins_and_missing_index_is_filled() {
 }
 
 #[test]
+fn provider_queries_try_the_main_title_without_a_subtitle() {
+    let terms = crate::audiobookshelf::providers::query_terms(
+        "He Who Fights with Monsters 11: A LitRPG Adventure",
+        "Shirtaloon",
+    );
+    assert!(
+        terms
+            .iter()
+            .any(|(title, author)| title == "He Who Fights with Monsters 11"
+                && author == "Shirtaloon")
+    );
+}
+
+#[test]
 fn related_titles_are_fuzzy_but_not_reckless() {
     assert!(super::api::related_title(
         "The Frugal Wizard's Handbook for Surviving Medieval England",
@@ -85,6 +108,8 @@ fn ebook_match_button_is_included_in_the_dialog_trigger() {
     let script = crate::harbinger::media_card_action_script();
     assert!(script.contains("bookMatchButton || ebookMatchButton || fixMatchButton"));
     assert!(script.contains("trigger.dataset.path"));
+    assert!(script.contains("fixMatchDialog.dataset.itemId"));
+    assert!(script.contains("params.set(\"item_id\""));
 }
 
 #[test]

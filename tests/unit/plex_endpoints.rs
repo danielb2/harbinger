@@ -12045,6 +12045,11 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         "The Butcher's Masquerade",
         "Matt Dinniman",
     );
+    write_test_epub_named(
+        &books_dir.join("shirtaloon/Shirtaloon - He Who Fights with Monsters 11.epub"),
+        "He Who Fights with Monsters 11: A LitRPG Adventure",
+        "Shirtaloon",
+    );
     let canonical_books = std::fs::canonicalize(&books_dir).unwrap();
     {
         let mut config = fixture.config.lock().unwrap();
@@ -12066,6 +12071,12 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         sync_config_libraries(&fixture.db.lock().unwrap(), &config).unwrap();
     }
     crate::books::catalog::clear_cache();
+    let book_id = crate::books::catalog::Catalog::load_async(&fixture.state)
+        .await
+        .find(1, "Author/Book.epub")
+        .unwrap()
+        .id
+        .clone();
 
     let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -12081,6 +12092,8 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains(".media-card-ebook .media-card-cover"));
     assert!(body.contains("2 editions"));
     assert!(body.contains("view=overview"));
+    assert!(body.contains("?id="));
+    assert!(body.contains("data-item-id=\""));
     assert!(body.contains("Notes"));
     assert!(body.contains("PDF · This format is not supported yet."));
 
@@ -12135,8 +12148,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         &fixture.app,
         "/web/book-progress",
         serde_json::json!({
-            "library": 1,
-            "path": "Author/Book.epub",
+            "item_id": book_id,
             "chapter": 1,
             "offset": 0.25
         }),
@@ -12148,8 +12160,8 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT chapter, offset_ratio FROM book_reading_progress WHERE user_id = 'admin' AND book_key = '2:Author/Book.epub'",
-            [],
+            "SELECT chapter, offset_ratio FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            [book_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
@@ -12228,8 +12240,8 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT finished FROM book_reading_progress WHERE user_id = 'admin' AND book_key = '2:Author/Book.epub'",
-            [],
+            "SELECT finished FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            [book_id.as_str()],
             |row| row.get(0),
         )
         .unwrap();
@@ -12257,8 +12269,8 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT char_offset, percent FROM book_reading_progress WHERE user_id = 'admin' AND book_key = '2:Author/Book.epub'",
-            [],
+            "SELECT char_offset, percent FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            [book_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
@@ -12290,6 +12302,52 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let body = to_bytes(response.into_body(), 200_000).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("char=64"));
 
+    let legacy_key = crate::books::catalog::book_key(1, "Author/Book.epub");
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE book_reading_progress SET book_key = ?1 WHERE user_id = 'admin' AND book_key = ?2",
+            (&legacy_key, book_id.as_str()),
+        )
+        .unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={book_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    eprintln!("IDBODY {}", &body[..body.len().min(300)]);
+    assert!(body.contains("data-offset=\"0.5\""));
+    assert!(body.contains("data-char-offset=\"42\""));
+    let legacy_bookmark = crate::books::progress::add_bookmark(
+        &fixture.state,
+        "admin",
+        &legacy_key,
+        1,
+        0,
+        0.4,
+        "Legacy bookmark",
+    )
+    .unwrap();
+    let bookmarks_by_id = format!("/web/book-bookmarks?id={book_id}");
+    let response = send(&fixture.app, Method::GET, &bookmarks_by_id, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Legacy bookmark"));
+    let response = send_json(
+        &fixture.app,
+        "/web/book-bookmarks/delete",
+        serde_json::json!({ "item_id": book_id, "id": legacy_bookmark }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
     let mut matched = crate::audiobookshelf::providers::MatchedBook::default();
     matched.provider = "google".to_owned();
     matched.provider_id = "google-book-1".to_owned();
@@ -12304,8 +12362,16 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let book = catalog.find(1, "Author/Book.epub").cloned().unwrap();
     let client = reqwest::Client::new();
     assert!(
-        crate::books::metadata::persist_match(&fixture.state, 1, &book, &matched, &client, true,)
-            .await
+        crate::books::metadata::persist_match(
+            &fixture.state,
+            1,
+            &book,
+            &matched,
+            &client,
+            true,
+            false
+        )
+        .await
     );
     let options_uri = format!(
         "/web/audiobook-cover/options?library=1&folder=0&path={}",
@@ -12385,6 +12451,10 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("A matched book description."));
     assert!(body.contains("Book 2 in"));
     assert!(body.contains("Matched Series"));
+    assert!(body.contains("Matched from Google Books"));
+    assert!(body.contains("Provider ID"));
+    assert!(body.contains("google-book-1"));
+    assert!(body.contains("Automatic match"));
     assert!(body.contains("Science Fiction"));
     assert!(body.contains("4.5"));
     assert!(body.contains("author=Test"));
@@ -12405,6 +12475,11 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     );
     let bytes = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     assert!(bytes.starts_with(b"PK"));
+    let download_by_id = format!("/web/book-download?id={book_id}");
+    let response = send(&fixture.app, Method::GET, &download_by_id, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(bytes.starts_with(b"PK"));
 
     let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, 1, &book);
     std::fs::create_dir_all(&sidecar).unwrap();
@@ -12412,8 +12487,16 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     std::fs::write(&cover, b"keep-me").unwrap();
     matched.title = "Demo".to_owned();
     assert!(
-        crate::books::metadata::persist_match(&fixture.state, 1, &book, &matched, &client, false,)
-            .await
+        crate::books::metadata::persist_match(
+            &fixture.state,
+            1,
+            &book,
+            &matched,
+            &client,
+            false,
+            true
+        )
+        .await
     );
     assert!(cover.is_file());
     crate::books::catalog::clear_cache();
@@ -12422,6 +12505,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("Movie · Movies"));
+    assert!(body.contains("Manual match"));
     let response = send(
         &fixture.app,
         Method::GET,
@@ -12443,6 +12527,99 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
     assert!(!String::from_utf8_lossy(&body).contains("Ebooks"));
+}
+
+#[tokio::test]
+async fn embedded_book_metadata_outranks_automatic_match_until_manual_override() {
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/embedded-trust");
+    write_test_epub_named(
+        &books_dir.join("Author/Trust.epub"),
+        "Embedded Title",
+        "Embedded Author",
+    );
+    let canonical_books = std::fs::canonicalize(&books_dir).unwrap();
+    let library_index = {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries.push(ConfigLibrary {
+            name: "Embedded Trust".to_owned(),
+            kind: "books".to_owned(),
+            folders: vec![canonical_books],
+            show_recently_added: false,
+            show_continue_watching: false,
+            scan_enabled: false,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        });
+        sync_config_libraries(&fixture.db.lock().unwrap(), &config).unwrap();
+        config.libraries.len() - 1
+    };
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(library_index, "Author/Trust.epub")
+        .cloned()
+        .unwrap();
+    assert_eq!(book.title, "Embedded Title");
+    assert_eq!(book.author.as_deref(), Some("Embedded Author"));
+
+    let mut matched = crate::audiobookshelf::providers::MatchedBook::default();
+    matched.provider = "google".to_owned();
+    matched.provider_id = "trust-1".to_owned();
+    matched.title = "Discovered Title".to_owned();
+    matched.authors = vec!["Discovered Author".to_owned()];
+    let client = reqwest::Client::new();
+    assert!(
+        crate::books::metadata::persist_match(
+            &fixture.state,
+            library_index,
+            &book,
+            &matched,
+            &client,
+            false,
+            false,
+        )
+        .await
+    );
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(library_index, "Author/Trust.epub")
+        .cloned()
+        .unwrap();
+    assert_eq!(book.title, "Embedded Title");
+    assert_eq!(book.author.as_deref(), Some("Embedded Author"));
+    assert!(!book.manual_match);
+    assert_eq!(book.matched_title.as_deref(), Some("Discovered Title"));
+    assert_eq!(book.provider.as_deref(), Some("google"));
+    assert_eq!(book.provider_id.as_deref(), Some("trust-1"));
+
+    assert!(
+        crate::books::metadata::persist_match(
+            &fixture.state,
+            library_index,
+            &book,
+            &matched,
+            &client,
+            false,
+            true,
+        )
+        .await
+    );
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(library_index, "Author/Trust.epub")
+        .cloned()
+        .unwrap();
+    assert_eq!(book.title, "Discovered Title");
+    assert_eq!(book.author.as_deref(), Some("Discovered Author"));
+    assert!(book.manual_match);
 }
 
 #[tokio::test]

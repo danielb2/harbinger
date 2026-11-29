@@ -7412,6 +7412,7 @@ async fn ensure_tv_season_metadata(
 #[derive(Deserialize, Default)]
 pub(crate) struct WebPath {
     pub(crate) search: Option<String>,
+    pub(crate) id: Option<String>,
     pub(crate) path: Option<String>,
     pub(crate) library: Option<usize>,
     pub(crate) folder: Option<usize>,
@@ -8723,6 +8724,7 @@ fn media_cover_card(
         None,
         None,
         allow_cover_upload,
+        None,
     )
 }
 
@@ -8743,6 +8745,7 @@ pub(crate) fn media_card_with_options(
     cover_url: Option<&str>,
     watch_key: Option<&str>,
     allow_cover_upload: bool,
+    item_id: Option<&str>,
 ) -> String {
     let subtitle = subtitle
         .map(|value| format!("<span class=\"media-card-subtitle\">{}</span>", html(value)))
@@ -8880,11 +8883,15 @@ pub(crate) fn media_card_with_options(
     let menu = format!(
         r#"<details class="media-card-menu"><summary aria-label="More options" title="More options">⋮</summary><div class="media-card-menu-items"><button type="button" data-watch-action="watched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{watched_label}</button><button type="button" data-watch-action="unwatched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{unwatched_label}</button>{set_cover_action}{remove_action}{fix_match_action}</div></details>"#
     );
+    let item_id_attr = item_id
+        .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
+        .unwrap_or_default();
     let card = format!(
-        r#"<div class="{}" style="{}" data-media-id="{}" data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{}>{}</span>{}{}{}</a></div>"#,
+        r#"<div class="{}" style="{}" data-media-id="{}"{} data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{}>{}</span>{}{}{}</a></div>"#,
         card_class,
         card_style,
         html(media_id.unwrap_or_default()),
+        item_id_attr,
         path,
         library,
         folder_index,

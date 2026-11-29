@@ -132,12 +132,33 @@ pub(crate) fn query_terms(title: &str, author: &str) -> Vec<(String, String)> {
     let title = title.trim();
     let author = author.trim();
     let mut terms = vec![(title.to_owned(), author.to_owned())];
+    let mut push = |candidate_title: &str, candidate_author: &str| {
+        let candidate_title = candidate_title.trim();
+        if candidate_title.is_empty()
+            || terms
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(candidate_title))
+        {
+            return;
+        }
+        terms.push((
+            candidate_title.to_owned(),
+            candidate_author.trim().to_owned(),
+        ));
+    };
+    if let Some((main, _subtitle)) = title.split_once(':') {
+        push(main, author);
+    }
+    if !author.is_empty() {
+        if let Some((main, _subtitle)) = title.split_once(" - ") {
+            push(main, author);
+        }
+    }
     if author.is_empty() {
         if let Some((candidate_author, candidate_title)) = title.split_once(" - ") {
             let candidate_author = candidate_author.trim();
-            let candidate_title = candidate_title.trim();
-            if plausible_author(candidate_author) && !candidate_title.is_empty() {
-                terms.push((candidate_title.to_owned(), candidate_author.to_owned()));
+            if plausible_author(candidate_author) {
+                push(candidate_title, candidate_author);
             }
         }
     }

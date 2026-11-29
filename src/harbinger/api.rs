@@ -3054,6 +3054,7 @@ pub(crate) async fn update_server_name(
 pub(crate) struct BookMatchQuery {
     pub(crate) library: Option<usize>,
     pub(crate) folder: Option<usize>,
+    pub(crate) item_id: Option<String>,
     pub(crate) path: Option<String>,
     pub(crate) query: Option<String>,
     pub(crate) author: Option<String>,
@@ -3064,7 +3065,8 @@ pub(crate) struct BookMatchQuery {
 pub(crate) struct BookMatchSelection {
     pub(crate) library: Option<usize>,
     pub(crate) folder: Option<usize>,
-    pub(crate) path: String,
+    pub(crate) item_id: Option<String>,
+    pub(crate) path: Option<String>,
     pub(crate) provider: Option<String>,
     pub(crate) id: Option<String>,
     #[serde(default)]
@@ -3097,10 +3099,18 @@ pub(crate) async fn book_match_search(
     State(state): State<AppState>,
     Query(query): Query<BookMatchQuery>,
 ) -> Response {
-    let Some(library_index) = query.library else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
+    let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+    let resolved = crate::books::api::resolve_book(
+        &catalog,
+        query.item_id.as_deref(),
+        query.library,
+        query.path.as_deref(),
+    );
+    let Some(library_index) = resolved
+        .as_ref()
+        .map(|book| book.library_index)
+        .or(query.library)
+    else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let library_kind = state.config.lock().ok().and_then(|config| {
@@ -3113,9 +3123,7 @@ pub(crate) async fn book_match_search(
         .as_deref()
         .is_some_and(crate::harbinger::is_book_library)
     {
-        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
-        let rel_path = relative.to_string_lossy().replace('\\', "/");
-        let Some(book) = catalog.find(library_index, &rel_path) else {
+        let Some(book) = resolved else {
             return StatusCode::NOT_FOUND.into_response();
         };
         let title = query
@@ -3178,6 +3186,9 @@ pub(crate) async fn book_match_search(
         }))
         .into_response();
     }
+    let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let Some(item) = audiobook_item_for_match(&state, library_index, query.folder, &relative).await
     else {
         return StatusCode::NOT_FOUND.into_response();
@@ -3227,10 +3238,18 @@ pub(crate) async fn book_match_select(
     State(state): State<AppState>,
     Json(selection): Json<BookMatchSelection>,
 ) -> Response {
-    let Some(library_index) = selection.library else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(relative) = clean_relative_path(&selection.path) else {
+    let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+    let resolved = crate::books::api::resolve_book(
+        &catalog,
+        selection.item_id.as_deref(),
+        selection.library,
+        selection.path.as_deref(),
+    );
+    let Some(library_index) = resolved
+        .as_ref()
+        .map(|book| book.library_index)
+        .or(selection.library)
+    else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let provider = selection
@@ -3272,9 +3291,7 @@ pub(crate) async fn book_match_select(
         .as_deref()
         .is_some_and(crate::harbinger::is_book_library)
     {
-        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
-        let rel_path = relative.to_string_lossy().replace('\\', "/");
-        let Some(book) = catalog.find(library_index, &rel_path) else {
+        let Some(book) = resolved else {
             return StatusCode::NOT_FOUND.into_response();
         };
         let Some(client) = book_match_client() else {
@@ -3292,10 +3309,11 @@ pub(crate) async fn book_match_select(
         if !crate::books::metadata::persist_match(
             &state,
             library_index,
-            book,
+            &book,
             &matched,
             &client,
             !selection.keep_cover,
+            true,
         )
         .await
         {
@@ -3314,6 +3332,9 @@ pub(crate) async fn book_match_select(
         );
         return Json(serde_json::json!({ "ok": true, "title": matched.title })).into_response();
     }
+    let Some(relative) = selection.path.as_deref().and_then(clean_relative_path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let Some(item) =
         audiobook_item_for_match(&state, library_index, selection.folder, &relative).await
     else {
@@ -4835,6 +4856,10 @@ pub(crate) async fn web_client(
             default_skip_mode().as_str().to_owned(),
             default_skip_mode().as_str().to_owned(),
         ));
+    if query.id.is_some() {
+        let user_id = crate::books::progress::web_user_id(&s, &headers);
+        return crate::books::api::books_web_client(s, query, user_id).await;
+    }
     if query.library.is_none() {
         query.library = s
             .config
@@ -8840,6 +8865,7 @@ const searchTvMatches = async () => {
       path: fixMatchDialog.dataset.path,
       query
     });
+    if (fixMatchDialog.dataset.itemId) params.set("item_id", fixMatchDialog.dataset.itemId);
     if (isBook && fixMatchProvider) params.set("provider", fixMatchProvider.value);
     if (isBook && fixMatchAuthor?.value.trim()) params.set("author", fixMatchAuthor.value.trim());
     const endpoint = isBook ? "/web/book-match/search" : "/web/tv-match/search";
@@ -8934,6 +8960,7 @@ bindCardAction(fixMatchResults, "click", async event => {
       ? {
           library: Number(fixMatchDialog.dataset.library),
           folder: Number(fixMatchDialog.dataset.folder || 0),
+          item_id: fixMatchDialog.dataset.itemId || undefined,
           path: fixMatchDialog.dataset.path,
           provider: select.dataset.matchProvider || fixMatchProvider?.value || "audible",
           keep_cover: Boolean(fixMatchKeepCover?.checked),
@@ -9201,6 +9228,7 @@ bindCardAction(document, "click", async event => {
     fixMatchQuery.setAttribute("aria-label", isEbook ? "Search books" : isAudiobook ? "Search Audible audiobooks" : "Search movies and TV shows");
     fixMatchDialog.dataset.library = scope?.dataset.library || trigger.dataset.library || "";
     fixMatchDialog.dataset.folder = scope?.dataset.folder || "0";
+    fixMatchDialog.dataset.itemId = card?.dataset.itemId || detail?.dataset.itemId || trigger.dataset.itemId || "";
     fixMatchDialog.dataset.path = card?.dataset.mediaPath || detail?.dataset.path || trigger.dataset.path || "";
     fixMatchDescription.textContent = isEbook
       ? `Search Google Books for ${title}.`
@@ -9625,6 +9653,7 @@ fn audiobook_media_card(
         cover_url.as_deref(),
         Some(&item.id),
         false,
+        None,
     )
 }
 
@@ -10496,6 +10525,7 @@ pub(crate) async fn root_handler(
     }
     if matches!(surface, Some(axum::Extension(ListenerSurface::Web))) {
         return if query.library.is_some()
+            || query.id.is_some()
             || query.path.is_some()
             || query.play.is_some()
             || query.episode.is_some()
@@ -10514,6 +10544,7 @@ pub(crate) async fn root_handler(
     if is_plex_client || is_plex_query {
         plex_root(&s).await
     } else if query.library.is_some()
+        || query.id.is_some()
         || query.path.is_some()
         || query.play.is_some()
         || query.episode.is_some()

@@ -53,7 +53,7 @@ pub(crate) fn recently_attempted(dir: &Path) -> bool {
         .and_then(|metadata| metadata.modified())
         .ok()
         .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|elapsed| elapsed < std::time::Duration::from_secs(7 * 24 * 60 * 60))
+        .is_some_and(|elapsed| elapsed < std::time::Duration::from_secs(60 * 60))
 }
 
 pub(crate) fn record_attempt(dir: &Path) {
@@ -192,13 +192,18 @@ pub(crate) async fn persist_match(
     matched: &MatchedBook,
     client: &reqwest::Client,
     overwrite_cover: bool,
+    manual: bool,
 ) -> bool {
     let dir = sidecar_dir(state, library_index, book);
     if std::fs::create_dir_all(&dir).is_err() {
         tracing::warn!(path = %dir.display(), "Book metadata folder could not be created");
         return false;
     }
-    let metadata = match serde_json::to_vec_pretty(&matched.metadata_json()) {
+    let mut matched_metadata = matched.metadata_json();
+    if let Some(object) = matched_metadata.as_object_mut() {
+        object.insert("matchManual".to_owned(), serde_json::json!(manual));
+    }
+    let metadata = match serde_json::to_vec_pretty(&matched_metadata) {
         Ok(metadata) => metadata,
         Err(error) => {
             tracing::warn!(title = %book.title, %error, "Book metadata could not be serialized");

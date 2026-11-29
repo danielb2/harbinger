@@ -23,6 +23,11 @@
 - unwatched_badge: tv-series covers show the number of unwatched episodes in the top-right corner in white font on an 80% opaque background, layered on the cover; when there are no unwatched episodes show a checkmark instead of a 0.
   - Verify: a series with unwatched episodes renders the count badge, and a fully watched series renders `✓`; both are positioned over the cover with the specified background.
 
+## metadata
+
+- embedded_metadata_first: when a media file carries embedded metadata, that metadata outranks automatically discovered or provider metadata and filename/folder guesses for the same field. This applies across ebooks, audiobooks, and other embedded-metadata media. A user-confirmed manual match is the only thing that may override embedded values, because the user explicitly selected it. Discovered metadata fills fields the file does not provide, and a missing embedded series sequence may be completed from matched or filename evidence without replacing the embedded series name.
+  - Verify: an automatically matched title, author, series, publisher, or description never replaces an embedded value; a manual match can; missing embedded fields are filled from the match; filename data supplies a field only when embedded and matched data are absent.
+
 ## home visibility
 
 - library_home_visibility: a library's "Show on Home" settings in Harbinger's web UI are server-wide policy, not web-only preferences. When `show_recently_added` is off, the library must not contribute items to recently added home surfaces in any client. When `show_continue_watching` is off, the library must not contribute items to continue watching or next-up surfaces in any client. Apply the flags in Plex and in every future client from the same library configuration; do not keep separate client-specific visibility lists.

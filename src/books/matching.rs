@@ -40,6 +40,7 @@ pub(crate) async fn match_library(
                     &matched,
                     &client,
                     book.cover_path.is_none(),
+                    false,
                 )
                 .await
                 {

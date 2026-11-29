@@ -1,5 +1,5 @@
 use super::{
-    catalog::{book_key, preferred_edition, Catalog},
+    catalog::{preferred_edition, Catalog},
     progress::{self, Bookmark, ReadingProgress},
     reader,
 };
@@ -16,6 +16,22 @@ use std::path::Path;
 use tokio_util::io::ReaderStream;
 
 pub(crate) async fn books_web_client(state: AppState, query: WebPath, user_id: String) -> Response {
+    let catalog = Catalog::load_async(&state).await;
+    if let Some(item_id) = query.id.as_deref().filter(|id| !id.trim().is_empty()) {
+        let Some(book) = catalog.find_id(item_id).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let library = state
+            .config
+            .lock()
+            .ok()
+            .and_then(|config| config.libraries.get(book.library_index).cloned())
+            .filter(|library| library.kind == "books");
+        let Some(library) = library else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        return book_response(&state, &catalog, &user_id, &book, &library.name, &query).await;
+    }
     let Some(library_index) = query.library else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -27,39 +43,16 @@ pub(crate) async fn books_web_client(state: AppState, query: WebPath, user_id: S
     let Some(library) = library.filter(|library| library.kind == "books") else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let catalog = Catalog::load_async(&state).await;
     let relative = query.path.as_deref().and_then(clean_relative_path);
     if let Some(relative) = relative.as_ref() {
-        if query.view.as_deref() == Some("overview") {
-            return overview_response(
-                &state,
-                &catalog,
-                &user_id,
-                library_index,
-                &library.name,
-                relative,
-            )
-            .await;
+        let rel_path = relative.to_string_lossy().replace('\\', "/");
+        if let Some(book) = catalog.find(library_index, &rel_path).cloned() {
+            return book_response(&state, &catalog, &user_id, &book, &library.name, &query).await;
         }
         let exists = library
             .folders
             .iter()
             .any(|root| root.join(relative).is_file());
-        if is_epub(relative) {
-            return reader_response(
-                &state,
-                &catalog,
-                &user_id,
-                library_index,
-                &library.name,
-                relative,
-                query.chapter,
-                query.at,
-                query.char_offset,
-                query.last,
-            )
-            .await;
-        }
         if exists {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -82,10 +75,104 @@ pub(crate) async fn books_web_client(state: AppState, query: WebPath, user_id: S
     )
 }
 
-fn is_epub(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("epub"))
+async fn book_response(
+    state: &AppState,
+    catalog: &Catalog,
+    user_id: &str,
+    book: &super::catalog::Book,
+    library_name: &str,
+    query: &WebPath,
+) -> Response {
+    if query.view.as_deref() == Some("overview") {
+        return overview_response(state, catalog, user_id, book, library_name).await;
+    }
+    if !book.format.eq_ignore_ascii_case("EPUB") {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This ebook format is not supported yet. EPUB is the supported format.",
+        )
+            .into_response();
+    }
+    if let Some(error) = &book.error {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("This EPUB could not be opened: {error}"),
+        )
+            .into_response();
+    }
+    reader_response(
+        state,
+        user_id,
+        book,
+        library_name,
+        query.chapter,
+        query.at,
+        query.char_offset,
+        query.last,
+    )
+    .await
+}
+
+pub(crate) fn resolve_book(
+    catalog: &Catalog,
+    item_id: Option<&str>,
+    library: Option<usize>,
+    path: Option<&str>,
+) -> Option<super::catalog::Book> {
+    if let Some(item_id) = item_id.map(str::trim).filter(|id| !id.is_empty()) {
+        if let Some(book) = catalog.find_id(item_id) {
+            return Some(book.clone());
+        }
+    }
+    let library = library?;
+    let relative = clean_relative_path(path?)?;
+    let rel_path = relative.to_string_lossy().replace('\\', "/");
+    catalog.find(library, &rel_path).cloned()
+}
+
+fn progress_for_book(
+    state: &AppState,
+    user_id: &str,
+    book: &super::catalog::Book,
+) -> Option<ReadingProgress> {
+    progress::get_progress(state, user_id, &book.key)
+        .or_else(|| progress::get_progress(state, user_id, &book.legacy_key()))
+}
+
+fn bookmarks_for_book(
+    state: &AppState,
+    user_id: &str,
+    book: &super::catalog::Book,
+) -> Vec<Bookmark> {
+    let mut bookmarks = progress::bookmarks(state, user_id, &book.key);
+    let legacy_key = book.legacy_key();
+    if legacy_key != book.key {
+        for bookmark in progress::bookmarks(state, user_id, &legacy_key) {
+            if bookmarks.iter().all(|saved| saved.id != bookmark.id) {
+                bookmarks.push(bookmark);
+            }
+        }
+    }
+    bookmarks
+}
+
+fn delete_bookmark_for_book(
+    state: &AppState,
+    user_id: &str,
+    book: &super::catalog::Book,
+    bookmark_id: &str,
+) -> Result<(), ()> {
+    progress::delete_bookmark(state, user_id, &book.key, bookmark_id)
+        .or_else(|_| progress::delete_bookmark(state, user_id, &book.legacy_key(), bookmark_id))
+}
+
+fn map_progress<'a>(
+    saved: &'a std::collections::HashMap<String, ReadingProgress>,
+    book: &super::catalog::Book,
+) -> Option<&'a ReadingProgress> {
+    saved
+        .get(&book.key)
+        .or_else(|| saved.get(&book.legacy_key()))
 }
 
 fn library_response(
@@ -109,7 +196,7 @@ fn library_response(
         }
         count += 1;
         let book = preferred_edition(&editions);
-        let reading = progress.get(&book.key);
+        let reading = map_progress(&progress, book);
         cards.push_str(&book_card(book, reading, editions.len()));
     }
     if cards.is_empty() {
@@ -215,14 +302,10 @@ async fn overview_response(
     state: &AppState,
     catalog: &Catalog,
     user_id: &str,
-    library_index: usize,
+    book: &super::catalog::Book,
     library_name: &str,
-    relative: &Path,
 ) -> Response {
-    let rel_path = relative.to_string_lossy().replace('\\', "/");
-    let Some(book) = catalog.find(library_index, &rel_path) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let library_index = book.library_index;
     let mut editions = catalog.editions_of(book);
     editions.sort_by(|left, right| {
         let left_epub = left.format.eq_ignore_ascii_case("EPUB") && left.error.is_none();
@@ -232,11 +315,7 @@ async fn overview_response(
             .then_with(|| left.format.cmp(&right.format))
             .then_with(|| left.rel_path.cmp(&right.rel_path))
     });
-    let progress = progress::get_progress(
-        state,
-        user_id,
-        &book_key(book.library_index, &book.rel_path),
-    );
+    let progress = progress_for_book(state, user_id, book);
     let read_label = if progress.as_ref().is_some_and(|progress| progress.finished) {
         "Read again"
     } else if progress.is_some() {
@@ -282,6 +361,7 @@ async fn overview_response(
             )
         })
         .unwrap_or_default();
+    let matched_markup = matched_source_markup(book);
     let author_markup = book
         .author
         .as_deref()
@@ -400,7 +480,7 @@ async fn overview_response(
         crate::harbinger::fix_match_dialog_markup()
     );
     let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page overview-page" data-library="{library}" data-path="{path}"><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">by {author}</p>{series}{rating}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-set-cover>Set cover</button><button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page overview-page" data-item-id="{item_id}" data-library="{library}" data-path="{path}"><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">by {author}</p>{series}{rating}{matched}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-set-cover>Set cover</button><button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
         title = html(&book.title),
         name = html(library_name),
         style = format!(
@@ -416,9 +496,11 @@ async fn overview_response(
         author = author_markup,
         series = series,
         rating = rating.unwrap_or_default(),
+        matched = matched_markup,
         meta = meta_markup,
         tags = tags_markup.unwrap_or_default(),
         read_action = read_action,
+        item_id = html(&book.id),
         path = html(&book.rel_path),
         description = description,
         formats = formats,
@@ -438,6 +520,41 @@ fn provider_label(provider: &str) -> &'static str {
         "fantlab" => "FantLab",
         _ => "Metadata provider",
     }
+}
+
+fn matched_source_markup(book: &super::catalog::Book) -> String {
+    let Some(provider) = book
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+    else {
+        return String::new();
+    };
+    let provider_name = provider_label(provider);
+    let provider_id = book
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|provider_id| !provider_id.is_empty())
+        .map(|provider_id| {
+            format!(
+                r#"<div><dt>Provider ID</dt><dd>{}</dd></div>"#,
+                html(provider_id)
+            )
+        })
+        .unwrap_or_default();
+    let mode = if book.manual_match {
+        "Manual match"
+    } else {
+        "Automatic match"
+    };
+    let title = book.matched_title.as_deref().unwrap_or(&book.title);
+    format!(
+        r#"<details class="book-matched"><summary title="Matched from {provider_name}"><span class="book-matched-check" aria-hidden="true">✓</span><span>Matched from {provider_name}</span></summary><div class="book-match-detail"><dl><div><dt>Provider</dt><dd>{provider_name}</dd></div>{provider_id}<div><dt>Matched title</dt><dd>{title}</dd></div><div><dt>Match</dt><dd>{mode}</dd></div></dl></div></details>"#,
+        provider_name = html(provider_name),
+        title = html(title),
+    )
 }
 
 fn format_size(bytes: u64) -> String {
@@ -627,7 +744,7 @@ fn related_link_markup(link: &RelatedLink) -> String {
 }
 
 fn overview_style() -> &'static str {
-    r#".overview-page{max-width:1080px}.overview-grid{display:grid;grid-template-columns:minmax(180px,260px) minmax(0,1fr);gap:2rem;margin-top:1.2rem;align-items:start}.overview-cover img,.overview-cover-placeholder{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:.6rem;background:#111827}.overview-cover-placeholder{display:grid;place-items:center;padding:1rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);text-align:center}.overview-info h1{margin:.1rem 0 .3rem;font-size:2rem;line-height:1.2}.overview-author{margin:0 0 .6rem;color:#cbd5e1;font-size:1.05rem}.overview-series{margin:.15rem 0 .8rem;color:#bfdbfe;font-size:1.05rem;font-weight:650}.overview-series a{color:#93c5fd;text-decoration:none}.overview-rating,.overview-meta{margin:.45rem 0;color:#cbd5e1}.overview-rating{color:#fbbf24;font-weight:600}.overview-meta{color:#9ca3af;font-size:.9rem}.overview-tags{display:flex;flex-wrap:wrap;gap:.35rem;margin:.8rem 0}.overview-tag{text-decoration:none;padding:.25rem .55rem;border:1px solid #374151;border-radius:999px;color:#cbd5e1;background:#111827;font-size:.75rem}.overview-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}.overview-read{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 1.1rem;border-radius:.5rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:700}.overview-section{margin-top:2rem}.overview-section h2{margin:0 0 .7rem;font-size:1.15rem}.book-description{max-width:70ch;color:#cbd5e1;line-height:1.7}.book-description p{margin:0 0 1em}.format-list{display:grid;gap:.5rem;margin:0;padding:0;list-style:none}.format-list li{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;padding:.65rem .75rem;border:1px solid #263244;border-radius:.45rem;background:rgba(31,41,55,.25)}.format-name{min-width:3.2rem;font-weight:700}.format-detail,.format-library{color:#9ca3af;font-size:.85rem}.format-actions{display:flex;gap:.4rem;margin-left:auto}.related-links{display:flex;flex-wrap:wrap;gap:.5rem}.related-link{display:inline-flex;align-items:center;gap:.6rem;padding:.55rem .75rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#93c5fd;text-decoration:none}.related-cover{width:2.4rem;height:3.4rem;object-fit:cover;border-radius:.25rem;background:#0b1020}.button-secondary{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 .9rem;border:1px solid #374151;border-radius:.5rem;background:#111827;color:#e5e7eb;text-decoration:none;cursor:pointer}.button-link{text-decoration:none}@media(max-width:700px){.overview-grid{grid-template-columns:1fr}.overview-cover{max-width:240px}.overview-info h1{font-size:1.6rem}}"#
+    r#".overview-page{max-width:1080px}.overview-grid{display:grid;grid-template-columns:minmax(180px,260px) minmax(0,1fr);gap:2rem;margin-top:1.2rem;align-items:start}.overview-cover img,.overview-cover-placeholder{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:.6rem;background:#111827}.overview-cover-placeholder{display:grid;place-items:center;padding:1rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);text-align:center}.overview-info h1{margin:.1rem 0 .3rem;font-size:2rem;line-height:1.2}.overview-author{margin:0 0 .6rem;color:#cbd5e1;font-size:1.05rem}.overview-series{margin:.15rem 0 .8rem;color:#bfdbfe;font-size:1.05rem;font-weight:650}.overview-series a{color:#93c5fd;text-decoration:none}.overview-rating,.overview-meta{margin:.45rem 0;color:#cbd5e1}.overview-rating{color:#fbbf24;font-weight:600}.overview-meta{color:#9ca3af;font-size:.9rem}.overview-tags{display:flex;flex-wrap:wrap;gap:.35rem;margin:.8rem 0}.overview-tag{text-decoration:none;padding:.25rem .55rem;border:1px solid #374151;border-radius:999px;color:#cbd5e1;background:#111827;font-size:.75rem}.overview-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}.overview-read{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 1.1rem;border-radius:.5rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:700}.overview-section{margin-top:2rem}.overview-section h2{margin:0 0 .7rem;font-size:1.15rem}.book-description{max-width:70ch;color:#cbd5e1;line-height:1.7}.book-description p{margin:0 0 1em}.format-list{display:grid;gap:.5rem;margin:0;padding:0;list-style:none}.format-list li{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;padding:.65rem .75rem;border:1px solid #263244;border-radius:.45rem;background:rgba(31,41,55,.25)}.format-name{min-width:3.2rem;font-weight:700}.format-detail,.format-library{color:#9ca3af;font-size:.85rem}.format-actions{display:flex;gap:.4rem;margin-left:auto}.related-links{display:flex;flex-wrap:wrap;gap:.5rem}.related-link{display:inline-flex;align-items:center;gap:.6rem;padding:.55rem .75rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#93c5fd;text-decoration:none}.related-cover{width:2.4rem;height:3.4rem;object-fit:cover;border-radius:.25rem;background:#0b1020}.button-secondary{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 .9rem;border:1px solid #374151;border-radius:.5rem;background:#111827;color:#e5e7eb;text-decoration:none;cursor:pointer}.button-link{text-decoration:none}.book-matched{display:inline-flex;flex-wrap:wrap;margin:.2rem 0 .6rem}.book-matched summary{display:inline-flex;align-items:center;gap:.35rem;padding:.4rem .6rem;border:1px solid rgba(34,197,94,.45);border-radius:999px;color:#86efac;background:rgba(22,101,52,.25);cursor:pointer;list-style:none;font-size:.8rem}.book-matched summary::-webkit-details-marker{display:none}.book-matched-check{color:#4ade80;font-weight:700}.book-match-detail{flex-basis:100%;margin-top:.6rem;padding:.75rem .9rem;border:1px solid rgba(34,197,94,.3);border-radius:.6rem;background:rgba(22,101,52,.12)}.book-match-detail dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:.5rem .9rem;margin:0}.book-match-detail dt{color:#9ca3af;font-size:.7rem;letter-spacing:.06em;text-transform:uppercase}.book-match-detail dd{margin:.15rem 0 0;overflow-wrap:anywhere}@media(max-width:700px){.overview-grid{grid-template-columns:1fr}.overview-cover{max-width:240px}.overview-info h1{font-size:1.6rem}}"#
 }
 
 fn work_progress(
@@ -636,7 +753,7 @@ fn work_progress(
 ) -> Option<ReadingProgress> {
     let mut result: Option<ReadingProgress> = None;
     for edition in editions {
-        let Some(saved) = progress.get(&edition.key) else {
+        let Some(saved) = map_progress(progress, edition) else {
             continue;
         };
         match result.as_mut() {
@@ -828,25 +945,21 @@ fn book_card(
         cover.as_deref(),
         Some(&book.rel_path),
         false,
+        Some(&book.id),
     )
 }
 
 async fn reader_response(
     state: &AppState,
-    catalog: &Catalog,
     user_id: &str,
-    library_index: usize,
+    book: &super::catalog::Book,
     library_name: &str,
-    relative: &Path,
     requested_chapter: Option<usize>,
     requested_offset: Option<f64>,
     requested_char: Option<usize>,
     open_last: Option<bool>,
 ) -> Response {
-    let rel_path = relative.to_string_lossy().replace('\\', "/");
-    let Some(book) = catalog.find(library_index, &rel_path) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let library_index = book.library_index;
     if let Some(error) = &book.error {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -854,8 +967,7 @@ async fn reader_response(
         )
             .into_response();
     }
-    let key = book_key(library_index, &rel_path);
-    let saved = progress::get_progress(state, user_id, &key).unwrap_or_default();
+    let saved = progress_for_book(state, user_id, book).unwrap_or_default();
     let chapter = requested_chapter.unwrap_or(saved.chapter);
     let restore_offset = requested_offset
         .or_else(|| {
@@ -904,7 +1016,7 @@ async fn reader_response(
         .map(|chapter| chapter.title.clone())
         .unwrap_or_else(|| format!("Chapter {}", chapter + 1));
     let percent = ((chapter as f64 + restore_offset) / chapter_count.max(1) as f64).clamp(0.0, 1.0);
-    let bookmarks = progress::bookmarks(state, user_id, &key);
+    let bookmarks = bookmarks_for_book(state, user_id, book);
     let bookmarks_markup = bookmarks_list(book, &bookmarks);
     let chapter_links_markup = chapter_links(book, chapter);
     let font_options = reader_font_options();
@@ -940,11 +1052,12 @@ async fn reader_response(
         percent * 100.0
     );
     let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body class="reader-body"><main class="reader-page" id="book-reader" data-library="{library}" data-path="{path}" data-chapter="{chapter}" data-chapters="{chapters}" data-chapter-title="{chapter_title}" data-offset="{offset}" data-char-offset="{char_offset}" data-open-last="{open_last}" data-finished="{finished}" data-prev-chapter="{prev_chapter}" data-next-chapter="{next_chapter}"><header class="reader-bar"><div class="reader-bar-info"><a class="reader-back" data-spa-link href="/?library={library}" aria-label="Back to library" title="Back to library">←</a><div class="reader-heading"><strong>{title}</strong><span>{byline}</span></div></div><div class="reader-controls"><span class="reader-page-label" data-page-label>1 / 1</span><button type="button" class="reader-icon-button" data-reader-chapters aria-label="Choose chapter" title="Choose chapter"><span aria-hidden="true">☰</span></button><button type="button" class="reader-icon-button" data-reader-font aria-label="Reading settings" title="Reading settings"><span class="reader-aa" aria-hidden="true">Aa</span></button><button type="button" class="reader-icon-button" data-reader-bookmarks aria-label="Bookmarks" title="Bookmarks"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4z"/></svg></button><button type="button" class="reader-icon-button" data-book-read-toggle aria-label="{read_action}" title="{read_action}"><span aria-hidden="true">{read_icon}</span></button></div></header><div class="reader-meter" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent_int}"><span style="width:{percent_meter:.2}%"></span></div>{previous}<div class="reader-frame"><div class="reader-viewport" data-reader-viewport><article class="book-content" data-reader-content>{content}</article></div></div>{next}<dialog id="reader-font-dialog" class="reader-dialog" aria-labelledby="reader-font-heading"><button type="button" class="reader-dialog-close" aria-label="Close reading settings" title="Close">×</button><h2 id="reader-font-heading">Reading settings</h2><p class="reader-dialog-label">Font</p><div class="font-grid">{font_options}</div><p class="reader-dialog-label">Text size</p><div class="reader-size-controls"><button type="button" class="reader-icon-button" data-book-font-smaller aria-label="Decrease text size" title="Decrease text size">A−</button><span data-font-size-value>18 px</span><button type="button" class="reader-icon-button" data-book-font-larger aria-label="Increase text size" title="Increase text size">A+</button></div><form method="dialog" class="reader-dialog-actions"><button type="submit">Done</button></form></dialog><dialog id="reader-chapter-dialog" class="reader-dialog" aria-labelledby="reader-chapter-heading"><button type="button" class="reader-dialog-close" aria-label="Close chapter list" title="Close">×</button><h2 id="reader-chapter-heading">Chapters</h2><div class="chapter-list">{chapter_links}</div></dialog><dialog id="reader-bookmark-dialog" class="reader-dialog" aria-labelledby="reader-bookmark-heading"><button type="button" class="reader-dialog-close" aria-label="Close bookmarks" title="Close">×</button><h2 id="reader-bookmark-heading">Bookmarks ({bookmark_count})</h2><p><button type="button" class="button-secondary reader-add-bookmark" data-book-bookmark-add>Add bookmark at this page</button></p>{bookmarks_markup}</dialog><script>{script}</script>{spa}</main></body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body class="reader-body"><main class="reader-page" id="book-reader" data-item-id="{item_id}" data-library="{library}" data-path="{path}" data-chapter="{chapter}" data-chapters="{chapters}" data-chapter-title="{chapter_title}" data-offset="{offset}" data-char-offset="{char_offset}" data-open-last="{open_last}" data-finished="{finished}" data-prev-chapter="{prev_chapter}" data-next-chapter="{next_chapter}"><header class="reader-bar"><div class="reader-bar-info"><a class="reader-back" data-spa-link href="/?library={library}" aria-label="Back to library" title="Back to library">←</a><div class="reader-heading"><strong>{title}</strong><span>{byline}</span></div></div><div class="reader-controls"><span class="reader-page-label" data-page-label>1 / 1</span><button type="button" class="reader-icon-button" data-reader-chapters aria-label="Choose chapter" title="Choose chapter"><span aria-hidden="true">☰</span></button><button type="button" class="reader-icon-button" data-reader-font aria-label="Reading settings" title="Reading settings"><span class="reader-aa" aria-hidden="true">Aa</span></button><button type="button" class="reader-icon-button" data-reader-bookmarks aria-label="Bookmarks" title="Bookmarks"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4z"/></svg></button><button type="button" class="reader-icon-button" data-book-read-toggle aria-label="{read_action}" title="{read_action}"><span aria-hidden="true">{read_icon}</span></button></div></header><div class="reader-meter" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent_int}"><span style="width:{percent_meter:.2}%"></span></div>{previous}<div class="reader-frame"><div class="reader-viewport" data-reader-viewport><article class="book-content" data-reader-content>{content}</article></div></div>{next}<dialog id="reader-font-dialog" class="reader-dialog" aria-labelledby="reader-font-heading"><button type="button" class="reader-dialog-close" aria-label="Close reading settings" title="Close">×</button><h2 id="reader-font-heading">Reading settings</h2><p class="reader-dialog-label">Font</p><div class="font-grid">{font_options}</div><p class="reader-dialog-label">Text size</p><div class="reader-size-controls"><button type="button" class="reader-icon-button" data-book-font-smaller aria-label="Decrease text size" title="Decrease text size">A−</button><span data-font-size-value>18 px</span><button type="button" class="reader-icon-button" data-book-font-larger aria-label="Increase text size" title="Increase text size">A+</button></div><form method="dialog" class="reader-dialog-actions"><button type="submit">Done</button></form></dialog><dialog id="reader-chapter-dialog" class="reader-dialog" aria-labelledby="reader-chapter-heading"><button type="button" class="reader-dialog-close" aria-label="Close chapter list" title="Close">×</button><h2 id="reader-chapter-heading">Chapters</h2><div class="chapter-list">{chapter_links}</div></dialog><dialog id="reader-bookmark-dialog" class="reader-dialog" aria-labelledby="reader-bookmark-heading"><button type="button" class="reader-dialog-close" aria-label="Close bookmarks" title="Close">×</button><h2 id="reader-bookmark-heading">Bookmarks ({bookmark_count})</h2><p><button type="button" class="button-secondary reader-add-bookmark" data-book-bookmark-add>Add bookmark at this page</button></p>{bookmarks_markup}</dialog><script>{script}</script>{spa}</main></body></html>"#,
         title = html(&book.title),
         name = html(library_name),
         style = format!("{}{}", reader_font_faces(state), reader_style()),
         library = library_index,
+        item_id = html(&book.id),
         path = html(&book.rel_path),
         chapter = chapter,
         chapters = chapter_count,
@@ -1128,8 +1241,12 @@ fn bookmarks_list(book: &super::catalog::Book, bookmarks: &[Bookmark]) -> String
 
 #[derive(Deserialize)]
 pub(crate) struct BookProgressUpdate {
-    library: usize,
-    path: String,
+    #[serde(default)]
+    item_id: Option<String>,
+    #[serde(default)]
+    library: Option<usize>,
+    #[serde(default)]
+    path: Option<String>,
     chapter: usize,
     #[serde(default)]
     char_offset: usize,
@@ -1145,12 +1262,22 @@ pub(crate) async fn save_book_progress(
     headers: HeaderMap,
     Json(update): Json<BookProgressUpdate>,
 ) -> Response {
-    let Some(relative) = clean_relative_path(&update.path) else {
+    if update.item_id.is_none()
+        && update
+            .path
+            .as_deref()
+            .and_then(clean_relative_path)
+            .is_none()
+    {
         return StatusCode::BAD_REQUEST.into_response();
-    };
-    let rel_path = relative.to_string_lossy().replace('\\', "/");
+    }
     let catalog = Catalog::load_async(&state).await;
-    let Some(book) = catalog.find(update.library, &rel_path) else {
+    let Some(book) = resolve_book(
+        &catalog,
+        update.item_id.as_deref(),
+        update.library,
+        update.path.as_deref(),
+    ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let chapter = update.chapter.min(book.chapters.len().saturating_sub(1));
@@ -1166,7 +1293,7 @@ pub(crate) async fn save_book_progress(
             })
     };
     let user_id = progress::web_user_id(&state, &headers);
-    let key = book_key(update.library, &rel_path);
+    let key = book.key.clone();
     let finished = update
         .finished
         .or_else(|| (percent >= 0.995).then_some(true));
@@ -1189,8 +1316,12 @@ pub(crate) async fn save_book_progress(
 
 #[derive(Deserialize)]
 pub(crate) struct BookQuery {
-    library: usize,
-    path: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    library: Option<usize>,
+    #[serde(default)]
+    path: Option<String>,
 }
 
 pub(crate) async fn list_bookmarks(
@@ -1198,27 +1329,40 @@ pub(crate) async fn list_bookmarks(
     headers: HeaderMap,
     Query(query): Query<BookQuery>,
 ) -> Response {
-    let Some(relative) = clean_relative_path(&query.path) else {
+    if query.id.is_none()
+        && query
+            .path
+            .as_deref()
+            .and_then(clean_relative_path)
+            .is_none()
+    {
         return StatusCode::BAD_REQUEST.into_response();
-    };
-    let rel_path = relative.to_string_lossy().replace('\\', "/");
+    }
     let catalog = Catalog::load_async(&state).await;
-    let Some(book) = catalog.find(query.library, &rel_path) else {
+    let Some(book) = resolve_book(
+        &catalog,
+        query.id.as_deref(),
+        query.library,
+        query.path.as_deref(),
+    ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let user_id = progress::web_user_id(&state, &headers);
-    let key = book_key(query.library, &rel_path);
     Html(bookmarks_list(
-        book,
-        &progress::bookmarks(&state, &user_id, &key),
+        &book,
+        &bookmarks_for_book(&state, &user_id, &book),
     ))
     .into_response()
 }
 
 #[derive(Deserialize)]
 pub(crate) struct BookmarkCreate {
-    library: usize,
-    path: String,
+    #[serde(default)]
+    item_id: Option<String>,
+    #[serde(default)]
+    library: Option<usize>,
+    #[serde(default)]
+    path: Option<String>,
     chapter: usize,
     #[serde(default)]
     char_offset: usize,
@@ -1233,12 +1377,22 @@ pub(crate) async fn create_bookmark(
     headers: HeaderMap,
     Json(update): Json<BookmarkCreate>,
 ) -> Response {
-    let Some(relative) = clean_relative_path(&update.path) else {
+    if update.item_id.is_none()
+        && update
+            .path
+            .as_deref()
+            .and_then(clean_relative_path)
+            .is_none()
+    {
         return StatusCode::BAD_REQUEST.into_response();
-    };
-    let rel_path = relative.to_string_lossy().replace('\\', "/");
+    }
     let catalog = Catalog::load_async(&state).await;
-    let Some(book) = catalog.find(update.library, &rel_path) else {
+    let Some(book) = resolve_book(
+        &catalog,
+        update.item_id.as_deref(),
+        update.library,
+        update.path.as_deref(),
+    ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let chapter = update.chapter.min(book.chapters.len().saturating_sub(1));
@@ -1251,11 +1405,10 @@ pub(crate) async fn create_bookmark(
         update.label.trim().to_owned()
     };
     let user_id = progress::web_user_id(&state, &headers);
-    let key = book_key(update.library, &rel_path);
     match progress::add_bookmark(
         &state,
         &user_id,
-        &key,
+        &book.key,
         chapter,
         update.char_offset,
         update.offset,
@@ -1268,8 +1421,12 @@ pub(crate) async fn create_bookmark(
 
 #[derive(Deserialize)]
 pub(crate) struct BookmarkDelete {
-    library: usize,
-    path: String,
+    #[serde(default)]
+    item_id: Option<String>,
+    #[serde(default)]
+    library: Option<usize>,
+    #[serde(default)]
+    path: Option<String>,
     id: String,
 }
 
@@ -1278,13 +1435,26 @@ pub(crate) async fn delete_bookmark(
     headers: HeaderMap,
     Json(update): Json<BookmarkDelete>,
 ) -> Response {
-    let Some(relative) = clean_relative_path(&update.path) else {
+    if update.item_id.is_none()
+        && update
+            .path
+            .as_deref()
+            .and_then(clean_relative_path)
+            .is_none()
+    {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    let catalog = Catalog::load_async(&state).await;
+    let Some(book) = resolve_book(
+        &catalog,
+        update.item_id.as_deref(),
+        update.library,
+        update.path.as_deref(),
+    ) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    let rel_path = relative.to_string_lossy().replace('\\', "/");
     let user_id = progress::web_user_id(&state, &headers);
-    let key = book_key(update.library, &rel_path);
-    match progress::delete_bookmark(&state, &user_id, &key, &update.id) {
+    match delete_bookmark_for_book(&state, &user_id, &book, &update.id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(()) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -1294,28 +1464,40 @@ pub(crate) async fn download_book(
     State(state): State<AppState>,
     Query(query): Query<BookQuery>,
 ) -> Response {
-    let Some(relative) = clean_relative_path(&query.path) else {
+    if query.id.is_none()
+        && query
+            .path
+            .as_deref()
+            .and_then(clean_relative_path)
+            .is_none()
+    {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    let catalog = Catalog::load_async(&state).await;
+    let Some(book) = resolve_book(
+        &catalog,
+        query.id.as_deref(),
+        query.library,
+        query.path.as_deref(),
+    ) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     let library = state
         .config
         .lock()
         .ok()
-        .and_then(|config| config.libraries.get(query.library).cloned());
+        .and_then(|config| config.libraries.get(book.library_index).cloned());
     let Some(library) = library.filter(|library| library.kind == "books") else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut path = None;
-    for root in &library.folders {
-        let candidate = root.join(&relative);
-        if candidate.is_file() {
-            path = Some(candidate);
-            break;
-        }
-    }
-    let Some(path) = path else {
+    let path = book.path.clone();
+    if !library
+        .folders
+        .iter()
+        .any(|root| book.path.starts_with(root))
+    {
         return StatusCode::NOT_FOUND.into_response();
-    };
+    }
     let Ok(metadata) = tokio::fs::metadata(&path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1553,8 +1735,7 @@ fn reader_script() -> &'static str {
   const content = root.querySelector("[data-reader-content]");
   if (!viewport || !content) return;
   const generation = (window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1);
-  const library = Number(root.dataset.library);
-  const path = root.dataset.path;
+  const itemId = root.dataset.itemId;
   const chapter = Number(root.dataset.chapter);
   const chapters = Math.max(1, Number(root.dataset.chapters));
   const prevChapter = root.dataset.prevChapter || "";
@@ -1647,8 +1828,7 @@ fn reader_script() -> &'static str {
   const save = () => {
     if (generation !== window.__mplexBookGeneration) return;
     const body = {
-      library,
-      path,
+      item_id: itemId,
       chapter,
       char_offset: charOffsetAtPoint(),
       offset: pageRatio(),
@@ -1790,8 +1970,7 @@ fn reader_script() -> &'static str {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        library,
-        path,
+        item_id: itemId,
         chapter,
         char_offset: charOffsetAtPoint(),
         offset: pageRatio(),
@@ -1809,7 +1988,7 @@ fn reader_script() -> &'static str {
     await fetch("/web/book-bookmarks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ library, path, chapter, char_offset: charOffset, offset: pageRatio(), label })
+      body: JSON.stringify({ item_id: itemId, chapter, char_offset: charOffset, offset: pageRatio(), label })
     });
     window.__mplexRefresh();
   });
@@ -1818,7 +1997,7 @@ fn reader_script() -> &'static str {
       await fetch("/web/book-bookmarks/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ library, path, id: button.dataset.bookBookmarkDelete })
+        body: JSON.stringify({ item_id: itemId, id: button.dataset.bookBookmarkDelete })
       });
       window.__mplexRefresh();
     });
