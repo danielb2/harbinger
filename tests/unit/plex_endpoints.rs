@@ -12328,6 +12328,12 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("Cross Reference Test"));
     assert!(body.contains("Test Author"));
     assert!(body.contains("data-ebook-match"));
+    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Matched Series"));
+    assert!(!body.contains("2 chapters"));
     let overview_uri = format!(
         "/?library=1&path={}&view=overview",
         super::url_encode("Author/Book.epub")

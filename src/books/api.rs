@@ -158,7 +158,7 @@ pub(crate) fn search_cards(
             })
         })
         .map(|editions| {
-            let book = preferred_edition(&editions);
+            let book = display_edition(&editions);
             let reading = work_progress(&progress, &editions);
             book_card(book, reading.as_ref(), editions.len())
         })
@@ -204,7 +204,7 @@ pub(crate) fn recent_cards(state: &AppState, user_id: &str, limit: usize) -> Str
         .into_iter()
         .take(limit)
         .map(|editions| {
-            let book = preferred_edition(&editions);
+            let book = display_edition(&editions);
             let reading = work_progress(&progress, &editions);
             book_card(book, reading.as_ref(), editions.len())
         })
@@ -617,7 +617,7 @@ pub(crate) fn library_cards(
     let cards = works[range]
         .iter()
         .map(|editions| {
-            let book = preferred_edition(editions);
+            let book = display_edition(editions);
             let reading = work_progress(&progress, editions);
             book_card(book, reading.as_ref(), editions.len())
         })
@@ -625,27 +625,40 @@ pub(crate) fn library_cards(
     (cards, more)
 }
 
-pub(crate) fn book_card(
+pub(crate) fn display_edition<'a>(
+    editions: &[&'a super::catalog::Book],
+) -> &'a super::catalog::Book {
+    editions
+        .iter()
+        .copied()
+        .find(|book| book.series.is_some() || book.description.is_some())
+        .unwrap_or_else(|| preferred_edition(editions))
+}
+
+fn book_card(
     book: &super::catalog::Book,
     reading: Option<&ReadingProgress>,
     edition_count: usize,
 ) -> String {
     let finished = reading.is_some_and(|progress| progress.finished);
     let percent = reading.map(|progress| progress.percent).unwrap_or(0.0);
-    let editions = if edition_count > 1 {
-        format!(" · {edition_count} editions")
-    } else {
-        String::new()
-    };
     let details = if let Some(error) = &book.error {
-        format!("{} · {error}{editions}", book.format)
+        format!("{} · {error}", book.format)
     } else {
-        format!(
-            "{} · {} chapters{editions}",
-            book.format,
-            book.chapters.len()
-        )
+        let mut parts = Vec::new();
+        if let Some(series) = book
+            .series
+            .as_deref()
+            .filter(|series| !series.trim().is_empty())
+        {
+            parts.push(series.to_owned());
+        }
+        if edition_count > 1 {
+            parts.push(format!("{edition_count} editions"));
+        }
+        parts.join(" · ")
     };
+    let details = (!details.is_empty()).then_some(details.as_str());
     let subtitle = book.author.as_deref();
     let cover = book.cover_url();
     let path = Path::new(&book.rel_path);
@@ -654,7 +667,7 @@ pub(crate) fn book_card(
         &book.overview_href(),
         &book.title,
         subtitle,
-        Some(&details),
+        details,
         percent,
         finished.then_some(0),
         path,
