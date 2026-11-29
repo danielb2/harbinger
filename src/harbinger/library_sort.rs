@@ -77,6 +77,33 @@ pub(crate) fn compare(
     primary.then_with(|| left.title.cmp(&right.title))
 }
 
+/// Sequence number from a stored series label (`"Name #2"`, `"Name, Book 2"`).
+pub(crate) fn series_index(value: &str) -> Option<f64> {
+    let (_, sequence) = crate::audiobookshelf::scanner::split_series_label(value);
+    let sequence = sequence.map(str::to_owned).or_else(|| {
+        let lower = value.to_ascii_lowercase();
+        lower
+            .rfind(" book ")
+            .map(|index| value[index + 6..].trim().to_owned())
+    })?;
+    let sequence = sequence.split([',', ';']).next()?.trim();
+    sequence
+        .trim_start_matches('#')
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+/// Order numbered series entries numerically. Unnumbered entries sort last.
+pub(crate) fn compare_series(left: Option<f64>, right: Option<f64>) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
 pub(crate) fn published_year(value: Option<&str>) -> i64 {
     value
         .and_then(|value| {

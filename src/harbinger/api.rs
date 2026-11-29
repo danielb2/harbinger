@@ -1235,11 +1235,16 @@ pub(crate) async fn audiobook_cover_options(
             .into_iter()
             .filter_map(|path| {
                 let file = path.file_name()?.to_str()?.to_owned();
-                Some(serde_json::json!({
-                    "file": file,
-                    "label": format!("Stored: {file}"),
-                    "url": audiobook_cover_image_url(library_index, query.folder, &relative, "stored", Some(&file))
-                }))
+                let resolution = crate::audiobookshelf::scanner::image_file_resolution(&path);
+                Some(cover_choice_json(
+                    library_index,
+                    query.folder,
+                    &relative,
+                    "stored",
+                    Some(&file),
+                    format!("Stored: {file}"),
+                    resolution,
+                ))
             })
             .collect::<Vec<_>>();
         let folder = book
@@ -1250,25 +1255,36 @@ pub(crate) async fn audiobook_cover_options(
             .into_iter()
             .filter_map(|path| {
                 let file = path.file_name()?.to_str()?.to_owned();
-                Some(serde_json::json!({
-                    "file": file,
-                    "label": file,
-                    "url": audiobook_cover_image_url(library_index, query.folder, &relative, "folder", Some(&file))
-                }))
+                let resolution = crate::audiobookshelf::scanner::image_file_resolution(&path);
+                Some(cover_choice_json(
+                    library_index,
+                    query.folder,
+                    &relative,
+                    "folder",
+                    Some(&file),
+                    file.clone(),
+                    resolution,
+                ))
             })
             .collect::<Vec<_>>();
         folder_images.sort_by(|left, right| left["file"].as_str().cmp(&right["file"].as_str()));
         let embedded_book = book.clone();
-        let embedded = tokio::task::spawn_blocking(move || {
-            crate::books::reader::embedded_cover(&embedded_book).is_some()
+        let embedded_bytes = tokio::task::spawn_blocking(move || {
+            crate::books::reader::embedded_cover(&embedded_book)
         })
         .await
-        .unwrap_or(false);
+        .ok()
+        .flatten();
+        let embedded_resolution = embedded_bytes
+            .as_deref()
+            .and_then(crate::audiobookshelf::scanner::image_resolution);
+        let embedded = embedded_bytes.is_some();
         return Json(serde_json::json!({
             "stored": stored,
             "folder": folder_images,
             "embedded": embedded,
-            "embeddedUrl": embedded.then(|| audiobook_cover_image_url(library_index, query.folder, &relative, "embedded", None))
+            "embeddedUrl": embedded.then(|| audiobook_cover_image_url(library_index, query.folder, &relative, "embedded", None)),
+            "embeddedResolution": embedded_resolution.map(|(width, height)| format!("{width} × {height}"))
         }))
         .into_response();
     }
@@ -1300,11 +1316,16 @@ pub(crate) async fn audiobook_cover_options(
         .into_iter()
         .filter_map(|path| {
             let file = path.file_name()?.to_str()?.to_owned();
-            Some(serde_json::json!({
-                "file": file,
-                "label": format!("Stored: {file}"),
-                "url": audiobook_cover_image_url(library_index, query.folder, &relative, "stored", Some(&file))
-            }))
+            let resolution = crate::audiobookshelf::scanner::image_file_resolution(&path);
+            Some(cover_choice_json(
+                library_index,
+                query.folder,
+                &relative,
+                "stored",
+                Some(&file),
+                format!("Stored: {file}"),
+                resolution,
+            ))
         })
         .collect::<Vec<_>>();
     let mut folder_images = crate::audiobookshelf::scanner::images_in_dir(folder)
@@ -1316,31 +1337,45 @@ pub(crate) async fn audiobook_cover_options(
                     .and_then(|stem| stem.to_str())
                     .is_some_and(|stem| {
                         stem.eq_ignore_ascii_case("cover")
-                            || stem.eq_ignore_ascii_case(&crate::audiobookshelf::scanner::file_stem(
-                                &item.path,
-                            ))
+                            || stem.eq_ignore_ascii_case(
+                                &crate::audiobookshelf::scanner::file_stem(&item.path),
+                            )
                     })
         })
         .filter_map(|path| {
             let file = path.file_name()?.to_str()?.to_owned();
-            Some(serde_json::json!({
-                "file": file,
-                "label": file,
-                "url": audiobook_cover_image_url(library_index, query.folder, &relative, "folder", Some(&file))
-            }))
+            let resolution = crate::audiobookshelf::scanner::image_file_resolution(&path);
+            Some(cover_choice_json(
+                library_index,
+                query.folder,
+                &relative,
+                "folder",
+                Some(&file),
+                file.clone(),
+                resolution,
+            ))
         })
         .collect::<Vec<_>>();
     folder_images.sort_by(|left, right| left["file"].as_str().cmp(&right["file"].as_str()));
-    let embedded = item
-        .audio_files
-        .first()
-        .and_then(|file| crate::audiobookshelf::scanner::embedded_cover(&file.path))
-        .is_some();
+    let embedded_path = item.audio_files.first().map(|file| file.path.clone());
+    let embedded_bytes = tokio::task::spawn_blocking(move || {
+        embedded_path.and_then(|path| {
+            crate::audiobookshelf::scanner::embedded_cover(&path).map(|(bytes, _)| bytes)
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+    let embedded_resolution = embedded_bytes
+        .as_deref()
+        .and_then(crate::audiobookshelf::scanner::image_resolution);
+    let embedded = embedded_bytes.is_some();
     Json(serde_json::json!({
         "stored": stored,
         "folder": folder_images,
         "embedded": embedded,
-        "embeddedUrl": embedded.then(|| audiobook_cover_image_url(library_index, query.folder, &relative, "embedded", None))
+        "embeddedUrl": embedded.then(|| audiobook_cover_image_url(library_index, query.folder, &relative, "embedded", None)),
+        "embeddedResolution": embedded_resolution.map(|(width, height)| format!("{width} × {height}"))
     }))
     .into_response()
 }
@@ -1362,6 +1397,28 @@ fn audiobook_cover_image_url(
         url.push_str(&url_encode(file));
     }
     url
+}
+
+fn cover_choice_json(
+    library: usize,
+    folder: Option<usize>,
+    relative: &std::path::Path,
+    source: &str,
+    file: Option<&str>,
+    label: String,
+    resolution: Option<(usize, usize)>,
+) -> serde_json::Value {
+    let (width, height) = resolution
+        .map(|(width, height)| (Some(width), Some(height)))
+        .unwrap_or((None, None));
+    serde_json::json!({
+        "file": file,
+        "label": label,
+        "url": audiobook_cover_image_url(library, folder, relative, source, file),
+        "width": width,
+        "height": height,
+        "resolution": resolution.map(|(width, height)| format!("{width} × {height}"))
+    })
 }
 
 pub(crate) async fn audiobook_cover_image(
@@ -5485,16 +5542,47 @@ pub(crate) async fn web_client(
                             });
                             author_ok && series_ok && genre_ok
                         });
-                        crate::harbinger::library_sort::sort_items(&mut items, sort_mode, |item| {
-                            crate::harbinger::library_sort::LibrarySortKey::new(
-                                &item.title,
-                                item.added_ms,
-                                Some(item.metadata.published_year.as_str()),
-                                saved_progress
-                                    .get(&item.id)
-                                    .is_some_and(|progress| progress.2),
-                            )
-                        });
+                        let series_order = query
+                            .series
+                            .as_deref()
+                            .filter(|series| !series.trim().is_empty());
+                        if series_order.is_some()
+                            && sort_mode == crate::harbinger::library_sort::LibrarySort::Title
+                        {
+                            items.sort_by(|left, right| {
+                                let left_sequence = audiobook_series_sequence(
+                                    left,
+                                    series_order.unwrap_or_default(),
+                                );
+                                let right_sequence = audiobook_series_sequence(
+                                    right,
+                                    series_order.unwrap_or_default(),
+                                );
+                                crate::harbinger::library_sort::compare_series(
+                                    left_sequence,
+                                    right_sequence,
+                                )
+                                .then_with(|| {
+                                    crate::harbinger::web_title_sort_key(&left.title)
+                                        .cmp(&crate::harbinger::web_title_sort_key(&right.title))
+                                })
+                            });
+                        } else {
+                            crate::harbinger::library_sort::sort_items(
+                                &mut items,
+                                sort_mode,
+                                |item| {
+                                    crate::harbinger::library_sort::LibrarySortKey::new(
+                                        &item.title,
+                                        item.added_ms,
+                                        Some(item.metadata.published_year.as_str()),
+                                        saved_progress
+                                            .get(&item.id)
+                                            .is_some_and(|progress| progress.2),
+                                    )
+                                },
+                            );
+                        }
                         let (range, more) = library_page_bounds(items.len(), library_offset);
                         library_has_more = more;
                         for item in &items[range] {
@@ -8739,6 +8827,7 @@ pub(crate) fn book_cover_dialog_markup() -> &'static str {
 .book-cover-url-row input { flex: 1 1 18rem; min-width: 0; padding: .6rem .7rem; border: 1px solid #4b5563; border-radius: .4rem; color: #fff; background: #0b1220; font: inherit; }
 #book-cover-url-use, #book-cover-upload { padding: .6rem .8rem; }
 .book-cover-status { min-height: 1.4rem; color: #cbd5e1; }
+.book-cover-resolution { color: #9ca3af; font-size: .68rem; font-variant-numeric: tabular-nums; }
 </style><dialog id="book-cover-dialog" aria-labelledby="book-cover-heading"><button class="book-cover-close" type="button" aria-label="Close cover dialog" title="Close">×</button><h2 id="book-cover-heading">Choose cover</h2><p id="book-cover-status" class="book-cover-status" role="status" aria-live="polite"></p><h3>Stored in .hbgr</h3><div id="book-cover-stored" class="book-cover-grid"></div><h3>Embedded cover</h3><div id="book-cover-embedded" class="book-cover-grid"></div><h3>Images in book folder</h3><div id="book-cover-folder" class="book-cover-grid"></div><div class="book-cover-url-row"><input id="book-cover-url" type="url" placeholder="https://example.com/cover.jpg" aria-label="Cover image URL"><button id="book-cover-url-use" type="button">Use URL</button><button id="book-cover-upload" type="button">Upload image</button></div><input id="book-cover-upload-input" type="file" accept="image/png,image/jpeg,image/webp" hidden></dialog>"#
 }
 
@@ -9038,6 +9127,13 @@ const addCoverChoices = (container, choices, source) => {
     const label = document.createElement("span");
     label.textContent = choice.label || choice.file || "Cover";
     button.append(image, label);
+    const resolution = choice.resolution || (choice.width && choice.height ? `${choice.width} × ${choice.height}` : "");
+    if (resolution) {
+      const dimensions = document.createElement("span");
+      dimensions.className = "book-cover-resolution";
+      dimensions.textContent = resolution;
+      button.append(dimensions);
+    }
     button.addEventListener("click", async () => {
       button.disabled = true;
       try {
@@ -9081,7 +9177,7 @@ const openBookCoverDialog = async trigger => {
     if (!response.ok) throw new Error(payload.error || "Could not load cover choices.");
     addCoverChoices(bookCoverStored, payload.stored || [], "stored");
     if (payload.embedded) {
-      addCoverChoices(bookCoverEmbedded, [{ url: payload.embeddedUrl, label: "Embedded cover" }], "embedded");
+      addCoverChoices(bookCoverEmbedded, [{ url: payload.embeddedUrl, label: "Embedded cover", resolution: payload.embeddedResolution }], "embedded");
     }
     addCoverChoices(bookCoverFolder, payload.folder || [], "folder");
     const hasChoices = bookCoverStored.children.length
@@ -9585,6 +9681,21 @@ fn audiobook_progress_map(state: &AppState) -> HashMap<String, (i64, Option<i64>
             Some(rows.filter_map(Result::ok).collect())
         })
         .unwrap_or_default()
+}
+
+fn audiobook_series_sequence(
+    item: &crate::audiobookshelf::catalog::Item,
+    series: &str,
+) -> Option<f64> {
+    item.metadata
+        .series
+        .iter()
+        .filter(|value| {
+            crate::books::api::series_base(value)
+                .to_lowercase()
+                .contains(&crate::books::api::series_base(series).to_lowercase())
+        })
+        .find_map(|value| crate::harbinger::library_sort::series_index(value))
 }
 
 fn series_display_label(value: &str) -> String {

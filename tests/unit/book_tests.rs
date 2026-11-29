@@ -46,6 +46,17 @@ fn library_sort_uses_shared_ordering_rules() {
 }
 
 #[test]
+fn series_index_orders_series_views_numerically() {
+    use crate::harbinger::library_sort::{compare_series, series_index};
+    assert_eq!(series_index("Dungeon Crawler Carl #3"), Some(3.0));
+    assert_eq!(series_index("The First Law, Book 2"), Some(2.0));
+    assert_eq!(series_index("The First Law"), None);
+    let mut values = vec![Some(10.0), None, Some(2.5), Some(1.0)];
+    values.sort_by(|left, right| compare_series(*left, *right));
+    assert_eq!(values, vec![Some(1.0), Some(2.5), Some(10.0), None]);
+}
+
+#[test]
 fn embedded_series_wins_and_missing_index_is_filled() {
     use super::catalog::merge_series;
     assert_eq!(

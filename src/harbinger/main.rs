@@ -1843,6 +1843,11 @@ fn library_scan_interval(library: &ConfigLibrary) -> Duration {
     Duration::from_secs(seconds)
 }
 
+fn metadata_match_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 pub(crate) fn metadata_scan_assets_only(newly_found: usize, match_unmatched: bool) -> bool {
     newly_found == 0 && !match_unmatched
 }
@@ -1882,8 +1887,33 @@ pub(crate) async fn scan_library_inventory(
         });
         crate::audiobookshelf::catalog::invalidate_cache();
         let matched = if match_unmatched {
-            crate::audiobookshelf::matching::match_library(state, library_id, &library, manual)
-                .await
+            if manual {
+                let _match_guard = metadata_match_lock().lock().await;
+                crate::audiobookshelf::matching::match_library(state, library_id, &library, manual)
+                    .await
+            } else {
+                let match_state = state.clone();
+                let match_library = library.clone();
+                tokio::spawn(async move {
+                    let _match_guard = metadata_match_lock().lock().await;
+                    let matched = crate::audiobookshelf::matching::match_library(
+                        &match_state,
+                        library_id,
+                        &match_library,
+                        false,
+                    )
+                    .await;
+                    if matched > 0 {
+                        crate::audiobookshelf::catalog::invalidate_cache();
+                    }
+                    info!(
+                        library = %match_library.name,
+                        matched,
+                        "audiobook metadata matching completed"
+                    );
+                });
+                0
+            }
         } else {
             0
         };
@@ -1904,7 +1934,32 @@ pub(crate) async fn scan_library_inventory(
                 });
         crate::books::catalog::invalidate_cache();
         let matched = if match_unmatched {
-            crate::books::matching::match_library(state, library_id, &library, manual).await
+            if manual {
+                let _match_guard = metadata_match_lock().lock().await;
+                crate::books::matching::match_library(state, library_id, &library, manual).await
+            } else {
+                let match_state = state.clone();
+                let match_library = library.clone();
+                tokio::spawn(async move {
+                    let _match_guard = metadata_match_lock().lock().await;
+                    let matched = crate::books::matching::match_library(
+                        &match_state,
+                        library_id,
+                        &match_library,
+                        false,
+                    )
+                    .await;
+                    if matched > 0 {
+                        crate::books::catalog::invalidate_cache();
+                    }
+                    info!(
+                        library = %match_library.name,
+                        matched,
+                        "book metadata matching completed"
+                    );
+                });
+                0
+            }
         } else {
             0
         };

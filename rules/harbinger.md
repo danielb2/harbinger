@@ -28,6 +28,11 @@
 - embedded_metadata_first: when a media file carries embedded metadata, that metadata outranks automatically discovered or provider metadata and filename/folder guesses for the same field. This applies across ebooks, audiobooks, and other embedded-metadata media. A user-confirmed manual match is the only thing that may override embedded values, because the user explicitly selected it. Discovered metadata fills fields the file does not provide, and a missing embedded series sequence may be completed from matched or filename evidence without replacing the embedded series name.
   - Verify: an automatically matched title, author, series, publisher, or description never replaces an embedded value; a manual match can; missing embedded fields are filled from the match; filename data supplies a field only when embedded and matched data are absent.
 
+## discovery
+
+- automatic_media_discovery: adding, changing, moving, or deleting media in a configured library folder must be discovered automatically within that library's scan interval, without requiring a manual Scan files action. File inventory refresh must not wait on provider metadata matching or another library's scan; metadata enrichment runs in the background, and a slow or unavailable provider must not delay discovery. Manual scan remains an immediate override.
+  - Verify: add a book, audiobook, or movie to its folder and it appears by the next configured interval without a manual scan; a long audiobook match or unavailable metadata provider does not delay another library's file inventory; deleting a file removes it by the next interval.
+
 ## home visibility
 
 - library_home_visibility: a library's "Show on Home" settings in Harbinger's web UI are server-wide policy, not web-only preferences. When `show_recently_added` is off, the library must not contribute items to recently added home surfaces in any client. When `show_continue_watching` is off, the library must not contribute items to continue watching or next-up surfaces in any client. Apply the flags in Plex and in every future client from the same library configuration; do not keep separate client-specific visibility lists.

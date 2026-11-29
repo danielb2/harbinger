@@ -12007,6 +12007,14 @@ fn write_test_epub(path: &Path) {
     write_test_epub_named(path, "Cross Reference Test", "Test Author");
 }
 
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+    0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 fn write_test_epub_named(path: &Path, title: &str, author: &str) {
     use rbook::epub::{Epub, EpubChapter};
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -12037,11 +12045,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     write_test_epub(&book_path);
     write_test_epub(&books_dir.join("Author/Book Copy.epub"));
     std::fs::write(books_dir.join("Author/Notes.pdf"), b"%PDF-1.4\n").unwrap();
-    std::fs::write(
-        books_dir.join("Author/cover.png"),
-        b"\x89PNG\r\n\x1a\ncover-bytes",
-    )
-    .unwrap();
+    std::fs::write(books_dir.join("Author/cover.png"), TINY_PNG).unwrap();
     write_test_epub_named(
         &books_dir.join(
             "matt_dinniman/Matt Dinniman - [Dungeon Crawler Carl 05] The Butcher's Masquerade (2022).epub",
@@ -12053,6 +12057,20 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         &books_dir.join("shirtaloon/Shirtaloon - He Who Fights with Monsters 11.epub"),
         "He Who Fights with Monsters 11: A LitRPG Adventure",
         "Shirtaloon",
+    );
+    write_test_epub_named(
+        &books_dir.join(
+            "matt_dinniman/Matt Dinniman - [Dungeon Crawler Carl 02] Carl's Doomsday Scenario (2021).epub",
+        ),
+        "Carl's Doomsday Scenario",
+        "Matt Dinniman",
+    );
+    write_test_epub_named(
+        &books_dir.join(
+            "matt_dinniman/Matt Dinniman - [Dungeon Crawler Carl 10] This Inevitable Ruin (2024).epub",
+        ),
+        "This Inevitable Ruin",
+        "Matt Dinniman",
     );
     let canonical_books = std::fs::canonicalize(&books_dir).unwrap();
     {
@@ -12101,6 +12119,19 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("data-item-id=\""));
     assert!(body.contains("Notes"));
     assert!(body.contains("PDF · This format is not supported yet."));
+
+    write_test_epub_named(
+        &books_dir.join("Author/Late Arrival.epub"),
+        "Late Arrival",
+        "Test Author",
+    );
+    crate::scan_library_inventory(&fixture.state, 1, false, false, false)
+        .await
+        .unwrap();
+    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Late Arrival"));
 
     let response = send(
         &fixture.app,
@@ -12385,7 +12416,9 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let response = send(&fixture.app, Method::GET, &options_uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 200_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("cover.png"));
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("cover.png"));
+    assert!(body.contains("\"resolution\":\"1 × 1\""));
     let response = send_json(
         &fixture.app,
         "/web/audiobook-cover/select",

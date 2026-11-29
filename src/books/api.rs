@@ -754,6 +754,14 @@ fn overview_style() -> &'static str {
     r#".overview-page{max-width:1080px}.overview-grid{display:grid;grid-template-columns:minmax(180px,260px) minmax(0,1fr);gap:2rem;margin-top:1.2rem;align-items:start}.overview-cover img,.overview-cover-placeholder{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:.6rem;background:#111827}.overview-cover-placeholder{display:grid;place-items:center;padding:1rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);text-align:center}.overview-info h1{margin:.1rem 0 .3rem;font-size:2rem;line-height:1.2}.overview-author{margin:0 0 .6rem;color:#cbd5e1;font-size:1.05rem}.overview-series{margin:.15rem 0 .8rem;color:#bfdbfe;font-size:1.05rem;font-weight:650}.overview-series a{color:#93c5fd;text-decoration:none}.overview-rating,.overview-meta{margin:.45rem 0;color:#cbd5e1}.overview-rating{color:#fbbf24;font-weight:600}.overview-meta{color:#9ca3af;font-size:.9rem}.overview-tags{display:flex;flex-wrap:wrap;gap:.35rem;margin:.8rem 0}.overview-tag{text-decoration:none;padding:.25rem .55rem;border:1px solid #374151;border-radius:999px;color:#cbd5e1;background:#111827;font-size:.75rem}.overview-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}.overview-read{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 1.1rem;border-radius:.5rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:700}.overview-section{margin-top:2rem}.overview-section h2{margin:0 0 .7rem;font-size:1.15rem}.book-description{max-width:70ch;color:#cbd5e1;line-height:1.7}.book-description p{margin:0 0 1em}.format-list{display:grid;gap:.5rem;margin:0;padding:0;list-style:none}.format-list li{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;padding:.65rem .75rem;border:1px solid #263244;border-radius:.45rem;background:rgba(31,41,55,.25)}.format-name{min-width:3.2rem;font-weight:700}.format-detail,.format-library{color:#9ca3af;font-size:.85rem}.format-actions{display:flex;gap:.4rem;margin-left:auto}.related-links{display:flex;flex-wrap:wrap;gap:.5rem}.related-link{display:inline-flex;align-items:center;gap:.6rem;padding:.55rem .75rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#93c5fd;text-decoration:none}.related-cover{width:2.4rem;height:3.4rem;object-fit:cover;border-radius:.25rem;background:#0b1020}.button-secondary{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 .9rem;border:1px solid #374151;border-radius:.5rem;background:#111827;color:#e5e7eb;text-decoration:none;cursor:pointer}.button-link{text-decoration:none}.book-matched{display:inline-flex;flex-wrap:wrap;margin:.2rem 0 .6rem}.book-matched summary{display:inline-flex;align-items:center;gap:.35rem;padding:.4rem .6rem;border:1px solid rgba(34,197,94,.45);border-radius:999px;color:#86efac;background:rgba(22,101,52,.25);cursor:pointer;list-style:none;font-size:.8rem}.book-matched summary::-webkit-details-marker{display:none}.book-matched-check{color:#4ade80;font-weight:700}.book-match-detail{flex-basis:100%;margin-top:.6rem;padding:.75rem .9rem;border:1px solid rgba(34,197,94,.3);border-radius:.6rem;background:rgba(22,101,52,.12)}.book-match-detail dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:.5rem .9rem;margin:0}.book-match-detail dt{color:#9ca3af;font-size:.7rem;letter-spacing:.06em;text-transform:uppercase}.book-match-detail dd{margin:.15rem 0 0;overflow-wrap:anywhere}@media(max-width:700px){.overview-grid{grid-template-columns:1fr}.overview-cover{max-width:240px}.overview-info h1{font-size:1.6rem}}"#
 }
 
+fn series_sequence(editions: &[&super::catalog::Book], series: &str) -> Option<f64> {
+    editions
+        .iter()
+        .filter_map(|book| book.series.as_deref())
+        .filter(|value| matches_filter(Some(value), Some(series)))
+        .find_map(crate::harbinger::library_sort::series_index)
+}
+
 fn work_progress(
     progress: &std::collections::HashMap<String, ReadingProgress>,
     editions: &[&super::catalog::Book],
@@ -872,20 +880,35 @@ pub(crate) fn library_cards(
         })
         .collect::<Vec<_>>();
     let progress = progress::progress_map(state, user_id);
-    crate::harbinger::library_sort::sort_items(&mut works, sort, |editions| {
-        let book = preferred_edition(editions);
-        let finished = work_progress(&progress, editions).is_some_and(|saved| saved.finished);
-        crate::harbinger::library_sort::LibrarySortKey::new(
-            &book.title,
-            editions
-                .iter()
-                .map(|edition| edition.modified as i64)
-                .max()
-                .unwrap_or_default(),
-            book.published_year.as_deref(),
-            finished,
-        )
-    });
+    let series_order = series.filter(|series| !series.trim().is_empty());
+    if series_order.is_some() && sort == crate::harbinger::library_sort::LibrarySort::Title {
+        works.sort_by(|left, right| {
+            let left_sequence = series_sequence(left, series_order.unwrap_or_default());
+            let right_sequence = series_sequence(right, series_order.unwrap_or_default());
+            crate::harbinger::library_sort::compare_series(left_sequence, right_sequence).then_with(
+                || {
+                    crate::harbinger::web_title_sort_key(&display_edition(left).title).cmp(
+                        &crate::harbinger::web_title_sort_key(&display_edition(right).title),
+                    )
+                },
+            )
+        });
+    } else {
+        crate::harbinger::library_sort::sort_items(&mut works, sort, |editions| {
+            let book = preferred_edition(editions);
+            let finished = work_progress(&progress, editions).is_some_and(|saved| saved.finished);
+            crate::harbinger::library_sort::LibrarySortKey::new(
+                &book.title,
+                editions
+                    .iter()
+                    .map(|edition| edition.modified as i64)
+                    .max()
+                    .unwrap_or_default(),
+                book.published_year.as_deref(),
+                finished,
+            )
+        });
+    }
     let (range, more) = crate::harbinger::library_page_bounds(works.len(), offset);
     let cards = works[range]
         .iter()

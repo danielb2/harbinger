@@ -370,6 +370,23 @@ fn is_image_path(path: &Path) -> bool {
         })
 }
 
+/// Pixel dimensions of an image file, used to label cover choices so a larger
+/// source can be picked deliberately.
+pub(crate) fn image_file_resolution(path: &Path) -> Option<(usize, usize)> {
+    imagesize::size(path)
+        .ok()
+        .map(|size| (size.width, size.height))
+        .filter(|(width, height)| *width > 0 && *height > 0)
+}
+
+/// Pixel dimensions of encoded image bytes.
+pub(crate) fn image_resolution(data: &[u8]) -> Option<(usize, usize)> {
+    imagesize::blob_size(data)
+        .ok()
+        .map(|size| (size.width, size.height))
+        .filter(|(width, height)| *width > 0 && *height > 0)
+}
+
 /// Image extension from the file contents, accepting the formats the web UI
 /// supports for uploaded covers.
 pub(crate) fn image_extension(data: &[u8]) -> Option<&'static str> {
@@ -779,6 +796,18 @@ fn get_subtitle(folder: &str) -> (String, Option<String>) {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn reads_png_resolution() {
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99,
+            0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        assert_eq!(image_resolution(TINY_PNG), Some((1, 1)));
+    }
 
     fn temp_root(label: &str) -> PathBuf {
         let nonce = SystemTime::now()
