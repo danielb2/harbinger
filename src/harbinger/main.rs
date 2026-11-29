@@ -7,9 +7,10 @@ pub(crate) mod metrics;
 mod subtitles;
 
 pub(crate) use api::{
-    clean_relative_path, fix_match_dialog_markup, image_response, is_hidden_path,
+    app_shell_script, app_shell_style, audiobook_description_html, clean_relative_path,
+    fix_match_dialog_markup, image_response, is_hidden_path, library_page_bounds,
     media_card_action_script, media_cover_url, media_progress_markup, settings_error,
-    spa_navigation_script, stream_for_id, web_auth_gate, web_title_sort_key,
+    sidebar_nav_for, spa_navigation_script, stream_for_id, web_auth_gate, web_title_sort_key,
 };
 #[cfg(test)]
 pub(crate) use api::{
@@ -7412,6 +7413,7 @@ pub(crate) struct WebPath {
     pub(crate) char_offset: Option<usize>,
     pub(crate) at: Option<f64>,
     pub(crate) last: Option<bool>,
+    pub(crate) view: Option<String>,
     pub(crate) bilingual: Option<bool>,
 }
 
@@ -8775,11 +8777,14 @@ pub(crate) fn media_card_with_options(
             path.clone()
         }
     });
-    let book_card = matches!(watch_scope, "audiobook" | "book");
+    let book_card = matches!(watch_scope, "audiobook" | "book" | "ebook");
+    let ebook_card = watch_scope == "ebook";
     let card_class = if episode_card {
         "media-card media-card-tv media-card-episode"
     } else if tv_card {
         "media-card media-card-tv"
+    } else if ebook_card {
+        "media-card media-card-book media-card-ebook"
     } else if book_card {
         "media-card media-card-book"
     } else {
@@ -8846,7 +8851,7 @@ pub(crate) fn media_card_with_options(
     };
     let set_cover_action = if watch_scope == "audiobook" {
         r#"<button type="button" data-set-cover>Set cover image</button><button type="button" data-book-match>Match audiobook</button>"#
-    } else if watch_scope == "book" {
+    } else if matches!(watch_scope, "book" | "ebook") {
         r#"<button type="button" data-ebook-match>Match book</button>"#
     } else if allow_cover_upload {
         r#"<button type="button" data-set-cover>Set cover image</button>"#
@@ -11156,7 +11161,7 @@ pub(crate) fn html(value: &str) -> String {
 
 fn add_build_info_footer(mut document: String) -> String {
     let footer = format!(
-        r#"<aside class="harbinger-build-info" aria-label="Harbinger version and commit">Harbinger v{} · commit {}</aside><style>.harbinger-build-info{{position:fixed;left:.75rem;bottom:.65rem;z-index:30;padding:.35rem .55rem;border:1px solid rgba(148,163,184,.18);border-radius:.45rem;color:#9ca3af;background:rgba(11,16,32,.88);backdrop-filter:blur(8px);font:500 .68rem/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap}}html{{scrollbar-gutter:stable}}.media-card-cover{{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3}}.media-card-cover img{{display:block;box-sizing:border-box;width:100%;height:100%;object-fit:cover;border-radius:.35rem;background:#111827}}.media-card-book .media-card-cover{{aspect-ratio:1/1}}.media-cover-placeholder{{display:grid;box-sizing:border-box;width:100%;height:100%;place-items:center;border-radius:.35rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);font-size:.9rem;padding:.7rem;text-align:center;overflow-wrap:anywhere}}@media(max-width:700px){{.harbinger-build-info{{display:none}}}}</style>"#,
+        r#"<aside class="harbinger-build-info" aria-label="Harbinger version and commit">Harbinger v{} · commit {}</aside><style>.harbinger-build-info{{position:fixed;left:.75rem;bottom:.65rem;z-index:30;padding:.35rem .55rem;border:1px solid rgba(148,163,184,.18);border-radius:.45rem;color:#9ca3af;background:rgba(11,16,32,.88);backdrop-filter:blur(8px);font:500 .68rem/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap}}html{{scrollbar-gutter:stable}}.media-card-cover{{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3}}.media-card-cover img{{display:block;box-sizing:border-box;width:100%;height:100%;object-fit:cover;border-radius:.35rem;background:#111827}}.media-card-book .media-card-cover{{aspect-ratio:1/1}}.media-card-ebook .media-card-cover{{aspect-ratio:2/3}}.media-cover-placeholder{{display:grid;box-sizing:border-box;width:100%;height:100%;place-items:center;border-radius:.35rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);font-size:.9rem;padding:.7rem;text-align:center;overflow-wrap:anywhere}}@media(max-width:700px){{.harbinger-build-info{{display:none}}}}</style>"#,
         env!("CARGO_PKG_VERSION"),
         env!("HARBINGER_GIT_COMMIT"),
     );

@@ -265,6 +265,8 @@ fn book_from_details(details: BookDetails) -> MatchedBook {
         abridged: details.format_type.as_deref() == Some("abridged"),
         cover_url: details.image,
         duration_minutes: details.runtime_length_min,
+        rating: None,
+        ratings_count: None,
     }
 }
 

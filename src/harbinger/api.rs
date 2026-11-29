@@ -4543,7 +4543,7 @@ pub(crate) fn cover_artwork_markup(url: &str, label: &str) -> String {
     )
 }
 
-fn library_page_bounds(total: usize, offset: usize) -> (std::ops::Range<usize>, bool) {
+pub(crate) fn library_page_bounds(total: usize, offset: usize) -> (std::ops::Range<usize>, bool) {
     let start = offset.min(total);
     let end = (start + WEB_LIBRARY_PAGE_SIZE).min(total);
     (start..end, end < total)
@@ -4601,6 +4601,7 @@ pub(crate) async fn web_client(
     if library_kind
         .as_deref()
         .is_some_and(crate::harbinger::is_book_library)
+        && (query.path.is_some() || query.view.is_some())
     {
         let user_id = crate::books::progress::web_user_id(&s, &headers);
         return crate::books::api::books_web_client(s, query, user_id).await;
@@ -5175,6 +5176,18 @@ pub(crate) async fn web_client(
                         "<p class=\"note\">Preparing the audiobook catalog. This page will refresh automatically.</p>",
                     );
                 }
+            } else if crate::harbinger::is_book_library(&library.kind) {
+                let catalog = crate::books::catalog::Catalog::load_async(&s).await;
+                let user_id = crate::books::progress::web_user_id(&s, &headers);
+                let (cards, more) = crate::books::api::library_cards(
+                    &catalog,
+                    &s,
+                    &user_id,
+                    library_index,
+                    library_offset,
+                );
+                library_has_more = more;
+                folder_cards.push_str(&cards);
             } else if library.kind == "tv" {
                 let mut shows =
                     plex_tv_show_groups(library_index + 1, &library.folders, media.iter().copied());
@@ -7783,6 +7796,63 @@ fn voice_language_options(selected: Option<&str>) -> String {
     options
 }
 
+pub(crate) fn app_shell_style() -> String {
+    format!(
+        r#":root {{ color-scheme: dark; }}
+html {{ -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }}
+body {{ margin: 0; background: #111827; color: #f9fafb; }}
+a, button, summary, select {{ touch-action: manipulation; }}
+img, video {{ max-width: 100%; }}
+.app-shell {{ display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; transition: grid-template-columns .2s ease; }}
+.app-shell.sidebar-collapsed {{ grid-template-columns: 68px minmax(0, 1fr); }}
+.sidebar {{ position: sticky; top: 0; height: 100vh; box-sizing: border-box; padding: 1.25rem .9rem; border-right: 1px solid #263244; background: #0d1421; }}
+.sidebar-brand {{ display: block; padding: .5rem .7rem 1.5rem; color: #f9fafb; font-size: 1.25rem; font-weight: 700; text-decoration: none; letter-spacing: .02em; }}
+.sidebar-top {{ display: flex; align-items: center; justify-content: space-between; gap: .4rem; padding-bottom: 1rem; }}
+.sidebar-top .sidebar-brand {{ padding-bottom: 0; }}
+.sidebar-toggle {{ display: grid; place-items: center; width: 2rem; height: 2rem; border: 0; border-radius: .4rem; color: #cbd5e1; background: transparent; cursor: pointer; font-size: 1.15rem; }}
+.sidebar-toggle:hover {{ background: #17243a; color: #fff; }}
+.sidebar-label {{ padding: 0 .7rem .45rem; color: #6b7280; font-size: .7rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; }}
+.sidebar-nav {{ display: grid; gap: .25rem; }}
+.sidebar-link {{ display: flex; align-items: center; gap: .7rem; padding: .65rem .7rem; border-radius: .5rem; color: #cbd5e1; text-decoration: none; }}
+.sidebar-link:hover {{ background: #17243a; color: #fff; }}
+.sidebar-link.active {{ background: #1d4ed8; color: #fff; }}
+.sidebar-icon {{ width: 1.3rem; text-align: center; font-size: 1.1rem; }}
+.sidebar-library {{ overflow-wrap: anywhere; }}
+.sidebar-collapsed .sidebar-top {{ justify-content: center; }}
+.sidebar-collapsed .sidebar-brand, .sidebar-collapsed .sidebar-label, .sidebar-collapsed .sidebar-link {{ font-size: 0; }}
+.sidebar-collapsed .sidebar-toggle {{ transform: rotate(180deg); }}
+.sidebar-collapsed .sidebar-link {{ justify-content: center; padding-left: 0; padding-right: 0; }}
+.sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }}
+.sidebar-settings-group {{ margin: 0; }}
+.sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }}
+.sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }}
+.sidebar-settings-group > summary::marker {{ content: ""; }}
+.sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }}
+.sidebar-collapsed .sidebar-chevron {{ display: none; }}
+main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; margin: 0 auto; padding: 2rem 1rem; }}
+@media (max-width: 700px) {{ .app-shell {{ display: block; }} .sidebar {{ position: static; height: auto; padding: .7rem; border-right: 0; border-bottom: 1px solid #263244; }} .sidebar-top {{ justify-content: flex-start; padding-bottom: .35rem; }} .sidebar-brand {{ padding: .35rem .55rem; }} .sidebar-toggle {{ display: none; }} .sidebar-label {{ display: none; }} .sidebar-collapsed .sidebar-top {{ justify-content: flex-start; }} .sidebar-collapsed .sidebar-brand {{ font-size: 1.25rem; }} .sidebar-collapsed .sidebar-link {{ justify-content: flex-start; padding-left: .7rem; padding-right: .7rem; font-size: 1rem; }} .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }} .sidebar-nav {{ display: flex; flex-wrap: wrap; gap: .35rem; padding-bottom: .2rem; }} .sidebar-link {{ min-height: 2.75rem; white-space: nowrap; }} main {{ padding: 1rem .9rem max(2rem, calc(1.25rem + env(safe-area-inset-bottom, 0px))); }} }} {}
+"#,
+        SIDEBAR_MOBILE_CSS
+    )
+}
+
+pub(crate) fn app_shell_script() -> &'static str {
+    r#"<script>
+if (!window.__mplexShellBound) {
+  window.__mplexShellBound = true;
+  const shell = document.querySelector('.app-shell');
+  const toggle = document.querySelector('.sidebar-toggle');
+  if (shell && toggle) {
+    if (localStorage.getItem('mplex-sidebar-collapsed') === 'true') shell.classList.add('sidebar-collapsed');
+    toggle.addEventListener('click', () => {
+      shell.classList.toggle('sidebar-collapsed');
+      localStorage.setItem('mplex-sidebar-collapsed', shell.classList.contains('sidebar-collapsed') ? 'true' : 'false');
+    });
+  }
+}
+</script>"#
+}
+
 pub(crate) fn sidebar_nav_for(
     state: &AppState,
     relative: &std::path::Path,
@@ -8743,9 +8813,9 @@ bindCardAction(document, "click", async event => {
     }
     fixMatchHeading.textContent = isEbook ? "Match Book" : isAudiobook ? "Match Audiobook" : "Fix Match";
     fixMatchQuery.setAttribute("aria-label", isEbook ? "Search books" : isAudiobook ? "Search Audible audiobooks" : "Search movies and TV shows");
-    fixMatchDialog.dataset.library = scope?.dataset.library || "";
+    fixMatchDialog.dataset.library = scope?.dataset.library || trigger.dataset.library || "";
     fixMatchDialog.dataset.folder = scope?.dataset.folder || "0";
-    fixMatchDialog.dataset.path = card?.dataset.mediaPath || detail?.dataset.path || "";
+    fixMatchDialog.dataset.path = card?.dataset.mediaPath || detail?.dataset.path || trigger.dataset.path || "";
     fixMatchDescription.textContent = isEbook
       ? `Search Google Books for ${title}.`
       : isAudiobook
@@ -9172,7 +9242,7 @@ fn audiobook_media_card(
     )
 }
 
-fn audiobook_description_html(value: &str) -> String {
+pub(crate) fn audiobook_description_html(value: &str) -> String {
     let mut sanitizer = ammonia::Builder::new();
     sanitizer
         .tags(std::collections::HashSet::from([

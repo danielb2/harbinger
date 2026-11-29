@@ -20,6 +20,7 @@ pub(crate) struct Book {
     pub(crate) id: String,
     pub(crate) key: String,
     pub(crate) library_index: usize,
+    pub(crate) library_name: String,
     pub(crate) rel_path: String,
     pub(crate) path: PathBuf,
     pub(crate) format: String,
@@ -28,6 +29,17 @@ pub(crate) struct Book {
     pub(crate) chapters: Vec<Chapter>,
     pub(crate) cover_path: Option<PathBuf>,
     pub(crate) modified: u64,
+    pub(crate) size: u64,
+    pub(crate) description: Option<String>,
+    pub(crate) series: Option<String>,
+    pub(crate) genres: Vec<String>,
+    pub(crate) tags: Vec<String>,
+    pub(crate) published_year: Option<String>,
+    pub(crate) publisher: Option<String>,
+    pub(crate) rating: Option<f64>,
+    pub(crate) ratings_count: Option<u64>,
+    pub(crate) provider: Option<String>,
+    pub(crate) isbn: Option<String>,
     pub(crate) error: Option<String>,
 }
 
@@ -42,6 +54,18 @@ impl Book {
             href.push_str(&format!("&chapter={chapter}"));
         }
         href
+    }
+
+    pub(crate) fn overview_href(&self) -> String {
+        format!("{}&view=overview", self.href(None))
+    }
+
+    pub(crate) fn download_href(&self) -> String {
+        format!(
+            "/web/book-download?library={}&path={}",
+            self.library_index,
+            crate::harbinger::url_encode(&self.rel_path)
+        )
     }
 
     pub(crate) fn href_char(&self, chapter: Option<usize>, char_offset: Option<usize>) -> String {
@@ -186,6 +210,7 @@ impl Catalog {
                     let rel_path = rel_path.to_string_lossy().into_owned();
                     books.push(load_book(
                         library_index,
+                        &library.name,
                         &rel_path,
                         &path,
                         &cover_dir,
@@ -212,6 +237,33 @@ impl Catalog {
         self.books
             .iter()
             .filter(move |book| book.library_index == library_index)
+    }
+
+    pub(crate) fn editions_of(&self, book: &Book) -> Vec<&Book> {
+        let key = work_key(&book.title, book.author.as_deref());
+        self.books
+            .iter()
+            .filter(|candidate| work_key(&candidate.title, candidate.author.as_deref()) == key)
+            .collect()
+    }
+
+    pub(crate) fn works_for_library(&self, library_index: usize) -> Vec<Vec<&Book>> {
+        self.works(self.for_library(library_index))
+    }
+
+    pub(crate) fn works<'a>(&'a self, books: impl Iterator<Item = &'a Book>) -> Vec<Vec<&'a Book>> {
+        let mut groups: Vec<Vec<&Book>> = Vec::new();
+        let mut indexes = HashMap::<String, usize>::new();
+        for book in books {
+            let key = work_key(&book.title, book.author.as_deref());
+            if let Some(index) = indexes.get(&key).copied() {
+                groups[index].push(book);
+            } else {
+                indexes.insert(key, groups.len());
+                groups.push(vec![book]);
+            }
+        }
+        groups
     }
 
     pub(crate) fn find(&self, library_index: usize, rel_path: &str) -> Option<&Book> {
@@ -247,6 +299,7 @@ fn collect_books(directory: &Path, output: &mut Vec<PathBuf>) {
 
 fn load_book(
     library_index: usize,
+    library_name: &str,
     rel_path: &str,
     path: &Path,
     cover_dir: &Path,
@@ -258,6 +311,19 @@ fn load_book(
     let stored = super::metadata::read(&sidecar);
     let stored_title = super::metadata::title(stored.as_ref());
     let stored_author = super::metadata::authors(stored.as_ref());
+    let description = super::metadata::text(stored.as_ref(), "description");
+    let series = {
+        let parts = super::metadata::strings(stored.as_ref(), "series");
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    };
+    let genres = super::metadata::strings(stored.as_ref(), "genres");
+    let tags = super::metadata::strings(stored.as_ref(), "tags");
+    let published_year = super::metadata::text(stored.as_ref(), "publishedYear");
+    let publisher = super::metadata::text(stored.as_ref(), "publisher");
+    let rating = super::metadata::number(stored.as_ref(), "rating");
+    let ratings_count = super::metadata::count(stored.as_ref(), "ratingsCount");
+    let provider = super::metadata::text(stored.as_ref(), "matchProvider");
+    let isbn = super::metadata::text(stored.as_ref(), "isbn");
     let format = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -287,6 +353,7 @@ fn load_book(
             id,
             key,
             library_index,
+            library_name: library_name.to_owned(),
             rel_path: rel_path.to_owned(),
             path: path.to_path_buf(),
             format,
@@ -295,6 +362,17 @@ fn load_book(
             chapters: Vec::new(),
             cover_path: super::metadata::cover(&sidecar),
             modified,
+            size,
+            description,
+            series,
+            genres,
+            tags,
+            published_year,
+            publisher,
+            rating,
+            ratings_count,
+            provider,
+            isbn,
             error: Some("This format is not supported yet.".to_owned()),
         };
     }
@@ -322,6 +400,7 @@ fn load_book(
                 id,
                 key,
                 library_index,
+                library_name: library_name.to_owned(),
                 rel_path: rel_path.to_owned(),
                 path: path.to_path_buf(),
                 format,
@@ -330,6 +409,17 @@ fn load_book(
                 chapters,
                 cover_path,
                 modified,
+                size,
+                description,
+                series,
+                genres,
+                tags,
+                published_year,
+                publisher,
+                rating,
+                ratings_count,
+                provider,
+                isbn,
                 error: None,
             }
         }
@@ -337,6 +427,7 @@ fn load_book(
             id,
             key,
             library_index,
+            library_name: library_name.to_owned(),
             rel_path: rel_path.to_owned(),
             path: path.to_path_buf(),
             format,
@@ -345,6 +436,17 @@ fn load_book(
             chapters: Vec::new(),
             cover_path: super::metadata::cover(&sidecar),
             modified,
+            size,
+            description,
+            series,
+            genres,
+            tags,
+            published_year,
+            publisher,
+            rating,
+            ratings_count,
+            provider,
+            isbn,
             error: Some(error.to_string()),
         },
     }
@@ -413,6 +515,29 @@ fn extract_cover(epub: &Epub, id: &str, cover_dir: &Path) -> Option<PathBuf> {
 fn book_id(library_index: usize, rel_path: &str, modified: u64, size: u64) -> String {
     let hash = Sha256::digest(format!("{library_index}\n{rel_path}\n{modified}\n{size}"));
     format!("{hash:x}").chars().take(32).collect()
+}
+
+pub(crate) fn work_key(title: &str, author: Option<&str>) -> String {
+    let title = normalize_work_text(title);
+    let author = normalize_work_text(author.unwrap_or(""));
+    format!("{title}|{author}")
+}
+
+pub(crate) fn preferred_edition<'a>(editions: &[&'a Book]) -> &'a Book {
+    editions
+        .iter()
+        .copied()
+        .find(|book| book.format.eq_ignore_ascii_case("EPUB") && book.error.is_none())
+        .unwrap_or(editions[0])
+}
+
+pub(crate) fn normalize_work_text(value: &str) -> String {
+    let lower = value.trim().to_lowercase();
+    let lower = lower.strip_prefix("the ").unwrap_or(&lower);
+    lower
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .collect()
 }
 
 pub(crate) fn book_key(library_index: usize, rel_path: &str) -> String {

@@ -12027,6 +12027,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let books_dir = fixture.root.join("media/books");
     let book_path = books_dir.join("Author/Book.epub");
     write_test_epub(&book_path);
+    write_test_epub(&books_dir.join("Author/Book Copy.epub"));
     std::fs::write(books_dir.join("Author/Notes.pdf"), b"%PDF-1.4\n").unwrap();
     let canonical_books = std::fs::canonicalize(&books_dir).unwrap();
     {
@@ -12058,6 +12059,12 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("Test Author"));
     assert!(body.contains("data-ebook-match"));
     assert!(body.contains("tv-fix-match-dialog"));
+    assert!(body.contains("app-shell"));
+    assert!(body.contains("sidebar-link"));
+    assert!(body.contains("media-card-ebook"));
+    assert!(body.contains(".media-card-ebook .media-card-cover"));
+    assert!(body.contains("2 editions"));
+    assert!(body.contains("view=overview"));
     assert!(body.contains("Notes"));
     assert!(body.contains("PDF · This format is not supported yet."));
 
@@ -12094,6 +12101,8 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("data-chapter=\"0\""));
     assert!(body.contains("data-book-font-smaller"));
     assert!(body.contains("data-book-font-larger"));
+    assert!(body.contains("data-book-font-family"));
+    assert!(body.contains("Bookerly"));
     assert!(body.contains("data-book-chapter"));
     assert!(body.contains("data-reader-prev"));
     assert!(body.contains("data-reader-next"));
@@ -12262,8 +12271,13 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let mut matched = crate::audiobookshelf::providers::MatchedBook::default();
     matched.provider = "google".to_owned();
     matched.provider_id = "google-book-1".to_owned();
-    matched.title = "Matched Book Title".to_owned();
-    matched.authors = vec!["Matched Author".to_owned()];
+    matched.title = "Cross Reference Test".to_owned();
+    matched.authors = vec!["Test Author".to_owned()];
+    matched.description = Some("A matched book description.".to_owned());
+    matched.series = vec!["Matched Series".to_owned()];
+    matched.genres = vec!["Science Fiction".to_owned()];
+    matched.rating = Some(4.5);
+    matched.ratings_count = Some(120);
     let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
     let book = catalog.find(1, "Author/Book.epub").cloned().unwrap();
     let client = reqwest::Client::new();
@@ -12275,9 +12289,36 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Matched Book Title"));
-    assert!(body.contains("Matched Author"));
+    assert!(body.contains("Cross Reference Test"));
+    assert!(body.contains("Test Author"));
     assert!(body.contains("data-ebook-match"));
+    let overview_uri = format!(
+        "/?library=1&path={}&view=overview",
+        super::url_encode("Author/Book.epub")
+    );
+    let response = send(&fixture.app, Method::GET, &overview_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("A matched book description."));
+    assert!(body.contains("Matched Series"));
+    assert!(body.contains("Science Fiction"));
+    assert!(body.contains("4.5"));
+    assert!(body.contains("book-download"));
+    assert!(body.matches("Download").count() >= 2);
+    assert!(body.contains("app-shell"));
+    let download_uri = format!(
+        "/web/book-download?library=1&path={}",
+        super::url_encode("Author/Book.epub")
+    );
+    let response = send(&fixture.app, Method::GET, &download_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/epub+zip"
+    );
+    let bytes = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    assert!(bytes.starts_with(b"PK"));
 
     let response = send(
         &fixture.app,

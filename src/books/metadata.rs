@@ -53,6 +53,43 @@ pub(crate) fn read(dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+pub(crate) fn text(metadata: Option<&serde_json::Value>, key: &str) -> Option<String> {
+    metadata
+        .and_then(|metadata| metadata.get(key))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn strings(metadata: Option<&serde_json::Value>, key: &str) -> Vec<String> {
+    metadata
+        .and_then(|metadata| metadata.get(key))
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn number(metadata: Option<&serde_json::Value>, key: &str) -> Option<f64> {
+    metadata
+        .and_then(|metadata| metadata.get(key))
+        .and_then(serde_json::Value::as_f64)
+}
+
+pub(crate) fn count(metadata: Option<&serde_json::Value>, key: &str) -> Option<u64> {
+    metadata
+        .and_then(|metadata| metadata.get(key))
+        .and_then(serde_json::Value::as_u64)
+}
+
 pub(crate) fn title(metadata: Option<&serde_json::Value>) -> Option<String> {
     metadata
         .and_then(|metadata| metadata.get("title"))

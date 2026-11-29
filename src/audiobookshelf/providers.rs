@@ -23,6 +23,8 @@ pub(crate) struct MatchedBook {
     pub(crate) abridged: bool,
     pub(crate) cover_url: Option<String>,
     pub(crate) duration_minutes: Option<u64>,
+    pub(crate) rating: Option<f64>,
+    pub(crate) ratings_count: Option<u64>,
 }
 
 impl MatchedBook {
@@ -44,6 +46,8 @@ impl MatchedBook {
             "language": self.language,
             "explicit": self.explicit,
             "abridged": self.abridged,
+            "rating": self.rating,
+            "ratingsCount": self.ratings_count,
             "matchProvider": (!self.provider.trim().is_empty()).then_some(self.provider.as_str()),
             "matchProviderId": (!self.provider_id.trim().is_empty()).then_some(self.provider_id.as_str())
         })
@@ -382,6 +386,8 @@ struct GoogleVolumeInfo {
     description: Option<String>,
     industry_identifiers: Option<Vec<GoogleIdentifier>>,
     categories: Option<Vec<String>>,
+    average_rating: Option<f64>,
+    ratings_count: Option<u64>,
     image_links: Option<GoogleImageLinks>,
 }
 
@@ -486,6 +492,8 @@ fn google_book(volume: GoogleVolume) -> Option<MatchedBook> {
                 .map(|identifier| identifier.identifier.clone())
         }),
         cover_url,
+        rating: info.average_rating,
+        ratings_count: info.ratings_count,
         ..Default::default()
     })
 }
