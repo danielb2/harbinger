@@ -62,7 +62,7 @@ pub(crate) async fn match_library(
                 {
                     matched_count += 1;
                     metadata::record_attempt(&dir);
-                    tracing::info!(
+                    tracing::info!(tag = "match",
                         library = %library.name,
                         title = %book.title,
                         provider = %matched.provider,

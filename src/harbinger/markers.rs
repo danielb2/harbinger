@@ -825,7 +825,7 @@ pub(crate) async fn decode_audio_window(
     };
     let window_seconds = (window_ms as f64) / 1000.0;
     let start_seconds = (window_start_ms as f64) / 1000.0;
-    tracing::info!(
+    tracing::info!(tag = "mark",
         marker_type = kind.as_str(),
         path = %path.display(),
         ffmpeg = %ffmpeg,
@@ -898,7 +898,7 @@ pub(crate) async fn decode_audio_window(
     if frames.len() < MIN_RUN_FRAMES {
         return Err("audio window is too short for marker detection".to_owned());
     }
-    tracing::info!(
+    tracing::info!(tag = "mark",
         marker_type = kind.as_str(),
         path = %path.display(),
         elapsed_ms = started.elapsed().as_millis(),
@@ -923,6 +923,7 @@ pub(crate) fn detect_shared_ranges(
         return best;
     }
     tracing::info!(
+        tag = "mark",
         episodes = episodes.len(),
         comparisons = episodes.len() * (episodes.len() - 1) / 2,
         threshold,
@@ -939,6 +940,7 @@ pub(crate) fn detect_shared_ranges(
         }
     }
     tracing::info!(
+        tag = "mark",
         episodes = episodes.len(),
         elapsed_ms = started.elapsed().as_millis(),
         ranges_found = best.iter().filter(|range| range.is_some()).count(),

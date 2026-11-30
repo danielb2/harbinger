@@ -65,7 +65,7 @@ pub(crate) async fn match_library(
         if let Some(book) = find_match(&client, item).await {
             if persist_match(&client, state, library_index, item, &book, false, false).await {
                 matched += 1;
-                tracing::info!(
+                tracing::info!(tag = "match",
                     library = %library.name,
                     title = %item.title,
                     matched_title = %book.title,

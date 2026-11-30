@@ -424,6 +424,7 @@ pub(crate) struct AppState {
     pub(crate) root: Arc<PathBuf>,
     pub(crate) media: Arc<RwLock<Arc<Vec<Media>>>>,
     pub(crate) inventory_scan_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) metadata_scan_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) plex_notifications: tokio::sync::broadcast::Sender<String>,
     pub(crate) media_info: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     pub(crate) media_info_pending: Arc<Mutex<HashSet<String>>>,
@@ -1168,6 +1169,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         root: Arc::new(root),
         media: Arc::new(RwLock::new(Arc::new(media))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        metadata_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
         plex_notifications,
         media_info: Arc::new(Mutex::new(HashMap::new())),
         media_info_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -1957,7 +1959,7 @@ pub(crate) async fn scan_library_inventory(
                     if matched > 0 {
                         crate::audiobookshelf::catalog::invalidate_cache();
                     }
-                    info!(
+                    info!(tag = "match",
                         library = %match_library.name,
                         matched,
                         "audiobook metadata matching completed"
@@ -2007,7 +2009,7 @@ pub(crate) async fn scan_library_inventory(
                     if matched > 0 {
                         crate::books::catalog::invalidate_cache();
                     }
-                    info!(
+                    info!(tag = "match",
                         library = %match_library.name,
                         matched,
                         "book metadata matching completed"
@@ -2112,6 +2114,9 @@ pub(crate) async fn scan_library_inventory(
     state
         .metrics
         .update_scan(&scan_key, "Indexing files", scanned_total, scanned_total);
+    state
+        .metrics
+        .update_scan(&scan_key, "Syncing marker sidecars", 0, scanned_total);
     let sidecar_state = state.clone();
     let sidecar_items = scanned.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || {
@@ -2286,7 +2291,7 @@ pub(crate) async fn scan_library_inventory(
             )
             .await
             {
-                warn!(%error, mode, "marker detection failed");
+                warn!(tag = "mark", %error, mode, "marker detection failed");
             }
         });
     }
@@ -4580,8 +4585,31 @@ pub(crate) fn server_name(state: &AppState) -> String {
         .unwrap_or_else(|_| "harbinger".to_owned())
 }
 
+const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn metadata_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(METADATA_CONNECT_TIMEOUT)
+        .timeout(METADATA_REQUEST_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 #[axum::debug_handler]
 pub(crate) async fn scan_library_metadata(
+    State(state): State<AppState>,
+    Path(library_id): Path<usize>,
+    Query(scan_query): Query<ScanQuery>,
+) -> Response {
+    let metadata_scan_lock = state.metadata_scan_lock.clone();
+    let _metadata_guard = metadata_scan_lock.lock().await;
+    scan_library_metadata_locked(State(state), Path(library_id), Query(scan_query)).await
+}
+
+/// Metadata scanning mutates shared sidecars and object directories, so callers
+/// that already hold `metadata_scan_lock` use this entry point directly.
+pub(crate) async fn scan_library_metadata_locked(
     State(state): State<AppState>,
     Path(library_id): Path<usize>,
     Query(scan_query): Query<ScanQuery>,
@@ -4596,7 +4624,7 @@ pub(crate) async fn scan_library_metadata(
         info!(library = %library.name, kind = %library.kind, "TMDB metadata matching skipped for library kind");
         return Redirect::to("/settings?metadata_matched=0").into_response();
     }
-    let client = reqwest::Client::new();
+    let client = metadata_http_client();
     let token = config
         .tmdb_bearer_token
         .as_deref()
@@ -4604,6 +4632,7 @@ pub(crate) async fn scan_library_metadata(
     let sidecar_mode = config.metadata_storage == "media";
     let kind = if library.kind == "tv" { "tv" } else { "movie" };
     let mut matched = 0;
+    let mut technical_items = Vec::<(usize, PathBuf, String, Media)>::new();
     let indexed_ids = media_snapshot(&state)
         .iter()
         .map(|media| (media.path.clone(), media.id.clone()))
@@ -4621,7 +4650,9 @@ pub(crate) async fn scan_library_metadata(
     if refreshing && target_path.is_none() {
         return settings_error("Refresh requires a media path");
     }
-    info!(library = %library.name, forced, refreshing, "metadata scan started");
+    info!(tag = "match", library = %library.name, forced, refreshing, "metadata scan started");
+    let scan_key = format!("library-{library_id}");
+    state.metrics.set_scan_phase(&scan_key, "Matching metadata");
     for folder in &library.folders {
         let mut files = match scan_media(folder).await {
             Ok(files) => files,
@@ -4653,16 +4684,12 @@ pub(crate) async fn scan_library_metadata(
 
             let group_title = metadata_group_title(&group_path, folder);
             for media in &group {
-                if let Err(error) =
-                    persist_media_technical_info(&state, library_id + 1, folder, kind, media).await
-                {
-                    warn!(
-                        library = %library.name,
-                        path = %media.path.display(),
-                        %error,
-                        "technical metadata detection failed"
-                    );
-                }
+                technical_items.push((
+                    library_id + 1,
+                    folder.clone(),
+                    kind.to_owned(),
+                    media.clone(),
+                ));
             }
             if refreshing {
                 if let Err(error) = refresh_matched_metadata(
@@ -4805,7 +4832,7 @@ pub(crate) async fn scan_library_metadata(
                             )
                             .await
                             {
-                                warn!(library = %library.name, title = %group_title, error = %error, "TV season metadata scan failed");
+                                warn!(tag = "match", library = %library.name, title = %group_title, error = %error, "TV season metadata scan failed");
                             }
                         }
                     }
@@ -4868,7 +4895,7 @@ pub(crate) async fn scan_library_metadata(
                             )
                             .await
                             {
-                                warn!(library = %library.name, title = %group_title, error = %error, "TV season metadata scan failed");
+                                warn!(tag = "match", library = %library.name, title = %group_title, error = %error, "TV season metadata scan failed");
                             }
                         }
                     }
@@ -4876,13 +4903,13 @@ pub(crate) async fn scan_library_metadata(
                 }
             }
             let Some(token) = token else {
-                warn!(library = %library.name, title = %group_title, "metadata matching skipped because no TMDB bearer token is configured");
+                warn!(tag = "match", library = %library.name, title = %group_title, "metadata matching skipped because no TMDB bearer token is configured");
                 return settings_error(
                     "Add a TMDB bearer token before matching media without stored metadata",
                 );
             };
             let title = metadata_search_title(&group_title);
-            info!(library = %library.name, title = %group_title, media_kind = kind, "TMDB metadata search started");
+            info!(tag = "match", library = %library.name, title = %group_title, media_kind = kind, "TMDB metadata search started");
             let response = client
                 .get(format!("https://api.themoviedb.org/3/search/{}", kind))
                 .bearer_auth(token)
@@ -4896,29 +4923,29 @@ pub(crate) async fn scan_library_metadata(
             let response = match response {
                 Ok(response) => response,
                 Err(error) => {
-                    warn!(library = %library.name, title = %group_title, error = %error, "TMDB metadata search request failed");
+                    warn!(tag = "match", library = %library.name, title = %group_title, error = %error, "TMDB metadata search request failed");
                     continue;
                 }
             };
             let status = response.status();
             if !status.is_success() {
-                warn!(library = %library.name, title = %group_title, status = status.as_u16(), "TMDB metadata search returned an error status");
+                warn!(tag = "match", library = %library.name, title = %group_title, status = status.as_u16(), "TMDB metadata search returned an error status");
                 continue;
             }
             let payload = match response.json::<serde_json::Value>().await {
                 Ok(payload) => payload,
                 Err(error) => {
-                    warn!(library = %library.name, title = %group_title, error = %error, "TMDB metadata response could not be parsed");
+                    warn!(tag = "match", library = %library.name, title = %group_title, error = %error, "TMDB metadata response could not be parsed");
                     continue;
                 }
             };
             let Some(results) = payload.get("results").and_then(serde_json::Value::as_array) else {
-                info!(library = %library.name, title = %group_title, search = %title, "TMDB metadata search returned no results");
+                info!(tag = "match", library = %library.name, title = %group_title, search = %title, "TMDB metadata search returned no results");
                 continue;
             };
             let Some((result, match_score)) = best_metadata_result(results, &group_title, kind)
             else {
-                info!(library = %library.name, title = %group_title, search = %title, result_count = results.len(), "TMDB results had no confident title match");
+                info!(tag = "match", library = %library.name, title = %group_title, search = %title, result_count = results.len(), "TMDB results had no confident title match");
                 continue;
             };
             let full_result = if kind == "tv" {
@@ -4931,7 +4958,7 @@ pub(crate) async fn scan_library_metadata(
                 result.clone()
             };
             let result = &full_result;
-            info!(
+            info!(tag = "match",
                 library = %library.name,
                 title = %group_title,
                 match_score,
@@ -5014,12 +5041,33 @@ pub(crate) async fn scan_library_metadata(
                 )
                 .await
                 {
-                    warn!(library = %library.name, title = %group_title, error = %error, "TV season metadata scan failed");
+                    warn!(tag = "match", library = %library.name, title = %group_title, error = %error, "TV season metadata scan failed");
                 }
             }
         }
     }
-    info!(library = %library.name, matched, "metadata scan finished");
+    if !technical_items.is_empty() {
+        let total = technical_items.len() as u64;
+        state
+            .metrics
+            .update_scan(&scan_key, "Reading media details", 0, total);
+        for (index, (section, folder, kind, media)) in technical_items.iter().enumerate() {
+            if let Err(error) =
+                persist_media_technical_info(&state, *section, folder, kind, media).await
+            {
+                warn!(
+                    library = %library.name,
+                    path = %media.path.display(),
+                    %error,
+                    "technical metadata detection failed"
+                );
+            }
+            state
+                .metrics
+                .update_scan(&scan_key, "Reading media details", index as u64 + 1, total);
+        }
+    }
+    info!(tag = "match", library = %library.name, matched, "metadata scan finished");
     let suffix = if forced { "&metadata_forced=true" } else { "" };
     Redirect::to(&format!("/settings?metadata_matched={matched}{suffix}")).into_response()
 }
@@ -6653,6 +6701,7 @@ async fn download_tmdb_artwork(
         }
 
         info!(
+            tag = "match",
             artwork = kind,
             image_path = path,
             "TMDB artwork request started"
@@ -6665,13 +6714,14 @@ async fn download_tmdb_artwork(
         {
             Ok(response) => response,
             Err(error) => {
-                warn!(artwork = kind, error = %error, "TMDB artwork request failed");
+                warn!(tag = "match", artwork = kind, error = %error, "TMDB artwork request failed");
                 return Err(Box::new(error));
             }
         };
         let status = response.status();
         if !status.is_success() {
             warn!(
+                tag = "match",
                 artwork = kind,
                 status = status.as_u16(),
                 "TMDB artwork request returned an error status"
@@ -6681,6 +6731,7 @@ async fn download_tmdb_artwork(
         let bytes = response.bytes().await?;
         tokio::fs::write(&local, &bytes).await?;
         info!(
+            tag = "match",
             artwork = kind,
             bytes = bytes.len(),
             "TMDB artwork downloaded"
@@ -9888,6 +9939,72 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
     );
 }
 
+#[derive(Default)]
+struct MarkerSidecarBatch {
+    sidecars: HashMap<PathBuf, markers::MarkerSidecar>,
+    dirty: HashSet<PathBuf>,
+}
+
+impl MarkerSidecarBatch {
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        key: String,
+        database_markers: &[markers::PortableMarker],
+        fingerprint: Option<(markers::MarkerKind, &str, &str)>,
+    ) {
+        {
+            let sidecar = self
+                .sidecars
+                .entry(path.clone())
+                .or_insert_with(|| markers::read_marker_sidecar(&path).unwrap_or_default());
+            let entry = sidecar.items.entry(key).or_default();
+            entry.markers = database_markers.to_vec();
+            if let Some((kind, media, group)) = fingerprint {
+                entry.fingerprints.insert(
+                    kind.as_str().to_owned(),
+                    markers::MarkerFingerprint {
+                        media: media.to_owned(),
+                        group: group.to_owned(),
+                    },
+                );
+            }
+        }
+        self.dirty.insert(path);
+    }
+
+    fn stage(
+        &mut self,
+        state: &AppState,
+        media: &Media,
+        database_markers: &[markers::PortableMarker],
+        fingerprint: Option<(markers::MarkerKind, &str, &str)>,
+    ) -> Result<(), String> {
+        let (library_key, library) = media_library(state, media)
+            .ok_or_else(|| "media item is not in a configured library".to_owned())?;
+        let root = library
+            .folders
+            .iter()
+            .find(|folder| media.path.starts_with(folder))
+            .ok_or_else(|| "media library folder was not found".to_owned())?;
+        let locations = marker_sidecar_locations(state, library_key, &library, root, media)
+            .ok_or_else(|| "marker sidecar location was not found".to_owned())?;
+        self.insert(locations.path, locations.key, database_markers, fingerprint);
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        for path in &self.dirty {
+            let Some(sidecar) = self.sidecars.get(path) else {
+                continue;
+            };
+            markers::write_marker_sidecar_snapshot(path, sidecar)
+                .map_err(|error| format!("could not write marker sidecar: {error}"))?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn export_marker_sidecar(
     state: &AppState,
     media: &Media,
@@ -10092,6 +10209,13 @@ async fn store_introdb_segments(
         .lock()
         .map_err(|_| "marker database is unavailable".to_owned())?;
     let mut updated = 0usize;
+    let mut sidecars = MarkerSidecarBatch::default();
+    let mut exports = Vec::<(
+        markers::MarkerKind,
+        Media,
+        Vec<markers::PortableMarker>,
+        String,
+    )>::new();
     for &kind in kinds {
         let range = match kind {
             markers::MarkerKind::Intro => segments.intro,
@@ -10114,12 +10238,9 @@ async fn store_introdb_segments(
                 )
                 .map_err(|error| format!("could not persist detected marker: {error}"))?;
                 updated += 1;
-                export_marker_sidecar(
-                    state,
-                    file,
-                    &db,
-                    Some((kind, fingerprint, group_fingerprint)),
-                )?;
+                let database_markers = markers::database_markers_for_sidecar(&db, &file.id)
+                    .map_err(|error| format!("could not read markers from database: {error}"))?;
+                exports.push((kind, (*file).clone(), database_markers, fingerprint.clone()));
             }
             // Record the lookup even when TheIntroDB had nothing, so the next
             // scan does not repeat the request for the same file and group.
@@ -10134,6 +10255,16 @@ async fn store_introdb_segments(
             .map_err(|error| format!("could not record marker lookup: {error}"))?;
         }
     }
+    drop(db);
+    for (kind, file, database_markers, fingerprint) in &exports {
+        sidecars.stage(
+            state,
+            file,
+            database_markers,
+            Some((*kind, fingerprint, group_fingerprint)),
+        )?;
+    }
+    sidecars.flush()?;
     Ok(updated)
 }
 
@@ -10209,7 +10340,7 @@ async fn detect_introdb_markers_for_episode(
         return Ok(0);
     }
     let Some(tmdb_id) = media_tmdb_id(state, representative) else {
-        debug!(
+        debug!(tag = "mark",
             path = %representative.path.display(),
             "TheIntroDB fallback skipped because the episode has no TMDB show match"
         );
@@ -10229,7 +10360,7 @@ async fn detect_introdb_markers_for_episode(
                 duration.unwrap_or(i64::MAX),
             )
             .await?;
-            info!(
+            info!(tag = "mark",
                 show_episode = ?(season, episode),
                 tmdb_id,
                 force,
@@ -10243,7 +10374,7 @@ async fn detect_introdb_markers_for_episode(
         }
         Err(introdb::LookupError::Missing) => {
             store_missing_introdb_lookup(state, files, &fingerprints, &group_fingerprint, &needed)?;
-            debug!(
+            debug!(tag = "mark",
                 show_episode = ?(season, episode),
                 tmdb_id,
                 elapsed_ms = started.elapsed().as_millis(),
@@ -10283,7 +10414,7 @@ async fn detect_markers_for_movie_kinds(
         .cloned()
         .ok_or_else(|| "movie library folder was not found".to_owned())?;
     let Some(tmdb_id) = media_tmdb_id(&state, &media) else {
-        debug!(
+        debug!(tag = "mark",
             path = %media.path.display(),
             "TheIntroDB fallback skipped because the movie has no TMDB match"
         );
@@ -10324,7 +10455,7 @@ async fn detect_markers_for_movie_kinds(
                 duration.unwrap_or(i64::MAX),
             )
             .await?;
-            info!(
+            info!(tag = "mark",
                 title = %media.title,
                 marker_type = kind.as_str(),
                 tmdb_id,
@@ -10345,7 +10476,7 @@ async fn detect_markers_for_movie_kinds(
                 &group_fingerprint,
                 &needed,
             )?;
-            debug!(
+            debug!(tag = "mark",
                 title = %media.title,
                 tmdb_id,
                 elapsed_ms = started.elapsed().as_millis(),
@@ -10439,7 +10570,7 @@ async fn detect_markers_for_episode_kinds(
     let all_episode_files = episode_groups.values().flatten().collect::<Vec<_>>();
 
     let group_fingerprint = group_fingerprint(&root, &episodes);
-    info!(
+    info!(tag = "mark",
         marker_type = kind.as_str(),
         show = %show_title,
         season = episode_info.season,
@@ -10478,7 +10609,7 @@ async fn detect_markers_for_episode_kinds(
                 .any(|(media, group)| media == expected_media && group == group_fingerprint)
         });
         if fresh {
-            info!(
+            info!(tag = "mark",
                 marker_type = kind.as_str(),
                 show = %show_title,
                 season = episode_info.season,
@@ -10489,7 +10620,7 @@ async fn detect_markers_for_episode_kinds(
             );
             return Ok(0);
         }
-        info!(
+        info!(tag = "mark",
             marker_type = kind.as_str(),
             show = %show_title,
             season = episode_info.season,
@@ -10504,10 +10635,10 @@ async fn detect_markers_for_episode_kinds(
     for episode in &episodes {
         let Some(episode_number) = tv_episode_info(&root, &episode.path).map(|info| info.episode)
         else {
-            warn!(path = %episode.path.display(), "skipping episode without a number in marker detection");
+            warn!(tag = "mark", path = %episode.path.display(), "skipping episode without a number in marker detection");
             continue;
         };
-        let duration = media_duration_ms(episode).await;
+        let duration = media_duration_from_cache(&state, episode).await;
         if kind == markers::MarkerKind::Credits && duration.is_none() {
             warn!(path = %episode.path.display(), "skipping credits detection: duration is unknown");
             continue;
@@ -10519,7 +10650,7 @@ async fn detect_markers_for_episode_kinds(
                 duration.unwrap_or(i64::MAX),
                 audio,
             )),
-            Err(error) => warn!(
+            Err(error) => warn!(tag = "mark",
                 path = %episode.path.display(),
                 %error,
                 "skipping episode in marker detection"
@@ -10527,6 +10658,7 @@ async fn detect_markers_for_episode_kinds(
         }
     }
     info!(
+        tag = "mark",
         marker_type = kind.as_str(),
         episodes = episodes.len(),
         decoded = decoded.len(),
@@ -10544,6 +10676,8 @@ async fn detect_markers_for_episode_kinds(
         markers::run_low_priority(move || markers::detect_shared_ranges(&episode_audio, threshold))
             .await?;
     let mut updated = 0usize;
+    let mut sidecars = MarkerSidecarBatch::default();
+    let mut exports = Vec::<(Media, Vec<markers::PortableMarker>, String)>::new();
     let Ok(db) = state.db.lock() else {
         return Err("marker database is unavailable".to_owned());
     };
@@ -10565,16 +10699,13 @@ async fn detect_markers_for_episode_kinds(
             ) {
                 Ok(()) => {
                     updated += 1;
-                    if let Err(error) = export_marker_sidecar(
-                        &state,
-                        file,
-                        &db,
-                        Some((kind, &file_fingerprint, &group_fingerprint)),
-                    ) {
-                        return Err(error);
-                    }
+                    let database_markers = markers::database_markers_for_sidecar(&db, &file.id)
+                        .map_err(|error| {
+                            format!("could not read markers from database: {error}")
+                        })?;
+                    exports.push(((*file).clone(), database_markers, file_fingerprint));
                 }
-                Err(error) => warn!(
+                Err(error) => warn!(tag = "mark",
                     path = %file.path.display(),
                     %error,
                     "could not persist detected marker"
@@ -10582,7 +10713,17 @@ async fn detect_markers_for_episode_kinds(
             }
         }
     }
-    info!(
+    drop(db);
+    for (file, database_markers, file_fingerprint) in &exports {
+        sidecars.stage(
+            &state,
+            file,
+            database_markers,
+            Some((kind, file_fingerprint, &group_fingerprint)),
+        )?;
+    }
+    sidecars.flush()?;
+    info!(tag = "mark",
         marker_type = kind.as_str(),
         show = %show_title,
         season = episode_info.season,
@@ -10617,8 +10758,8 @@ pub(crate) async fn detect_markers_for_library(
     let library = library.ok_or_else(|| "library was not found".to_owned())?;
     if !marker_detection_allowed(marker_detection_enabled, manual) {
         info!(
-            library_id,
-            "automatic marker detection is disabled in settings"
+            tag = "mark",
+            library_id, "automatic marker detection is disabled in settings"
         );
         return Ok(0);
     }
@@ -10650,7 +10791,7 @@ pub(crate) async fn detect_markers_for_library(
                 continue;
             }
             if introdb_lookups_remaining == 0 {
-                debug!(
+                debug!(tag = "mark",
                     library_id,
                     "TheIntroDB lookup budget for this pass is exhausted; remaining items resume on the next scan"
                 );
@@ -10732,7 +10873,7 @@ pub(crate) async fn detect_markers_for_library(
                 continue;
             }
             if introdb_lookups_remaining == 0 {
-                debug!(
+                debug!(tag = "mark",
                     library_id,
                     "TheIntroDB lookup budget for this pass is exhausted; remaining items resume on the next scan"
                 );
@@ -10787,7 +10928,7 @@ pub(crate) async fn detect_markers_for_library(
                 .await
             {
                 Ok(count) => updated += count,
-                Err(error) => warn!(
+                Err(error) => warn!(tag = "mark",
                     library_id,
                     %show,
                     season,
@@ -11135,6 +11276,46 @@ fn add_build_info_footer(mut document: String) -> String {
         document.insert_str(position, &footer);
     }
     document
+}
+
+#[cfg(test)]
+mod marker_sidecar_batch_tests {
+    use super::{markers, MarkerSidecarBatch};
+    use std::path::PathBuf;
+
+    #[test]
+    fn flushes_multiple_entries_to_one_shared_sidecar() {
+        let directory =
+            std::env::temp_dir().join(format!("harbinger-marker-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("skip_markers.json");
+        let marker = markers::PortableMarker {
+            kind: markers::MarkerKind::Intro,
+            start_ms: 1_000,
+            end_ms: 2_000,
+            final_marker: false,
+            source: "detected".to_owned(),
+            media_fingerprint: "media".to_owned(),
+            group_fingerprint: "group".to_owned(),
+        };
+        let mut batch = MarkerSidecarBatch::default();
+        for key in ["one", "two"] {
+            batch.insert(
+                PathBuf::from(&path),
+                key.to_owned(),
+                std::slice::from_ref(&marker),
+                None,
+            );
+        }
+        assert_eq!(batch.dirty.len(), 1);
+        batch.flush().unwrap();
+        let sidecar = markers::read_marker_sidecar(&path).unwrap();
+        assert_eq!(sidecar.items.len(), 2);
+        assert_eq!(sidecar.items["one"].markers.len(), 1);
+        assert_eq!(sidecar.items["two"].markers.len(), 1);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }
 
 #[cfg(test)]

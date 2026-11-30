@@ -182,6 +182,15 @@ impl Metrics {
         }
     }
 
+    pub(crate) fn set_scan_phase(&self, key: &str, phase: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(scan) = inner.scans.get_mut(key) {
+                scan.phase = phase.to_owned();
+                scan.updated_at = unix_seconds();
+            }
+        }
+    }
+
     pub(crate) fn finish_scan(&self, key: &str) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.scans.remove(key);

@@ -181,6 +181,7 @@ fn fixture() -> Fixture {
         root: Arc::new(media_dir),
         media: Arc::new(super::RwLock::new(Arc::new(vec![media]))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        metadata_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
         plex_notifications,
         media_info: Arc::new(Mutex::new(HashMap::new())),
         media_info_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -441,6 +442,7 @@ fn tv_fixture() -> Fixture {
         root: Arc::new(media_dir),
         media: Arc::new(super::RwLock::new(Arc::new(media))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        metadata_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
         plex_notifications,
         media_info: Arc::new(Mutex::new(HashMap::new())),
         media_info_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -1537,6 +1539,20 @@ async fn tv_artwork_uses_the_earliest_episode_object_directory() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(body.as_ref(), b"tv cover");
+}
+
+#[tokio::test]
+async fn missing_artwork_does_not_wait_for_a_running_inventory_scan() {
+    let fixture = fixture();
+    std::fs::remove_file(fixture.root.join("media/.hbgr/banner.jpg")).unwrap();
+    let _scan_guard = fixture.state.inventory_scan_lock.lock().await;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::plex_artwork(&fixture.state, "1-1", "banner.jpg"),
+    )
+    .await
+    .expect("artwork must not wait for the inventory scan lock");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

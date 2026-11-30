@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
-    sync::{atomic::Ordering, Arc, OnceLock},
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tracing::{info, warn};
@@ -8843,6 +8843,53 @@ pub(crate) async fn plex_art(State(state): State<AppState>, Path(id): Path<Strin
     plex_artwork(&state, &id, "banner.jpg").await
 }
 
+const ARTWORK_METADATA_SCAN_COOLDOWN: Duration = Duration::from_secs(600);
+
+/// Missing artwork must never hold up the web UI. Start at most one library
+/// metadata refresh per cooldown and return the frame fallback immediately.
+fn schedule_artwork_metadata_scan(state: &AppState, library_id: usize) {
+    static ATTEMPTS: OnceLock<Mutex<HashMap<usize, Instant>>> = OnceLock::new();
+    let token_configured = state.config.lock().is_ok_and(|config| {
+        config
+            .tmdb_bearer_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+    });
+    if !token_configured {
+        return;
+    }
+    let now = Instant::now();
+    let Ok(mut attempts) = ATTEMPTS.get_or_init(Default::default).lock() else {
+        return;
+    };
+    if attempts
+        .get(&library_id)
+        .is_some_and(|last| now.duration_since(*last) < ARTWORK_METADATA_SCAN_COOLDOWN)
+    {
+        return;
+    }
+    attempts.insert(library_id, now);
+    drop(attempts);
+
+    let state = state.clone();
+    tokio::spawn(async move {
+        let Ok(_metadata_guard) = state.metadata_scan_lock.try_lock() else {
+            return;
+        };
+        let _ = scan_library_metadata_locked(
+            State(state.clone()),
+            Path(library_id),
+            Query(ScanQuery {
+                force: Some(false),
+                path: None,
+                refresh: None,
+                assets_only: Some(false),
+            }),
+        )
+        .await;
+    });
+}
+
 pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> Response {
     let Some(media) = find_media(state, id) else {
         info!(
@@ -8945,28 +8992,7 @@ pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> 
         }
     }
     if matches!(library.kind.as_str(), "movie" | "tv") {
-        if let Ok(relative_group_path) = group_path.strip_prefix(root) {
-            let _scan_guard = state.inventory_scan_lock.lock().await;
-            let response = scan_library_metadata(
-                State(state.clone()),
-                Path(library_id - 1),
-                Query(ScanQuery {
-                    force: Some(false),
-                    path: Some(relative_group_path.to_string_lossy().into_owned()),
-                    refresh: None,
-                    assets_only: Some(false),
-                }),
-            )
-            .await;
-            if !response.status().is_success() && !response.status().is_redirection() {
-                warn!(media_id = %media.id, status = response.status().as_u16(), "metadata lookup after missing artwork failed");
-            }
-            for artwork in &artwork_paths {
-                if let Ok(bytes) = tokio::fs::read(artwork).await {
-                    return image_response("image/jpeg", bytes, 300);
-                }
-            }
-        }
+        schedule_artwork_metadata_scan(state, library_id - 1);
     }
     if filename == "cover.jpg" {
         if let Some(bytes) = plex_frame_cover(state, &media).await {
