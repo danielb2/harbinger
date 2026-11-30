@@ -56,7 +56,7 @@ pub(crate) async fn books_web_client(state: AppState, query: WebPath, user_id: S
         if exists {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "This ebook format is not supported yet. EPUB is the supported format.",
+                "This ebook format is not supported yet. EPUB, PDF, MOBI/AZW/AZW3, CBZ, and FB2 are supported.",
             )
                 .into_response();
         }
@@ -86,17 +86,17 @@ async fn book_response(
     if query.view.as_deref() == Some("overview") {
         return overview_response(state, catalog, user_id, book, library_name).await;
     }
-    if !book.format.eq_ignore_ascii_case("EPUB") {
+    if !super::catalog::is_readable_format(&book.format) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "This ebook format is not supported yet. EPUB is the supported format.",
+            "This ebook format is not supported yet. EPUB, PDF, MOBI/AZW/AZW3, CBZ, and FB2 are supported.",
         )
             .into_response();
     }
     if let Some(error) = &book.error {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("This EPUB could not be opened: {error}"),
+            format!("This {} could not be opened: {error}", book.format),
         )
             .into_response();
     }
@@ -205,7 +205,7 @@ fn library_response(
         cards.push_str(&book_card(state, book, reading, editions.len()));
     }
     if cards.is_empty() {
-        cards = r#"<p class="note empty-state" role="status">No EPUB books found in this library yet. Add EPUB files to its folders and scan.</p>"#.to_owned();
+        cards = r#"<p class="note empty-state" role="status">No books found in this library yet. Add EPUB, PDF, MOBI/AZW/AZW3, CBZ, or FB2 files to its folders and scan.</p>"#.to_owned();
     }
     let body = format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page"><header class="books-header"><a data-spa-link href="/">← Home</a><h1>{name}</h1><p>{count} book{plural}</p></header><div class="books-grid">{cards}</div></main></div>{shell}{actions}{spa}</body></html>"#,
@@ -329,7 +329,8 @@ async fn overview_response(
     } else {
         "Read"
     };
-    let read_action = (book.format.eq_ignore_ascii_case("EPUB") && book.error.is_none())
+    let read_action = book
+        .can_read()
         .then(|| {
             format!(
                 r#"<a class="button-link overview-read" data-spa-link href="{}">{read_label}</a>"#,
@@ -444,7 +445,8 @@ async fn overview_response(
     let formats = editions
         .iter()
         .map(|edition| {
-            let read = (edition.format.eq_ignore_ascii_case("EPUB") && edition.error.is_none())
+            let read = edition
+                .can_read()
                 .then(|| {
                     format!(
                         r#"<a class="button-link button-secondary" data-spa-link href="{}">Read</a>"#,
@@ -458,7 +460,7 @@ async fn overview_response(
             format!(
                 r#"<li><span class="format-name">{}</span><span class="format-detail">{} · {}</span>{}<span class="format-actions">{} <a class="button-link button-secondary" href="{}" download>Download</a></span></li>"#,
                 html(&edition.format),
-                html(&format!("{} chapters", edition.chapters.len())),
+                html(&format_detail(edition)),
                 html(&format_size(edition.size)),
                 library.unwrap_or_default(),
                 read,
@@ -559,6 +561,15 @@ fn matched_source_markup(book: &super::catalog::Book) -> String {
         provider_name = html(provider_name),
         title = html(title),
     )
+}
+
+fn format_detail(edition: &super::catalog::Book) -> String {
+    let count = edition.chapters.len();
+    if edition.format.eq_ignore_ascii_case("PDF") || edition.format.eq_ignore_ascii_case("CBZ") {
+        format!("{count} page{}", if count == 1 { "" } else { "s" })
+    } else {
+        format!("{count} chapters")
+    }
 }
 
 fn format_size(bytes: u64) -> String {
@@ -877,7 +888,7 @@ async fn reader_response(
     if let Some(error) = &book.error {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("This EPUB could not be opened: {error}"),
+            format!("This {} could not be opened: {error}", book.format),
         )
             .into_response();
     }
@@ -910,7 +921,7 @@ async fn reader_response(
             Ok(Err(error)) => {
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("This EPUB could not be read: {error}"),
+                    format!("This {} could not be read: {error}", book.format),
                 )
                     .into_response()
             }

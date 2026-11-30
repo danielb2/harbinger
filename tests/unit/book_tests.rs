@@ -15,6 +15,18 @@ fn book_key_is_stable_and_scoped_by_library() {
 }
 
 #[test]
+fn readable_formats_include_pdf_kindle_and_comics() {
+    for format in [
+        "EPUB", "epub", "PDF", "pdf", "MOBI", "mobi", "AZW", "azw3", "CBZ", "cbz", "FB2", "fb2",
+    ] {
+        assert!(catalog::is_readable_format(format), "{format}");
+    }
+    for format in ["CBR", "CB7", "KFX"] {
+        assert!(!catalog::is_readable_format(format), "{format}");
+    }
+}
+
+#[test]
 fn book_item_id_is_stable_and_scoped() {
     let id = catalog::book_id(0, "Author/Book.epub");
     assert_eq!(id, catalog::book_id(0, "Author/Book.epub"));

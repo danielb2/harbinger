@@ -1415,9 +1415,10 @@ fn annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut offset = 0;
     while offset + 3 <= data.len() {
-        let prefix = if data.get(offset..offset + 4) == Some(&[0, 0, 0, 1]) {
+        let remaining = &data[offset..];
+        let prefix = if remaining.starts_with(&[0, 0, 0, 1]) {
             4
-        } else if data.get(offset..offset + 3) == Some(&[0, 0, 1]) {
+        } else if remaining.starts_with(&[0, 0, 1]) {
             3
         } else {
             offset += 1;

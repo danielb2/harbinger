@@ -79,6 +79,9 @@ fn inventory_request_path(path: &str, fixture: &Fixture) -> String {
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 static LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// The book catalog is a process-wide cache. Serialize tests that rebuild or
+// read it so one fixture cannot invalidate another test's catalog mid-request.
+static BOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Fixture {
     app: Router,
@@ -12016,35 +12019,206 @@ const TINY_PNG: &[u8] = &[
 ];
 
 fn write_test_epub_named(path: &Path, title: &str, author: &str) {
-    use rbook::epub::{Epub, EpubChapter};
+    write_test_epub_with_series(path, title, author, None);
+}
+
+fn write_test_epub_with_series(
+    path: &Path,
+    title: &str,
+    author: &str,
+    series: Option<(&str, &str)>,
+) {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    fn xml(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    let series_meta = series
+        .map(|(name, index)| {
+            format!(
+                r#"<meta name="calibre:series" content="{name}"/><meta name="calibre:series_index" content="{index}"/>"#,
+                name = xml(name),
+                index = xml(index)
+            )
+        })
+        .unwrap_or_default();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    Epub::builder()
-        .identifier("urn:test:book")
-        .title(title)
-        .author(author)
-        .language("en")
-        .chapter(vec![
-            EpubChapter::new("Chapter One")
-                .href("c1.xhtml")
-                .xhtml_body("<h1>One</h1><p>Hello world.</p>"),
-            EpubChapter::new("Chapter Two")
-                .href("c2.xhtml")
-                .xhtml_body("<h1>Two</h1><p>Second chapter.</p>"),
-        ])
-        .write()
-        .compression(0)
-        .save(path)
-        .unwrap();
+    let file = std::fs::File::create(path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    zip.start_file("mimetype", stored).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+    let container = r#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+    zip.start_file("META-INF/container.xml", deflated).unwrap();
+    zip.write_all(container.as_bytes()).unwrap();
+    let opf = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:test:book</dc:identifier>
+    <dc:title>{title}</dc:title>
+    <dc:creator>{author}</dc:creator>
+    <dc:language>en</dc:language>
+    {series_meta}
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="ch1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>"#,
+        title = xml(title),
+        author = xml(author),
+        series_meta = series_meta
+    );
+    zip.start_file("OEBPS/content.opf", deflated).unwrap();
+    zip.write_all(opf.as_bytes()).unwrap();
+    let ncx = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:test:book"/></head>
+  <docTitle><text>{title}</text></docTitle>
+  <navMap>
+    <navPoint id="np1" playOrder="1"><navLabel><text>Chapter One</text></navLabel><content src="c1.xhtml"/></navPoint>
+    <navPoint id="np2" playOrder="2"><navLabel><text>Chapter Two</text></navLabel><content src="c2.xhtml"/></navPoint>
+  </navMap>
+</ncx>"#,
+        title = xml(title)
+    );
+    zip.start_file("OEBPS/toc.ncx", deflated).unwrap();
+    zip.write_all(ncx.as_bytes()).unwrap();
+    for (name, body) in [
+        (
+            "OEBPS/c1.xhtml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>One</title></head><body><h1>One</h1><p>Hello world.</p></body></html>"#,
+        ),
+        (
+            "OEBPS/c2.xhtml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Two</title></head><body><h1>Two</h1><p>Second chapter.</p></body></html>"#,
+        ),
+    ] {
+        zip.start_file(name, deflated).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+fn write_test_pdf(path: &Path, title: &str, author: &str) {
+    let source = path.with_extension("source.epub");
+    write_test_epub_named(&source, title, author);
+    let book = ebook_rs::Book::from_file(&source).unwrap();
+    std::fs::write(path, book.export_pdf_bytes().unwrap()).unwrap();
+    let _ = std::fs::remove_file(source);
+}
+
+fn write_test_mobi_and_azw3(epub: &Path) {
+    let book = ebook_rs::Book::from_file(epub).unwrap();
+    std::fs::write(
+        epub.with_extension("mobi"),
+        book.export_mobi_bytes().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        epub.with_extension("azw3"),
+        book.export_azw3_bytes().unwrap(),
+    )
+    .unwrap();
+}
+
+fn write_test_cbz(path: &Path) {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for page in ["001.png", "002.png"] {
+        zip.start_file(page, options).unwrap();
+        zip.write_all(TINY_PNG).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+fn write_test_fb2(path: &Path, title: &str, author: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description>
+    <title-info>
+      <book-title>{title}</book-title>
+      <author><first-name>{author}</first-name></author>
+      <lang>en</lang>
+    </title-info>
+  </description>
+  <body>
+    <section>
+      <title><p>Chapter One</p></title>
+      <p>Hello FB2 world.</p>
+    </section>
+  </body>
+</FictionBook>"#
+        ),
+    )
+    .unwrap();
+}
+
+fn add_books_library(fixture: &Fixture, name: &str, directory: &Path) {
+    let canonical = std::fs::canonicalize(directory).unwrap();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries.push(ConfigLibrary {
+            name: name.to_owned(),
+            kind: "books".to_owned(),
+            folders: vec![canonical],
+            show_recently_added: true,
+            show_continue_watching: true,
+            scan_enabled: true,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        });
+        sync_config_libraries(&fixture.db.lock().unwrap(), &config).unwrap();
+    }
+    crate::books::catalog::clear_cache();
 }
 
 #[tokio::test]
 async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
     let books_dir = fixture.root.join("media/books");
     let book_path = books_dir.join("Author/Book.epub");
     write_test_epub(&book_path);
     write_test_epub(&books_dir.join("Author/Book Copy.epub"));
-    std::fs::write(books_dir.join("Author/Notes.pdf"), b"%PDF-1.4\n").unwrap();
+    write_test_pdf(&books_dir.join("Author/Notes.pdf"), "Notes", "Test Author");
+    std::fs::write(books_dir.join("Author/Broken.cbr"), b"Rar!\x1a\x07\x00").unwrap();
     std::fs::write(books_dir.join("Author/cover.png"), TINY_PNG).unwrap();
     write_test_epub_named(
         &books_dir.join(
@@ -12072,27 +12246,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         "This Inevitable Ruin",
         "Matt Dinniman",
     );
-    let canonical_books = std::fs::canonicalize(&books_dir).unwrap();
-    {
-        let mut config = fixture.config.lock().unwrap();
-        config.libraries.push(ConfigLibrary {
-            name: "Ebooks".to_owned(),
-            kind: "books".to_owned(),
-            folders: vec![canonical_books],
-            show_recently_added: true,
-            show_continue_watching: true,
-            scan_enabled: true,
-            scan_interval_value: 5,
-            scan_interval_unit: "minutes".to_owned(),
-            plex_agent: None,
-            plex_scanner: None,
-            plex_language: None,
-            metadata_agent_provider_group_id: None,
-            plex_preferences: None,
-        });
-        sync_config_libraries(&fixture.db.lock().unwrap(), &config).unwrap();
-    }
-    crate::books::catalog::clear_cache();
+    add_books_library(&fixture, "Ebooks", &books_dir);
     let book_id = crate::books::catalog::Catalog::load_async(&fixture.state)
         .await
         .find(1, "Author/Book.epub")
@@ -12118,7 +12272,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("?id="));
     assert!(body.contains("data-item-id=\""));
     assert!(body.contains("Notes"));
-    assert!(body.contains("PDF · This format is not supported yet."));
+    assert!(body.contains("CBR · This format is not supported yet."));
 
     write_test_epub_named(
         &books_dir.join("Author/Late Arrival.epub"),
@@ -12152,9 +12306,28 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
 
-    let unsupported_uri = format!("/?library=1&path={}", super::url_encode("Author/Notes.pdf"));
+    let unsupported_uri = format!(
+        "/?library=1&path={}",
+        super::url_encode("Author/Broken.cbr")
+    );
     let response = send(&fixture.app, Method::GET, &unsupported_uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let pdf_uri = format!("/?library=1&path={}", super::url_encode("Author/Notes.pdf"));
+    let response = send(&fixture.app, Method::GET, &pdf_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Hello world."));
+    assert!(body.contains("Page 1"));
+    let pdf_overview_uri = format!("{pdf_uri}&view=overview");
+    let response = send(&fixture.app, Method::GET, &pdf_overview_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("overview-read"));
+    assert!(body.contains("PDF"));
+    assert!(body.contains("1 page"));
 
     let reader_uri = format!("/?library=1&path={}", super::url_encode("Author/Book.epub"));
     let response = send(&fixture.app, Method::GET, &reader_uri, Body::empty()).await;
@@ -12575,7 +12748,147 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
 }
 
 #[tokio::test]
+async fn web_book_library_reads_mobi_azw3_and_pdf() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/books/formats");
+    let epub_path = books_dir.join("Author/Formats Test.epub");
+    write_test_epub_named(&epub_path, "Formats Test", "Format Author");
+    write_test_mobi_and_azw3(&epub_path);
+    write_test_pdf(
+        &books_dir.join("Author/Formats Test.pdf"),
+        "Formats Test",
+        "Format Author",
+    );
+    add_books_library(&fixture, "Formats", &books_dir);
+
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    for (path, format) in [
+        ("Author/Formats Test.epub", "EPUB"),
+        ("Author/Formats Test.mobi", "MOBI"),
+        ("Author/Formats Test.azw3", "AZW3"),
+        ("Author/Formats Test.pdf", "PDF"),
+    ] {
+        let book = catalog
+            .find(1, path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert_eq!(book.format, format);
+        assert!(book.error.is_none(), "{path} failed: {:?}", book.error);
+        assert!(book.can_read());
+        assert!(!book.chapters.is_empty());
+    }
+
+    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Formats Test"));
+    assert!(body.contains("4 editions"));
+    assert!(!body.contains("This format is not supported yet."));
+
+    for (path, chapter_title) in [
+        ("Author/Formats Test.mobi", "Chapter 1"),
+        ("Author/Formats Test.azw3", "Chapter 1"),
+        ("Author/Formats Test.pdf", "Page 1"),
+    ] {
+        let uri = format!("/?library=1&path={}", super::url_encode(path));
+        let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("Hello world."), "{path}");
+        assert!(body.contains(chapter_title), "{path}");
+        assert!(body.contains("data-reader-viewport"), "{path}");
+    }
+
+    let pdf_id = catalog
+        .find(1, "Author/Formats Test.pdf")
+        .unwrap()
+        .id
+        .clone();
+    let response = send_json(
+        &fixture.app,
+        "/web/book-progress",
+        serde_json::json!({
+            "item_id": pdf_id,
+            "chapter": 0,
+            "offset": 0.5
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn web_book_library_reads_cbz_and_fb2() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/books/comics");
+    write_test_cbz(&books_dir.join("Comic.cbz"));
+    write_test_fb2(&books_dir.join("Story.fb2"), "Story", "Test Author");
+    std::fs::write(books_dir.join("Broken.cbr"), b"Rar!\x1a\x07\x00").unwrap();
+    add_books_library(&fixture, "Comics", &books_dir);
+
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    for (path, format) in [("Comic.cbz", "CBZ"), ("Story.fb2", "FB2")] {
+        let book = catalog
+            .find(1, path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert_eq!(book.format, format);
+        assert!(book.error.is_none(), "{path} failed: {:?}", book.error);
+        assert!(book.can_read());
+        assert!(!book.chapters.is_empty());
+    }
+    let broken = catalog.find(1, "Broken.cbr").unwrap();
+    assert_eq!(broken.format, "CBR");
+    assert!(!broken.can_read());
+
+    let cbz_uri = format!("/?library=1&path={}", super::url_encode("Comic.cbz"));
+    let response = send(&fixture.app, Method::GET, &cbz_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Page 1"));
+    assert!(
+        body.contains("data:image/png"),
+        "CBZ page images should be inlined"
+    );
+    assert!(body.contains("data-reader-viewport"));
+
+    let fb2_uri = format!("/?library=1&path={}", super::url_encode("Story.fb2"));
+    let response = send(&fixture.app, Method::GET, &fb2_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Hello FB2 world."));
+    assert!(body.contains("data-reader-viewport"));
+
+    let broken_uri = format!("/?library=1&path={}", super::url_encode("Broken.cbr"));
+    let response = send(&fixture.app, Method::GET, &broken_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn embedded_epub_series_survives_the_reader_engine() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/books/series");
+    write_test_epub_with_series(
+        &books_dir.join("Series.epub"),
+        "Series Book",
+        "Series Author",
+        Some(("Test Series", "2")),
+    );
+    add_books_library(&fixture, "Series", &books_dir);
+
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog.find(1, "Series.epub").unwrap();
+    assert_eq!(book.series.as_deref(), Some("Test Series #2"));
+}
+
+#[tokio::test]
 async fn embedded_book_metadata_outranks_automatic_match_until_manual_override() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
     let books_dir = fixture.root.join("media/embedded-trust");
     write_test_epub_named(
@@ -12669,6 +12982,7 @@ async fn embedded_book_metadata_outranks_automatic_match_until_manual_override()
 
 #[tokio::test]
 async fn book_related_endpoint_finds_matching_audiobook() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
     let fixture =
         audiobook_web_fixture_with_metadata("book-related-audio", "A related description.");
     let books_dir = fixture.root.join("books");
@@ -12724,6 +13038,7 @@ async fn book_related_endpoint_finds_matching_audiobook() {
 
 #[tokio::test]
 async fn cross_reference_links_every_medium_in_both_directions() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture_with_metadata("cross-reference-all", "Related.");
     let books_dir = fixture.root.join("cross-books");
     write_test_epub_named(
@@ -12924,6 +13239,7 @@ async fn cross_reference_links_every_medium_in_both_directions() {
 
 #[tokio::test]
 async fn nested_book_folders_do_not_duplicate_a_book() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
     let books_dir = fixture.root.join("nested-books");
     let nested = books_dir.join("Fantasy");
@@ -12961,6 +13277,7 @@ async fn nested_book_folders_do_not_duplicate_a_book() {
 
 #[tokio::test]
 async fn book_rename_keeps_content_identity_and_sidecar_metadata() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
     let books_dir = fixture.root.join("rename-books");
     let old_path = books_dir.join("Author/Old Name.epub");

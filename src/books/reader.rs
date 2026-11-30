@@ -1,30 +1,32 @@
 use super::catalog::Book;
+// One pure-Rust engine handles every supported ebook format. This keeps the
+// catalog, reader, metadata, and asset paths identical across EPUB, PDF,
+// MOBI/AZW/AZW3, CBZ, and FB2.
+use ebook_rs::Book as EbookBook;
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
-use rbook::epub::rewrite::{EpubRewriteOptions, PathRewrite};
-use rbook::epub::Epub;
 use std::sync::{Arc, Mutex, OnceLock};
 
-const EPUB_CACHE_SIZE: usize = 8;
+const DOCUMENT_CACHE_SIZE: usize = 4;
 
-static EPUB_CACHE: OnceLock<Mutex<Vec<(String, Arc<Epub>)>>> = OnceLock::new();
+static DOCUMENT_CACHE: OnceLock<Mutex<Vec<(String, Arc<EbookBook>)>>> = OnceLock::new();
 
-fn epub_for(book: &Book) -> Result<Arc<Epub>, String> {
-    let cache = EPUB_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+fn document_for(book: &Book) -> Result<Arc<EbookBook>, String> {
+    let cache = DOCUMENT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(cache) = cache.lock() {
-        if let Some((_, epub)) = cache.iter().find(|(id, _)| id == &book.id) {
-            return Ok(epub.clone());
+        if let Some((_, document)) = cache.iter().find(|(id, _)| id == &book.id) {
+            return Ok(document.clone());
         }
     }
-    let epub = Arc::new(Epub::open(&book.path).map_err(|error| error.to_string())?);
+    let document = Arc::new(super::mobi::open_book(&book.path, &book.format)?);
     if let Ok(mut cache) = cache.lock() {
         cache.retain(|(id, _)| id != &book.id);
-        cache.push((book.id.clone(), epub.clone()));
-        if cache.len() > EPUB_CACHE_SIZE {
+        cache.push((book.id.clone(), document.clone()));
+        if cache.len() > DOCUMENT_CACHE_SIZE {
             cache.remove(0);
         }
     }
-    Ok(epub)
+    Ok(document)
 }
 
 pub(crate) fn render_chapter(
@@ -32,27 +34,20 @@ pub(crate) fn render_chapter(
     chapter: usize,
     asset_base: &str,
 ) -> Result<(String, usize), String> {
-    let epub = epub_for(book)?;
-    let spine = epub.spine();
-    let count = spine.len();
+    let document = document_for(book)?;
+    let count = document.sections().len();
     if count == 0 {
-        return Err("This EPUB has no readable chapters.".to_owned());
+        return Err(format!("This {} has no readable pages.", book.format));
     }
     let chapter = chapter.min(count - 1);
-    let entry = spine
-        .get(chapter)
-        .ok_or_else(|| "Chapter is unavailable.".to_owned())?;
-    let href = entry
-        .manifest_entry()
-        .ok_or_else(|| "Chapter is missing from the EPUB manifest.".to_owned())?
-        .href()
-        .path()
-        .to_string();
-    let rewrite = EpubRewriteOptions::default().rewrite_paths(PathRewrite::root_relative());
-    let content = epub
-        .read_resource_str_with(&href, &rewrite)
-        .or_else(|_| epub.read_resource_str(&href))
+    let section = document
+        .get_section(chapter)
         .map_err(|error| error.to_string())?;
+    let content = if section.processed_html.trim().is_empty() {
+        section.raw_html
+    } else {
+        section.processed_html
+    };
     Ok((sanitize_chapter(&content, asset_base), count))
 }
 
@@ -68,6 +63,7 @@ fn sanitize_chapter(content: &str, asset_base: &str) -> String {
         .replace("href='", "data-href='");
     let mut builder = ammonia::Builder::default();
     builder
+        .add_url_schemes(std::iter::once("data"))
         .add_tags([
             "img",
             "figure",
@@ -107,9 +103,9 @@ fn body_fragment(content: &str) -> &str {
     &content[content_start..content_start + end]
 }
 
-pub(crate) fn epub_series(epub: &Epub) -> Option<String> {
-    let location = epub.package().location().to_string();
-    let xml = epub.read_resource_str(&location).ok()?;
+pub(crate) fn document_series(document: &EbookBook) -> Option<String> {
+    let location = document.opf().opf_path.clone();
+    let xml = document.archive().read_string(&location).ok()?;
     let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut calibre_series = None;
@@ -243,8 +239,17 @@ fn normalize_series_index(value: &str) -> String {
 }
 
 pub(crate) fn embedded_cover(book: &Book) -> Option<Vec<u8>> {
-    let epub = epub_for(book).ok()?;
-    epub.manifest().cover_image()?.read_bytes().ok()
+    if let Some(cover) = document_for(book)
+        .ok()
+        .and_then(|document| document.cover_image())
+        .map(|(bytes, _)| bytes)
+    {
+        return Some(cover);
+    }
+    if super::mobi::is_mobi_family(&book.format) {
+        return super::mobi::read_info(&book.path)?.cover;
+    }
+    None
 }
 
 pub(crate) fn read_asset(book: &Book, asset: &str) -> Option<(Vec<u8>, &'static str)> {
@@ -255,26 +260,5 @@ pub(crate) fn read_asset(book: &Book, asset: &str) -> Option<(Vec<u8>, &'static 
     {
         return None;
     }
-    let epub = epub_for(book).ok()?;
-    let absolute = format!("/{asset}");
-    let bytes = epub.read_resource_bytes(&absolute).ok()?;
-    let content_type = match asset
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "css" => "text/css; charset=utf-8",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        _ => "application/octet-stream",
-    };
-    Some((bytes, content_type))
+    document_for(book).ok()?.get_resource_bytes(asset).ok()
 }

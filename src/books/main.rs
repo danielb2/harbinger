@@ -6,6 +6,8 @@ pub(crate) mod catalog;
 pub(crate) mod matching;
 #[path = "metadata.rs"]
 pub(crate) mod metadata;
+#[path = "mobi.rs"]
+pub(crate) mod mobi;
 #[path = "progress.rs"]
 pub(crate) mod progress;
 #[path = "reader.rs"]

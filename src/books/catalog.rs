@@ -1,5 +1,5 @@
 use crate::harbinger::{AppState, Config};
-use rbook::epub::Epub;
+use ebook_rs::Book as EbookBook;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -96,6 +96,10 @@ impl Book {
         self.cover_path
             .as_ref()
             .map(|_| format!("/web/book-cover/{}?v={}", self.id, self.cover_modified))
+    }
+
+    pub(crate) fn can_read(&self) -> bool {
+        self.error.is_none() && is_readable_format(&self.format)
     }
 }
 
@@ -372,7 +376,7 @@ fn load_book(
         .and_then(|metadata| metadata.get("coverKept"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let isbn = super::metadata::text(stored.as_ref(), "isbn");
+    let stored_isbn = super::metadata::text(stored.as_ref(), "isbn");
     let format = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -397,226 +401,218 @@ fn load_book(
             .unwrap_or(rel_path)
             .to_owned()
     });
-    if !format.eq_ignore_ascii_case("EPUB") {
-        let title_series = series_with_index_from_title(&fallback_title);
-        let cover_path = super::metadata::cover(&sidecar);
-        let cover_modified = cover_version(cover_path.as_ref());
-        return Book {
-            id,
-            key,
-            content_hash,
-            library_index,
-            library_name: library_name.to_owned(),
-            rel_path: rel_path.to_owned(),
-            path: path.to_path_buf(),
-            format,
-            title: fallback_title,
-            author: stored_author,
-            chapters: Vec::new(),
-            cover_path,
-            modified,
-            size,
-            description,
-            series: merge_series(None, stored_series, filename_series.or(title_series)),
-            genres,
-            tags,
-            published_year,
-            publisher,
-            rating,
-            ratings_count,
-            provider,
-            provider_id,
-            matched_title,
-            manual_match,
-            cover_kept,
-            isbn,
-            cover_modified,
-            error: Some("This format is not supported yet.".to_owned()),
+    let mut book = Book {
+        id: id.clone(),
+        key,
+        content_hash,
+        library_index,
+        library_name: library_name.to_owned(),
+        rel_path: rel_path.to_owned(),
+        path: path.to_path_buf(),
+        format: format.clone(),
+        title: fallback_title.clone(),
+        author: stored_author.clone(),
+        chapters: Vec::new(),
+        cover_path: super::metadata::cover(&sidecar),
+        modified,
+        size,
+        description: description.clone(),
+        series: merge_series(
+            None,
+            stored_series.clone(),
+            filename_series
+                .clone()
+                .or_else(|| series_with_index_from_title(&fallback_title)),
+        ),
+        genres,
+        tags,
+        published_year,
+        publisher: publisher.clone(),
+        rating,
+        ratings_count,
+        provider,
+        provider_id,
+        matched_title,
+        manual_match,
+        cover_kept,
+        isbn: stored_isbn.clone(),
+        cover_modified: 0,
+        error: None,
+    };
+    if is_readable_format(&format) {
+        let mobi_info = if super::mobi::is_mobi_family(&format) {
+            super::mobi::read_info(path)
+        } else {
+            None
         };
-    }
-    match Epub::open(path) {
-        Ok(epub) => {
-            let embedded_title = epub
-                .metadata()
-                .title()
-                .map(|title| title.value().to_owned())
-                .filter(|title| !title.trim().is_empty());
-            let embedded_author = epub
-                .metadata()
-                .creators()
-                .next()
-                .map(|creator| creator.value().to_owned())
-                .filter(|author| !author.trim().is_empty());
-            // Embedded file metadata is the highest-trust source. A match the
-            // user explicitly confirmed may override it; discovered metadata
-            // only fills fields the file does not provide.
-            let title = if manual_match {
-                stored_title.or(embedded_title)
-            } else {
-                embedded_title.or(stored_title)
+        match super::mobi::open_book(path, &format) {
+            Ok(document) => {
+                let metadata = document.metadata();
+                let embedded_title = Some(metadata.title.clone())
+                    .filter(|title| !title.trim().is_empty())
+                    .or_else(|| mobi_info.as_ref().and_then(|info| info.title.clone()));
+                let embedded_author = metadata
+                    .creators
+                    .first()
+                    .cloned()
+                    .filter(|author| !author.trim().is_empty())
+                    .or_else(|| mobi_info.as_ref().and_then(|info| info.author.clone()));
+                let embedded_description = metadata
+                    .description
+                    .clone()
+                    .filter(|description| !description.trim().is_empty())
+                    .or_else(|| mobi_info.as_ref().and_then(|info| info.description.clone()));
+                let embedded_publisher = metadata
+                    .publisher()
+                    .map(str::to_owned)
+                    .filter(|publisher| !publisher.trim().is_empty())
+                    .or_else(|| mobi_info.as_ref().and_then(|info| info.publisher.clone()));
+                let embedded_isbn = mobi_info.as_ref().and_then(|info| info.isbn.clone());
+                let embedded_year = mobi_info
+                    .as_ref()
+                    .and_then(|info| info.published_year.clone());
+                // Embedded file metadata is the highest-trust source. A match the
+                // user explicitly confirmed may override it; discovered metadata
+                // only fills fields the file does not provide.
+                book.title = if manual_match {
+                    stored_title.or(embedded_title)
+                } else {
+                    embedded_title.or(stored_title)
+                }
+                .unwrap_or(fallback_title);
+                book.author = if manual_match {
+                    stored_author.or(embedded_author)
+                } else {
+                    embedded_author.or(stored_author)
+                };
+                book.description = if manual_match {
+                    description.or(embedded_description)
+                } else {
+                    embedded_description.or(description)
+                };
+                book.publisher = if manual_match {
+                    publisher.or(embedded_publisher)
+                } else {
+                    embedded_publisher.or(publisher)
+                };
+                book.isbn = if manual_match {
+                    stored_isbn.clone().or(embedded_isbn)
+                } else {
+                    embedded_isbn.or_else(|| stored_isbn.clone())
+                };
+                let stored_year = book.published_year.take();
+                book.published_year = if manual_match {
+                    stored_year.or(embedded_year)
+                } else {
+                    embedded_year.or(stored_year)
+                };
+                book.chapters = document_chapters(&document, &format);
+                let embedded_series = if format.eq_ignore_ascii_case("EPUB") {
+                    super::reader::document_series(&document)
+                } else {
+                    None
+                };
+                let title_series = series_with_index_from_title(&book.title);
+                book.series = merge_series(
+                    embedded_series,
+                    stored_series,
+                    filename_series.or(title_series),
+                );
+                book.cover_path = book
+                    .cover_path
+                    .take()
+                    .or_else(|| cached_cover(&id, cover_dir))
+                    .or_else(|| extract_document_cover(&document, &id, cover_dir))
+                    .or_else(|| {
+                        mobi_info
+                            .as_ref()
+                            .and_then(|info| info.cover.as_deref())
+                            .and_then(|bytes| store_cover(bytes, &id, cover_dir))
+                    });
             }
-            .unwrap_or(fallback_title);
-            let author = if manual_match {
-                stored_author.or(embedded_author)
-            } else {
-                embedded_author.or(stored_author)
-            };
-            let embedded_description = epub
-                .metadata()
-                .description()
-                .map(|description| description.value().to_owned())
-                .filter(|description| !description.trim().is_empty());
-            let embedded_publisher = epub
-                .metadata()
-                .publishers()
-                .next()
-                .map(|publisher| publisher.value().to_owned())
-                .filter(|publisher| !publisher.trim().is_empty());
-            let description = if manual_match {
-                description.or(embedded_description)
-            } else {
-                embedded_description.or(description)
-            };
-            let publisher = if manual_match {
-                publisher.or(embedded_publisher)
-            } else {
-                embedded_publisher.or(publisher)
-            };
-            let chapters = chapters(&epub);
-            let embedded_series = super::reader::epub_series(&epub);
-            let title_series = series_with_index_from_title(&title);
-            let series = merge_series(
-                embedded_series,
-                stored_series,
-                filename_series.or(title_series),
-            );
-            let cover_path =
-                super::metadata::cover(&sidecar).or_else(|| extract_cover(&epub, &id, cover_dir));
-            let cover_modified = cover_version(cover_path.as_ref());
-            Book {
-                id,
-                key,
-                content_hash,
-                library_index,
-                library_name: library_name.to_owned(),
-                rel_path: rel_path.to_owned(),
-                path: path.to_path_buf(),
-                format,
-                title,
-                author,
-                chapters,
-                cover_path,
-                modified,
-                size,
-                description,
-                series,
-                genres,
-                tags,
-                published_year,
-                publisher,
-                rating,
-                ratings_count,
-                provider,
-                provider_id,
-                matched_title,
-                manual_match,
-                cover_kept,
-                isbn,
-                cover_modified,
-                error: None,
+            Err(error) => {
+                if let Some(info) = &mobi_info {
+                    book.title = if manual_match {
+                        stored_title.clone().or_else(|| info.title.clone())
+                    } else {
+                        info.title.clone().or_else(|| stored_title.clone())
+                    }
+                    .unwrap_or(fallback_title);
+                    book.author = if manual_match {
+                        stored_author.clone().or_else(|| info.author.clone())
+                    } else {
+                        info.author.clone().or_else(|| stored_author.clone())
+                    };
+                    book.description = if manual_match {
+                        description.clone().or_else(|| info.description.clone())
+                    } else {
+                        info.description.clone().or_else(|| description.clone())
+                    };
+                    book.publisher = if manual_match {
+                        publisher.clone().or_else(|| info.publisher.clone())
+                    } else {
+                        info.publisher.clone().or_else(|| publisher.clone())
+                    };
+                    book.isbn = if manual_match {
+                        stored_isbn.clone().or_else(|| info.isbn.clone())
+                    } else {
+                        info.isbn.clone().or_else(|| stored_isbn.clone())
+                    };
+                    let stored_year = book.published_year.take();
+                    book.published_year = if manual_match {
+                        stored_year.or_else(|| info.published_year.clone())
+                    } else {
+                        info.published_year.clone().or(stored_year)
+                    };
+                    book.cover_path = book
+                        .cover_path
+                        .take()
+                        .or_else(|| cached_cover(&id, cover_dir))
+                        .or_else(|| {
+                            info.cover
+                                .as_deref()
+                                .and_then(|bytes| store_cover(bytes, &id, cover_dir))
+                        });
+                }
+                book.error = Some(error);
             }
         }
-        Err(error) => {
-            let title_series = series_with_index_from_title(&fallback_title);
-            let cover_path = super::metadata::cover(&sidecar);
-            let cover_modified = cover_version(cover_path.as_ref());
-            Book {
-                id,
-                key,
-                content_hash,
-                library_index,
-                library_name: library_name.to_owned(),
-                rel_path: rel_path.to_owned(),
-                path: path.to_path_buf(),
-                format,
-                title: fallback_title,
-                author: stored_author,
-                chapters: Vec::new(),
-                cover_path,
-                modified,
-                size,
-                description,
-                series: merge_series(None, stored_series, filename_series.or(title_series)),
-                genres,
-                tags,
-                published_year,
-                publisher,
-                rating,
-                ratings_count,
-                provider,
-                provider_id,
-                matched_title,
-                manual_match,
-                cover_kept,
-                isbn,
-                cover_modified,
-                error: Some(error.to_string()),
-            }
-        }
+    } else {
+        book.error = Some("This format is not supported yet.".to_owned());
     }
+    book.cover_modified = cover_version(book.cover_path.as_ref());
+    book
 }
 
-fn chapters(epub: &Epub) -> Vec<Chapter> {
-    let mut labels = HashMap::new();
-    if let Some(contents) = epub.toc().contents() {
-        for entry in contents.flatten() {
-            if let Some(href) = entry.href() {
-                let path = normalize_href(&href.path().to_string());
-                labels
-                    .entry(path)
-                    .or_insert_with(|| entry.label().to_owned());
-            }
-        }
-    }
-    let mut chapters = Vec::new();
-    for entry in epub.spine().iter() {
-        let Some(manifest_entry) = entry.manifest_entry() else {
-            continue;
-        };
-        let href = manifest_entry.href().path().to_string();
-        let normalized = normalize_href(&href);
-        let title = labels
-            .iter()
-            .find(|(candidate, _)| {
-                *candidate == &normalized
-                    || candidate.ends_with(&normalized)
-                    || normalized.ends_with(candidate.as_str())
-            })
-            .map(|(_, label)| label.clone())
-            .unwrap_or_else(|| format!("Chapter {}", chapters.len() + 1));
-        chapters.push(Chapter { title });
-    }
-    chapters
+fn cached_cover(id: &str, cover_dir: &Path) -> Option<PathBuf> {
+    let directory = cover_dir.join(&id[..2.min(id.len())]);
+    std::fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(id))
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        matches!(
+                            extension.to_ascii_lowercase().as_str(),
+                            "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif"
+                        )
+                    })
+        })
 }
 
-fn normalize_href(href: &str) -> String {
-    let mut parts = Vec::new();
-    for part in href.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    parts.join("/")
+fn extract_document_cover(document: &EbookBook, id: &str, cover_dir: &Path) -> Option<PathBuf> {
+    let (bytes, _) = document.cover_image()?;
+    store_cover(&bytes, id, cover_dir)
 }
 
-fn extract_cover(epub: &Epub, id: &str, cover_dir: &Path) -> Option<PathBuf> {
-    let cover = epub.manifest().cover_image()?;
-    let bytes = cover.read_bytes().ok()?;
-    let extension = crate::audiobookshelf::scanner::image_extension(&bytes)?;
+fn store_cover(bytes: &[u8], id: &str, cover_dir: &Path) -> Option<PathBuf> {
+    let extension = crate::audiobookshelf::scanner::image_extension(bytes)?;
     let directory = cover_dir.join(&id[..2.min(id.len())]);
     std::fs::create_dir_all(&directory).ok()?;
     let path = directory.join(format!("{id}.{extension}"));
@@ -624,6 +620,57 @@ fn extract_cover(epub: &Epub, id: &str, cover_dir: &Path) -> Option<PathBuf> {
         std::fs::write(&path, bytes).ok()?;
     }
     Some(path)
+}
+
+fn document_chapters(document: &EbookBook, format: &str) -> Vec<Chapter> {
+    let mut labels = HashMap::new();
+    collect_toc_labels(document.toc(), &mut labels);
+    document
+        .sections()
+        .iter()
+        .enumerate()
+        .map(|(index, section)| {
+            let title = labels
+                .get(&section.full_path)
+                .or_else(|| labels.get(&section.href))
+                .cloned()
+                .or_else(|| {
+                    labels
+                        .iter()
+                        .find(|(href, _)| {
+                            href.ends_with(&section.href) || section.href.ends_with(href.as_str())
+                        })
+                        .map(|(_, label)| label.clone())
+                })
+                .unwrap_or_else(|| {
+                    if format.eq_ignore_ascii_case("PDF") {
+                        format!("Page {}", index + 1)
+                    } else {
+                        format!("Chapter {}", index + 1)
+                    }
+                });
+            // MOBI parsers emit generic "Section N" labels; present them the
+            // same way as EPUB spine chapters.
+            let title = title
+                .strip_prefix("Section ")
+                .filter(|_| !format.eq_ignore_ascii_case("PDF"))
+                .map(|number| format!("Chapter {number}"))
+                .unwrap_or(title);
+            Chapter { title }
+        })
+        .collect()
+}
+
+fn collect_toc_labels(points: &[ebook_rs::NavPoint], labels: &mut HashMap<String, String>) {
+    for point in points {
+        labels
+            .entry(point.full_path.clone())
+            .or_insert_with(|| point.label.clone());
+        labels
+            .entry(point.href.clone())
+            .or_insert_with(|| point.label.clone());
+        collect_toc_labels(&point.subitems, labels);
+    }
 }
 
 /// The legacy path-derived item ID. Kept so progress, bookmarks, and links
@@ -835,6 +882,12 @@ fn normalize_series_name(value: &str) -> String {
         .chars()
         .filter(|character| character.is_alphanumeric())
         .collect()
+}
+
+pub(crate) fn is_readable_format(format: &str) -> bool {
+    ["EPUB", "PDF", "MOBI", "AZW", "AZW3", "CBZ", "FB2"]
+        .iter()
+        .any(|candidate| format.eq_ignore_ascii_case(candidate))
 }
 
 fn is_book_file(path: &Path) -> bool {

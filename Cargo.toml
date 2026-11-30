@@ -52,9 +52,14 @@ rusty_h264-common = "=0.16.1"
 rusty_h264-encoder = "=0.16.1"
 ammonia = "4.2.5"
 quick-xml = "0.42"
-rbook = { version = "0.7.13", default-features = false, features = ["threadsafe", "write"] }
+ebook-rs = { version = "=0.20.0", default-features = false, features = ["pdf"] }
+kindling-mobi = "=0.45.6"
+mobi = "0.8.0"
 imagesize = "0.15"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+zip = { version = "9.1", default-features = false, features = ["deflate-flate2"] }
 
 [profile.dev]
 opt-level = 3

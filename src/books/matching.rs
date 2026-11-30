@@ -20,11 +20,19 @@ pub(crate) async fn match_library(
     };
     let mut matched_count = 0usize;
     for book in catalog.for_library(library_index) {
-        if book.error.is_some() || !book.format.eq_ignore_ascii_case("EPUB") {
+        if book.error.is_some() {
             continue;
         }
         let dir = metadata::sidecar_dir(state, library_index, book);
-        if metadata::read(&dir).is_some() {
+        let stored = metadata::read(&dir);
+        let already_matched = stored.as_ref().is_some_and(|metadata| {
+            metadata
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|title| !title.trim().is_empty())
+                || metadata.get("matchProvider").is_some()
+        });
+        if already_matched {
             continue;
         }
         if !manual && metadata::recently_attempted(&dir) {
