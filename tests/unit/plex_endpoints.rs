@@ -5538,7 +5538,8 @@ async fn bilingual_combo_is_offered_from_config_metadata_location() {
     )
     .unwrap();
     assert!(page.contains("Bilingual: English + Vietnamese"));
-    assert!(page.contains("bilingual=1"));
+    assert!(page.contains("bilingual=true"));
+    assert!(!page.contains("bilingual=1"));
     assert!(!fixture.root.join("media/Demo.en-vi.vtt").exists());
 }
 
@@ -6177,7 +6178,8 @@ async fn bilingual_sidecar_is_recognized_and_reused_without_translation() {
     )
     .unwrap();
     assert!(page.contains("data-bilingual=\"true\""));
-    assert!(page.contains("Bilingual SRT External"));
+    assert!(page.contains("Bilingual: English + Vietnamese"));
+    assert!(!page.contains("External: English + Vietnamese"));
 }
 
 #[tokio::test]
@@ -13497,4 +13499,59 @@ fn book_progress_and_bookmarks_are_scoped_per_user() {
         crate::books::progress::bookmarks(&fixture.state, "admin", "2:Author/Book.epub").len(),
         1
     );
+}
+
+#[tokio::test]
+async fn saved_bilingual_sidecar_is_listed_once_and_its_stream_loads() {
+    let fixture = fixture();
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let saved =
+        super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "srt");
+    std::fs::write(
+        &saved,
+        "1\n00:00:01,000 --> 00:00:02,000\nHello\nXin chào\n",
+    )
+    .unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&play=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        page.matches(">Bilingual: English + Vietnamese</option>")
+            .count(),
+        1
+    );
+    assert!(!page.contains("External: English + Vietnamese"));
+    assert!(page.contains(">External: English"));
+
+    let marker = "label=\"Bilingual: English + Vietnamese\" src=\"";
+    let start = page.find(marker).expect("bilingual track markup") + marker.len();
+    let end = start + page[start..].find('"').unwrap();
+    let src = page[start..end].replace("&amp;", "&");
+    assert!(src.contains("bilingual=true"), "src: {src}");
+
+    let stream = send(&fixture.app, Method::GET, &src, Body::empty()).await;
+    let status = stream.status();
+    let body = String::from_utf8(
+        to_bytes(stream.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("Xin chào"));
 }

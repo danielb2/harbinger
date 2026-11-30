@@ -8514,8 +8514,19 @@ async fn subtitle_tracks(
             let _ = ensure_merged_bilingual_sidecar(media, first, second).await;
         }
     }
+    let generated_bilingual_paths = languages.as_ref().map(|(first, second)| {
+        ["srt", "vtt", "ass"].map(|extension| {
+            configured_bilingual_subtitle_path(state, media, first, second, extension)
+        })
+    });
     for path in external_subtitle_files(&media.path).await {
         if !bilingual_enabled && external_subtitle_pair(&media.path, &path).is_some() {
+            continue;
+        }
+        if generated_bilingual_paths
+            .as_ref()
+            .is_some_and(|paths| paths.contains(&path))
+        {
             continue;
         }
         tracks.push(SubtitleTrack {
@@ -8553,7 +8564,7 @@ async fn subtitle_tracks(
                 tracks.push(SubtitleTrack {
                     label: format!("Bilingual: {language_pair}"),
                     url: format!(
-                        "/web/subtitle?{}path={}&bilingual=1",
+                        "/web/subtitle?{}path={}&bilingual=true",
                         library_query,
                         url_encode(&relative.to_string_lossy())
                     ),
@@ -8567,7 +8578,7 @@ async fn subtitle_tracks(
                 tracks.push(SubtitleTrack {
                     label: format!("{language_pair} (generating…)"),
                     url: format!(
-                        "/web/subtitle?{}path={}&bilingual=1",
+                        "/web/subtitle?{}path={}&bilingual=true",
                         library_query,
                         url_encode(&relative.to_string_lossy())
                     ),
@@ -8581,7 +8592,7 @@ async fn subtitle_tracks(
                 tracks.push(SubtitleTrack {
                     label: format!("{language_pair} (generate)"),
                     url: format!(
-                        "/web/subtitle?{}path={}&bilingual=1",
+                        "/web/subtitle?{}path={}&bilingual=true",
                         library_query,
                         url_encode(&relative.to_string_lossy())
                     ),
