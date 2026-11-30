@@ -54,6 +54,7 @@ ammonia = "4.2.5"
 quick-xml = "0.42"
 rbook = { version = "0.7.13", default-features = false, features = ["threadsafe", "write"] }
 imagesize = "0.15"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [profile.dev]
 opt-level = 3

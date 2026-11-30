@@ -136,6 +136,7 @@ fn progress_for_book(
     book: &super::catalog::Book,
 ) -> Option<ReadingProgress> {
     progress::get_progress(state, user_id, &book.key)
+        .or_else(|| progress::get_progress(state, user_id, &book.legacy_id()))
         .or_else(|| progress::get_progress(state, user_id, &book.legacy_key()))
 }
 
@@ -145,9 +146,11 @@ fn bookmarks_for_book(
     book: &super::catalog::Book,
 ) -> Vec<Bookmark> {
     let mut bookmarks = progress::bookmarks(state, user_id, &book.key);
-    let legacy_key = book.legacy_key();
-    if legacy_key != book.key {
-        for bookmark in progress::bookmarks(state, user_id, &legacy_key) {
+    for legacy in [book.legacy_id(), book.legacy_key()] {
+        if legacy == book.key {
+            continue;
+        }
+        for bookmark in progress::bookmarks(state, user_id, &legacy) {
             if bookmarks.iter().all(|saved| saved.id != bookmark.id) {
                 bookmarks.push(bookmark);
             }
@@ -163,6 +166,7 @@ fn delete_bookmark_for_book(
     bookmark_id: &str,
 ) -> Result<(), ()> {
     progress::delete_bookmark(state, user_id, &book.key, bookmark_id)
+        .or_else(|_| progress::delete_bookmark(state, user_id, &book.legacy_id(), bookmark_id))
         .or_else(|_| progress::delete_bookmark(state, user_id, &book.legacy_key(), bookmark_id))
 }
 
@@ -172,6 +176,7 @@ fn map_progress<'a>(
 ) -> Option<&'a ReadingProgress> {
     saved
         .get(&book.key)
+        .or_else(|| saved.get(&book.legacy_id()))
         .or_else(|| saved.get(&book.legacy_key()))
 }
 
@@ -197,7 +202,7 @@ fn library_response(
         count += 1;
         let book = preferred_edition(&editions);
         let reading = map_progress(&progress, book);
-        cards.push_str(&book_card(book, reading, editions.len()));
+        cards.push_str(&book_card(state, book, reading, editions.len()));
     }
     if cards.is_empty() {
         cards = r#"<p class="note empty-state" role="status">No EPUB books found in this library yet. Add EPUB files to its folders and scan.</p>"#.to_owned();
@@ -248,7 +253,7 @@ pub(crate) fn search_cards(
         .map(|editions| {
             let book = display_edition(&editions);
             let reading = work_progress(&progress, &editions);
-            book_card(book, reading.as_ref(), editions.len())
+            book_card(state, book, reading.as_ref(), editions.len())
         })
         .collect()
 }
@@ -294,7 +299,7 @@ pub(crate) fn recent_cards(state: &AppState, user_id: &str, limit: usize) -> Str
         .map(|editions| {
             let book = display_edition(&editions);
             let reading = work_progress(&progress, &editions);
-            book_card(book, reading.as_ref(), editions.len())
+            book_card(state, book, reading.as_ref(), editions.len())
         })
         .collect()
 }
@@ -461,20 +466,12 @@ async fn overview_response(
             )
         })
         .collect::<String>();
-    let audiobooks = audiobook_links(state, book).await;
-    let movies = movie_links(state, book);
-    let mut related_links = String::new();
-    for link in &audiobooks {
-        related_links.push_str(&related_link_markup(link));
-    }
-    for link in &movies {
-        related_links.push_str(&related_link_markup(link));
-    }
-    let related = (!related_links.is_empty()).then(|| {
-        format!(
-            r#"<section class="overview-section"><h2>Also available as</h2><div class="related-links">{related_links}</div></section>"#
-        )
-    }).unwrap_or_default();
+    let related = crate::harbinger::cross_reference::detail_section(
+        &crate::harbinger::cross_reference::links_for(
+            state,
+            &crate::harbinger::cross_reference::book_identity(book),
+        ),
+    );
     let actions = format!(
         "{}{}{}",
         crate::harbinger::fix_match_dialog_markup(),
@@ -629,129 +626,8 @@ pub(crate) fn related_author(left: Option<&str>, right: Option<&str>) -> bool {
     left.is_empty() || right.is_empty() || left.contains(&right) || right.contains(&left)
 }
 
-struct RelatedLink {
-    href: String,
-    label: String,
-    cover: Option<String>,
-}
-
-async fn audiobook_links(state: &AppState, book: &super::catalog::Book) -> Vec<RelatedLink> {
-    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
-    let mut links = Vec::new();
-    for library in &catalog.libraries {
-        for item in &library.items {
-            if related_title(&book.title, &item.title)
-                && related_author(book.author.as_deref(), Some(item.author.as_str()))
-            {
-                let (folder_index, relative) = library
-                    .folders
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, folder)| {
-                        item.path
-                            .strip_prefix(std::path::Path::new(&folder.full_path))
-                            .ok()
-                            .map(|relative| (index, relative.to_path_buf()))
-                    })
-                    .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
-                let cover = item.cover_path.as_ref().map(|_| {
-                    crate::harbinger::artwork_url_with_version(
-                        &relative,
-                        Some(library.source_index),
-                        (folder_index > 0).then_some(folder_index),
-                        "cover",
-                        item.cover_version,
-                    )
-                });
-                links.push(RelatedLink {
-                    href: format!(
-                        "/?library={}&path={}",
-                        library.source_index,
-                        crate::harbinger::url_encode(&item.rel_path)
-                    ),
-                    label: format!("Audiobook · {}", library.name),
-                    cover,
-                });
-            }
-        }
-    }
-    links.sort_by(|left, right| left.href.cmp(&right.href));
-    links.dedup_by(|left, right| left.href == right.href);
-    links.truncate(3);
-    links
-}
-
-fn movie_links(state: &AppState, book: &super::catalog::Book) -> Vec<RelatedLink> {
-    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
-        return Vec::new();
-    };
-    let media = crate::harbinger::media_snapshot(state);
-    let mut links = Vec::new();
-    for (index, library) in config.libraries.iter().enumerate() {
-        if library.kind != "movie" {
-            continue;
-        }
-        let metadata = crate::harbinger::plex_section_metadata(state, index + 1);
-        for media in media
-            .iter()
-            .filter(|media| crate::harbinger::media_in_library(media, library))
-        {
-            let title = metadata
-                .get(&media.id)
-                .and_then(|metadata| metadata.get("title").or_else(|| metadata.get("name")))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(&media.title);
-            if !related_title(title, &book.title) {
-                continue;
-            }
-            let Some(root) = library
-                .folders
-                .iter()
-                .find(|root| media.path.starts_with(root))
-            else {
-                continue;
-            };
-            let Ok(relative) = media.path.strip_prefix(root) else {
-                continue;
-            };
-            links.push(RelatedLink {
-                href: format!(
-                    "/?library={}&path={}",
-                    index,
-                    crate::harbinger::url_encode(&relative.to_string_lossy())
-                ),
-                label: format!("Movie · {}", library.name),
-                cover: None,
-            });
-        }
-    }
-    links.sort_by(|left, right| left.href.cmp(&right.href));
-    links.dedup_by(|left, right| left.href == right.href);
-    links.truncate(3);
-    links
-}
-
-fn related_link_markup(link: &RelatedLink) -> String {
-    let cover = link
-        .cover
-        .as_deref()
-        .map(|cover| {
-            format!(
-                r#"<img class="related-cover" src="{}" alt="" loading="lazy">"#,
-                html(cover)
-            )
-        })
-        .unwrap_or_default();
-    format!(
-        r#"<a class="related-link" data-spa-link href="{}">{}{}</a>"#,
-        html(&link.href),
-        cover,
-        html(&link.label)
-    )
-}
-
 fn overview_style() -> &'static str {
-    r#".overview-page{max-width:1080px}.overview-grid{display:grid;grid-template-columns:minmax(180px,260px) minmax(0,1fr);gap:2rem;margin-top:1.2rem;align-items:start}.overview-cover img,.overview-cover-placeholder{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:.6rem;background:#111827}.overview-cover-placeholder{display:grid;place-items:center;padding:1rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);text-align:center}.overview-info h1{margin:.1rem 0 .3rem;font-size:2rem;line-height:1.2}.overview-author{margin:0 0 .6rem;color:#cbd5e1;font-size:1.05rem}.overview-series{margin:.15rem 0 .8rem;color:#bfdbfe;font-size:1.05rem;font-weight:650}.overview-series a{color:#93c5fd;text-decoration:none}.overview-rating,.overview-meta{margin:.45rem 0;color:#cbd5e1}.overview-rating{color:#fbbf24;font-weight:600}.overview-meta{color:#9ca3af;font-size:.9rem}.overview-tags{display:flex;flex-wrap:wrap;gap:.35rem;margin:.8rem 0}.overview-tag{text-decoration:none;padding:.25rem .55rem;border:1px solid #374151;border-radius:999px;color:#cbd5e1;background:#111827;font-size:.75rem}.overview-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}.overview-read{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 1.1rem;border-radius:.5rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:700}.overview-section{margin-top:2rem}.overview-section h2{margin:0 0 .7rem;font-size:1.15rem}.book-description{max-width:70ch;color:#cbd5e1;line-height:1.7}.book-description p{margin:0 0 1em}.format-list{display:grid;gap:.5rem;margin:0;padding:0;list-style:none}.format-list li{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;padding:.65rem .75rem;border:1px solid #263244;border-radius:.45rem;background:rgba(31,41,55,.25)}.format-name{min-width:3.2rem;font-weight:700}.format-detail,.format-library{color:#9ca3af;font-size:.85rem}.format-actions{display:flex;gap:.4rem;margin-left:auto}.related-links{display:flex;flex-wrap:wrap;gap:.5rem}.related-link{display:inline-flex;align-items:center;gap:.6rem;padding:.55rem .75rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#93c5fd;text-decoration:none}.related-cover{width:2.4rem;height:3.4rem;object-fit:cover;border-radius:.25rem;background:#0b1020}.button-secondary{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 .9rem;border:1px solid #374151;border-radius:.5rem;background:#111827;color:#e5e7eb;text-decoration:none;cursor:pointer}.button-link{text-decoration:none}.book-matched{display:inline-flex;flex-wrap:wrap;margin:.2rem 0 .6rem}.book-matched summary{display:inline-flex;align-items:center;gap:.35rem;padding:.4rem .6rem;border:1px solid rgba(34,197,94,.45);border-radius:999px;color:#86efac;background:rgba(22,101,52,.25);cursor:pointer;list-style:none;font-size:.8rem}.book-matched summary::-webkit-details-marker{display:none}.book-matched-check{color:#4ade80;font-weight:700}.book-match-detail{flex-basis:100%;margin-top:.6rem;padding:.75rem .9rem;border:1px solid rgba(34,197,94,.3);border-radius:.6rem;background:rgba(22,101,52,.12)}.book-match-detail dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:.5rem .9rem;margin:0}.book-match-detail dt{color:#9ca3af;font-size:.7rem;letter-spacing:.06em;text-transform:uppercase}.book-match-detail dd{margin:.15rem 0 0;overflow-wrap:anywhere}@media(max-width:700px){.overview-grid{grid-template-columns:1fr}.overview-cover{max-width:240px}.overview-info h1{font-size:1.6rem}}"#
+    r#".overview-page{max-width:1080px}.overview-grid{display:grid;grid-template-columns:minmax(180px,260px) minmax(0,1fr);gap:2rem;margin-top:1.2rem;align-items:start}.overview-cover img,.overview-cover-placeholder{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:.6rem;background:#111827}.overview-cover-placeholder{display:grid;place-items:center;padding:1rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);text-align:center}.overview-info h1{margin:.1rem 0 .3rem;font-size:2rem;line-height:1.2}.overview-author{margin:0 0 .6rem;color:#cbd5e1;font-size:1.05rem}.overview-series{margin:.15rem 0 .8rem;color:#bfdbfe;font-size:1.05rem;font-weight:650}.overview-series a{color:#93c5fd;text-decoration:none}.overview-rating,.overview-meta{margin:.45rem 0;color:#cbd5e1}.overview-rating{color:#fbbf24;font-weight:600}.overview-meta{color:#9ca3af;font-size:.9rem}.overview-tags{display:flex;flex-wrap:wrap;gap:.35rem;margin:.8rem 0}.overview-tag{text-decoration:none;padding:.25rem .55rem;border:1px solid #374151;border-radius:999px;color:#cbd5e1;background:#111827;font-size:.75rem}.overview-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}.overview-read{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 1.1rem;border-radius:.5rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:700}.overview-section{margin-top:2rem}.overview-section h2{margin:0 0 .7rem;font-size:1.15rem}.book-description{max-width:70ch;color:#cbd5e1;line-height:1.7}.book-description p{margin:0 0 1em}.format-list{display:grid;gap:.5rem;margin:0;padding:0;list-style:none}.format-list li{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;padding:.65rem .75rem;border:1px solid #263244;border-radius:.45rem;background:rgba(31,41,55,.25)}.format-name{min-width:3.2rem;font-weight:700}.format-detail,.format-library{color:#9ca3af;font-size:.85rem}.format-actions{display:flex;gap:.4rem;margin-left:auto}.button-secondary{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 .9rem;border:1px solid #374151;border-radius:.5rem;background:#111827;color:#e5e7eb;text-decoration:none;cursor:pointer}.button-link{text-decoration:none}.book-matched{display:inline-flex;flex-wrap:wrap;margin:.2rem 0 .6rem}.book-matched summary{display:inline-flex;align-items:center;gap:.35rem;padding:.4rem .6rem;border:1px solid rgba(34,197,94,.45);border-radius:999px;color:#86efac;background:rgba(22,101,52,.25);cursor:pointer;list-style:none;font-size:.8rem}.book-matched summary::-webkit-details-marker{display:none}.book-matched-check{color:#4ade80;font-weight:700}.book-match-detail{flex-basis:100%;margin-top:.6rem;padding:.75rem .9rem;border:1px solid rgba(34,197,94,.3);border-radius:.6rem;background:rgba(22,101,52,.12)}.book-match-detail dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:.5rem .9rem;margin:0}.book-match-detail dt{color:#9ca3af;font-size:.7rem;letter-spacing:.06em;text-transform:uppercase}.book-match-detail dd{margin:.15rem 0 0;overflow-wrap:anywhere}@media(max-width:700px){.overview-grid{grid-template-columns:1fr}.overview-cover{max-width:240px}.overview-info h1{font-size:1.6rem}}"#
 }
 
 fn series_sequence(editions: &[&super::catalog::Book], series: &str) -> Option<f64> {
@@ -915,7 +791,7 @@ pub(crate) fn library_cards(
         .map(|editions| {
             let book = display_edition(editions);
             let reading = work_progress(&progress, editions);
-            book_card(book, reading.as_ref(), editions.len())
+            book_card(state, book, reading.as_ref(), editions.len())
         })
         .collect();
     (cards, more)
@@ -932,10 +808,17 @@ pub(crate) fn display_edition<'a>(
 }
 
 fn book_card(
+    state: &AppState,
     book: &super::catalog::Book,
     reading: Option<&ReadingProgress>,
     edition_count: usize,
 ) -> String {
+    let related = crate::harbinger::cross_reference::card_links(
+        &crate::harbinger::cross_reference::links_for(
+            state,
+            &crate::harbinger::cross_reference::book_identity(book),
+        ),
+    );
     let finished = reading.is_some_and(|progress| progress.finished);
     let percent = reading.map(|progress| progress.percent).unwrap_or(0.0);
     let details = if let Some(error) = &book.error {
@@ -976,6 +859,7 @@ fn book_card(
         Some(&book.rel_path),
         false,
         Some(&book.id),
+        &related,
     )
 }
 

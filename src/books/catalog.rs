@@ -2,7 +2,7 @@ use crate::harbinger::{AppState, Config};
 use rbook::epub::Epub;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, UNIX_EPOCH},
@@ -19,6 +19,7 @@ pub(crate) struct Chapter {
 pub(crate) struct Book {
     pub(crate) id: String,
     pub(crate) key: String,
+    pub(crate) content_hash: String,
     pub(crate) library_index: usize,
     pub(crate) library_name: String,
     pub(crate) rel_path: String,
@@ -67,6 +68,12 @@ impl Book {
 
     pub(crate) fn legacy_key(&self) -> String {
         book_key(self.library_index, &self.rel_path)
+    }
+
+    /// The pre-content-hash item ID. Old progress, bookmarks, and links still
+    /// point at this value, so reads fall back to it.
+    pub(crate) fn legacy_id(&self) -> String {
+        book_id(self.library_index, &self.rel_path)
     }
 
     pub(crate) fn href_char(&self, chapter: Option<usize>, char_offset: Option<usize>) -> String {
@@ -200,11 +207,16 @@ impl Catalog {
             if library.kind != "books" {
                 continue;
             }
+            let mut seen = HashSet::new();
             for root in &library.folders {
                 let mut files = Vec::new();
                 collect_books(root, &mut files);
                 files.sort();
                 for path in files {
+                    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if !seen.insert(canonical) {
+                        continue;
+                    }
                     let Ok(rel_path) = path.strip_prefix(root) else {
                         continue;
                     };
@@ -219,6 +231,20 @@ impl Catalog {
                         &config.metadata_storage,
                     ));
                 }
+            }
+        }
+        // Identical files legitimately exist in separate paths. A content ID
+        // cannot tell them apart, so fall back to the path-derived ID for the
+        // colliding copies. Unique books keep the rename-stable content ID.
+        let mut id_counts = HashMap::<String, usize>::new();
+        for book in &books {
+            *id_counts.entry(book.id.clone()).or_default() += 1;
+        }
+        for book in &mut books {
+            if id_counts.get(&book.id).copied().unwrap_or_default() > 1 {
+                let path_id = book_id(book.library_index, &book.rel_path);
+                book.id = path_id.clone();
+                book.key = path_id;
             }
         }
         books.sort_by(|left, right| {
@@ -274,7 +300,9 @@ impl Catalog {
     }
 
     pub(crate) fn find_id(&self, id: &str) -> Option<&Book> {
-        self.books.iter().find(|book| book.id == id)
+        self.books
+            .iter()
+            .find(|book| book.id == id || book.legacy_id() == id)
     }
 }
 
@@ -307,8 +335,15 @@ fn load_book(
     config_dir: &Path,
     storage: &str,
 ) -> Book {
-    let sidecar =
-        super::metadata::sidecar_dir_for(config_dir, storage, library_index, path, rel_path);
+    let content_hash = file_content_hash(path).unwrap_or_else(|| fallback_content_hash(rel_path));
+    let sidecar = super::metadata::sidecar_dir_for(
+        config_dir,
+        storage,
+        library_index,
+        path,
+        rel_path,
+        &content_hash,
+    );
     let stored = super::metadata::read(&sidecar);
     let stored_title = super::metadata::title(stored.as_ref());
     let stored_author = super::metadata::authors(stored.as_ref());
@@ -354,7 +389,7 @@ fn load_book(
         .as_ref()
         .map(|metadata| metadata.len())
         .unwrap_or(0);
-    let id = book_id(library_index, rel_path);
+    let id = content_book_id(library_index, &content_hash);
     let key = id.clone();
     let fallback_title = stored_title.clone().unwrap_or_else(|| {
         path.file_stem()
@@ -369,6 +404,7 @@ fn load_book(
         return Book {
             id,
             key,
+            content_hash,
             library_index,
             library_name: library_name.to_owned(),
             rel_path: rel_path.to_owned(),
@@ -460,6 +496,7 @@ fn load_book(
             Book {
                 id,
                 key,
+                content_hash,
                 library_index,
                 library_name: library_name.to_owned(),
                 rel_path: rel_path.to_owned(),
@@ -496,6 +533,7 @@ fn load_book(
             Book {
                 id,
                 key,
+                content_hash,
                 library_index,
                 library_name: library_name.to_owned(),
                 rel_path: rel_path.to_owned(),
@@ -588,11 +626,36 @@ fn extract_cover(epub: &Epub, id: &str, cover_dir: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-/// A stable identity for an edition: library plus its path inside the library
-/// root. It deliberately excludes file mtime and size so touching, rewriting,
-/// or re-importing a file does not change its URL, cover, or saved position.
+/// The legacy path-derived item ID. Kept so progress, bookmarks, and links
+/// written before content-hash IDs continue to resolve.
 pub(crate) fn book_id(library_index: usize, rel_path: &str) -> String {
     let hash = Sha256::digest(format!("book-item\n{library_index}\n{rel_path}"));
+    format!("{hash:x}").chars().take(32).collect()
+}
+
+/// Streaming XXH3-128 of the book file. The sidecar directory uses the first
+/// seven hex characters, so renaming the file keeps the stored metadata.
+pub(crate) fn file_content_hash(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(format!("{:032x}", hasher.digest128()))
+}
+
+fn fallback_content_hash(rel_path: &str) -> String {
+    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(rel_path.as_bytes()))
+}
+
+fn content_book_id(library_index: usize, content_hash: &str) -> String {
+    let hash = Sha256::digest(format!("book-content\n{library_index}\n{content_hash}"));
     format!("{hash:x}").chars().take(32).collect()
 }
 
@@ -632,9 +695,13 @@ pub(crate) fn book_key(library_index: usize, rel_path: &str) -> String {
 }
 
 pub(crate) fn count_books(library: &crate::harbinger::ConfigLibrary) -> usize {
-    let mut files = Vec::new();
+    let mut files = HashSet::new();
     for root in &library.folders {
-        collect_books(root, &mut files);
+        let mut collected = Vec::new();
+        collect_books(root, &mut collected);
+        for path in collected {
+            files.insert(std::fs::canonicalize(&path).unwrap_or(path));
+        }
     }
     files.len()
 }

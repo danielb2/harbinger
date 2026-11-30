@@ -12722,6 +12722,333 @@ async fn book_related_endpoint_finds_matching_audiobook() {
     assert!(body.contains("/web/artwork"));
 }
 
+#[tokio::test]
+async fn cross_reference_links_every_medium_in_both_directions() {
+    let fixture = audiobook_web_fixture_with_metadata("cross-reference-all", "Related.");
+    let books_dir = fixture.root.join("cross-books");
+    write_test_epub_named(
+        &books_dir.join("Nora Vale/The Silent Harbor.epub"),
+        "The Silent Harbor",
+        "Nora Vale",
+    );
+    let movie_dir = fixture.root.join("cross-movies");
+    std::fs::create_dir_all(&movie_dir).unwrap();
+    let movie_path = movie_dir.join("The Silent Harbor (2024).mkv");
+    std::fs::write(&movie_path, b"0123456789abcdef").unwrap();
+    let movie_dir_b = fixture.root.join("cross-movies-b");
+    std::fs::create_dir_all(&movie_dir_b).unwrap();
+    let movie_path_b = movie_dir_b.join("The Silent Harbor (2024).mkv");
+    std::fs::write(&movie_path_b, b"0123456789abcdef").unwrap();
+    let tv_dir = fixture.root.join("cross-tv");
+    let season_dir = tv_dir.join("The Silent Harbor").join("Season 01");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    let episode_path = season_dir.join("The Silent Harbor S01E01.mkv");
+    std::fs::write(&episode_path, b"0123456789abcdef").unwrap();
+
+    let canonical = |path: &std::path::Path| std::fs::canonicalize(path).unwrap();
+    let (book_library, movie_library, movie_library_b, tv_library) = {
+        let mut config = fixture.config.lock().unwrap();
+        let book_library = config.libraries.len();
+        config.libraries.push(ConfigLibrary {
+            name: "Ebooks".to_owned(),
+            kind: "books".to_owned(),
+            folders: vec![canonical(&books_dir)],
+            show_recently_added: true,
+            show_continue_watching: true,
+            scan_enabled: true,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        });
+        let movie_library = config.libraries.len();
+        config.libraries.push(ConfigLibrary {
+            name: "Films".to_owned(),
+            kind: "movie".to_owned(),
+            folders: vec![canonical(&movie_dir)],
+            show_recently_added: true,
+            show_continue_watching: true,
+            scan_enabled: true,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        });
+        let movie_library_b = config.libraries.len();
+        let mut second_movie_library = config.libraries[movie_library].clone();
+        second_movie_library.name = "Films B".to_owned();
+        second_movie_library.folders = vec![canonical(&movie_dir_b)];
+        config.libraries.push(second_movie_library);
+        let tv_library = config.libraries.len();
+        config.libraries.push(ConfigLibrary {
+            name: "Shows".to_owned(),
+            kind: "tv".to_owned(),
+            folders: vec![canonical(&tv_dir)],
+            show_recently_added: true,
+            show_continue_watching: true,
+            scan_enabled: true,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        });
+        sync_config_libraries(&fixture.db.lock().unwrap(), &config).unwrap();
+        (book_library, movie_library, movie_library_b, tv_library)
+    };
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut items = (**media).clone();
+        items.push(Media {
+            id: "cross-movie-1".to_owned(),
+            title: "The Silent Harbor (2024)".to_owned(),
+            path: canonical(&movie_path),
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+        });
+        items.push(Media {
+            id: "cross-movie-2".to_owned(),
+            title: "The Silent Harbor (2024)".to_owned(),
+            path: canonical(&movie_path_b),
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+        });
+        items.push(Media {
+            id: "cross-tv-1".to_owned(),
+            title: "The Silent Harbor".to_owned(),
+            path: canonical(&episode_path),
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+        });
+        *media = Arc::new(items);
+    }
+    crate::books::catalog::clear_cache();
+    crate::audiobookshelf::catalog::invalidate_cache();
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    assert!(catalog
+        .find(book_library, "Nora Vale/The Silent Harbor.epub")
+        .is_some());
+    let _ = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+
+    let get = |uri: String| {
+        let app = fixture.app.clone();
+        async move {
+            let response = send(&app, Method::GET, &uri, Body::empty()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            body_string(response).await
+        }
+    };
+
+    let audiobook_page = get(format!(
+        "/?library=0&path={}",
+        super::url_encode("Author One/Book One")
+    ))
+    .await;
+    assert!(audiobook_page.contains("Also available as"));
+    assert!(audiobook_page.contains("Book · Ebooks"));
+    assert!(audiobook_page.contains("Movie · Films"));
+    assert!(audiobook_page.contains("TV · Shows"));
+    assert!(audiobook_page.contains("media-card-related"));
+
+    let book_page = get(format!(
+        "/?library={book_library}&path={}&view=overview",
+        super::url_encode("Nora Vale/The Silent Harbor.epub")
+    ))
+    .await;
+    assert!(book_page.contains("Also available as"));
+    assert!(book_page.contains("Audiobook · "));
+    assert!(book_page.contains("Movie · Films"));
+    assert!(book_page.contains("TV · Shows"));
+
+    let movie_page = get(format!(
+        "/?library={movie_library}&play={}",
+        super::url_encode("The Silent Harbor (2024).mkv")
+    ))
+    .await;
+    assert!(movie_page.contains("Also available as"));
+    assert!(movie_page.contains("Audiobook · "));
+    assert!(movie_page.contains("Book · Ebooks"));
+    assert!(movie_page.contains("Movie · Films B"));
+
+    let movie_page_b = get(format!(
+        "/?library={movie_library_b}&play={}",
+        super::url_encode("The Silent Harbor (2024).mkv")
+    ))
+    .await;
+    assert!(movie_page_b.contains("Movie · Films"));
+
+    let tv_page = get(format!(
+        "/?library={tv_library}&path={}",
+        super::url_encode("The Silent Harbor")
+    ))
+    .await;
+    assert!(tv_page.contains("Also available as"));
+    assert!(tv_page.contains("Audiobook · "));
+    assert!(tv_page.contains("Book · Ebooks"));
+
+    let book_grid = get(format!("/?library={book_library}")).await;
+    assert!(book_grid.contains("media-card-related"));
+    assert!(book_grid.contains("Audiobook · "));
+    let audiobook_grid = get("/?library=0".to_owned()).await;
+    assert!(audiobook_grid.contains("media-card-related"));
+    assert!(audiobook_grid.contains("Book · Ebooks"));
+    let movie_grid = get(format!("/?library={movie_library}")).await;
+    assert!(movie_grid.contains("media-card-related"));
+    assert!(movie_grid.contains("Audiobook · "));
+    let tv_grid = get(format!("/?library={tv_library}")).await;
+    assert!(tv_grid.contains("media-card-related"));
+    assert!(tv_grid.contains("Audiobook · "));
+
+    let search = get(format!(
+        "/web/search?query={}",
+        super::url_encode("The Silent Harbor")
+    ))
+    .await;
+    assert!(search.contains("media-card-related"));
+    assert!(search.contains("Audiobook · "));
+}
+
+#[tokio::test]
+async fn nested_book_folders_do_not_duplicate_a_book() {
+    let fixture = fixture();
+    let books_dir = fixture.root.join("nested-books");
+    let nested = books_dir.join("Fantasy");
+    write_test_epub_named(&nested.join("Book.epub"), "Nested Book", "Nested Author");
+    let library_index = {
+        let mut config = fixture.config.lock().unwrap();
+        let index = config.libraries.len();
+        config.libraries.push(ConfigLibrary {
+            name: "Nested Ebooks".to_owned(),
+            kind: "books".to_owned(),
+            folders: vec![
+                std::fs::canonicalize(&nested).unwrap(),
+                std::fs::canonicalize(&books_dir).unwrap(),
+            ],
+            show_recently_added: true,
+            show_continue_watching: true,
+            scan_enabled: true,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        });
+        sync_config_libraries(&fixture.db.lock().unwrap(), &config).unwrap();
+        index
+    };
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    assert_eq!(catalog.for_library(library_index).count(), 1);
+    let library = fixture.config.lock().unwrap().libraries[library_index].clone();
+    assert_eq!(crate::books::catalog::count_books(&library), 1);
+}
+
+#[tokio::test]
+async fn book_rename_keeps_content_identity_and_sidecar_metadata() {
+    let fixture = fixture();
+    let books_dir = fixture.root.join("rename-books");
+    let old_path = books_dir.join("Author/Old Name.epub");
+    write_test_epub_named(&old_path, "Embedded Title", "Embedded Author");
+    let legacy_sidecar = books_dir.join("Author/.hbgr/books/Old Name.epub");
+    std::fs::create_dir_all(&legacy_sidecar).unwrap();
+    std::fs::write(
+        legacy_sidecar.join("metadata.json"),
+        serde_json::json!({
+            "title": "Manual Title",
+            "authors": ["Manual Author"],
+            "matchManual": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let library_index = {
+        let mut config = fixture.config.lock().unwrap();
+        let index = config.libraries.len();
+        config.libraries.push(ConfigLibrary {
+            name: "Rename Ebooks".to_owned(),
+            kind: "books".to_owned(),
+            folders: vec![std::fs::canonicalize(&books_dir).unwrap()],
+            show_recently_added: true,
+            show_continue_watching: true,
+            scan_enabled: true,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        });
+        sync_config_libraries(&fixture.db.lock().unwrap(), &config).unwrap();
+        index
+    };
+    crate::books::catalog::clear_cache();
+    let book = crate::books::catalog::Catalog::load_async(&fixture.state)
+        .await
+        .find(library_index, "Author/Old Name.epub")
+        .cloned()
+        .expect("book");
+    assert_eq!(book.title, "Manual Title");
+    assert_eq!(book.author.as_deref(), Some("Manual Author"));
+    let book_id = book.id.clone();
+    let prefix = book.content_hash.chars().take(7).collect::<String>();
+    let hashed_sidecar = books_dir.join(format!("Author/.hbgr/books/{prefix}-Old Name.epub"));
+    assert!(hashed_sidecar.is_dir());
+    assert!(!legacy_sidecar.exists());
+
+    let response = send_json(
+        &fixture.app,
+        "/web/book-progress",
+        serde_json::json!({
+            "item_id": book_id,
+            "chapter": 1,
+            "offset": 0.5
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let new_path = books_dir.join("Author/New Name.epub");
+    std::fs::rename(&old_path, &new_path).unwrap();
+    crate::books::catalog::clear_cache();
+    let renamed = crate::books::catalog::Catalog::load_async(&fixture.state)
+        .await
+        .find_id(&book_id)
+        .cloned()
+        .expect("content identity survives the rename");
+    assert_eq!(renamed.rel_path, "Author/New Name.epub");
+    assert_eq!(renamed.title, "Manual Title");
+    assert_eq!(renamed.author.as_deref(), Some("Manual Author"));
+    let renamed_sidecar = books_dir.join(format!("Author/.hbgr/books/{prefix}-New Name.epub"));
+    assert!(renamed_sidecar.is_dir());
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={book_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_string(response).await.contains("data-offset=\"0.5\""));
+}
+
 #[test]
 fn book_progress_and_bookmarks_are_scoped_per_user() {
     let fixture = fixture();

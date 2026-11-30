@@ -2,7 +2,10 @@ use super::catalog::{book_key, Book};
 use crate::audiobookshelf::providers::MatchedBook;
 use crate::harbinger::AppState;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 pub(crate) fn sidecar_dir(state: &AppState, library_index: usize, book: &Book) -> PathBuf {
     let storage = state
@@ -21,30 +24,198 @@ pub(crate) fn sidecar_dir(state: &AppState, library_index: usize, book: &Book) -
         library_index,
         &book.path,
         &book.rel_path,
+        &book.content_hash,
     )
 }
 
+const HASH_PREFIX_LEN: usize = 7;
+
+/// Sidecars are keyed by the first seven characters of the file's XXH3-128
+/// hash plus a readable filename. Renaming the EPUB therefore keeps the same
+/// metadata directory, while the suffix still says what the directory is.
 pub(crate) fn sidecar_dir_for(
     config_dir: &Path,
     storage: &str,
     library_index: usize,
     path: &Path,
     rel_path: &str,
+    content_hash: &str,
 ) -> PathBuf {
-    if storage == "media" {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().replace(['/', '\\'], "_"))
-            .unwrap_or_else(|| "book".to_owned());
-        parent.join(".hbgr").join("books").join(name)
+    let prefix = content_hash
+        .chars()
+        .take(HASH_PREFIX_LEN)
+        .collect::<String>();
+    let slug = sidecar_slug(path);
+    let (base, legacy) = if storage == "media" {
+        let base = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".hbgr")
+            .join("books");
+        let legacy = base.join(&slug);
+        (base, legacy)
     } else {
+        let base = config_dir
+            .join("book-metadata")
+            .join((library_index + 1).to_string());
         let key = book_key(library_index, rel_path);
         let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
-        config_dir
-            .join("book-metadata")
-            .join((library_index + 1).to_string())
-            .join(&hash[..24])
+        let legacy = base.join(&hash[..24]);
+        (base, legacy)
+    };
+    let target = base.join(format!("{prefix}-{slug}"));
+    // Fast path: the steady-state directory name. Only fall back to a scan
+    // when the file was renamed, so a library render never walks the whole
+    // sidecar directory once per book.
+    if target.is_dir() {
+        match read_content_hash(&target) {
+            Some(stored) if stored == content_hash => return target,
+            Some(_) => return colliding_sidecar(&base, content_hash, &slug),
+            None => {
+                record_content_hash(&target, content_hash);
+                return target;
+            }
+        }
+    }
+    if legacy.is_dir() && legacy != target {
+        if std::fs::create_dir_all(&base).is_ok() && std::fs::rename(&legacy, &target).is_ok() {
+            invalidate_sidecar_index(&base);
+            record_content_hash(&target, content_hash);
+            return target;
+        }
+        return legacy;
+    }
+    if let Some(existing) = find_hashed_sidecar(&base, &prefix, content_hash, &slug) {
+        record_content_hash(&existing, content_hash);
+        if existing != target && !target.exists() {
+            let _ = std::fs::rename(&existing, &target);
+            if target.is_dir() {
+                invalidate_sidecar_index(&base);
+                return target;
+            }
+        }
+        return existing;
+    }
+    target
+}
+
+fn colliding_sidecar(base: &Path, content_hash: &str, slug: &str) -> PathBuf {
+    let extended = content_hash.chars().take(12).collect::<String>();
+    let dir = base.join(format!("{extended}-{slug}"));
+    if std::fs::create_dir_all(&dir).is_ok() {
+        record_content_hash(&dir, content_hash);
+        invalidate_sidecar_index(base);
+    }
+    dir
+}
+
+fn sidecar_slug(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().replace(['/', '\\'], "_"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "book".to_owned())
+}
+
+type SidecarIndex = HashMap<String, Vec<PathBuf>>;
+
+static SIDECAR_INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, Arc<SidecarIndex>)>>> =
+    OnceLock::new();
+
+fn sidecar_index(base: &Path) -> Arc<SidecarIndex> {
+    let modified = std::fs::metadata(base)
+        .and_then(|metadata| metadata.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let cache = SIDECAR_INDEX_CACHE.get_or_init(Default::default);
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_at, index)) = guard.get(base) {
+            if *cached_at == modified {
+                return index.clone();
+            }
+        }
+    }
+    let mut index = SidecarIndex::new();
+    if let Ok(entries) = std::fs::read_dir(base) {
+        for entry in entries.flatten() {
+            if !entry.file_type().ok().is_some_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let prefix = name.chars().take(HASH_PREFIX_LEN).collect::<String>();
+            if !prefix.is_empty() {
+                index.entry(prefix).or_default().push(entry.path());
+            }
+        }
+    }
+    let index = Arc::new(index);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(base.to_path_buf(), (modified, index.clone()));
+    }
+    index
+}
+
+fn invalidate_sidecar_index(base: &Path) {
+    if let Ok(mut guard) = SIDECAR_INDEX_CACHE.get_or_init(Default::default).lock() {
+        guard.remove(base);
+    }
+}
+
+fn find_hashed_sidecar(
+    base: &Path,
+    prefix: &str,
+    content_hash: &str,
+    slug: &str,
+) -> Option<PathBuf> {
+    let index = sidecar_index(base);
+    let candidates = index.get(prefix)?;
+    if candidates.len() == 1 {
+        let candidate = candidates.first()?;
+        return match read_content_hash(candidate) {
+            Some(stored) if stored != content_hash => None,
+            _ => Some(candidate.clone()),
+        };
+    }
+    if let Some(existing) = candidates
+        .iter()
+        .find(|path| read_content_hash(path).is_some_and(|stored| stored == content_hash))
+    {
+        return Some(existing.clone());
+    }
+    let slug_suffix = format!("-{slug}");
+    let mut slug_matches = candidates
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(&slug_suffix))
+        })
+        .cloned();
+    let first = slug_matches.next();
+    if first.is_some() && slug_matches.next().is_none() {
+        return first;
+    }
+    None
+}
+
+fn read_content_hash(dir: &Path) -> Option<String> {
+    read(dir)
+        .and_then(|metadata| metadata.get("contentHash").cloned())
+        .and_then(|value| value.as_str().map(str::to_owned))
+}
+
+fn record_content_hash(dir: &Path, content_hash: &str) {
+    let mut metadata = read(dir).unwrap_or_else(|| serde_json::json!({}));
+    let Some(object) = metadata.as_object_mut() else {
+        return;
+    };
+    if object
+        .get("contentHash")
+        .and_then(serde_json::Value::as_str)
+        == Some(content_hash)
+    {
+        return;
+    }
+    object.insert("contentHash".to_owned(), serde_json::json!(content_hash));
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = std::fs::write(dir.join("metadata.json"), metadata.to_string());
     }
 }
 
@@ -156,14 +327,17 @@ pub(crate) fn store_cover(
     }
     let filename = format!("cover.{extension}");
     std::fs::write(dir.join(&filename), bytes).ok()?;
-    if let Some(mut metadata) = read(&dir) {
-        if let Some(object) = metadata.as_object_mut() {
-            object.insert("cover".to_owned(), serde_json::json!(filename));
-            let _ = std::fs::write(
-                dir.join("metadata.json"),
-                serde_json::to_vec_pretty(&metadata).unwrap_or_default(),
-            );
-        }
+    let mut metadata = read(&dir).unwrap_or_else(|| serde_json::json!({}));
+    if let Some(object) = metadata.as_object_mut() {
+        object.insert("cover".to_owned(), serde_json::json!(filename));
+        object.insert(
+            "contentHash".to_owned(),
+            serde_json::json!(book.content_hash),
+        );
+        let _ = std::fs::write(
+            dir.join("metadata.json"),
+            serde_json::to_vec_pretty(&metadata).unwrap_or_default(),
+        );
     }
     Some(dir.join(filename))
 }
@@ -237,6 +411,10 @@ pub(crate) async fn persist_match(
     if let Some(object) = matched_metadata.as_object_mut() {
         object.insert("matchManual".to_owned(), serde_json::json!(manual));
         object.insert("coverKept".to_owned(), serde_json::json!(!overwrite_cover));
+        object.insert(
+            "contentHash".to_owned(),
+            serde_json::json!(book.content_hash),
+        );
         if let Some(cover) = replacement_cover.or(existing_cover) {
             object.insert("cover".to_owned(), cover);
         }

@@ -1,6 +1,7 @@
 use crate::plex::plex_tls;
 #[path = "api.rs"]
 mod api;
+pub(crate) mod cross_reference;
 #[path = "hb_api.rs"]
 mod hb_api;
 pub(crate) mod introdb;
@@ -8780,6 +8781,46 @@ fn media_cover_card(
         None,
         allow_cover_upload,
         None,
+        "",
+    )
+}
+
+pub(crate) fn media_cover_card_with_related(
+    media_id: Option<&str>,
+    href: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    details: Option<&str>,
+    progress: f64,
+    unwatched: Option<usize>,
+    media_path: &std::path::Path,
+    library: usize,
+    tv_card: bool,
+    allow_metadata_actions: bool,
+    watch_scope: &str,
+    show_remove_from_continue: bool,
+    allow_cover_upload: bool,
+    related: &str,
+) -> String {
+    media_card_with_options(
+        media_id,
+        href,
+        title,
+        subtitle,
+        details,
+        progress,
+        unwatched,
+        media_path,
+        library,
+        tv_card,
+        allow_metadata_actions,
+        watch_scope,
+        show_remove_from_continue,
+        None,
+        None,
+        allow_cover_upload,
+        None,
+        related,
     )
 }
 
@@ -8801,6 +8842,7 @@ pub(crate) fn media_card_with_options(
     watch_key: Option<&str>,
     allow_cover_upload: bool,
     item_id: Option<&str>,
+    related: &str,
 ) -> String {
     let subtitle = subtitle
         .map(|value| format!("<span class=\"media-card-subtitle\">{}</span>", html(value)))
@@ -8942,7 +8984,7 @@ pub(crate) fn media_card_with_options(
         .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
         .unwrap_or_default();
     let card = format!(
-        r#"<div class="{}" style="{}" data-media-id="{}"{} data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{}>{}</span>{}{}{}</a></div>"#,
+        r#"<div class="{}" style="{}" data-media-id="{}"{} data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{}>{}</span>{}{}{}</a>{related}</div>"#,
         card_class,
         card_style,
         html(media_id.unwrap_or_default()),

@@ -4506,7 +4506,8 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
         let metadata = metadata_by_library
             .get(library_index)
             .and_then(|items| items.get(&media.id));
-        continue_cards.push_str(&media_card(
+        continue_cards.push_str(&media_card_with_state(
+            &state,
             media,
             &config.libraries[library_index],
             metadata,
@@ -4555,7 +4556,8 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
         let Ok(relative_media) = media.path.strip_prefix(root) else {
             continue;
         };
-        recent.push_str(&media_card(
+        recent.push_str(&media_card_with_state(
+            &state,
             media,
             &config.libraries[library_index],
             metadata_by_library
@@ -4592,6 +4594,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
         format!(
             "<section class=\"section\"><h2>Search results</h2>{}</section>",
             web_search_results_markup(
+                &state,
                 search_term,
                 &config.libraries,
                 &metadata_by_library,
@@ -4609,7 +4612,8 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
         ),
     );
     let mut home_page = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>harbinger</title><style>body {{ margin: 0; color: #f9fafb; background: #111827; font-family: system-ui, sans-serif; }} .app-shell {{ display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; }} .sidebar {{ position: sticky; top: 0; height: 100vh; box-sizing: border-box; padding: 1.25rem .9rem; border-right: 1px solid #263244; background: #0d1421; }} .sidebar-brand {{ display: block; padding: .5rem .7rem 1.5rem; color: #f9fafb; font-size: 1.25rem; font-weight: 700; text-decoration: none; }} .sidebar-top {{ display: flex; justify-content: space-between; align-items: center; }} .sidebar-toggle {{ background: none; border: 0; color: #cbd5e1; font-size: 1.3rem; cursor: pointer; }} .sidebar-label {{ padding: 1rem .7rem .4rem; color: #6b7280; font-size: .7rem; text-transform: uppercase; }} .sidebar-nav {{ display: grid; gap: .25rem; }} .sidebar-link {{ display: flex; gap: .7rem; padding: .65rem .7rem; border-radius: .5rem; color: #cbd5e1; text-decoration: none; }} .sidebar-link.active, .sidebar-link:hover {{ background: #1d4ed8; color: #fff; }} .sidebar-icon {{ width: 1.3rem; text-align: center; }} .sidebar-settings-group {{ margin: 0; }} .sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }} .sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }} .sidebar-settings-group > summary::marker {{ content: ""; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }} .sidebar-collapsed .sidebar-chevron {{ display: none; }} main {{ max-width: 1100px; width: 100%; box-sizing: border-box; margin: auto; padding: 2rem 1rem; }} a {{ color: #93c5fd; text-decoration: none; }} h1 {{ margin-top: 0; }} .section {{ margin: 2rem 0; }} .library-grid, .recent-grid, .continue-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax({}px, 1fr)); gap: 1rem; }} .library-card {{ display: flex; flex-direction: column; gap: .4rem; padding: 1rem; border: 1px solid #374151; border-radius: .7rem; background: #1f2937; }} .media-card {{ position: relative; min-width: 0; padding: .7rem; border: 1px solid transparent; border-radius: .6rem; background: #1f2937; transition: border-color .15s, transform .15s; }} .media-card:hover {{ border-color: #374151; transform: translateY(-2px); }} .media-card-artwork {{ position: relative; }} .media-card-info {{ display: grid; gap: .12rem; padding: .55rem 0 1.6rem; color: inherit; text-align: center; text-decoration: none; }} .media-card-title {{ display: block; height: 2.4em; overflow: hidden; margin: .25rem 0 .15rem; font-size: .8rem; font-weight: 500; line-height: 1.2; }} .media-card-tv .media-card-title {{ height: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }} .media-card-subtitle, .media-card-details {{ overflow: hidden; color: #9ca3af; font-size: .75rem; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }} .media-card-progress-row {{ display: flex; align-items: center; gap: .45rem; margin: .3rem 0 .4rem; }} .media-card-progress {{ flex: 1 1 auto; min-width: 0; height: .3rem; border-radius: 999px; background: #374151; overflow: hidden; }} .media-card-progress span {{ display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2563eb, #22c55e); }} .media-card-percent {{ flex: 0 0 auto; color: #93c5fd; font-size: .68rem; line-height: 1; }} .media-card-menu {{ position: absolute; right: .45rem; bottom: .45rem; z-index: 4; }} .media-card-menu summary {{ display: grid; width: 1.65rem; height: 1.65rem; place-items: center; border: 1px solid rgba(255,255,255,.25); border-radius: 50%; color: #f9fafb; background: rgba(17,24,39,.58); backdrop-filter: blur(3px); font-size: 1rem; font-weight: 800; line-height: 1; list-style: none; cursor: pointer; }} .media-card-menu summary::-webkit-details-marker {{ display: none; }} .media-card-menu-items {{ position: absolute; right: 0; bottom: calc(100% + .35rem); display: grid; min-width: 12.5rem; gap: .2rem; padding: .35rem; border: 1px solid #374151; border-radius: .5rem; background: #111827; box-shadow: 0 8px 24px #0008; }} .media-card-menu-items button {{ padding: .55rem .65rem; border: 0; border-radius: .3rem; color: #e5e7eb; background: transparent; font: inherit; font-size: .78rem; text-align: left; cursor: pointer; }} .media-card-menu-items button:hover {{ background: #263244; }} .library-icon {{ font-size: 2rem; }} .note {{ color: #9ca3af; }} .empty-state {{ padding: 1.5rem; border: 1px dashed #4b5563; border-radius: .7rem; }} .continue-grid > .empty-state {{ grid-column: 1 / -1; }} @media (max-width: 700px) {{ .app-shell {{ display: block; }} .sidebar {{ position: static; height: auto; width: 100%; padding: .7rem; border-right: 0; border-bottom: 1px solid #263244; }} .sidebar-top {{ justify-content: flex-start; padding-bottom: .35rem; }} .sidebar-brand {{ display: inline-block; padding: .35rem .55rem; }} .sidebar-toggle {{ display: none; }} .sidebar-label {{ display: none; }} .sidebar-collapsed .sidebar-top {{ justify-content: flex-start; }} .sidebar-collapsed .sidebar-brand {{ font-size: 1.25rem; }} .sidebar-collapsed .sidebar-link {{ justify-content: flex-start; padding-left: .7rem; padding-right: .7rem; font-size: 1rem; }} .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }} .sidebar-nav {{ display: flex; flex-wrap: wrap; gap: .35rem; padding-bottom: .2rem; }} .sidebar-link {{ min-height: 2.75rem; white-space: nowrap; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: grid; }} main {{ padding: 1rem .9rem max(2rem, calc(1.25rem + env(safe-area-inset-bottom, 0px))); }} h1 {{ font-size: clamp(1.65rem, 7vw, 2rem); line-height: 1.15; overflow-wrap: anywhere; }} .library-grid, .recent-grid, .continue-grid {{ gap: .7rem; }} .media-card {{ padding: .55rem; }} .media-card-menu summary {{ min-width: 2.5rem; min-height: 2.5rem; padding: .45rem; }} .media-card-menu-items {{ right: 0; min-width: 9rem; max-width: calc(100vw - 2rem); }} .media-card-menu-items button {{ min-height: 2.5rem; }} input, select, textarea {{ font-size: 16px; }} }}{SIDEBAR_MOBILE_CSS}</style></head><body><div class="app-shell">{}<main><form class="section" method="get" action="/" role="search"><label for="media-search">Search all media</label><div style="display:flex;gap:.5rem;margin-top:.5rem"><input id="media-search" name="search" type="search" value="{}" style="flex:1;min-width:0;padding:.7rem;border:1px solid #374151;border-radius:.45rem;color:#fff;background:#0d1421" autocomplete="off"><button type="submit">Search</button></div></form>{}<section class="section"><h2>Continue watching</h2><div class="continue-grid">{}</div></section><section class="section"><h2>Recently added</h2><div class="recent-grid">{}</div></section><section class="section"><h2>Your libraries</h2><div class="library-grid">{}</div></section></main></div>{}{}{}<script>const shell=document.querySelector('.app-shell'), toggle=document.querySelector('.sidebar-toggle'); if(localStorage.getItem('mplex-sidebar-collapsed')==='true') shell.classList.add('sidebar-collapsed'); toggle?.addEventListener('click',()=>{{shell.classList.toggle('sidebar-collapsed');localStorage.setItem('mplex-sidebar-collapsed',shell.classList.contains('sidebar-collapsed')?'true':'false')}});</script></body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>harbinger</title><style>{}body {{ margin: 0; color: #f9fafb; background: #111827; font-family: system-ui, sans-serif; }} .app-shell {{ display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; }} .sidebar {{ position: sticky; top: 0; height: 100vh; box-sizing: border-box; padding: 1.25rem .9rem; border-right: 1px solid #263244; background: #0d1421; }} .sidebar-brand {{ display: block; padding: .5rem .7rem 1.5rem; color: #f9fafb; font-size: 1.25rem; font-weight: 700; text-decoration: none; }} .sidebar-top {{ display: flex; justify-content: space-between; align-items: center; }} .sidebar-toggle {{ background: none; border: 0; color: #cbd5e1; font-size: 1.3rem; cursor: pointer; }} .sidebar-label {{ padding: 1rem .7rem .4rem; color: #6b7280; font-size: .7rem; text-transform: uppercase; }} .sidebar-nav {{ display: grid; gap: .25rem; }} .sidebar-link {{ display: flex; gap: .7rem; padding: .65rem .7rem; border-radius: .5rem; color: #cbd5e1; text-decoration: none; }} .sidebar-link.active, .sidebar-link:hover {{ background: #1d4ed8; color: #fff; }} .sidebar-icon {{ width: 1.3rem; text-align: center; }} .sidebar-settings-group {{ margin: 0; }} .sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }} .sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }} .sidebar-settings-group > summary::marker {{ content: ""; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }} .sidebar-collapsed .sidebar-chevron {{ display: none; }} main {{ max-width: 1100px; width: 100%; box-sizing: border-box; margin: auto; padding: 2rem 1rem; }} a {{ color: #93c5fd; text-decoration: none; }} h1 {{ margin-top: 0; }} .section {{ margin: 2rem 0; }} .library-grid, .recent-grid, .continue-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax({}px, 1fr)); gap: 1rem; }} .library-card {{ display: flex; flex-direction: column; gap: .4rem; padding: 1rem; border: 1px solid #374151; border-radius: .7rem; background: #1f2937; }} .media-card {{ position: relative; min-width: 0; padding: .7rem; border: 1px solid transparent; border-radius: .6rem; background: #1f2937; transition: border-color .15s, transform .15s; }} .media-card:hover {{ border-color: #374151; transform: translateY(-2px); }} .media-card-artwork {{ position: relative; }} .media-card-info {{ display: grid; gap: .12rem; padding: .55rem 0 1.6rem; color: inherit; text-align: center; text-decoration: none; }} .media-card-title {{ display: block; height: 2.4em; overflow: hidden; margin: .25rem 0 .15rem; font-size: .8rem; font-weight: 500; line-height: 1.2; }} .media-card-tv .media-card-title {{ height: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }} .media-card-subtitle, .media-card-details {{ overflow: hidden; color: #9ca3af; font-size: .75rem; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }} .media-card-progress-row {{ display: flex; align-items: center; gap: .45rem; margin: .3rem 0 .4rem; }} .media-card-progress {{ flex: 1 1 auto; min-width: 0; height: .3rem; border-radius: 999px; background: #374151; overflow: hidden; }} .media-card-progress span {{ display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2563eb, #22c55e); }} .media-card-percent {{ flex: 0 0 auto; color: #93c5fd; font-size: .68rem; line-height: 1; }} .media-card-menu {{ position: absolute; right: .45rem; bottom: .45rem; z-index: 4; }} .media-card-menu summary {{ display: grid; width: 1.65rem; height: 1.65rem; place-items: center; border: 1px solid rgba(255,255,255,.25); border-radius: 50%; color: #f9fafb; background: rgba(17,24,39,.58); backdrop-filter: blur(3px); font-size: 1rem; font-weight: 800; line-height: 1; list-style: none; cursor: pointer; }} .media-card-menu summary::-webkit-details-marker {{ display: none; }} .media-card-menu-items {{ position: absolute; right: 0; bottom: calc(100% + .35rem); display: grid; min-width: 12.5rem; gap: .2rem; padding: .35rem; border: 1px solid #374151; border-radius: .5rem; background: #111827; box-shadow: 0 8px 24px #0008; }} .media-card-menu-items button {{ padding: .55rem .65rem; border: 0; border-radius: .3rem; color: #e5e7eb; background: transparent; font: inherit; font-size: .78rem; text-align: left; cursor: pointer; }} .media-card-menu-items button:hover {{ background: #263244; }} .library-icon {{ font-size: 2rem; }} .note {{ color: #9ca3af; }} .empty-state {{ padding: 1.5rem; border: 1px dashed #4b5563; border-radius: .7rem; }} .continue-grid > .empty-state {{ grid-column: 1 / -1; }} @media (max-width: 700px) {{ .app-shell {{ display: block; }} .sidebar {{ position: static; height: auto; width: 100%; padding: .7rem; border-right: 0; border-bottom: 1px solid #263244; }} .sidebar-top {{ justify-content: flex-start; padding-bottom: .35rem; }} .sidebar-brand {{ display: inline-block; padding: .35rem .55rem; }} .sidebar-toggle {{ display: none; }} .sidebar-label {{ display: none; }} .sidebar-collapsed .sidebar-top {{ justify-content: flex-start; }} .sidebar-collapsed .sidebar-brand {{ font-size: 1.25rem; }} .sidebar-collapsed .sidebar-link {{ justify-content: flex-start; padding-left: .7rem; padding-right: .7rem; font-size: 1rem; }} .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }} .sidebar-nav {{ display: flex; flex-wrap: wrap; gap: .35rem; padding-bottom: .2rem; }} .sidebar-link {{ min-height: 2.75rem; white-space: nowrap; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: grid; }} main {{ padding: 1rem .9rem max(2rem, calc(1.25rem + env(safe-area-inset-bottom, 0px))); }} h1 {{ font-size: clamp(1.65rem, 7vw, 2rem); line-height: 1.15; overflow-wrap: anywhere; }} .library-grid, .recent-grid, .continue-grid {{ gap: .7rem; }} .media-card {{ padding: .55rem; }} .media-card-menu summary {{ min-width: 2.5rem; min-height: 2.5rem; padding: .45rem; }} .media-card-menu-items {{ right: 0; min-width: 9rem; max-width: calc(100vw - 2rem); }} .media-card-menu-items button {{ min-height: 2.5rem; }} input, select, textarea {{ font-size: 16px; }} }}{SIDEBAR_MOBILE_CSS}</style></head><body><div class="app-shell">{}<main><form class="section" method="get" action="/" role="search"><label for="media-search">Search all media</label><div style="display:flex;gap:.5rem;margin-top:.5rem"><input id="media-search" name="search" type="search" value="{}" style="flex:1;min-width:0;padding:.7rem;border:1px solid #374151;border-radius:.45rem;color:#fff;background:#0d1421" autocomplete="off"><button type="submit">Search</button></div></form>{}<section class="section"><h2>Continue watching</h2><div class="continue-grid">{}</div></section><section class="section"><h2>Recently added</h2><div class="recent-grid">{}</div></section><section class="section"><h2>Your libraries</h2><div class="library-grid">{}</div></section></main></div>{}{}{}<script>const shell=document.querySelector('.app-shell'), toggle=document.querySelector('.sidebar-toggle'); if(localStorage.getItem('mplex-sidebar-collapsed')==='true') shell.classList.add('sidebar-collapsed'); toggle?.addEventListener('click',()=>{{shell.classList.toggle('sidebar-collapsed');localStorage.setItem('mplex-sidebar-collapsed',shell.classList.contains('sidebar-collapsed')?'true':'false')}});</script></body></html>"#,
+        crate::harbinger::cross_reference::style(),
         POSTER_CARD_MIN_WIDTH,
         sidebar_markup,
         html(search_term),
@@ -4687,6 +4691,7 @@ pub(crate) async fn web_search(
     let user_id = crate::books::progress::web_user_id(&state, &headers);
     let book_cards = crate::books::api::search_cards(&state, &catalog, &user_id, query_text);
     Html(web_search_results_markup(
+        &state,
         query_text,
         &config.libraries,
         &metadata,
@@ -4697,6 +4702,7 @@ pub(crate) async fn web_search(
 }
 
 fn web_search_results_markup(
+    state: &AppState,
     query: &str,
     libraries: &[ConfigLibrary],
     metadata_by_library: &[HashMap<String, serde_json::Value>],
@@ -4761,7 +4767,8 @@ fn web_search_results_markup(
             continue;
         };
         let relative_folder = relative_media.parent().unwrap_or(std::path::Path::new(""));
-        cards.push_str(&media_card(
+        cards.push_str(&media_card_with_state(
+            state,
             media,
             library,
             metadata,
@@ -5332,6 +5339,15 @@ pub(crate) async fn web_client(
             query.library.unwrap_or_default(),
             query.folder,
         ));
+        items.push_str(&crate::harbinger::cross_reference::detail_section(
+            &crate::harbinger::cross_reference::links_for(
+                &s,
+                &crate::harbinger::cross_reference::audiobook_identity(
+                    query.library.unwrap_or_default(),
+                    item,
+                ),
+            ),
+        ));
         has_content = true;
     }
     let section_metadata = query
@@ -5602,12 +5618,22 @@ pub(crate) async fn web_client(
                                 .get(&item.id)
                                 .copied()
                                 .unwrap_or((0, None, false));
+                            let related = crate::harbinger::cross_reference::card_links(
+                                &crate::harbinger::cross_reference::links_for(
+                                    &s,
+                                    &crate::harbinger::cross_reference::audiobook_identity(
+                                        library_index,
+                                        item,
+                                    ),
+                                ),
+                            );
                             folder_cards.push_str(&audiobook_media_card(
                                 item,
                                 &item_relative,
                                 library_index,
                                 (folder_index > 0).then_some(folder_index),
                                 progress,
+                                &related,
                             ));
                         }
                     }
@@ -5730,7 +5756,32 @@ pub(crate) async fn web_client(
                         "/?library={library_index}{folder_query}&path={}",
                         url_encode(&show_path.to_string_lossy())
                     );
-                    folder_cards.push_str(&media_cover_card(
+                    let show_year = section_metadata
+                        .get(&representative.id)
+                        .and_then(|metadata| {
+                            metadata
+                                .get("year")
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| {
+                                    metadata
+                                        .get("release_date")
+                                        .and_then(serde_json::Value::as_str)
+                                })
+                        })
+                        .and_then(release_year)
+                        .or_else(|| title_year(&show.title));
+                    let related = crate::harbinger::cross_reference::card_links(
+                        &crate::harbinger::cross_reference::links_for(
+                            &s,
+                            &crate::harbinger::cross_reference::tv_identity(
+                                library_index,
+                                &show_path.to_string_lossy(),
+                                &show.title,
+                                show_year,
+                            ),
+                        ),
+                    );
+                    folder_cards.push_str(&media_cover_card_with_related(
                         Some(&representative.id),
                         &href,
                         &show.title,
@@ -5745,6 +5796,7 @@ pub(crate) async fn web_client(
                         "show",
                         false,
                         true,
+                        &related,
                     ));
                 }
             } else {
@@ -5763,7 +5815,8 @@ pub(crate) async fn web_client(
                     };
                     let folder = media_path.parent().unwrap_or(std::path::Path::new(""));
                     let item_metadata = section_metadata.get(&media_item.id);
-                    folder_cards.push_str(&media_card(
+                    folder_cards.push_str(&media_card_with_state(
+                        &s,
                         media_item,
                         library,
                         item_metadata,
@@ -5994,6 +6047,62 @@ pub(crate) async fn web_client(
             ));
         }
     }
+    if tv_show_view {
+        if let Some(title) = relative.file_name().and_then(|name| name.to_str()) {
+            let show_path = relative.to_string_lossy();
+            items.push_str(&crate::harbinger::cross_reference::detail_section(
+                &crate::harbinger::cross_reference::links_for(
+                    &s,
+                    &crate::harbinger::cross_reference::tv_identity(
+                        query.library.unwrap_or_default(),
+                        &show_path,
+                        title,
+                        title_year(title),
+                    ),
+                ),
+            ));
+        }
+    } else if library_kind.as_deref() == Some("movie") {
+        let selected_movie = selected_relative
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(|| requested_path.is_file().then(|| relative.clone()));
+        if let Some(selected) = selected_movie {
+            let selected_path = library_root.join(&selected);
+            if let Some(media_item) = media_index.iter().find(|item| item.path == selected_path) {
+                let metadata = section_metadata.get(&media_item.id);
+                let title = metadata
+                    .and_then(|metadata| metadata.get("title"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&media_item.title);
+                let year = metadata
+                    .and_then(|metadata| {
+                        metadata
+                            .get("year")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| {
+                                metadata
+                                    .get("release_date")
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                    })
+                    .and_then(release_year)
+                    .or_else(|| title_year(title))
+                    .or_else(|| title_year(&media_item.title));
+                items.push_str(&crate::harbinger::cross_reference::detail_section(
+                    &crate::harbinger::cross_reference::links_for(
+                        &s,
+                        &crate::harbinger::cross_reference::movie_identity(
+                            query.library.unwrap_or_default(),
+                            &selected.to_string_lossy(),
+                            title,
+                            year,
+                        ),
+                    ),
+                ));
+            }
+        }
+    }
     items.push_str(&folder_cards);
     if library_has_more {
         items.push_str(&format!(
@@ -6017,6 +6126,7 @@ pub(crate) async fn web_client(
   <link rel="icon" href="/favicon.ico" sizes="any">
   <title>harbinger</title>
   <style>
+    {}
     :root {{ color-scheme: dark; font-family: system-ui, sans-serif; }}
     html {{ -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }}
     body {{ margin: 0; background: #111827; color: #f9fafb; }}
@@ -7287,6 +7397,7 @@ pub(crate) async fn web_client(
   {}{}
 </body>
 </html>"#,
+        crate::harbinger::cross_reference::style(),
         POSTER_CARD_MIN_WIDTH,
         sidebar,
         pane_banner,
@@ -8274,7 +8385,7 @@ fn voice_language_options(selected: Option<&str>) -> String {
 }
 
 pub(crate) fn app_shell_style() -> String {
-    format!(
+    let mut style = format!(
         r#":root {{ color-scheme: dark; }}
 html {{ -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }}
 body {{ margin: 0; background: #111827; color: #f9fafb; }}
@@ -8310,7 +8421,9 @@ main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; ma
 @media (max-width: 700px) {{ .app-shell {{ display: block; }} .sidebar {{ position: static; height: auto; padding: .7rem; border-right: 0; border-bottom: 1px solid #263244; }} .sidebar-top {{ justify-content: flex-start; padding-bottom: .35rem; }} .sidebar-brand {{ padding: .35rem .55rem; }} .sidebar-toggle {{ display: none; }} .sidebar-label {{ display: none; }} .sidebar-collapsed .sidebar-top {{ justify-content: flex-start; }} .sidebar-collapsed .sidebar-brand {{ font-size: 1.25rem; }} .sidebar-collapsed .sidebar-link {{ justify-content: flex-start; padding-left: .7rem; padding-right: .7rem; font-size: 1rem; }} .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }} .sidebar-nav {{ display: flex; flex-wrap: wrap; gap: .35rem; padding-bottom: .2rem; }} .sidebar-link {{ min-height: 2.75rem; white-space: nowrap; }} main {{ padding: 1rem .9rem max(2rem, calc(1.25rem + env(safe-area-inset-bottom, 0px))); }} }} {}
 "#,
         SIDEBAR_MOBILE_CSS
-    )
+    );
+    style.push_str(crate::harbinger::cross_reference::style());
+    style
 }
 
 pub(crate) fn app_shell_script() -> &'static str {
@@ -8632,7 +8745,56 @@ pub(crate) fn image_response(
         .into_response()
 }
 
+#[cfg(test)]
 pub(crate) fn media_card(
+    media: &Media,
+    library_config: &ConfigLibrary,
+    metadata: Option<&serde_json::Value>,
+    root: &std::path::Path,
+    folder: &std::path::Path,
+    media_path: &std::path::Path,
+    library: usize,
+    show_remove_from_continue: bool,
+) -> String {
+    media_card_render(
+        None,
+        media,
+        library_config,
+        metadata,
+        root,
+        folder,
+        media_path,
+        library,
+        show_remove_from_continue,
+    )
+}
+
+pub(crate) fn media_card_with_state(
+    state: &AppState,
+    media: &Media,
+    library_config: &ConfigLibrary,
+    metadata: Option<&serde_json::Value>,
+    root: &std::path::Path,
+    folder: &std::path::Path,
+    media_path: &std::path::Path,
+    library: usize,
+    show_remove_from_continue: bool,
+) -> String {
+    media_card_render(
+        Some(state),
+        media,
+        library_config,
+        metadata,
+        root,
+        folder,
+        media_path,
+        library,
+        show_remove_from_continue,
+    )
+}
+
+fn media_card_render(
+    state: Option<&AppState>,
     media: &Media,
     library_config: &ConfigLibrary,
     metadata: Option<&serde_json::Value>,
@@ -8680,20 +8842,49 @@ pub(crate) fn media_card(
             .unwrap_or(&media.title)
             .to_owned()
     };
+    let year = metadata
+        .and_then(|item| item.get("year"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(release_year)
+        .or_else(|| {
+            metadata
+                .and_then(|item| item.get("release_date"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(release_year)
+        })
+        .or_else(|| title_year(&title))
+        .or_else(|| title_year(&media.title));
     let (subtitle, details) = if tv {
         tv_episode_card_labels(root, &media.path, metadata)
     } else {
-        metadata
-            .and_then(|item| item.get("release_date"))
-            .and_then(serde_json::Value::as_str)
-            .and_then(release_year)
-            .or_else(|| title_year(&media.title))
-            .map(|year| year.to_string())
+        year.map(|year| year.to_string())
             .map(|year| (Some(year), None))
             .unwrap_or_default()
     };
+    let related = state
+        .map(|state| {
+            let identity = if tv {
+                let show_path = media_path
+                    .components()
+                    .next()
+                    .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                crate::harbinger::cross_reference::tv_identity(library, &show_path, &title, year)
+            } else {
+                crate::harbinger::cross_reference::movie_identity(
+                    library,
+                    &media_path.to_string_lossy(),
+                    &title,
+                    year,
+                )
+            };
+            crate::harbinger::cross_reference::card_links(
+                &crate::harbinger::cross_reference::links_for(state, &identity),
+            )
+        })
+        .unwrap_or_default();
     let progress = metadata.map(media_card_progress).unwrap_or_default();
-    media_cover_card(
+    media_cover_card_with_related(
         Some(&media.id),
         &href,
         &title,
@@ -8708,6 +8899,7 @@ pub(crate) fn media_card(
         "item",
         show_remove_from_continue,
         !is_audiobook_library(&library_config.kind),
+        &related,
     )
 }
 
@@ -9712,6 +9904,7 @@ fn audiobook_media_card(
     library: usize,
     folder: Option<usize>,
     saved_progress: (i64, Option<i64>, bool),
+    related: &str,
 ) -> String {
     let folder_query = folder
         .map(|index| format!("folder={index}&"))
@@ -9772,6 +9965,7 @@ fn audiobook_media_card(
         Some(&item.id),
         false,
         None,
+        related,
     )
 }
 
