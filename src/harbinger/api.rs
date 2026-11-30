@@ -56,6 +56,152 @@ const SIDEBAR_MOBILE_SCRIPT: &str = r#"<script>
   });
 })();
 </script>"#;
+const SETTINGS_REDESIGN_CSS: &str = r#"
+.settings-stack { gap: 2rem; }
+.settings-page-header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 1rem; padding-bottom: 1.25rem; border-bottom: 1px solid #263449; }
+.settings-page-heading { min-width: 0; }
+.settings-eyebrow { margin: 0 0 .35rem; color: #82a9e5; font-size: .7rem; font-weight: 750; letter-spacing: .14em; text-transform: uppercase; }
+.settings-page-title { margin: 0; color: #f8fafc; font-size: clamp(1.6rem, 3vw, 1.9rem); letter-spacing: -.03em; }
+.settings-page-subtitle { max-width: 46rem; margin: .55rem 0 0; color: #94a3b8; line-height: 1.6; }
+.settings-section-tabs { display: inline-flex; flex-wrap: wrap; gap: .25rem; padding: .25rem; border: 1px solid #263449; border-radius: .9rem; background: #0f1727; }
+.settings-tab { min-height: 2.1rem; padding: .45rem .8rem; border: 0; border-radius: .65rem; color: #94a3b8; background: transparent; font: inherit; font-size: .78rem; font-weight: 650; cursor: pointer; }
+.settings-tab:hover { color: #e2e8f0; }
+.settings-tab.is-active { color: #fff; background: #2563eb; box-shadow: 0 5px 14px rgba(2, 6, 23, .45); }
+.settings-tab-count { margin-left: .35rem; padding: .1rem .4rem; border-radius: 999px; color: #cbd5e1; background: #1e293b; font-size: .68rem; }
+.settings-tab.is-active .settings-tab-count { color: #dbeafe; background: rgba(255, 255, 255, .18); }
+.settings-libraries-section { display: grid; gap: 1rem; }
+.settings-section-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .9rem; }
+.settings-section-heading { min-width: 0; }
+.settings-section-heading h2 { margin: 0; color: #f1f5fb; font-size: 1.15rem; letter-spacing: -.015em; }
+.settings-section-description { max-width: 42rem; margin: .35rem 0 0; color: #94a3b8; font-size: .85rem; line-height: 1.55; }
+.settings-library-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.settings-scan-all-form { display: inline-flex; flex-wrap: wrap; gap: .4rem; margin: 0; }
+.settings-action-button, .settings-primary-button { display: inline-flex; min-height: 2.45rem; align-items: center; justify-content: center; gap: .45rem; padding: .55rem .85rem; border: 1px solid #263449; border-radius: .7rem; color: #cbd5e1; background: #131c31; font: inherit; font-size: .8rem; font-weight: 650; text-decoration: none; cursor: pointer; transition: background .15s, border-color .15s, color .15s, transform .15s; }
+.settings-action-button:hover { border-color: #3b4f6e; color: #fff; background: #1b2841; }
+.settings-action-button.settings-action-subtle { border-color: transparent; color: #94a3b8; background: transparent; box-shadow: none; }
+.settings-action-button.settings-action-subtle:hover { border-color: transparent; color: #e2e8f0; background: #17243a; }
+.settings-action-button.is-expanded .settings-action-icon { transform: rotate(180deg); }
+.settings-action-icon { display: inline-flex; align-items: center; justify-content: center; font-size: .95rem; line-height: 1; transition: transform .15s; }
+.settings-primary-button { border-color: #2563eb; color: #fff; background: #2563eb; box-shadow: 0 8px 20px rgba(2, 6, 23, .4); }
+.settings-primary-button:hover { border-color: #3b82f6; background: #3b82f6; }
+.settings-primary-button:active, .settings-action-button:active { transform: translateY(1px); }
+.settings-link-button { padding: 0; border: 0; color: #60a5fa; background: transparent; font: inherit; font-size: .78rem; font-weight: 650; cursor: pointer; }
+.settings-link-button:hover { color: #93c5fd; }
+.library-list { display: grid; gap: .65rem; margin: 0; }
+.library-card { padding: 0; overflow: hidden; border: 1px solid #263449; border-radius: 1rem; background: linear-gradient(140deg, rgba(22, 32, 50, .94), rgba(15, 23, 39, .97)); box-shadow: 0 14px 34px rgba(0, 0, 0, .16); transition: border-color .15s, background .15s; }
+.library-card:hover { border-color: #344866; }
+.library-card[open] { border-color: #34507a; background: linear-gradient(140deg, rgba(24, 36, 58, .97), rgba(15, 23, 39, .98)); }
+.library-summary { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: .8rem; padding: .9rem 1.05rem; border: 0; border-radius: 0; color: #e8eef8; background: transparent; font-size: .95rem; text-align: left; list-style: none; cursor: pointer; }
+.library-summary::-webkit-details-marker { display: none; }
+.library-summary::before { content: none !important; }
+.library-summary::marker { content: ""; }
+.library-summary-main { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: .6rem; }
+.library-chevron { color: #93a7c4; font-size: 1.05rem; line-height: 1; transition: transform .15s, color .15s; }
+.library-card[open] .library-chevron { color: #60a5fa; transform: rotate(90deg); }
+.library-status-dot { width: .5rem; height: .5rem; flex: 0 0 auto; border-radius: 999px; }
+.library-status-dot.is-enabled { background: #4ade80; box-shadow: 0 0 8px rgba(74, 222, 128, .6); }
+.library-status-dot.is-disabled { background: #475569; }
+.library-summary-name { overflow: hidden; color: #f1f5fb; font-size: .95rem; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.library-summary .type-pill { flex: 0 0 auto; padding: .2rem .55rem; border: 1px solid #35527d; border-radius: 999px; color: #bfdbfe; background: rgba(37, 99, 235, .14); font-size: .68rem; font-weight: 700; }
+.library-summary .folder-count { flex: 0 0 auto; padding: .15rem .45rem; border: 1px solid #253449; border-radius: .4rem; color: #94a3b8; background: rgba(12, 19, 34, .7); font-size: .68rem; font-weight: 500; }
+.library-summary-state { flex: 0 0 auto; color: #7f8ea3; font-size: .7rem; font-weight: 600; }
+.library-content { padding: 0 1.05rem 1.05rem; border-top: 1px solid rgba(38, 52, 73, .7); }
+.library-settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; padding-top: .95rem; }
+.library-panel { min-width: 0; padding: .8rem .9rem; border: 1px solid rgba(38, 52, 73, .85); border-radius: .75rem; background: rgba(12, 19, 34, .55); }
+.library-panel-label { display: block; margin-bottom: .55rem; color: #91a0b6; font-size: .68rem; font-weight: 750; letter-spacing: .08em; text-transform: uppercase; }
+.library-general-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: .75rem; }
+.library-name-field { margin: 0; }
+.library-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+.library-panel-heading .library-panel-label { margin-bottom: 0; }
+.library-scan-interval { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-top: .65rem; color: #c9d4e4; font-size: .8rem; }
+.library-scan-interval input[type="number"] { width: 5rem; min-height: 2.1rem; padding: .35rem .5rem; }
+.library-scan-interval select { width: auto; min-height: 2.1rem; padding: .35rem .5rem; }
+.library-scan-action-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .4rem; }
+.library-scan-action-buttons button { min-height: 2.15rem; padding: .4rem .55rem; font-size: .75rem; }
+.library-display { margin: 0; }
+.library-display-options { display: grid; gap: .5rem; }
+.library-folders { margin-top: 1rem; padding-top: .9rem; border-top: 1px solid rgba(38, 52, 73, .7); }
+.library-folders-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem; }
+.library-folders-header .library-panel-label { margin-bottom: 0; }
+.library-add-folder { margin: 0; }
+.library-add-folder > summary { display: inline-flex; align-items: center; gap: .35rem; padding: .4rem .65rem; border: 1px solid #34527f; border-radius: .55rem; color: #93c5fd; background: rgba(37, 99, 235, .1); font-size: .76rem; font-weight: 650; list-style: none; cursor: pointer; }
+.library-add-folder > summary::-webkit-details-marker { display: none; }
+.library-add-folder[open] > summary { color: #dbeafe; background: rgba(37, 99, 235, .18); }
+.library-folder-list { display: grid; gap: .5rem; margin: .7rem 0 0; padding: 0; list-style: none; }
+.library-folder-row { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin: 0; padding: .5rem .55rem; border: 1px solid rgba(38, 52, 73, .8); border-radius: .65rem; background: rgba(9, 14, 26, .7); }
+.library-folder-edit { flex: 1 1 22rem; margin: 0; gap: .4rem; }
+.library-folder-edit input:not([type="hidden"]) { flex: 1 1 16rem; min-height: 2.15rem; padding: .4rem .55rem; font: .78rem ui-monospace, SFMono-Regular, Menlo, monospace; }
+.library-folder-edit button { min-height: 2.15rem; padding: .4rem .6rem; font-size: .74rem; }
+.library-folder-remove { margin: 0; }
+.library-folder-remove button { min-height: 2.15rem; padding: .4rem .6rem; font-size: .74rem; }
+.library-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .7rem; margin-top: .9rem; padding-top: .9rem; border-top: 1px solid rgba(38, 52, 73, .7); }
+.library-empty-state { padding: 1.6rem 1rem; border: 1px dashed #35445b; border-radius: .9rem; color: #94a3b8; text-align: center; background: rgba(15, 23, 39, .5); }
+.library-empty-state p { margin: 0; }
+.library-empty-state p + p { margin-top: .3rem; font-size: .8rem; color: #7f8ea3; }
+.settings-accordion { overflow: hidden; border: 1px solid #263449; border-radius: 1rem; background: linear-gradient(145deg, rgba(22, 32, 50, .94), rgba(15, 23, 39, .97)); box-shadow: 0 18px 44px rgba(0, 0, 0, .16); }
+.settings-accordion-summary { display: flex; width: 100%; align-items: center; gap: .85rem; padding: .95rem 1.1rem; border: 0; border-radius: 0; background: transparent; text-align: left; list-style: none; cursor: pointer; }
+.settings-accordion-summary::-webkit-details-marker { display: none; }
+.settings-accordion-summary::before { content: none; }
+.settings-accordion-summary::marker { content: ""; }
+.settings-accordion-summary:hover { background: rgba(255, 255, 255, .02); }
+.settings-accordion-icon { display: inline-flex; width: 2.25rem; height: 2.25rem; flex: 0 0 auto; align-items: center; justify-content: center; border: 1px solid #263449; border-radius: .7rem; background: #0c1322; font-size: 1rem; }
+.settings-accordion-icon-blue { color: #60a5fa; }
+.settings-accordion-icon-sky { color: #38bdf8; }
+.settings-accordion-icon-indigo { color: #818cf8; }
+.settings-accordion-icon-amber { color: #fbbf24; }
+.settings-accordion-copy { display: grid; min-width: 0; flex: 1; gap: .2rem; }
+.settings-accordion-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
+.settings-accordion-title-row strong { color: #f1f5fb; font-size: .95rem; }
+.settings-accordion-copy small { color: #94a3b8; font-size: .78rem; font-weight: 400; }
+.settings-accordion-chevron { flex: 0 0 auto; color: #93a7c4; font-size: 1rem; line-height: 1; transition: transform .15s; }
+.settings-accordion[open] .settings-accordion-chevron { transform: rotate(180deg); }
+.settings-accordion-body { padding: 1rem 1.1rem 1.1rem; border-top: 1px solid rgba(38, 52, 73, .7); }
+.settings-note { margin: 0 0 .9rem; color: #94a3b8; font-size: .82rem; line-height: 1.6; }
+.settings-status-badge { display: inline-flex; align-items: center; gap: .35rem; padding: .15rem .5rem; border: 1px solid #2f6b52; border-radius: 999px; color: #a7f3d0; background: rgba(16, 185, 129, .12); font-size: .66rem; font-weight: 700; }
+.settings-status-badge.is-connected .settings-status-dot { width: .35rem; height: .35rem; border-radius: 999px; background: #4ade80; box-shadow: 0 0 6px #4ade80; }
+.settings-status-badge.is-pending { border-color: #715a2a; color: #fde68a; background: rgba(245, 158, 11, .12); }
+.settings-status-badge.is-pending .settings-status-dot { width: .35rem; height: .35rem; border-radius: 999px; background: #fbbf24; }
+.settings-status-badge.is-offline { border-color: #475569; color: #cbd5e1; background: rgba(100, 116, 139, .12); }
+.settings-status-badge.is-offline .settings-status-dot { width: .35rem; height: .35rem; border-radius: 999px; background: #64748b; }
+.settings-form-row { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
+.settings-form-row .field { flex: 1 1 18rem; margin: 0; }
+.settings-form-row .settings-primary-button { flex: 0 0 auto; }
+.settings-form-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; padding-top: .9rem; border-top: 1px solid rgba(38, 52, 73, .7); }
+.settings-switch { display: inline-flex; align-items: center; gap: .55rem; color: #d4deec; font-size: .82rem; cursor: pointer; }
+.settings-switch .switch-input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.settings-switch .switch-track { position: relative; display: inline-block; width: 2.35rem; height: 1.3rem; flex: 0 0 auto; border-radius: 999px; background: #374151; transition: background .18s ease; }
+.settings-switch .switch-track::after { content: ""; position: absolute; top: .16rem; left: .16rem; width: .98rem; height: .98rem; border-radius: 50%; background: #fff; transition: transform .18s ease; }
+.settings-switch .switch-input:checked + .switch-track { background: #2563eb; }
+.settings-switch .switch-input:checked + .switch-track::after { transform: translateX(1.05rem); }
+.settings-switch .switch-input:focus-visible + .switch-track { outline: 2px solid #93c5fd; outline-offset: 2px; }
+.settings-modal { position: fixed; inset: 0; width: min(40rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); margin: auto; padding: 0; overflow: hidden; border: 1px solid #263449; border-radius: 1rem; color: #e5eaf4; background: #11192c; box-shadow: 0 30px 80px rgba(0, 0, 0, .6); }
+.settings-modal::backdrop { background: rgba(4, 8, 16, .78); backdrop-filter: blur(3px); }
+.settings-modal[open] { display: flex; flex-direction: column; }
+.settings-modal-card { display: flex; max-height: calc(100vh - 2rem); flex-direction: column; overflow: hidden; }
+.settings-modal-header { position: relative; display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; padding: 1rem 1.2rem; border-bottom: 1px solid #263449; }
+.settings-modal-heading { padding-right: 2.5rem; }
+.settings-modal-heading h3 { margin: 0; color: #f1f5fb; font-size: 1rem; }
+.settings-modal-heading p { margin: .25rem 0 0; color: #94a3b8; font-size: .78rem; line-height: 1.5; }
+.settings-modal-close { position: absolute; top: .7rem; right: .85rem; display: inline-flex; width: 2rem; height: 2rem; align-items: center; justify-content: center; border: 1px solid #263449; border-radius: .5rem; color: #cbd5e1; background: #131c31; font-size: 1.1rem; line-height: 1; cursor: pointer; }
+.settings-modal-close:hover { color: #fff; background: #1e293b; }
+.settings-modal-form { display: grid; gap: .95rem; overflow-y: auto; padding: 1rem 1.2rem; }
+.settings-modal-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .55rem; padding-top: .9rem; border-top: 1px solid #263449; }
+.library-create-step { min-width: 0; margin: 0; padding: 0; border: 0; }
+.library-step-label { display: block; margin-bottom: .45rem; padding: 0; color: #94a3b8; font-size: .7rem; font-weight: 750; letter-spacing: .09em; text-transform: uppercase; }
+.library-step-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
+.library-step-heading .library-step-label { margin-bottom: 0; }
+.settings-field-help { margin: .45rem 0 .55rem; color: #7f8ea3; font-size: .76rem; line-height: 1.5; }
+.library-type-cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .45rem; }
+.library-type-card { display: block; min-width: 0; cursor: pointer; }
+.library-type-input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.library-type-copy { display: flex; flex-direction: column; align-items: center; gap: .3rem; padding: .65rem .35rem; border: 1px solid #263449; border-radius: .7rem; color: #cbd5e1; background: #0c1322; font-size: .72rem; font-weight: 650; text-align: center; transition: border-color .15s, background .15s, color .15s; }
+.library-type-card:hover .library-type-copy { border-color: #3b4f6e; }
+.library-type-card:has(.library-type-input:checked) .library-type-copy { border-color: #3b82f6; color: #fff; background: rgba(37, 99, 235, .16); }
+.library-type-card:has(.library-type-input:focus-visible) .library-type-copy { outline: 2px solid #93c5fd; outline-offset: 2px; }
+.library-type-emoji { font-size: 1.15rem; line-height: 1; }
+@media (max-width: 820px) { .library-settings-grid { grid-template-columns: 1fr; } .library-summary-state { display: none; } }
+@media (max-width: 620px) { .settings-page-header { align-items: flex-start; } .settings-section-tabs { width: 100%; } .settings-tab { flex: 1 1 auto; } .settings-library-actions { width: 100%; } .settings-scan-all-form { flex: 1 1 100%; } .settings-scan-all-form button { flex: 1 1 auto; } .library-type-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } .library-create-step:first-of-type { grid-column: 1 / -1; } .library-general-row { grid-template-columns: 1fr; } .library-folder-row { align-items: stretch; } .library-folder-edit, .library-folder-remove { flex: 1 1 100%; } }
+"#;
 
 /// Routes owned by the Harbinger web UI and its 4826 listener surface.
 pub(crate) fn web_routes() -> Router<AppState> {
@@ -2433,27 +2579,43 @@ pub(crate) async fn settings_page(
                         )
                     })
                     .collect::<String>();
+                let library_name = html(name);
+                let library_kind = html(library_kind_label(kind));
+                let folder_count_label = format!(
+                    "{} folder{}",
+                    folders.len(),
+                    if folders.len() == 1 { "" } else { "s" }
+                );
+                let enabled_class = if *enabled { "is-enabled" } else { "is-disabled" };
+                let enabled_text = if *enabled { "Enabled" } else { "Disabled" };
+                let scan_state = if *scan_enabled {
+                    "Automatic scan on"
+                } else {
+                    "Automatic scan off"
+                };
                 let library_settings = format!(
                     concat!(
-                        "<form class=\"library-settings\" id=\"library-settings-{0}\" method=\"post\" action=\"/settings/libraries/{0}/save\" aria-label=\"Library settings\"></form><div class=\"library-rename\" style=\"display:flex;flex-wrap:nowrap;align-items:center;gap:.55rem\"><label for=\"library-name-{0}\" style=\"flex:0 0 auto\">Library name</label><input id=\"library-name-{0}\" name=\"name\" type=\"text\" form=\"library-settings-{0}\" value=\"{1}\" maxlength=\"64\" required style=\"flex:1 1 auto;width:auto;min-width:0\"></div>",
-                        "<label class=\"library-enabled-checkbox\" title=\"Enable or disable this library\" style=\"display:flex;align-items:center;gap:.45rem\"><input type=\"checkbox\" name=\"enabled\" value=\"true\" form=\"library-settings-{0}\" {7} onchange=\"this.form.requestSubmit()\"><span>{8}</span></label>",
-                        "<div class=\"library-scan-settings\"><strong>Automatic scan</strong><label><input type=\"checkbox\" name=\"scan_enabled\" value=\"true\" form=\"library-settings-{0}\" {2}> Enabled</label><label>Every <input type=\"number\" name=\"scan_interval_value\" min=\"1\" value=\"{3}\" required form=\"library-settings-{0}\"><select name=\"scan_interval_unit\" form=\"library-settings-{0}\">{4}</select></label>",
-                        "<div class=\"library-scan-actions\" style=\"display:flex;flex:0 0 auto;align-items:center;gap:.4rem;white-space:nowrap\"><button type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan\" formnovalidate>Scan metadata</button><button type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan-files\" formnovalidate>Scan files</button><button class=\"button-secondary\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan-files?force=true\" formnovalidate>Force scan &amp; detect</button><button class=\"button-secondary\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan?force=true\" formnovalidate>Force metadata</button></div></div>",
-                        "<div class=\"library-display\" style=\"margin-top:.8rem\"><fieldset><legend>Show on Home</legend><label><input type=\"checkbox\" name=\"show_recently_added\" value=\"true\" form=\"library-settings-{0}\" {5}> Recently Added</label><label><input type=\"checkbox\" name=\"show_continue_watching\" value=\"true\" form=\"library-settings-{0}\" {6}> Continue Watching</label></fieldset></div>"
+                        "<form class=\"library-settings\" id=\"library-settings-{0}\" method=\"post\" action=\"/settings/libraries/{0}/save\" aria-label=\"Library settings\"></form>",
+                        "<div class=\"library-settings-grid\" id=\"library-settings-grid-{0}\">",
+                        "<div class=\"library-panel\" id=\"library-general-panel-{0}\"><span class=\"library-panel-label\" id=\"library-general-label-{0}\">General</span><div class=\"library-general-row\" id=\"library-general-row-{0}\"><label class=\"field library-name-field\" id=\"library-name-field-{0}\"><span id=\"library-name-label-{0}\">Library name</span><input id=\"library-name-{0}\" name=\"name\" type=\"text\" form=\"library-settings-{0}\" value=\"{1}\" maxlength=\"64\" required></label><label class=\"settings-switch library-enabled\" id=\"library-enabled-{0}\" title=\"Enable or disable this library\"><input class=\"switch-input\" id=\"library-enabled-input-{0}\" type=\"checkbox\" name=\"enabled\" value=\"true\" form=\"library-settings-{0}\" {7} onchange=\"this.form.requestSubmit()\"><span class=\"switch-track\" id=\"library-enabled-track-{0}\" aria-hidden=\"true\"></span><span class=\"switch-label\" id=\"library-enabled-label-{0}\">{8}</span></label></div></div>",
+                        "<div class=\"library-panel library-scan-settings\" id=\"library-scan-settings-{0}\"><div class=\"library-panel-heading\" id=\"library-scan-heading-row-{0}\"><span class=\"library-panel-label\" id=\"library-scan-label-{0}\">Automatic scan</span><label class=\"settings-switch\" id=\"library-scan-enabled-label-{0}\"><input class=\"switch-input\" id=\"library-scan-enabled-{0}\" type=\"checkbox\" name=\"scan_enabled\" value=\"true\" form=\"library-settings-{0}\" {2}><span class=\"switch-track\" id=\"library-scan-track-{0}\" aria-hidden=\"true\"></span><span class=\"switch-label\" id=\"library-scan-enabled-text-{0}\">Enabled</span></label></div><div class=\"library-scan-interval\" id=\"library-scan-interval-{0}\"><span id=\"library-scan-interval-label-{0}\">Scan folders every</span><input id=\"library-scan-interval-input-{0}\" type=\"number\" name=\"scan_interval_value\" min=\"1\" value=\"{3}\" required form=\"library-settings-{0}\"><select id=\"library-scan-unit-{0}\" name=\"scan_interval_unit\" form=\"library-settings-{0}\">{4}</select></div></div>",
+                        "<fieldset class=\"library-panel library-display\" id=\"library-display-{0}\"><legend class=\"library-panel-label\" id=\"library-display-legend-{0}\">Home screen visibility</legend><div class=\"library-display-options\" id=\"library-display-options-{0}\"><label class=\"settings-switch\" id=\"library-recently-added-label-{0}\"><input class=\"switch-input\" id=\"library-recently-added-{0}\" type=\"checkbox\" name=\"show_recently_added\" value=\"true\" form=\"library-settings-{0}\" {5}><span class=\"switch-track\" id=\"library-recently-added-track-{0}\" aria-hidden=\"true\"></span><span class=\"switch-label\" id=\"library-recently-added-text-{0}\">Show Recently Added</span></label><label class=\"settings-switch\" id=\"library-continue-watching-label-{0}\"><input class=\"switch-input\" id=\"library-continue-watching-{0}\" type=\"checkbox\" name=\"show_continue_watching\" value=\"true\" form=\"library-settings-{0}\" {6}><span class=\"switch-track\" id=\"library-continue-watching-track-{0}\" aria-hidden=\"true\"></span><span class=\"switch-label\" id=\"library-continue-watching-text-{0}\">Show Continue Watching</span></label></div></fieldset>",
+                        "<div class=\"library-panel library-scan-actions\" id=\"library-scan-actions-{0}\"><span class=\"library-panel-label\" id=\"library-scan-actions-label-{0}\">Manual scan actions</span><div class=\"library-scan-action-buttons\" id=\"library-scan-action-buttons-{0}\"><button id=\"library-scan-metadata-{0}\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan\" formnovalidate>Scan metadata</button><button id=\"library-scan-files-{0}\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan-files\" formnovalidate>Scan files</button><button class=\"button-secondary\" id=\"library-scan-files-force-{0}\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan-files?force=true\" formnovalidate>Force scan &amp; detect</button><button class=\"button-secondary\" id=\"library-scan-metadata-force-{0}\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan?force=true\" formnovalidate>Force metadata</button></div></div>",
+                        "</div>"
                     ),
 
                     id,
-                    html(name),
+                    library_name,
                     if *scan_enabled { "checked" } else { "" },
                     interval_value,
                     unit_options,
                     if *show_recently_added { "checked" } else { "" },
                     if *show_continue_watching { "checked" } else { "" },
                     if *enabled { "checked" } else { "" },
-                    if *enabled { "Enabled" } else { "Disabled" },
+                    enabled_text,
                 );
                 let add_folder_control = format!(
-                    "<details class=\"library-add-folder\" style=\"margin:0\"><summary style=\"min-height:2.65rem;padding:.65rem .95rem;font-size:.87rem\">Add folder</summary><form method=\"post\" action=\"/settings/folders\" class=\"inline-form\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><label class=\"sr-only\" for=\"folder-{id}\">Folder path</label><input id=\"folder-{id}\" name=\"path\" type=\"text\" placeholder=\"/another/folder\" required><button type=\"submit\">Add folder</button><button class=\"button-secondary\" type=\"button\" onclick=\"this.form.reset();this.closest('details').open=false\">Cancel</button></form></details>"
+                    "<details class=\"library-add-folder\" id=\"library-add-folder-{id}\"><summary id=\"library-add-folder-summary-{id}\">Add folder</summary><form method=\"post\" action=\"/settings/folders\" class=\"inline-form\" id=\"library-add-folder-form-{id}\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><label class=\"sr-only\" id=\"library-add-folder-label-{id}\" for=\"folder-{id}\">Folder path</label><input id=\"folder-{id}\" name=\"path\" type=\"text\" placeholder=\"/another/folder\" required><button type=\"submit\" id=\"library-add-folder-submit-{id}\">Add folder</button><button class=\"button-secondary\" id=\"library-add-folder-cancel-{id}\" type=\"button\" onclick=\"this.form.reset();this.closest('details').open=false\">Cancel</button></form></details>"
                 );
                 let folder_rows = folders
                     .iter()
@@ -2461,30 +2623,50 @@ pub(crate) async fn settings_page(
                     .map(|(folder_index, path)| {
                         let folder_path = html(path);
                         format!(
-                            "<li class=\"library-folder-row\" style=\"display:flex;align-items:center;justify-content:space-between;gap:.55rem;flex-wrap:wrap\"><form method=\"post\" action=\"/settings/folders/edit\" class=\"inline-form\" data-settings-edit=\"folder\" style=\"flex:1 1 18rem;margin:0;gap:.4rem\" onsubmit=\"return confirm('Update this folder path?')\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><input type=\"hidden\" name=\"folder_index\" value=\"{folder_index}\"><input type=\"hidden\" name=\"old_path\" value=\"{folder_path}\"><label class=\"sr-only\" for=\"folder-path-{id}-{folder_index}\">Folder path</label><input id=\"folder-path-{id}-{folder_index}\" name=\"new_path\" type=\"text\" value=\"{folder_path}\" required style=\"flex:1 1 18rem;min-width:0\"><button class=\"button-secondary\" type=\"submit\" style=\"min-height:2.2rem;padding:.45rem .65rem;font-size:.8rem\">Save path</button></form><form method=\"post\" action=\"/settings/folders/remove\" class=\"inline-form\" data-settings-delete=\"folder\" style=\"margin:0\" onsubmit=\"return confirm('Remove this folder from the library? Media files will not be deleted.')\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><input type=\"hidden\" name=\"folder_index\" value=\"{folder_index}\"><input type=\"hidden\" name=\"path\" value=\"{folder_path}\"><button class=\"button-secondary\" type=\"submit\" style=\"min-height:2.2rem;padding:.45rem .65rem;font-size:.8rem\">Remove folder</button></form></li>"
+                            "<li class=\"library-folder-row\" id=\"library-folder-row-{id}-{folder_index}\"><form method=\"post\" action=\"/settings/folders/edit\" class=\"inline-form library-folder-edit\" id=\"library-folder-edit-form-{id}-{folder_index}\" data-settings-edit=\"folder\" onsubmit=\"return confirm('Update this folder path?')\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><input type=\"hidden\" name=\"folder_index\" value=\"{folder_index}\"><input type=\"hidden\" name=\"old_path\" value=\"{folder_path}\"><label class=\"sr-only\" id=\"library-folder-path-label-{id}-{folder_index}\" for=\"folder-path-{id}-{folder_index}\">Folder path</label><input id=\"folder-path-{id}-{folder_index}\" name=\"new_path\" type=\"text\" value=\"{folder_path}\" required><button class=\"button-secondary\" id=\"library-folder-save-{id}-{folder_index}\" type=\"submit\">Save path</button></form><form method=\"post\" action=\"/settings/folders/remove\" class=\"inline-form library-folder-remove\" id=\"library-folder-remove-form-{id}-{folder_index}\" data-settings-delete=\"folder\" onsubmit=\"return confirm('Remove this folder from the library? Media files will not be deleted.')\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><input type=\"hidden\" name=\"folder_index\" value=\"{folder_index}\"><input type=\"hidden\" name=\"path\" value=\"{folder_path}\"><button class=\"button-danger-quiet\" id=\"library-folder-remove-{id}-{folder_index}\" type=\"submit\">Remove folder</button></form></li>"
                         )
                     })
                     .collect::<String>();
                 format!(
-                    "<details class=\"library-card\" data-library-id=\"{id}\"><summary class=\"library-summary\"><span class=\"library-summary-title\"><strong>{}</strong><span class=\"type-pill\">{}</span></span><span class=\"folder-count\">{} folders</span></summary><div class=\"library-content\">{}<section class=\"library-folders\" aria-label=\"Folders\"><div style=\"display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.55rem;margin-bottom:.6rem\"><h4 style=\"margin:0\">Folders</h4>{}</div><ul>{}</ul></section><div class=\"library-footer\" style=\"display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;margin-top:.9rem\"><form method=\"post\" action=\"/settings/libraries/{}/delete\" class=\"library-delete\" data-settings-delete=\"library\" style=\"display:flex;justify-content:flex-start;margin:0\" onsubmit=\"return confirm('Delete this library from Harbinger? Media files will not be deleted.')\"><button class=\"button-danger\" type=\"submit\">Delete library</button></form><button class=\"button-secondary\" type=\"submit\" form=\"library-settings-{id}\" style=\"margin-left:auto\">Save changes</button></div></div></details>",
-                    html(name),
-                    html(library_kind_label(kind)),
-                    folders.len(),
-                    library_settings,
-                    add_folder_control,
-                    folder_rows,
-                    id,
+                    r#"<details class="library-card" id="library-card-{id}" data-library-id="{id}">
+<summary class="library-summary" id="library-summary-{id}">
+<span class="library-summary-main" id="library-summary-main-{id}">
+<span class="library-chevron" id="library-chevron-{id}" aria-hidden="true">›</span>
+<span class="library-status-dot {enabled_class}" id="library-status-{id}" title="{enabled_text}"></span>
+<strong class="library-summary-name" id="library-title-{id}">{library_name}</strong>
+<span class="type-pill" id="library-kind-{id}">{library_kind}</span>
+<span class="folder-count" id="library-folder-count-{id}">{folder_count_label}</span>
+</span>
+<span class="library-summary-state" id="library-summary-state-{id}">{scan_state}</span>
+</summary>
+<div class="library-content" id="library-content-{id}">
+{library_settings}
+<section class="library-folders" id="library-folders-{id}" aria-label="Folders">
+<div class="library-folders-header" id="library-folders-header-{id}"><span class="library-panel-label" id="library-folders-label-{id}">Monitored folders ({folder_count_label})</span>{add_folder_control}</div>
+<ul class="library-folder-list" id="library-folder-list-{id}">{folder_rows}</ul>
+</section>
+<div class="library-footer" id="library-footer-{id}"><form method="post" action="/settings/libraries/{id}/delete" class="library-delete" id="library-delete-form-{id}" data-settings-delete="library" onsubmit="return confirm('Delete this library from Harbinger? Media files will not be deleted.')"><button class="button-danger" id="library-delete-{id}" type="submit">Delete library</button></form><button class="settings-primary-button" id="library-save-{id}" type="submit" form="library-settings-{id}">Save changes</button></div>
+</div>
+</details>"#
                 )
             },
         )
         .collect::<String>();
-    let mut list = list;
-    list.insert_str(
-        0,
-        r#"<form class="library-card" method="post" action="/settings/scan"><div style="display:flex;flex-wrap:wrap;gap:.4rem"><button type="submit">Scan all libraries</button><button class="button-secondary" type="submit" formaction="/settings/scan?force=true">Force scan all &amp; detect</button></div></form>"#,
-    );
     let subtitle_settings = format!(
-        r#"<details class="settings-card settings-section" id="language-settings"><summary class="settings-section-summary"><span><strong>Playback languages</strong><small>Choose preferred voice and subtitle languages, including the bilingual subtitle pair.</small></span></summary><form method="post" action="/settings" class="settings-form settings-section-content"><p class="note">Primary and secondary voice languages set the preferred audio tracks shown to Plex clients and the built-in player. Bilingual subtitles combine the selected subtitle languages. No API key is required. Subtitle text is sent to Google for translation. Generated subtitle files use the selected metadata location.</p><div class="form-grid"><label class="field"><span>Primary voice</span><select name="audio_language_primary">{}</select></label><label class="field"><span>Secondary voice</span><select name="audio_language_secondary">{}</select></label><label class="field"><span>Primary subtitles</span><select name="language_primary">{}</select></label><label class="field"><span>Secondary subtitles</span><select name="language_secondary">{}</select></label></div><label class="settings-toggle"><input type="checkbox" name="bilingual_enabled" value="true"{}> Enable bilingual subtitles</label><div><button type="submit">Save language settings</button></div></form></details>"#,
+        r#"<details class="settings-accordion settings-section" id="language-settings" data-section="playback">
+<summary class="settings-accordion-summary" id="language-settings-summary">
+<span class="settings-accordion-icon settings-accordion-icon-indigo" id="language-settings-summary-icon" aria-hidden="true">文</span>
+<span class="settings-accordion-copy" id="language-settings-summary-copy"><span class="settings-accordion-title-row" id="language-settings-title-row"><strong id="language-settings-title">Playback Languages</strong></span><small id="language-settings-subtitle">Preferred voice and subtitle tracks, including bilingual subtitles.</small></span>
+<span class="settings-accordion-chevron" id="language-settings-chevron" aria-hidden="true">⌄</span>
+</summary>
+<div class="settings-accordion-body" id="language-settings-body">
+<p class="settings-note" id="language-settings-description">Primary and secondary voice languages set the preferred audio tracks shown to Plex clients and the built-in player. Bilingual subtitles combine the selected subtitle languages. No API key is required. Subtitle text is sent to Google for translation. Generated subtitle files use the selected metadata location.</p>
+<form method="post" action="/settings" class="settings-form settings-section-content" id="language-settings-form">
+<div class="form-grid" id="language-settings-grid"><label class="field" id="audio-language-primary-field"><span id="audio-language-primary-label">Primary voice</span><select id="audio-language-primary-select" name="audio_language_primary">{0}</select></label><label class="field" id="audio-language-secondary-field"><span id="audio-language-secondary-label">Secondary voice</span><select id="audio-language-secondary-select" name="audio_language_secondary">{1}</select></label><label class="field" id="language-primary-field"><span id="language-primary-label">Primary subtitles</span><select id="language-primary-select" name="language_primary">{2}</select></label><label class="field" id="language-secondary-field"><span id="language-secondary-label">Secondary subtitles</span><select id="language-secondary-select" name="language_secondary">{3}</select></label></div>
+<div class="settings-form-footer" id="language-settings-footer"><label class="settings-switch" id="bilingual-enabled-field"><input class="switch-input" id="bilingual-enabled-input" type="checkbox" name="bilingual_enabled" value="true"{4}><span class="switch-track" id="bilingual-enabled-track" aria-hidden="true"></span><span class="switch-label" id="bilingual-enabled-label">Enable bilingual subtitles</span></label><button class="settings-primary-button" id="language-settings-save" type="submit">Save languages</button></div>
+</form>
+</div>
+</details>"#,
         translation_language_options(&audio_language_primary),
         voice_language_options(audio_language_secondary.as_deref()),
         subtitle_language_options(&subtitle_language_primary),
@@ -2492,7 +2674,21 @@ pub(crate) async fn settings_page(
         if bilingual_enabled { " checked" } else { "" },
     );
     let skip_settings = format!(
-        r#"<details class="settings-card settings-section" id="skip-settings"><summary class="settings-section-summary"><span><strong>Intro and credits skipping</strong><small>Choose how Harbinger's player reacts to detected markers.</small></span></summary><form method="post" action="/settings/skipping" class="settings-form settings-section-content"><p class="note">Automatic seeks to two seconds before a marker ends. Manual shows a Skip Intro or Skip Credits button while playback is inside the marker. Off hides skip controls and disables automatic skipping.</p><div class="form-grid"><label class="field"><span>Intro skipping</span><select name="skip_intro_mode">{}</select></label><label class="field"><span>Credits skipping</span><select name="skip_credits_mode">{}</select></label></div><label class="settings-toggle"><input type="checkbox" name="marker_detection_disabled" value="true"{}> Disable automatic intro/credit detection</label><p class="note">Automatic detection matches shared episode audio after library scans and uses TheIntroDB for single episodes and movies. Turning it off keeps existing markers and manual detection available.</p><div><button type="submit">Save skipping settings</button></div></form></details>"#,
+        r#"<details class="settings-accordion settings-section" id="skip-settings" data-section="playback">
+<summary class="settings-accordion-summary" id="skip-settings-summary">
+<span class="settings-accordion-icon settings-accordion-icon-amber" id="skip-settings-summary-icon" aria-hidden="true">⏭</span>
+<span class="settings-accordion-copy" id="skip-settings-summary-copy"><span class="settings-accordion-title-row" id="skip-settings-title-row"><strong id="skip-settings-title">Intro &amp; Credits Skipping</strong></span><small id="skip-settings-subtitle">Choose how Harbinger's player reacts to detected markers.</small></span>
+<span class="settings-accordion-chevron" id="skip-settings-chevron" aria-hidden="true">⌄</span>
+</summary>
+<div class="settings-accordion-body" id="skip-settings-body">
+<p class="settings-note" id="skip-settings-description">Automatic seeks to two seconds before a marker ends. Manual shows a Skip Intro or Skip Credits button while playback is inside the marker. Off hides skip controls and disables automatic skipping.</p>
+<form method="post" action="/settings/skipping" class="settings-form settings-section-content" id="skip-settings-form">
+<div class="form-grid" id="skip-settings-grid"><label class="field" id="skip-intro-mode-field"><span id="skip-intro-mode-label">Intro skipping</span><select id="skip-intro-mode-select" name="skip_intro_mode">{0}</select></label><label class="field" id="skip-credits-mode-field"><span id="skip-credits-mode-label">Credits skipping</span><select id="skip-credits-mode-select" name="skip_credits_mode">{1}</select></label></div>
+<div class="settings-form-footer" id="skip-settings-footer"><label class="settings-switch" id="marker-detection-disabled-field"><input class="switch-input" id="marker-detection-disabled-input" type="checkbox" name="marker_detection_disabled" value="true"{2}><span class="switch-track" id="marker-detection-disabled-track" aria-hidden="true"></span><span class="switch-label" id="marker-detection-disabled-label">Disable automatic intro/credit detection</span></label><button class="settings-primary-button" id="skip-settings-save" type="submit">Save skipping</button></div>
+</form>
+<p class="settings-note" id="skip-settings-note">Automatic detection matches shared episode audio after library scans and uses TheIntroDB for single episodes and movies. Turning it off keeps existing markers and manual detection available.</p>
+</div>
+</details>"#,
         skip_mode_options(skip_intro_mode),
         skip_mode_options(skip_credits_mode),
         if marker_detection_enabled {
@@ -2622,7 +2818,7 @@ pub(crate) async fn settings_page(
         String::new()
     };
     let notice = format!(
-        "{}<dialog id=\"folder-picker\" aria-labelledby=\"folder-picker-title\" style=\"position:relative;width:min(48rem,calc(100vw - 2rem));height:min(38rem,calc(100vh - 2rem));padding:3.5rem 0 0;border:1px solid #394a63;border-radius:1rem;color:#e5eaf4;background:#101a2b\"><header style=\"position:absolute;top:.65rem;left:1rem;right:1rem;display:flex;align-items:center;justify-content:space-between\"><h2 id=\"folder-picker-title\">Choose a media folder</h2><button id=\"folder-picker-close\" type=\"button\" aria-label=\"Close folder picker\" title=\"Close folder picker\">×</button></header><iframe id=\"folder-picker-frame\" title=\"Media folder browser\" src=\"/settings/browse\" style=\"width:100%;height:calc(100% - 1rem);border:0;border-radius:0 0 1rem 1rem\"></iframe></dialog><script>document.addEventListener('DOMContentLoaded',()=>{{const params=new URLSearchParams(location.search);if(params.get('add_library')==='true')document.querySelector('.add-library')?.setAttribute('open','');const openLibrary=Number(params.get('library_open'));if(Number.isInteger(openLibrary)&&openLibrary>=0)document.querySelectorAll('.library-list details.library-card')[openLibrary]?.setAttribute('open','');}});</script>",
+        "{}<dialog id=\"folder-picker\" aria-labelledby=\"folder-picker-title\" style=\"position:relative;width:min(48rem,calc(100vw - 2rem));height:min(38rem,calc(100vh - 2rem));padding:3.5rem 0 0;border:1px solid #394a63;border-radius:1rem;color:#e5eaf4;background:#101a2b\"><header style=\"position:absolute;top:.65rem;left:1rem;right:1rem;display:flex;align-items:center;justify-content:space-between\"><h2 id=\"folder-picker-title\">Choose a media folder</h2><button id=\"folder-picker-close\" type=\"button\" aria-label=\"Close folder picker\" title=\"Close folder picker\">×</button></header><iframe id=\"folder-picker-frame\" title=\"Media folder browser\" src=\"/settings/browse\" style=\"width:100%;height:calc(100% - 1rem);border:0;border-radius:0 0 1rem 1rem\"></iframe></dialog>",
         notice
     );
     let current_server_name = html(&server_name(&state));
@@ -2811,6 +3007,216 @@ if (!window.__mplexSettingsDeleteBound) {
     } else {
         r#"<p class="note">Connect harbinger to your Plex account so Plex clients can discover and authenticate with this server.</p><div class="action-row"><form method="get" action="/settings/plex/start"><button type="submit">Connect to Plex.tv</button></form></div>"#.to_owned()
     };
+    let (plex_badge, plex_subtitle) = if plex_status.1 {
+        (
+            r#"<span class="settings-status-badge is-connected" id="plex-status-badge"><span class="settings-status-dot" id="plex-status-dot"></span>Connected</span>"#.to_owned(),
+            "Connected to Plex.tv and published for Plex clients.".to_owned(),
+        )
+    } else if plex_status.0 {
+        (
+            r#"<span class="settings-status-badge is-pending" id="plex-status-badge"><span class="settings-status-dot" id="plex-status-dot"></span>Needs attention</span>"#.to_owned(),
+            "Signed in to Plex.tv, but server publication is incomplete.".to_owned(),
+        )
+    } else {
+        (
+            r#"<span class="settings-status-badge is-offline" id="plex-status-badge"><span class="settings-status-dot" id="plex-status-dot"></span>Not connected</span>"#.to_owned(),
+            "Connect harbinger to Plex.tv for client discovery.".to_owned(),
+        )
+    };
+    let settings_header_html = format!(
+        r#"<header class="settings-page-header" id="settings-page-header">
+<div class="settings-page-heading" id="settings-page-heading">
+<p class="settings-eyebrow" id="settings-eyebrow">Administration</p>
+<h1 class="settings-page-title" id="settings-page-title">Server Settings</h1>
+<p class="settings-page-subtitle" id="settings-page-subtitle">Manage your media libraries, monitored folders, Plex integration, and playback defaults.</p>
+</div>
+<div class="settings-section-tabs" id="settings-section-tabs" role="tablist" aria-label="Settings sections">
+<button type="button" class="settings-tab is-active" id="settings-tab-all" data-settings-tab="all" role="tab" aria-selected="true">All</button>
+<button type="button" class="settings-tab" id="settings-tab-libraries" data-settings-tab="libraries" role="tab" aria-selected="false">Libraries <span class="settings-tab-count" id="settings-tab-library-count">{}</span></button>
+<button type="button" class="settings-tab" id="settings-tab-server" data-settings-tab="server" role="tab" aria-selected="false">Server &amp; Plex</button>
+<button type="button" class="settings-tab" id="settings-tab-metadata" data-settings-tab="metadata" role="tab" aria-selected="false">Metadata</button>
+<button type="button" class="settings-tab" id="settings-tab-playback" data-settings-tab="playback" role="tab" aria-selected="false">Playback</button>
+</div>
+</header>"#,
+        libraries.len()
+    );
+    let libraries_section_html = format!(
+        r#"<section class="settings-libraries-section" id="sec-libraries" data-section="libraries" aria-labelledby="libraries-heading">
+<div class="settings-section-header" id="libraries-section-header">
+<div class="settings-section-heading" id="libraries-section-heading">
+<h2 id="libraries-heading">Libraries &amp; Folders</h2>
+<p class="settings-section-description" id="libraries-section-description">A library groups media of one type from one or more monitored folders. Add a folder to an existing library when the same collection spans multiple locations.</p>
+</div>
+<div class="settings-library-actions" id="settings-library-actions">
+<button type="button" class="settings-action-button" id="toggle-expand-all" aria-pressed="false"><span class="settings-action-icon" id="toggle-expand-all-icon" aria-hidden="true">⌄</span><span class="settings-action-label" id="toggle-expand-all-label">Expand all</span></button>
+<form method="post" action="/settings/scan" class="settings-scan-all-form" id="settings-scan-all-form">
+<button type="submit" class="settings-action-button" id="scan-all-libraries"><span class="settings-action-icon" id="scan-all-libraries-icon" aria-hidden="true">↻</span>Scan All</button>
+<button type="submit" class="settings-action-button settings-action-subtle" id="force-scan-all-libraries" formaction="/settings/scan?force=true"><span class="settings-action-icon" id="force-scan-all-libraries-icon" aria-hidden="true">⚡</span>Force scan &amp; detect</button>
+</form>
+<button type="button" class="settings-primary-button" id="open-add-library"><span class="settings-action-icon" id="open-add-library-icon" aria-hidden="true">+</span>Add Library</button>
+</div>
+</div>
+<div class="library-list" id="settings-library-list">{}</div>
+</section>"#,
+        if list.is_empty() {
+            r#"<div class="library-empty-state" id="settings-library-empty"><p id="settings-library-empty-title">No libraries yet.</p><p id="settings-library-empty-copy">Add a library to start organizing your media.</p></div>"#.to_owned()
+        } else {
+            list
+        }
+    );
+    let initial_folder = html(query.folder.as_deref().unwrap_or(""));
+    let add_library_dialog = format!(
+        r#"<dialog class="settings-modal" id="add-library-dialog" aria-labelledby="add-library-title" aria-describedby="add-library-subtitle">
+<div class="settings-modal-card" id="add-library-card">
+<header class="settings-modal-header" id="add-library-header">
+<div class="settings-modal-heading" id="add-library-heading">
+<h3 id="add-library-title">Create New Library</h3>
+<p id="add-library-subtitle">Choose a media type, name your library, and attach one or more folders.</p>
+</div>
+<button type="button" class="settings-modal-close" id="add-library-close" data-close-add-library aria-label="Close Add Library" title="Close Add Library">×</button>
+</header>
+<form method="post" action="/settings/libraries" class="settings-modal-form" id="add-library-form">
+<fieldset class="library-create-step" id="add-library-type-step">
+<legend class="library-step-label" id="add-library-type-legend">1. Content type</legend>
+<div class="library-type-cards" id="add-library-type-cards">
+<label class="library-type-card" id="new-library-kind-movie-card"><input class="library-type-input" id="new-library-kind-movie" type="radio" name="kind" value="movie" checked><span class="library-type-copy" id="new-library-kind-movie-copy"><span class="library-type-emoji" id="new-library-kind-movie-emoji" aria-hidden="true">🎬</span><span id="new-library-kind-movie-label">Movies</span></span></label>
+<label class="library-type-card" id="new-library-kind-tv-card"><input class="library-type-input" id="new-library-kind-tv" type="radio" name="kind" value="tv"><span class="library-type-copy" id="new-library-kind-tv-copy"><span class="library-type-emoji" id="new-library-kind-tv-emoji" aria-hidden="true">📺</span><span id="new-library-kind-tv-label">TV Shows</span></span></label>
+<label class="library-type-card" id="new-library-kind-audiobooks-card"><input class="library-type-input" id="new-library-kind-audiobooks" type="radio" name="kind" value="audiobooks"><span class="library-type-copy" id="new-library-kind-audiobooks-copy"><span class="library-type-emoji" id="new-library-kind-audiobooks-emoji" aria-hidden="true">🎧</span><span id="new-library-kind-audiobooks-label">Audiobooks</span></span></label>
+<label class="library-type-card" id="new-library-kind-books-card"><input class="library-type-input" id="new-library-kind-books" type="radio" name="kind" value="books"><span class="library-type-copy" id="new-library-kind-books-copy"><span class="library-type-emoji" id="new-library-kind-books-emoji" aria-hidden="true">📚</span><span id="new-library-kind-books-label">Books</span></span></label>
+<label class="library-type-card" id="new-library-kind-other-card"><input class="library-type-input" id="new-library-kind-other" type="radio" name="kind" value="other"><span class="library-type-copy" id="new-library-kind-other-copy"><span class="library-type-emoji" id="new-library-kind-other-emoji" aria-hidden="true">📁</span><span id="new-library-kind-other-label">Other</span></span></label>
+</div>
+</fieldset>
+<label class="field" id="new-library-name-field"><span id="new-library-name-label">2. Library name</span><input id="new-library-name" name="name" type="text" placeholder="e.g. documentaries" maxlength="64" required></label>
+<div class="library-create-step" id="add-library-folders-step">
+<div class="library-step-heading" id="add-library-folders-heading"><span class="library-step-label" id="add-library-folders-legend">3. Media folders</span><button type="button" class="settings-link-button" id="add-path" aria-label="Add another folder path" title="Add another folder path">+ Add another folder</button></div>
+<p class="settings-field-help" id="add-library-folders-help">Add every folder that holds this library's media. Browse opens a folder picker.</p>
+<div class="path-list" id="new-library-paths"><div class="path-row" id="new-path-row-0"><label class="sr-only" id="new-path-label-0" for="new-path-0">Folder path</label><input id="new-path-0" name="path[]" type="text" placeholder="/path/to/folder" value="{initial_folder}" required><a class="button-link button-secondary" id="new-path-0-browse" href="/settings/browse">Browse</a><button type="button" class="button-quiet remove-path" id="new-path-0-remove" aria-label="Remove folder path 1" title="Remove folder path 1" disabled>−</button></div></div>
+</div>
+<div class="settings-modal-footer" id="add-library-footer">
+<button type="button" class="settings-action-button" id="add-library-cancel" data-close-add-library>Cancel</button>
+<button type="submit" class="settings-primary-button" id="create-library">Create Library</button>
+</div>
+</form>
+</div>
+</dialog>"#
+    );
+    let server_section_html = format!(
+        r#"<details id="sec-server" data-section="server" class="settings-accordion">
+<summary class="settings-accordion-summary" id="server-summary">
+<span class="settings-accordion-icon settings-accordion-icon-blue" id="server-summary-icon" aria-hidden="true">⚙</span>
+<span class="settings-accordion-copy" id="server-summary-copy"><span class="settings-accordion-title-row" id="server-summary-title-row"><strong id="plex-heading">Plex Account &amp; Server</strong>{plex_badge}</span><small id="server-summary-subtitle">{plex_subtitle}</small></span>
+<span class="settings-accordion-chevron" id="server-summary-chevron" aria-hidden="true">⌄</span>
+</summary>
+<div class="settings-accordion-body" id="server-body">
+<p class="settings-note" id="server-description">Connect harbinger to Plex so compatible clients can discover and authenticate with this server.</p>
+<div class="section-content" id="plex-section-content">{plex_auth}</div>
+<form method="post" action="/settings/server-name" class="settings-form server-name-form" id="server-name-form">
+<label class="field" id="server-name-field"><span id="server-name-label">Server name</span><input id="server-name-input" name="server_name" type="text" value="{current_server_name}" maxlength="64" required><small class="note" id="server-name-note">This is the name Plex clients see. It defaults to harbinger.</small></label>
+<div><button class="button-secondary" id="server-name-save" type="submit">Save server name</button></div>
+</form>
+</div>
+</details>"#
+    );
+    let config_checked = if config_selected { "checked" } else { "" };
+    let config_current = if config_selected { "(current)" } else { "" };
+    let media_checked = if config_selected { "" } else { "checked" };
+    let media_current = if config_selected { "" } else { "(current)" };
+    let metadata_section_html = format!(
+        r#"<details id="sec-metadata" data-section="metadata" class="settings-accordion">
+<summary class="settings-accordion-summary" id="metadata-summary">
+<span class="settings-accordion-icon settings-accordion-icon-sky" id="metadata-summary-icon" aria-hidden="true">▤</span>
+<span class="settings-accordion-copy" id="metadata-summary-copy"><span class="settings-accordion-title-row" id="metadata-summary-title-row"><strong id="metadata-heading">Metadata Storage</strong></span><small id="metadata-summary-subtitle">Choose where .hbgr metadata, artwork, and skip markers are stored.</small></span>
+<span class="settings-accordion-chevron" id="metadata-summary-chevron" aria-hidden="true">⌄</span>
+</summary>
+<div class="settings-accordion-body" id="metadata-body">
+<p class="settings-note" id="metadata-description">Both options use the same .hbgr sidecar format. Reads prefer the selected location and fall back to the other. New metadata, artwork, and skip markers are written only to the selected location. Config mode never writes to media folders.</p>
+<form method="post" action="/settings/preferences" class="settings-form" id="metadata-storage-form">
+<div class="metadata-options" id="metadata-storage-options">
+<label class="metadata-option" id="metadata-option-config"><input id="metadata-storage-config" type="radio" name="metadata_storage" value="config" {config_checked}><span class="option-copy" id="metadata-config-copy"><strong id="metadata-config-title">Store metadata in config folder {config_current}</strong><span class="note" id="metadata-config-note">Files are stored under the server config folder.</span></span></label>
+<label class="metadata-option" id="metadata-option-media"><input id="metadata-storage-media" type="radio" name="metadata_storage" value="media" {media_checked}><span class="option-copy" id="metadata-media-copy"><strong id="metadata-media-title">Store metadata with media {media_current}</strong><span class="note" id="metadata-media-note">Files are stored in each media folder’s <code id="metadata-media-code">.hbgr</code> directory.</span></span></label>
+</div>
+<div class="settings-form-row" id="metadata-token-row"><label class="field" id="metadata-token-field"><span id="metadata-token-label">TMDB bearer token</span><input id="tmdb-token-input" name="tmdb_bearer_token" type="password" autocomplete="new-password" placeholder="Enter a token to save or replace it"></label><button type="submit" class="settings-primary-button" id="metadata-save"><span id="metadata-save-icon" aria-hidden="true">✓</span>Save metadata settings</button></div>
+<input type="hidden" name="copy_existing" id="copy-existing" value="false">{tmdb_token_status}
+</form>
+<dialog id="metadata-storage-dialog" aria-labelledby="metadata-storage-dialog-title">
+<form method="dialog"><button id="metadata-storage-dialog-close" type="submit" aria-label="Close storage dialog" title="Close">×</button></form>
+<h2 id="metadata-storage-dialog-title">Change metadata storage?</h2>
+<p id="metadata-storage-dialog-description">Existing metadata and artwork stay in their current location unless you choose to copy them. Copying adds files to the new location and does not delete the originals or overwrite files already there.</p>
+<div class="action-row" id="metadata-storage-dialog-actions"><button type="button" class="button-secondary" id="storage-switch-only">Switch without copying</button><button type="button" id="storage-switch-copy">Switch and copy existing data</button></div>
+</dialog>
+</div>
+</details>"#
+    );
+    let settings_redesign_script = r#"<script>
+(() => {
+  const params = new URLSearchParams(location.search);
+  const tabs = document.querySelector('#settings-section-tabs');
+  const sections = [...document.querySelectorAll('.settings-stack [data-section]')];
+  tabs?.addEventListener('click', event => {
+    const tab = event.target.closest('[data-settings-tab]');
+    if (!tab) return;
+    const section = tab.dataset.settingsTab;
+    tabs.querySelectorAll('[data-settings-tab]').forEach(button => {
+      const active = button === tab;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    sections.forEach(element => {
+      element.hidden = section !== 'all' && element.dataset.section !== section;
+    });
+  });
+  const cards = () => [...document.querySelectorAll('.library-list details.library-card')];
+  const expandButton = document.querySelector('#toggle-expand-all');
+  const updateExpandButton = () => {
+    const all = cards();
+    const expanded = all.length > 0 && all.every(card => card.open);
+    expandButton?.classList.toggle('is-expanded', expanded);
+    expandButton?.setAttribute('aria-pressed', expanded ? 'true' : 'false');
+    const label = expandButton?.querySelector('.settings-action-label');
+    if (label) label.textContent = expanded ? 'Collapse all' : 'Expand all';
+  };
+  expandButton?.addEventListener('click', () => {
+    const all = cards();
+    const open = !(all.length > 0 && all.every(card => card.open));
+    all.forEach(card => { card.open = open; });
+    updateExpandButton();
+  });
+  cards().forEach(card => card.addEventListener('toggle', updateExpandButton));
+  const dialog = document.querySelector('#add-library-dialog');
+  const openDialog = () => {
+    if (!dialog) return;
+    if (!dialog.open) {
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.setAttribute('open', '');
+    }
+    dialog.querySelector('#new-library-name')?.focus();
+  };
+  document.querySelector('#open-add-library')?.addEventListener('click', openDialog);
+  document.querySelectorAll('[data-close-add-library]').forEach(button => button.addEventListener('click', () => dialog?.close()));
+  dialog?.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  if (params.get('add_library') === 'true') openDialog();
+  const openLibrary = Number(params.get('library_open'));
+  if (Number.isInteger(openLibrary) && openLibrary >= 0) cards()[openLibrary]?.setAttribute('open', '');
+  const paths = document.querySelector('#new-library-paths');
+  paths?.addEventListener('click', event => {
+    const remove = event.target.closest('.remove-path');
+    if (!remove) return;
+    if (paths.querySelectorAll('.path-row').length <= 1) return;
+    remove.closest('.path-row')?.remove();
+    paths.querySelectorAll('.path-row').forEach((row, index) => {
+      const input = row.querySelector('input[name="path[]"]');
+      const label = row.querySelector('label');
+      if (input) input.id = `new-path-${index}`;
+      if (label) { label.htmlFor = input?.id || ''; label.id = `new-path-label-${index}`; }
+      const browse = row.querySelector('a[href="/settings/browse"]');
+      if (browse) browse.id = `new-path-${index}-browse`;
+      const button = row.querySelector('.remove-path');
+      if (button) { button.id = `new-path-${index}-remove`; button.disabled = false; button.setAttribute('aria-label', `Remove folder path ${index + 1}`); button.title = `Remove folder path ${index + 1}`; }
+    });
+  });
+  updateExpandButton();
+})();
+</script>"#;
     Html(add_build_info_footer(format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any">
@@ -2845,14 +3251,13 @@ button, .button-link {{ display: inline-flex; min-height: 2.65rem; align-items: 
 .sidebar-settings-group {{ margin: 0; }} .sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }} .sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }} .sidebar-settings-group > summary::marker {{ content: ""; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }} .sidebar-collapsed .sidebar-chevron {{ display: none; }} .settings-logs {{ max-height: 70vh; margin: 0; padding: 1rem; overflow: auto; border: 1px solid #29364b; border-radius: .65rem; color: #d4deec; background: #0a111e; font: .8rem/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }}
 {dashboard_styles_html}
 .settings-section {{ padding: 0; overflow: hidden; }} .settings-section-summary {{ display: flex; width: 100%; align-items: center; justify-content: space-between; padding: 1.05rem; border: 0; border-radius: 0; background: transparent; text-align: left; }} .settings-section-summary span {{ display: grid; gap: .3rem; }} .settings-section-summary strong {{ color: #e8eef8; font-size: 1rem; }} .settings-section-summary small {{ color: #9aa8bf; font-size: .83rem; font-weight: 400; }} .settings-section-content {{ padding: 0 1.05rem 1.05rem; }} .settings-toggle {{ display: flex; align-items: center; gap: .55rem; color: #d4deec; }}
-{SIDEBAR_MOBILE_CSS}</style></head><body><div class="app-shell">{}
+{SETTINGS_REDESIGN_CSS}{SIDEBAR_MOBILE_CSS}</style></head><body><div class="app-shell">{}
 <main class="with-global-topbar">{}{}{}
-<div class="settings-stack"{}>
-<section class="settings-card" aria-labelledby="plex-heading"><div class="section-heading"><div><h2 id="plex-heading">Plex account</h2><p class="section-description">Connect harbinger to Plex so compatible clients can discover and authenticate with this server.</p></div></div>{}<form method="post" action="/settings/server-name" class="settings-form server-name-form"><label class="field"><span>Server name</span><input name="server_name" type="text" value="{}" maxlength="64" required><small class="note">This is the name Plex clients see. It defaults to harbinger.</small></label><div><button class="button-secondary" type="submit">Save server name</button></div></form></section>
-<section class="settings-card" aria-labelledby="metadata-heading"><div class="section-heading"><div><h2 id="metadata-heading">Metadata storage</h2><p class="section-description">Both options use the same .hbgr sidecar format. Reads prefer the selected location and fall back to the other. New metadata, artwork, and skip markers are written only to the selected location. Config mode never writes to media folders.</p></div></div><form method="post" action="/settings/preferences" class="settings-form" id="metadata-storage-form"><div class="metadata-options"><label class="metadata-option"><input type="radio" name="metadata_storage" value="config" {}><span class="option-copy"><strong>Store metadata in config folder {}</strong><span class="note">Files are stored under the server config folder.</span></span></label><label class="metadata-option"><input type="radio" name="metadata_storage" value="media" {}><span class="option-copy"><strong>Store metadata with media {}</strong><span class="note">Files are stored in each media folder’s <code>.hbgr</code> directory.</span></span></label></div><label class="field"><span>TMDB bearer token</span><input name="tmdb_bearer_token" type="password" autocomplete="new-password" placeholder="Enter a token to save or replace it"></label><input type="hidden" name="copy_existing" id="copy-existing" value="false">{}<div><button type="submit">Save metadata settings</button></div></form><dialog id="metadata-storage-dialog" aria-labelledby="metadata-storage-dialog-title"><form method="dialog"><button type="submit" aria-label="Close storage dialog" title="Close">×</button></form><h2 id="metadata-storage-dialog-title">Change metadata storage?</h2><p>Existing metadata and artwork stay in their current location unless you choose to copy them. Copying adds files to the new location and does not delete the originals or overwrite files already there.</p><div class="action-row"><button type="button" class="button-secondary" id="storage-switch-only">Switch without copying</button><button type="button" id="storage-switch-copy">Switch and copy existing data</button></div></dialog></section>
+<div class="settings-stack"{}>{settings_header_html}
+{libraries_section_html}{server_section_html}
+{metadata_section_html}
 {}{}
-<section class="settings-card" aria-labelledby="libraries-heading"><div class="section-heading"><div><h2 id="libraries-heading">Libraries</h2><p class="section-description">A library groups media of one type from one or more monitored folders. Add a folder to an existing library when the same collection spans multiple locations.</p></div></div><details class="add-library"><summary>Add a library</summary><form method="post" action="/settings/libraries" class="settings-form"><div class="form-grid"><label class="field"><span>Library name</span><input name="name" type="text" placeholder="e.g. Films" required></label><label class="field"><span>Content type</span><select name="kind"><option value="movie">Movies</option><option value="tv">TV Shows</option><option value="audiobooks">Audiobooks</option><option value="books">Books</option><option value="other">Other</option></select></label></div><div class="field"><span>Media folders</span><div class="path-list" id="new-library-paths"><div class="path-row"><label class="sr-only" for="new-path-0">Folder path</label><input id="new-path-0" name="path[]" type="text" placeholder="/path/to/folder" value="{}" required><a class="button-link button-secondary" href="/settings/browse">Browse</a><button type="button" class="button-quiet remove-path" aria-label="Remove folder path" title="Remove folder path" disabled>−</button></div></div></div><div class="action-row path-actions"><button type="button" class="button-secondary" id="add-path" aria-label="Add another folder path" title="Add another folder path">＋ Add folder</button><button type="submit">Create library</button></div></form></details>
-<div class="library-list">{}</div></section>
+{add_library_dialog}
 </div>{}{dashboard_content_html}
 {users_content_html} </main></div><script>
 const shell = document.querySelector('.app-shell'); const toggle = document.querySelector('.sidebar-toggle');
@@ -3057,23 +3462,14 @@ if (logOutput && logSearch && logReverse && logCount && logEmpty && logFollowBut
   filterLogs();
   connectLogs();
 }}
-</script>{dashboard_script_html}</body></html>"#,
+</script>{settings_redesign_script}{dashboard_script_html}</body></html>"#,
         sidebar_nav_for_settings(&state, query.tab.as_deref()),
         format!("{}{}", global_search_markup(), global_search_top_style()),
         error,
         notice,
         settings_stack_style,
-        format!("<div class=\"section-content\">{}</div>", plex_auth),
-        current_server_name,
-        if config_selected { "checked" } else { "" },
-        if config_selected { "(current)" } else { "" },
-        if config_selected { "" } else { "checked" },
-        if config_selected { "" } else { "(current)" },
-        tmdb_token_status,
         subtitle_settings,
         skip_settings,
-        html(query.folder.as_deref().unwrap_or("")),
-        if list.is_empty() { "<p class=\"empty-state\">No libraries yet. Add a library to start organizing your media.</p>".to_owned() } else { list },
         logs_content
     )))
     .into_response()
@@ -4173,7 +4569,11 @@ pub(crate) async fn edit_library_folder(
         return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Folder path is required");
     }
     let Ok(metadata) = tokio::fs::metadata(&requested).await else {
-        return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Directory does not exist");
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Directory does not exist",
+        );
     };
     if !metadata.is_dir() {
         return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Path is not a directory");
@@ -4204,14 +4604,17 @@ pub(crate) async fn edit_library_folder(
         );
     }
     if new_path == PathBuf::from(&old_path) {
-        return settings_action_response(&headers, &format!("/settings?library_open={}", form.library_id));
+        return settings_action_response(
+            &headers,
+            &format!("/settings?library_open={}", form.library_id),
+        );
     }
-    if library
-        .folders
-        .iter()
-        .any(|folder| folder == &new_path)
-    {
-        return settings_action_error(&headers, StatusCode::CONFLICT, "That folder is already in this library");
+    if library.folders.iter().any(|folder| folder == &new_path) {
+        return settings_action_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "That folder is already in this library",
+        );
     }
     let library_name = library.name.clone();
     let mut updated_config = config.clone();
@@ -4246,7 +4649,10 @@ pub(crate) async fn edit_library_folder(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     *config = updated_config;
-    settings_action_response(&headers, &format!("/settings?library_open={}", form.library_id))
+    settings_action_response(
+        &headers,
+        &format!("/settings?library_open={}", form.library_id),
+    )
 }
 
 pub(crate) async fn rename_library(

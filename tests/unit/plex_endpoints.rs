@@ -1410,13 +1410,12 @@ async fn settings_can_rename_a_library() {
     assert!(body.contains("value=\"My Films\" maxlength=\"64\""));
     assert!(body.contains("action=\"/settings/libraries/0/save\""));
     let settings_form_start = body.find("<form class=\"library-settings\"").unwrap();
-    let name_row = body.find("class=\"library-rename\"").unwrap();
+    let name_row = body.find("id=\"library-name-field-0\"").unwrap();
     let folders_start = body.find("<section class=\"library-folders\"").unwrap();
     assert!(settings_form_start < name_row && name_row < folders_start);
-    assert!(
-        body.contains("name=\"name\" type=\"text\" form=\"library-settings-0\" value=\"My Films\"")
-    );
-    assert!(body.contains("flex-wrap:nowrap"));
+    assert!(body.contains(
+        "name=\"name\" type=\"text\" form=\"library-settings-0\" value=\"My Films\" maxlength=\"64\" required"
+    ));
     assert!(body.contains(".sidebar-collapsed .sidebar-brand { font-size: 1.25rem; }"));
     assert!(body.contains(".sidebar-nav { display: flex; flex-wrap: wrap;"));
     assert!(body.contains(
@@ -1424,8 +1423,9 @@ async fn settings_can_rename_a_library() {
     ));
     assert!(body.contains(".sidebar-subnav { display: grid; gap: .15rem;"));
     assert!(body.contains("input, select, textarea { font-size: 16px; }"));
-    assert!(body
-        .contains("form=\"library-settings-0\" style=\"margin-left:auto\">Save changes</button>"));
+    assert!(body.contains(
+        "id=\"library-save-0\" type=\"submit\" form=\"library-settings-0\">Save changes</button>"
+    ));
 }
 
 #[tokio::test]
@@ -2063,26 +2063,35 @@ async fn settings_saves_and_validates_per_library_scan_schedule() {
     let page = to_bytes(page.into_body(), usize::MAX).await.unwrap();
     let page = String::from_utf8(page.to_vec()).unwrap();
     assert!(page.contains("<div class=\"settings-stack\">"));
-    assert!(page.contains("<div class=\"section-content\">"));
+    assert!(page.contains("id=\"settings-page-header\""));
+    assert!(page.contains("id=\"settings-page-title\">Server Settings</h1>"));
+    assert!(page.contains("data-settings-tab=\"libraries\""));
+    assert!(page.contains("id=\"open-add-library\""));
+    assert!(page.contains("id=\"add-library-dialog\""));
+    assert!(page.contains("id=\"sec-server\" data-section=\"server\""));
+    assert!(page.contains("id=\"sec-metadata\" data-section=\"metadata\""));
+    assert!(page.contains("id=\"language-settings\" data-section=\"playback\""));
+    assert!(page.contains("id=\"skip-settings\" data-section=\"playback\""));
+    assert!(page.contains("<div class=\"section-content\" id=\"plex-section-content\">"));
     assert!(!page.contains("class=\"settings-stack\" style=\"<div"));
     assert!(page.contains("name=\"scan_interval_value\" min=\"1\" value=\"5\""));
     assert!(page.contains("<option value=\"minutes\" selected>minutes</option>"));
     let library_start = page
-        .find("<details class=\"library-card\" data-library-id=\"0\">")
+        .find("<details class=\"library-card\" id=\"library-card-0\" data-library-id=\"0\">")
         .unwrap();
-    let library_end = page[library_start..].find("</div></details>").unwrap() + library_start;
+    let library_end = page[library_start..].find("</div>\n</details>").unwrap() + library_start;
     let library_markup = &page[library_start..library_end];
     let settings_form_start = library_markup
         .find("<form class=\"library-settings\"")
         .unwrap();
     let scan_settings = library_markup
-        .find("<div class=\"library-scan-settings\"")
+        .find("<div class=\"library-panel library-scan-settings\"")
         .unwrap();
     let scan_actions = library_markup
-        .find("class=\"library-scan-actions\"")
+        .find("<div class=\"library-panel library-scan-actions\"")
         .unwrap();
     let add_folder = library_markup
-        .find("<summary style=\"min-height:2.65rem;padding:.65rem .95rem;font-size:.87rem\">Add folder</summary>")
+        .find("id=\"library-add-folder-summary-0\">Add folder</summary>")
         .unwrap();
     let scan = library_markup.find(">Scan metadata</button>").unwrap();
     let scan_files = library_markup.find(">Scan files</button>").unwrap();
@@ -2094,12 +2103,14 @@ async fn settings_saves_and_validates_per_library_scan_schedule() {
         .find("<section class=\"library-folders\"")
         .unwrap();
     let folders_heading = library_markup
-        .find("<h4 style=\"margin:0\">Folders</h4>")
+        .find("id=\"library-folders-label-0\"")
         .unwrap();
-    let folder_list = library_markup.find("<ul>").unwrap();
+    let folder_list = library_markup
+        .find("<ul class=\"library-folder-list\" id=\"library-folder-list-0\">")
+        .unwrap();
     let delete = library_markup.find("class=\"library-delete\"").unwrap();
     let save = library_markup
-        .find("form=\"library-settings-0\" style=\"margin-left:auto\">Save changes</button>")
+        .find("id=\"library-save-0\" type=\"submit\" form=\"library-settings-0\">Save changes</button>")
         .unwrap();
     assert!(settings_form_start < scan_settings);
     assert!(
@@ -2110,7 +2121,9 @@ async fn settings_saves_and_validates_per_library_scan_schedule() {
             && force_scan < force_metadata
     );
     assert!(force_metadata < folders_section);
-    assert!(library_markup.contains("class=\"library-scan-actions\" style=\"display:flex;flex:0 0 auto;align-items:center;gap:.4rem;white-space:nowrap\""));
+    assert!(library_markup.contains("id=\"library-scan-actions-0\""));
+    assert!(library_markup
+        .contains("class=\"library-scan-action-buttons\" id=\"library-scan-action-buttons-0\""));
     assert!(
         folders_section < folders_heading
             && folders_heading < add_folder
@@ -2120,8 +2133,8 @@ async fn settings_saves_and_validates_per_library_scan_schedule() {
     assert_eq!(library_markup.matches(">Save changes</button>").count(), 1);
     assert!(!library_markup.contains("Save scan schedule"));
     assert!(!library_markup.contains("Save Home sections"));
-    assert!(library_markup.contains("justify-content:space-between"));
-    assert!(library_markup.contains("justify-content:flex-start"));
+    assert!(library_markup.contains("id=\"library-footer-0\""));
+    assert!(library_markup.contains("id=\"library-delete-form-0\""));
     assert!(library_markup.contains("form=\"library-settings-0\" formmethod=\"post\" formaction=\"/settings/libraries/0/scan\" formnovalidate"));
     assert!(library_markup.contains("formaction=\"/settings/libraries/0/scan-files\""));
     assert!(library_markup.contains("formaction=\"/settings/libraries/0/scan-files?force=true\""));
@@ -8665,7 +8678,8 @@ async fn library_creation_keeps_settings_open_and_publishes_stable_scan_metadata
     let settings_body = String::from_utf8(settings_body.to_vec()).unwrap();
     assert!(settings_body.contains("Library created and added to Plex discovery."));
     assert!(settings_body.contains("id=\"folder-picker\""));
-    assert!(settings_body.contains("params.get('add_library')==='true'"));
+    assert!(settings_body.contains("id=\"add-library-dialog\""));
+    assert!(settings_body.contains("params.get('add_library') === 'true'"));
     assert!(settings_body.contains("mplex-folder-selected"));
     assert!(settings_body.contains("mplex-folder-picker-close"));
     assert!(settings_body.contains("event.key === 'Escape'"));
@@ -8777,8 +8791,10 @@ async fn library_creation_accepts_audiobooks_kind() {
     let settings = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
     let settings_body = to_bytes(settings.into_body(), usize::MAX).await.unwrap();
     let settings_body = String::from_utf8(settings_body.to_vec()).unwrap();
-    assert!(settings_body.contains("<option value=\"audiobooks\">Audiobooks</option>"));
-    assert!(settings_body.contains("<span class=\"type-pill\">Audiobooks</span>"));
+    assert!(settings_body.contains(
+        "class=\"library-type-input\" id=\"new-library-kind-audiobooks\" type=\"radio\" name=\"kind\" value=\"audiobooks\""
+    ));
+    assert!(settings_body.contains("class=\"type-pill\" id=\"library-kind-1\">Audiobooks</span>"));
 }
 
 #[tokio::test]
@@ -11676,8 +11692,9 @@ async fn automatic_marker_detection_can_be_disabled_in_settings() {
             .to_vec(),
     )
     .unwrap();
-    assert!(page
-        .contains("<input type=\"checkbox\" name=\"marker_detection_disabled\" value=\"true\">"));
+    assert!(page.contains(
+        "id=\"marker-detection-disabled-input\" type=\"checkbox\" name=\"marker_detection_disabled\" value=\"true\">"
+    ));
 
     let response = send_form(
         &fixture.app,
