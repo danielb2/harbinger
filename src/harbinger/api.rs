@@ -3144,6 +3144,14 @@ async fn audiobook_item_for_match(
         .cloned()
 }
 
+pub(crate) fn manual_search_author(value: Option<&str>) -> String {
+    value
+        .map(str::trim)
+        .filter(|author| !author.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_default()
+}
+
 fn book_match_client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -3190,14 +3198,7 @@ pub(crate) async fn book_match_search(
             .filter(|title| !title.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| book.title.clone());
-        let author = query
-            .author
-            .as_deref()
-            .map(str::trim)
-            .filter(|author| !author.is_empty())
-            .map(str::to_owned)
-            .or_else(|| book.author.clone())
-            .unwrap_or_default();
+        let author = manual_search_author(query.author.as_deref());
         let Some(client) = book_match_client() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
@@ -9576,7 +9577,7 @@ bindCardAction(document, "click", async event => {
     const trigger = bookMatchButton || ebookMatchButton || fixMatchButton;
     if (!trigger) return;
     const card = trigger.closest(".media-card");
-    const detail = trigger.closest(".audiobook-detail");
+    const detail = trigger.closest(".audiobook-detail, .overview-page");
     const scope = card || detail;
     const title = card?.querySelector(".media-card-title")?.textContent.trim()
       || document.querySelector("main h1")?.textContent.trim()
@@ -9592,7 +9593,12 @@ bindCardAction(document, "click", async event => {
     if (fixMatchAuthor) {
       fixMatchAuthor.hidden = !isBook;
       const cardAuthor = card?.querySelector(".media-card-subtitle")?.textContent.trim() || "";
-      fixMatchAuthor.value = isBook && cardAuthor.toLowerCase() !== "unknown" ? cardAuthor : "";
+      const detailAuthor = detail?.dataset.author?.trim() || "";
+      const overviewAuthor = detail?.querySelector(".overview-author")?.textContent.trim().replace(/^by\s+/i, "") || "";
+      const detectedAuthor = cardAuthor && cardAuthor.toLowerCase() !== "unknown"
+        ? cardAuthor
+        : (detailAuthor || overviewAuthor);
+      fixMatchAuthor.value = isBook ? detectedAuthor : "";
     }
     if (fixMatchKeepCoverWrap) fixMatchKeepCoverWrap.hidden = !isBook;
     fixMatchHeading.textContent = isEbook ? "Match Book" : isAudiobook ? "Match Audiobook" : "Fix Match";
@@ -10415,7 +10421,7 @@ fn audiobook_detail(
         .unwrap_or(&item.title);
 
     format!(
-        r#"<article class="audiobook-detail" data-audiobook-player data-library="{library}" data-folder="{folder_index}" data-path="{path}" data-duration="{duration}" data-start="{saved_seconds}" data-tracks="{tracks}" data-chapters="{chapters}">
+        r#"<article class="audiobook-detail" data-audiobook-player data-library="{library}" data-folder="{folder_index}" data-path="{path}" data-author="{author_name}" data-duration="{duration}" data-start="{saved_seconds}" data-tracks="{tracks}" data-chapters="{chapters}">
   <section class="audiobook-player-shell">
     <div class="audiobook-player-cover">
       {cover}
@@ -10456,6 +10462,7 @@ fn audiobook_detail(
         library = library,
         folder_index = folder_index,
         path = html(&relative.to_string_lossy()),
+        author_name = html(&item.author),
         duration = duration,
         saved_seconds = saved_seconds,
         tracks = html(&track_json),

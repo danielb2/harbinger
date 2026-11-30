@@ -102,6 +102,16 @@ fn embedded_series_wins_and_missing_index_is_filled() {
 }
 
 #[test]
+fn manual_book_search_author_is_optional() {
+    assert_eq!(crate::harbinger::manual_search_author(None), "");
+    assert_eq!(crate::harbinger::manual_search_author(Some("  ")), "");
+    assert_eq!(
+        crate::harbinger::manual_search_author(Some(" Ayn Rand ")),
+        "Ayn Rand"
+    );
+}
+
+#[test]
 fn provider_queries_try_the_main_title_without_a_subtitle() {
     let terms = crate::audiobookshelf::providers::query_terms(
         "He Who Fights with Monsters 11: A LitRPG Adventure",

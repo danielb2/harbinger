@@ -3172,6 +3172,7 @@ async fn web_library_book_folder_renders_audiobook_player() {
     assert!(body.contains(".audiobook-transport button { min-width: 2.75rem; height: 2.75rem;"));
     assert!(body.contains("input, select, textarea { font-size: 16px; }"));
     assert!(body.contains("About this book"));
+    assert!(body.contains("data-author=\"Author One\""));
     assert!(body.contains("Chapter 01"));
     assert!(body.contains(r#"<details class="audiobook-track-list"><summary>1 track</summary>"#));
     assert!(body.contains(r#"<span class="audiobook-track-name">Chapter 01.m4b</span>"#));
@@ -12359,6 +12360,8 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("overview-read"));
+    assert!(body.contains("data-author=\"Test Author\""));
+    assert!(body.contains("detail?.dataset.author"));
     assert!(body.contains("PDF"));
     assert!(body.contains("1 page"));
 

@@ -20,9 +20,10 @@ pub(crate) use api::{
 };
 #[cfg(test)]
 pub(crate) use api::{
-    contains_hidden_component, media_card, ordered_continue_paths, render_metadata_info_panel,
-    render_season_description_panel, render_toml_details, render_tv_show_metadata_details,
-    sidebar_nav_with_library_links, sidebar_nav_with_settings, unwatched_episode_count,
+    contains_hidden_component, manual_search_author, media_card, ordered_continue_paths,
+    render_metadata_info_panel, render_season_description_panel, render_toml_details,
+    render_tv_show_metadata_details, sidebar_nav_with_library_links, sidebar_nav_with_settings,
+    unwatched_episode_count,
 };
 
 pub(crate) use crate::plex::api::{
