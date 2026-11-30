@@ -4653,8 +4653,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
     let book_cards = if search_term.is_empty() {
         String::new()
     } else {
-        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
-        crate::books::api::search_cards(&state, &catalog, USER_ID, search_term)
+        all_book_search_cards(&state, USER_ID, search_term).await
     };
     let search_section = if search_term.is_empty() {
         String::new()
@@ -4755,9 +4754,8 @@ pub(crate) async fn web_search(
         .collect::<Vec<_>>();
     let media = media_snapshot(&state);
     let query_text = query.query.as_deref().unwrap_or_default().trim();
-    let catalog = crate::books::catalog::Catalog::load_async(&state).await;
     let user_id = crate::books::progress::web_user_id(&state, &headers);
-    let book_cards = crate::books::api::search_cards(&state, &catalog, &user_id, query_text);
+    let book_cards = all_book_search_cards(&state, &user_id, query_text).await;
     Html(web_search_results_markup(
         &state,
         query_text,
@@ -4767,6 +4765,84 @@ pub(crate) async fn web_search(
         &book_cards,
     ))
     .into_response()
+}
+
+async fn all_book_search_cards(state: &AppState, user_id: &str, query: &str) -> String {
+    let catalog = crate::books::catalog::Catalog::load_async(state).await;
+    let mut cards = crate::books::api::search_cards(state, &catalog, user_id, query);
+    cards.push_str(&audiobook_search_cards(state, query).await);
+    cards
+}
+
+fn audiobook_item_matches(item: &crate::audiobookshelf::catalog::Item, needle: &str) -> bool {
+    let title = item.metadata.title.as_deref().unwrap_or(&item.title);
+    let contains = |value: &str| value.to_lowercase().contains(needle);
+    contains(title)
+        || contains(&item.title)
+        || contains(&item.author)
+        || contains(&item.rel_path)
+        || item.metadata.authors.iter().any(|value| contains(value))
+        || item.metadata.narrators.iter().any(|value| contains(value))
+        || item.metadata.series.iter().any(|value| contains(value))
+}
+
+async fn audiobook_search_cards(state: &AppState, query: &str) -> String {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return String::new();
+    }
+    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
+    let progress = audiobook_progress_map(state);
+    let mut matches = Vec::new();
+    for library in &catalog.libraries {
+        for item in &library.items {
+            if audiobook_item_matches(item, &needle) {
+                matches.push((library, item));
+            }
+        }
+    }
+    matches.sort_by(|(_, left), (_, right)| {
+        let left_title = left.metadata.title.as_deref().unwrap_or(&left.title);
+        let right_title = right.metadata.title.as_deref().unwrap_or(&right.title);
+        crate::harbinger::web_title_sort_key(left_title)
+            .cmp(&crate::harbinger::web_title_sort_key(right_title))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    let mut cards = String::new();
+    let mut seen = std::collections::HashSet::new();
+    for (library, item) in matches {
+        let canonical = std::fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let (folder_index, relative) = library
+            .folders
+            .iter()
+            .enumerate()
+            .find_map(|(index, folder)| {
+                item.path
+                    .strip_prefix(std::path::Path::new(&folder.full_path))
+                    .ok()
+                    .map(|path| (index, path.to_path_buf()))
+            })
+            .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
+        let saved_progress = progress.get(&item.id).copied().unwrap_or((0, None, false));
+        let related = crate::harbinger::cross_reference::card_links(
+            &crate::harbinger::cross_reference::links_for(
+                state,
+                &crate::harbinger::cross_reference::audiobook_identity(library.source_index, item),
+            ),
+        );
+        cards.push_str(&audiobook_media_card(
+            item,
+            &relative,
+            library.source_index,
+            (folder_index > 0).then_some(folder_index),
+            saved_progress,
+            &related,
+        ));
+    }
+    cards
 }
 
 fn web_search_results_markup(
@@ -5457,7 +5533,7 @@ pub(crate) async fn web_client(
                     .map(html)
                     .unwrap_or_else(|| html(&item.title))
             };
-            format!("<h1>{title}</h1>")
+            format!("<h1 id=\"page-title\" class=\"page-title\">{title}</h1>")
         })
         .unwrap_or_default();
     let mut folder_cards = String::new();
@@ -5843,7 +5919,7 @@ pub(crate) async fn web_client(
                     }) else {
                         continue;
                     };
-                    let Some((folder_index, source_root)) = library
+                    let Some((_folder_index, source_root)) = library
                         .folders
                         .iter()
                         .enumerate()
@@ -5889,11 +5965,8 @@ pub(crate) async fn web_client(
                     else {
                         continue;
                     };
-                    let folder_query = (folder_index > 0)
-                        .then(|| format!("&folder={folder_index}"))
-                        .unwrap_or_default();
                     let href = format!(
-                        "/?library={library_index}{folder_query}&id={}&view=show",
+                        "/?id={}&view=show",
                         url_encode(&crate::media_store::short_id(&representative.id))
                     );
                     let show_year = section_metadata
@@ -6162,7 +6235,7 @@ pub(crate) async fn web_client(
                         .ok()
                         .and_then(|db| markers::markers_for_media(&db, &media.id).ok())
                 })
-                .and_then(|markers| serde_json::to_string(&markers).ok())
+                .map(|markers| markers::web_markers_json(&markers))
                 .unwrap_or_else(|| "[]".to_owned());
             items.push_str(&web_client_item(
                 player_title,
@@ -6343,7 +6416,7 @@ pub(crate) async fn web_client(
     .play-actions button, .subtitle-picker select, .audio-picker select {{ padding: .45rem .65rem; }}
     .match-form {{ display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .6rem; }} .match-form input {{ min-width: 0; flex: 1 1 12rem; padding: .45rem .6rem; border: 1px solid #4b5563; border-radius: .35rem; color: #fff; background: #111827; }} .match-form button {{ padding: .45rem .65rem; }}
     .info-button {{ background: #374151; }}
-    dialog {{ position: relative; max-width: min(760px, calc(100vw - 2rem)); width: 100%; color: #f9fafb; border: 1px solid #4b5563; border-radius: .75rem; background: #111827; }} dialog::backdrop {{ background: rgba(0,0,0,.7); }} dialog form {{ position: absolute; top: .75rem; right: .75rem; margin: 0; }} dialog form button {{ padding: .35rem .6rem; }} .info-grid {{ display: grid; gap: .45rem; max-height: 65vh; overflow: auto; }} .info-row {{ display: grid; grid-template-columns: minmax(140px, .4fr) 1fr; gap: .8rem; padding: .45rem 0; border-bottom: 1px solid #263244; }} .info-key {{ color: #9ca3af; }} .info-value {{ overflow-wrap: anywhere; }}
+    dialog {{ position: relative; max-width: min(760px, calc(100vw - 2rem)); width: 100%; color: #f9fafb; border: 1px solid #4b5563; border-radius: .75rem; background: #111827; }} dialog::backdrop {{ background: rgba(0,0,0,.7); }} dialog form {{ position: absolute; top: .75rem; right: .75rem; margin: 0; }} dialog form button {{ padding: .35rem .6rem; }} .info-grid {{ display: grid; gap: .45rem; max-height: 65vh; overflow: auto; }} .info-row {{ display: grid; grid-template-columns: minmax(140px, .4fr) 1fr; gap: .8rem; padding: .45rem 0; border-bottom: 1px solid #263244; }} .info-key {{ color: #9ca3af; }} .info-value {{ overflow-wrap: anywhere; }} .info-path-relative {{ color: #93c5fd; }}
     .theatre-button {{ background: #4b5563; }}
     body.theatre-mode main {{ max-width: none; padding: 0; }}
     body.theatre-mode .library {{ display: block; }}
@@ -6510,6 +6583,33 @@ pub(crate) async fn web_client(
       }});
     }}
     function addInfoRow(parent, key, item) {{
+      if (item && typeof item === "object" && !Array.isArray(item) && typeof item.Path === "string") {{
+        const row = document.createElement("div");
+        row.className = "info-row";
+        const label = document.createElement("span");
+        label.className = "info-key";
+        label.textContent = (key || "Path").replaceAll("_", " ");
+        const content = document.createElement("span");
+        content.className = "info-value";
+        const full = String(item.Path ?? "");
+        const relative = typeof item.Relative === "string" ? item.Relative : "";
+        const offset = relative && full.endsWith(relative) ? full.length - relative.length : -1;
+        if (offset >= 0) {{
+          content.append(document.createTextNode(full.slice(0, offset)));
+          const highlighted = document.createElement("span");
+          highlighted.className = "info-path-relative";
+          highlighted.textContent = full.slice(offset);
+          content.append(highlighted);
+        }} else {{
+          content.textContent = full;
+        }}
+        row.append(label, content);
+        parent.append(row);
+        Object.entries(item).forEach(([childKey, childValue]) => {{
+          if (childKey !== "Path" && childKey !== "Relative") addInfoRow(parent, key ? `${{key}} / ${{childKey}}` : childKey, childValue);
+        }});
+        return row;
+      }}
       if (item && typeof item === "object") {{
         if (Array.isArray(item)) item.forEach((entry, index) => addInfoRow(parent, `${{key}} ${{index + 1}}`, entry));
         else Object.entries(item).forEach(([childKey, childValue]) => addInfoRow(parent, key ? `${{key}} / ${{childKey}}` : childKey, childValue));
@@ -6544,7 +6644,15 @@ pub(crate) async fn web_client(
       }}
       markers.forEach(marker => {{
         const kind = marker && (marker.type === "credits" || marker.type === "credit") ? "Credits" : "Introduction";
-        addInfoRow(infoContent, kind, `${{formatMarkerTime(marker.startTimeOffset)}}–${{formatMarkerTime(marker.endTimeOffset)}}`);
+        const source = marker?.source === "introdb"
+          ? "Downloaded from TheIntroDB"
+          : marker?.source === "user"
+            ? "Manual"
+            : marker?.source === "detected"
+              ? "Generated locally"
+              : "";
+        const timing = `${{formatMarkerTime(marker.startTimeOffset)}}–${{formatMarkerTime(marker.endTimeOffset)}}`;
+        addInfoRow(infoContent, kind, source ? `${{timing}} · ${{source}}` : timing);
       }});
     }}
     document.querySelectorAll(".info-button").forEach(button => {{
@@ -8253,6 +8361,16 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
                     })
                     .collect(),
             );
+            if let Some(first) = item.audio_files.first() {
+                if let Some(mut summary) =
+                    crate::harbinger::audio_technical_summary(&first.path).await
+                {
+                    if let Some(object) = summary.as_object_mut() {
+                        object.insert("File".to_owned(), serde_json::json!(first.rel_path));
+                    }
+                    info["Technical"] = summary;
+                }
+            }
         }
     } else if path.is_file() {
         info["Files"] = serde_json::json!([{ "Path": path.to_string_lossy() }]);
@@ -8268,7 +8386,7 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
     };
     if let Some(sidecar) = read_sidecar_info(&directory).await {
         if let Some(technical) = sidecar.get("technical") {
-            info["Technical"] = technical.clone();
+            info["Technical"] = technical_summary(technical);
         }
     }
     Json(info).into_response()
@@ -9016,17 +9134,14 @@ fn media_card_render(
         .iter()
         .position(|folder| folder == root)
         .unwrap_or_default();
-    let folder_query = (folder_index > 0)
-        .then(|| format!("&folder={folder_index}"))
-        .unwrap_or_default();
     let href = if library_config.kind == "tv" {
         format!(
-            "/?library={library}{folder_query}&id={}&view=show",
+            "/?id={}&view=show",
             url_encode(&crate::media_store::short_id(&media.id))
         )
     } else {
         format!(
-            "/?library={library}{folder_query}&id={}",
+            "/?id={}",
             url_encode(&crate::media_store::short_id(&media.id))
         )
     };
@@ -9247,6 +9362,7 @@ pub(crate) fn media_card_action_script() -> &'static str {
 #media-info-content .info-row{display:grid;grid-template-columns:minmax(8rem,14rem) minmax(0,1fr);gap:.6rem;padding:.35rem 0;border-top:1px solid #263244}
 #media-info-content .info-key{color:#9ca3af;font-size:.78rem;text-transform:capitalize}
 #media-info-content .info-value{min-width:0;overflow-wrap:anywhere;font-size:.82rem}
+#media-info-content .info-path-relative{color:#93c5fd}
 </style><dialog id="media-info-dialog" aria-labelledby="media-info-heading"><form method="dialog"><button type="submit" aria-label="Close media information" title="Close">×</button></form><h2 id="media-info-heading">Media information</h2><div id="media-info-content">Loading…</div></dialog><script>
 window.__mplexCardActionsCleanup?.();
 const cardActionListeners = [];
@@ -9446,14 +9562,6 @@ const searchTvMatches = async () => {
   }
 };
 bindCardAction(fixMatchSearchButton, "click", searchTvMatches);
-bindCardAction(fixMatchQuery, "input", () => {
-  if (!fixMatchAuthor || fixMatchDialog.dataset.kind !== "book") return;
-  const defaultAuthor = (fixMatchDialog.dataset.defaultAuthor || "").trim();
-  const defaultTitle = (fixMatchDialog.dataset.defaultTitle || "").trim();
-  if (fixMatchAuthor.value.trim() === defaultAuthor && fixMatchQuery.value.trim() !== defaultTitle) {
-    fixMatchAuthor.value = "";
-  }
-});
 bindCardAction(fixMatchQuery, "keydown", event => {
   if (event.key === "Enter") {
     event.preventDefault();
@@ -9761,8 +9869,6 @@ bindCardAction(document, "click", async event => {
         ? `Search Audible for ${title}.`
         : `Search for the correct match for ${title}.`;
     fixMatchQuery.value = title;
-    fixMatchDialog.dataset.defaultTitle = title;
-    fixMatchDialog.dataset.defaultAuthor = fixMatchAuthor?.value.trim() || "";
     fixMatchStatus.textContent = "";
     fixMatchResults.replaceChildren();
     fixMatchDialog.showModal();
@@ -9875,6 +9981,33 @@ window.__mplexConnectionCheckTimer = window.setInterval(async () => {
 const mediaInfoDialog = document.getElementById("media-info-dialog");
 const mediaInfoContent = document.getElementById("media-info-content");
 const addMediaInfoRow = (parent, key, item) => {
+  if (item && typeof item === "object" && !Array.isArray(item) && typeof item.Path === "string") {
+    const row = document.createElement("div");
+    row.className = "info-row";
+    const label = document.createElement("span");
+    label.className = "info-key";
+    label.textContent = (key || "Path").replaceAll("_", " ");
+    const value = document.createElement("span");
+    value.className = "info-value";
+    const full = String(item.Path ?? "");
+    const relative = typeof item.Relative === "string" ? item.Relative : "";
+    const offset = relative && full.endsWith(relative) ? full.length - relative.length : -1;
+    if (offset >= 0) {
+      value.append(document.createTextNode(full.slice(0, offset)));
+      const highlighted = document.createElement("span");
+      highlighted.className = "info-path-relative";
+      highlighted.textContent = full.slice(offset);
+      value.append(highlighted);
+    } else {
+      value.textContent = full;
+    }
+    row.append(label, value);
+    parent.append(row);
+    Object.entries(item).forEach(([childKey, childValue]) => {
+      if (childKey !== "Path" && childKey !== "Relative") addMediaInfoRow(parent, key ? `${key} / ${childKey}` : childKey, childValue);
+    });
+    return;
+  }
   if (item && typeof item === "object") {
     if (Array.isArray(item)) item.forEach((entry, index) => addMediaInfoRow(parent, `${key} ${index + 1}`, entry));
     else Object.entries(item).forEach(([childKey, childValue]) => addMediaInfoRow(parent, key ? `${key} / ${childKey}` : childKey, childValue));
@@ -10569,14 +10702,14 @@ fn audiobook_detail(
         .unwrap_or(&item.title);
 
     format!(
-        r#"<article class="audiobook-detail" data-audiobook-player data-library="{library}" data-folder="{folder_index}" data-path="{path}" data-author="{author_name}" data-duration="{duration}" data-start="{saved_seconds}" data-tracks="{tracks}" data-chapters="{chapters}">
+        r#"<article class="audiobook-detail" id="audiobook-detail" data-audiobook-player data-library="{library}" data-folder="{folder_index}" data-path="{path}" data-author="{author_name}" data-duration="{duration}" data-start="{saved_seconds}" data-tracks="{tracks}" data-chapters="{chapters}">
   <section class="audiobook-player-shell">
     <div class="audiobook-player-cover">
       {cover}
       <button type="button" class="audiobook-toggle-button" title="Play or pause" aria-label="Play or pause">▶</button>
     </div>
     <div class="audiobook-player-main">
-      <div class="audiobook-player-heading"><span class="audiobook-player-position">Track 1 of {track_count}</span><h3 class="audiobook-current-title">{initial_title}</h3></div>
+      <div class="audiobook-player-heading"><span class="audiobook-player-position">Track 1 of {track_count}</span><h3 class="audiobook-current-title" id="audiobook-current-title">{initial_title}</h3></div>
       <div class="audiobook-transport">
         <button type="button" class="audiobook-previous-chapter" title="Previous chapter" aria-label="Previous chapter">⏮</button>
         <button type="button" class="audiobook-skip-back" title="Back 15 seconds" aria-label="Back 15 seconds">↺ 15</button>
@@ -10595,7 +10728,7 @@ fn audiobook_detail(
     </div>
   </section>
   <section class="audiobook-info">
-    <h3>About this book</h3>
+    <h3 id="audiobook-about-heading">About this book</h3>
     {taxonomy}
     <div class="audiobook-description">{description}</div>
     <dl class="audiobook-facts">{fact_markup}</dl>

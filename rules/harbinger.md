@@ -23,6 +23,11 @@
 - unwatched_badge: tv-series covers show the number of unwatched episodes in the top-right corner in white font on an 80% opaque background, layered on the cover; when there are no unwatched episodes show a checkmark instead of a 0.
   - Verify: a series with unwatched episodes renders the count badge, and a fully watched series renders `✓`; both are positioned over the cover with the specified background.
 
+## responsiveness
+
+- interactive_priority: web and Plex requests must never wait on library scans, metadata or artwork refresh, marker detection, or other background work. Missing artwork or metadata returns a fallback immediately, while refresh work is scheduled, coalesced, and bounded. Background jobs must not hold the shared SQLite connection or configuration lock across filesystem, process, or network I/O.
+  - Verify: hold a background scan lock during an artwork request and confirm it still returns promptly; run a large-library scan while browsing and confirm the logs do not show repeated per-page scan starts, dashboard phases advance separately, and requests stay responsive; code review shows no request handler awaits a scan lock or starts full-library matching from a render path, and no database guard spans file, FFmpeg, or network work.
+
 ## metadata
 
 - embedded_metadata_first: when a media file carries embedded metadata, that metadata outranks automatically discovered or provider metadata and filename/folder guesses for the same field. This applies across ebooks, audiobooks, and other embedded-metadata media. A user-confirmed manual match is the only thing that may override embedded values, because the user explicitly selected it. Discovered metadata fills fields the file does not provide, and a missing embedded series sequence may be completed from matched or filename evidence without replacing the embedded series name.

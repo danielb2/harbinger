@@ -649,6 +649,8 @@ fn missing_cover_markup_uses_a_readable_fallback() {
     assert!(card.contains("Cover unavailable for Missing Artwork"));
     assert!(!card.contains("<img"));
     assert!(super::media_card_action_script().contains("image.replaceWith(placeholder)"));
+    assert!(super::media_card_action_script().contains("info-path-relative"));
+    assert!(super::media_card_action_script().contains("addMediaInfoRow"));
 }
 
 #[test]

@@ -6169,6 +6169,132 @@ fn technical_duration_ms(info: &serde_json::Value) -> Option<i64> {
         .map(|seconds| (seconds * 1000.0).round() as i64)
 }
 
+pub(crate) fn technical_summary(info: &serde_json::Value) -> serde_json::Value {
+    let mut summary = serde_json::Map::new();
+    let tracks = technical_tracks(info);
+    if let Some(general) = tracks
+        .iter()
+        .find(|track| technical_text(track, "@type") == Some("General"))
+    {
+        if let Some(container) =
+            technical_text(general, "Format").or_else(|| technical_text(general, "CodecID"))
+        {
+            summary.insert("Container".to_owned(), serde_json::json!(container));
+        }
+        if let Some(duration) = technical_duration_ms(info) {
+            summary.insert(
+                "Duration".to_owned(),
+                serde_json::json!(format_clock_ms(duration)),
+            );
+        }
+        if let Some(size) =
+            technical_text(general, "FileSize").and_then(|value| value.parse::<u64>().ok())
+        {
+            summary.insert(
+                "Size".to_owned(),
+                serde_json::json!(format_file_size_short(size)),
+            );
+        }
+    }
+    if let Some(video) = tracks
+        .iter()
+        .find(|track| technical_text(track, "@type") == Some("Video"))
+    {
+        if let Some(codec) =
+            technical_text(video, "Format").or_else(|| technical_text(video, "CodecID"))
+        {
+            summary.insert("Video codec".to_owned(), serde_json::json!(codec));
+        }
+        let width = technical_text(video, "Width")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_default();
+        let height = technical_text(video, "Height")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_default();
+        if width > 0 && height > 0 {
+            summary.insert(
+                "Resolution".to_owned(),
+                serde_json::json!(format!("{width}×{height}")),
+            );
+        }
+        if let Some(rate) = technical_text(video, "FrameRate") {
+            summary.insert("Frame rate".to_owned(), serde_json::json!(rate));
+        }
+        if let Some(bitrate) = technical_bitrate_kbps(video) {
+            summary.insert(
+                "Video bitrate".to_owned(),
+                serde_json::json!(format!("{bitrate} kbps")),
+            );
+        }
+    }
+    if let Some(audio) = tracks
+        .iter()
+        .find(|track| technical_text(track, "@type") == Some("Audio"))
+    {
+        if let Some(codec) =
+            technical_text(audio, "CodecID").or_else(|| technical_text(audio, "Format"))
+        {
+            summary.insert("Audio codec".to_owned(), serde_json::json!(codec));
+        }
+        if let Some(bitrate) = technical_bitrate_kbps(audio) {
+            summary.insert(
+                "Audio bitrate".to_owned(),
+                serde_json::json!(format!("{bitrate} kbps")),
+            );
+        }
+        if let Some(rate) = technical_text(audio, "SamplingRate")
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|rate| *rate > 0.0)
+        {
+            summary.insert(
+                "Sample rate".to_owned(),
+                serde_json::json!(format!("{:.1} kHz", rate / 1000.0)),
+            );
+        }
+        if let Some(channels) =
+            technical_text(audio, "Channels").and_then(|value| value.parse::<u64>().ok())
+        {
+            summary.insert("Channels".to_owned(), serde_json::json!(channels));
+        }
+    }
+    serde_json::Value::Object(summary)
+}
+
+pub(crate) async fn audio_technical_summary(path: &std::path::Path) -> Option<serde_json::Value> {
+    let info = tokio::time::timeout(Duration::from_secs(10), inspect_media(path))
+        .await
+        .ok()
+        .flatten()?;
+    Some(technical_summary(&info))
+}
+
+fn format_clock_ms(duration_ms: i64) -> String {
+    let seconds = duration_ms.max(0) / 1000;
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+fn format_file_size_short(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 pub(crate) fn find_media_part(state: &AppState, id: &str) -> Option<Media> {
     let id = id.parse::<u64>().ok()?;
     media_snapshot(state)
@@ -8766,6 +8892,11 @@ pub(crate) fn media_card_with_options(
         )
     };
     let path = html(&media_path.to_string_lossy());
+    let card_key = media_id
+        .filter(|value| !value.is_empty())
+        .or_else(|| item_id.filter(|value| !value.is_empty()))
+        .map(dom_id)
+        .unwrap_or_else(|| dom_id(&format!("{library}-{}", media_path.to_string_lossy())));
     let folder_index = href
         .split('&')
         .find_map(|part| part.strip_prefix("folder="))
@@ -8867,16 +8998,16 @@ pub(crate) fn media_card_with_options(
         .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
         .unwrap_or_default();
     let info_action = format!(
-        r#"<button type="button" data-media-info data-path="{path}" data-library="{library}" data-folder="{folder_index}"{info_item} aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button>"#
+        r#"<button type="button" data-media-info data-path="{path}" data-library="{library}" data-folder="{folder_index}"{info_item} id="media-card-info-{card_key}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button>"#
     );
     let menu = format!(
-        r#"<details class="media-card-menu"><summary aria-label="More options" title="More options">⋮</summary><div class="media-card-menu-items">{info_action}<button type="button" data-watch-action="watched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{watched_label}</button><button type="button" data-watch-action="unwatched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{unwatched_label}</button>{set_cover_action}{remove_action}{fix_match_action}</div></details>"#
+        r#"<details class="media-card-menu" id="media-card-menu-{card_key}"><summary aria-label="More options" title="More options">⋮</summary><div class="media-card-menu-items">{info_action}<button type="button" data-watch-action="watched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{watched_label}</button><button type="button" data-watch-action="unwatched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{unwatched_label}</button>{set_cover_action}{remove_action}{fix_match_action}</div></details>"#
     );
     let item_id_attr = item_id
         .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
         .unwrap_or_default();
     let card = format!(
-        r#"<div class="{}" style="{}" data-media-id="{}"{} data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{}>{}</span>{}{}{}</a>{related}</div>"#,
+        r#"<div class="{}" style="{}" data-media-id="{}"{} data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}" id="media-card-{card_key}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}" id="media-card-cover-{card_key}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{} id="media-card-title-{card_key}">{}</span>{}{}{}</a>{related}</div>"#,
         card_class,
         card_style,
         html(media_id.unwrap_or_default()),
@@ -8904,6 +9035,19 @@ pub(crate) fn media_card_with_options(
     } else {
         card.replace(&remove_action, "")
     }
+}
+
+fn dom_id(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn url_encode(value: &str) -> String {

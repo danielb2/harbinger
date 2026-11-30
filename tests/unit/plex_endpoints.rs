@@ -257,6 +257,42 @@ async fn media_info_for_uses_sidecar_without_inspection() {
 }
 
 #[tokio::test]
+async fn web_info_summarizes_technical_codec_and_bitrate() {
+    let fixture = fixture();
+    std::fs::write(
+        fixture.root.join("media/.hbgr/data.json"),
+        serde_json::json!({
+            "technical": {
+                "media": {
+                    "track": [
+                        {"@type": "General", "Format": "Matroska", "Duration": "12.5", "FileSize": "12345"},
+                        {"@type": "Audio", "Format": "AAC", "CodecID": "A_AAC", "BitRate": "128000", "SamplingRate": "44100", "Channels": "2"}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/info?library=0&path=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(info["Technical"]["Container"], "Matroska");
+    assert_eq!(info["Technical"]["Audio codec"], "A_AAC");
+    assert_eq!(info["Technical"]["Audio bitrate"], "128 kbps");
+    assert_eq!(info["Technical"]["Sample rate"], "44.1 kHz");
+    assert_eq!(info["Technical"]["Channels"], 2);
+    assert_eq!(info["Technical"]["Duration"], "0:12");
+}
+
+#[tokio::test]
 async fn config_metadata_writes_preserve_technical_info() {
     let fixture = fixture();
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
@@ -2932,6 +2968,7 @@ async fn web_library_root_shows_audiobook_cards() {
     let body = body_string(response).await;
     assert!(body.contains("Book One"));
     assert!(body.contains("Author One"));
+    assert!(body.contains("id=\"media-card-cover-"));
     assert!(!body.contains("1 track"));
     assert!(body.contains(&format!(
         "path={}",
@@ -3190,6 +3227,34 @@ async fn tv_library_paginates_with_a_scroll_sentinel() {
 }
 
 #[tokio::test]
+async fn web_search_finds_audiobooks_by_author() {
+    let fixture = audiobook_web_fixture("audiobooks-web-search-author");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?search=Author%20One",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("Book One"));
+    assert!(body.contains("media-card-book"));
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/search?query=Author%20One",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("Book One"));
+    assert!(body.contains("media-card-book"));
+}
+
+#[tokio::test]
 async fn web_audiobook_card_shows_series_instead_of_track_count() {
     let fixture = audiobook_web_fixture_with_metadata(
         "audiobooks-web-card-series",
@@ -3203,6 +3268,21 @@ async fn web_audiobook_card_shows_series_instead_of_track_count() {
     assert!(body.contains("Narrated by Iris Quinn"));
     assert!(!body.contains("Stormbound #2"));
     assert!(!body.contains("1 track"));
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Author%20One%2FBook%20One",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("id=\"audiobook-detail\""));
+    assert!(body.contains("id=\"audiobook-current-title\""));
+    assert!(body.contains("id=\"page-title\""));
+    assert!(body.contains("series=Stormbound"));
+    assert!(body.contains(">Stormbound #2</a>"));
 }
 
 #[tokio::test]
@@ -3268,7 +3348,7 @@ async fn web_library_book_folder_renders_audiobook_player() {
     assert!(body.contains("class=\"audiobook-detail\""));
     assert!(body.contains("class=\"audiobook-player-shell\""));
     assert!(body.contains("class=\"audiobook-audio\""));
-    assert!(body.contains("<h1>Book One</h1>"));
+    assert!(body.contains("<h1 id=\"page-title\" class=\"page-title\">Book One</h1>"));
     assert!(!body.contains(r#"class="breadcrumb""#));
     assert!(body.contains(".sidebar-collapsed .sidebar-brand { font-size: 1.25rem; }"));
     assert!(body.contains(".sidebar-nav { display: flex; flex-wrap: wrap;"));
@@ -3374,7 +3454,8 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
     assert!(body.contains(r#"<option value="0.5">0.5×</option>"#));
     assert!(body.contains(r#"<option value="3">3×</option>"#));
     assert!(body.contains(".audiobook-player-options { display: flex; flex-wrap: nowrap;"));
-    assert!(body.contains(r#"<h1>Nora Vale - The Silent Harbor</h1>"#));
+    assert!(body
+        .contains(r#"<h1 id="page-title" class="page-title">Nora Vale - The Silent Harbor</h1>"#));
     assert!(!body.contains(r#"class="breadcrumb""#));
     assert!(body.contains("The Silent Harbor"));
     assert!(body.contains("A Stormbound Mystery"));
@@ -7369,7 +7450,7 @@ async fn tv_show_cards_display_the_season_count() {
     .unwrap();
 
     assert!(body.contains(
-        "class=\"media-card-title\" title=\"Example Show\" style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\">Example Show</span>"
+        "class=\"media-card-title\" title=\"Example Show\" style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\" id=\"media-card-title-"
     ));
 
     assert!(body.contains("class=\"media-card-subtitle\">1 season</span>"));
@@ -8106,7 +8187,7 @@ fn media_cards_use_the_selected_media_cover_and_path() {
     assert!(movie_card.contains(&format!("id={movie_nav}")));
     assert!(movie_card.contains("Cover for Demo Movie"));
     assert!(movie_card.contains(
-        "class=\"media-card-title\" title=\"Demo Movie\" style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\">Demo Movie</span>"
+        "class=\"media-card-title\" title=\"Demo Movie\" style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\" id=\"media-card-title-"
     ));
     assert!(movie_card.contains("</span><span class=\"media-card-subtitle\">2024</span>"));
     assert!(movie_card.contains("aria-valuenow=\"40\""));
@@ -11584,6 +11665,7 @@ async fn web_player_receives_markers_and_independent_skip_modes() {
     );
     assert!(page.contains("&quot;startTimeOffset&quot;:5000"));
     assert!(page.contains("&quot;type&quot;:&quot;credits&quot;"));
+    assert!(page.contains("&quot;source&quot;:&quot;user&quot;"));
     assert!(page.contains("class=\"skip-intro-button\" data-skip-kind=\"intro\""));
     assert!(page.contains("aria-label=\"Skip intro\""));
     assert!(page.contains("class=\"skip-credits-button\" data-skip-kind=\"credits\""));
@@ -11595,7 +11677,11 @@ async fn web_player_receives_markers_and_independent_skip_modes() {
     assert!(page.contains("function renderMarkerInfo"));
     assert!(page.contains("function formatMarkerTime"));
     assert!(page.contains("addInfoRow(infoContent, \"Markers\", \"None detected\")"));
+    assert!(page.contains("info-path-relative"));
+    assert!(page.contains("item.Path"));
     assert!(page.contains("? \"Credits\" : \"Introduction\""));
+    assert!(page.contains("Downloaded from TheIntroDB"));
+    assert!(page.contains("Generated locally"));
 }
 
 #[tokio::test]

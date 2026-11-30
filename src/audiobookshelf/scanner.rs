@@ -277,19 +277,127 @@ pub(crate) fn parse_book_path(rel_path: &str, parse_subtitle: bool) -> ParsedBoo
     } else {
         (after_year, None)
     };
+    let mut authors = author_folder.map(parse_names).unwrap_or_default();
+    let (title, embedded_series, embedded_sequence, embedded_author) = if series_folder.is_none() {
+        split_embedded_series(&title, &authors)
+    } else {
+        (title, None, None, None)
+    };
+    if let Some(author) = embedded_author {
+        if authors.is_empty()
+            || authors
+                .iter()
+                .all(|name| name.eq_ignore_ascii_case("unknown"))
+            || authors_match(&author, &authors)
+        {
+            authors = vec![author];
+        }
+    }
 
     ParsedBookPath {
         title: (!title.trim().is_empty()).then(|| title.trim().to_owned()),
         subtitle: subtitle.filter(|value| !value.trim().is_empty()),
-        authors: author_folder.map(parse_names).unwrap_or_default(),
+        authors,
         narrators: narrators
             .map(|value| parse_names(&value))
             .unwrap_or_default(),
-        series: series_folder.map(str::to_owned),
-        sequence,
+        series: embedded_series.or_else(|| series_folder.map(str::to_owned)),
+        sequence: embedded_sequence.or(sequence),
         published_year,
         asin,
     }
+}
+
+/// Some libraries store the author, series, and sequence in the book folder
+/// itself: `Author - Series - 01 - Title`. Treat that as series metadata only
+/// when the sequence slot is a real number and the author slot is plausible.
+fn split_embedded_series(
+    title: &str,
+    authors: &[String],
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    let parts = title
+        .split(" - ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if parts.len() < 2 {
+        return (title.to_owned(), None, None, None);
+    }
+
+    let mut start = 0;
+    let mut embedded_author = None;
+    if parts.len() >= 4
+        && is_plausible_person(parts[0])
+        && authors_match(parts[0], authors)
+        && sequence_match(parts[2]).is_some()
+    {
+        embedded_author = Some(parts[0].to_owned());
+        start = 1;
+    }
+
+    if parts.len() >= start + 3 {
+        let series = parts[start];
+        if let Some((sequence, suffix)) = sequence_match(parts[start + 1]) {
+            let rest = parts[start + 2..].join(" - ");
+            if suffix.trim().is_empty() && !rest.trim().is_empty() && !series.trim().is_empty() {
+                return (
+                    rest,
+                    Some(series.to_owned()),
+                    Some(sequence),
+                    embedded_author,
+                );
+            }
+        }
+    }
+
+    if parts.len() >= 2 {
+        if let Some((series, sequence)) = split_series_sequence(parts[0]) {
+            let rest = parts[1..].join(" - ");
+            if !rest.trim().is_empty() {
+                return (rest, Some(series), Some(sequence), embedded_author);
+            }
+        }
+    }
+
+    (title.to_owned(), None, None, embedded_author)
+}
+
+fn split_series_sequence(value: &str) -> Option<(String, String)> {
+    let (name, sequence) = value.rsplit_once(' ')?;
+    let name = name.trim_end_matches(['#', ',', ' ']);
+    if name.is_empty() {
+        return None;
+    }
+    let sequence = sequence.trim_start_matches('#');
+    sequence_match(sequence).map(|(sequence, _)| (name.to_owned(), sequence))
+}
+
+fn authors_match(candidate: &str, authors: &[String]) -> bool {
+    if authors.is_empty()
+        || authors
+            .iter()
+            .all(|author| author.eq_ignore_ascii_case("unknown"))
+    {
+        return true;
+    }
+    let candidate = normalized_person(candidate);
+    authors
+        .iter()
+        .any(|author| normalized_person(author) == candidate)
+}
+
+fn normalized_person(value: &str) -> String {
+    value
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_plausible_person(value: &str) -> bool {
+    let words = normalized_person(value).split_whitespace().count();
+    (2..=4).contains(&words) && !value.chars().any(|character| character.is_ascii_digit())
 }
 
 /// Format a series and sequence the same way Audiobookshelf stores them in
@@ -900,6 +1008,45 @@ mod tests {
             assert!(parsed.authors.is_empty(), "folder {folder}");
             assert!(parsed.series.is_none(), "folder {folder}");
         }
+    }
+
+    #[test]
+    fn parses_series_and_sequence_from_the_book_folder() {
+        let parsed = parse_book_path(
+            "piers_anthony/Piers Anthony - Xanth - 01 - A Spell For Chameleon",
+            false,
+        );
+        assert_eq!(parsed.title.as_deref(), Some("A Spell For Chameleon"));
+        assert_eq!(parsed.authors, vec!["Piers Anthony"]);
+        assert_eq!(parsed.series.as_deref(), Some("Xanth"));
+        assert_eq!(parsed.sequence.as_deref(), Some("1"));
+
+        let parsed = parse_book_path("Piers Anthony - Xanth - 05 - Ogre Ogre", false);
+        assert_eq!(parsed.title.as_deref(), Some("Ogre Ogre"));
+        assert_eq!(parsed.series.as_deref(), Some("Xanth"));
+        assert_eq!(parsed.sequence.as_deref(), Some("5"));
+
+        let parsed = parse_book_path(
+            "Terry Goodkind/Sword of Truth #1 - Wizards First Rule",
+            false,
+        );
+        assert_eq!(parsed.title.as_deref(), Some("Wizards First Rule"));
+        assert_eq!(parsed.series.as_deref(), Some("Sword of Truth"));
+        assert_eq!(parsed.sequence.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn does_not_invent_a_series_from_a_normal_subtitle() {
+        let parsed = parse_book_path(
+            "Steven Levy/Hackers - Heroes of the Computer Revolution",
+            false,
+        );
+        assert_eq!(
+            parsed.title.as_deref(),
+            Some("Hackers - Heroes of the Computer Revolution")
+        );
+        assert_eq!(parsed.series, None);
+        assert_eq!(parsed.sequence, None);
     }
 
     #[test]

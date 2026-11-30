@@ -184,6 +184,118 @@ pub(crate) async fn lookup(
     }
 }
 
+const MATCH_STOPWORDS: &[&str] = &[
+    "the",
+    "a",
+    "an",
+    "and",
+    "or",
+    "of",
+    "to",
+    "in",
+    "on",
+    "for",
+    "with",
+    "by",
+    "from",
+    "at",
+    "as",
+    "is",
+    "it",
+    "this",
+    "that",
+    "book",
+    "books",
+    "audiobook",
+    "audiobooks",
+    "novel",
+    "unabridged",
+    "abridged",
+    "complete",
+    "edition",
+    "series",
+    "volume",
+    "vol",
+    "part",
+    "cd",
+    "disc",
+    "disk",
+];
+
+fn match_tokens(value: &str) -> Vec<String> {
+    value
+        .split(|character: char| !character.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|token| {
+            token.chars().count() >= 3
+                && !token.chars().all(|character| character.is_ascii_digit())
+                && !MATCH_STOPWORDS.contains(&token.as_str())
+        })
+        .collect()
+}
+
+fn tokens_related(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let shortest = left.chars().count().min(right.chars().count());
+    if shortest >= 4 && (left.starts_with(right) || right.starts_with(left)) {
+        return true;
+    }
+    shortest >= 5
+        && crate::plex::api::plex_edit_distance(left, right).is_some_and(|distance| distance <= 1)
+}
+
+fn tokens_overlap(query_tokens: &[String], candidate_tokens: &[String]) -> usize {
+    query_tokens
+        .iter()
+        .filter(|query| {
+            candidate_tokens
+                .iter()
+                .any(|candidate| tokens_related(query, candidate))
+        })
+        .count()
+}
+
+/// Automatic matching must not accept a provider result that shares none of
+/// the meaningful title, author, or series words with the scanned item.
+pub(crate) fn acceptable_match_parts(
+    query_title: &str,
+    query_author: &str,
+    candidate_title: &str,
+    candidate_authors: &[String],
+    candidate_series: &[String],
+) -> bool {
+    let title_tokens = match_tokens(query_title);
+    let author_tokens = match_tokens(query_author);
+    if title_tokens.is_empty() && author_tokens.is_empty() {
+        return false;
+    }
+    let mut candidate_title_tokens = match_tokens(candidate_title);
+    let mut candidate_author_tokens = Vec::new();
+    for author in candidate_authors {
+        candidate_author_tokens.extend(match_tokens(author));
+    }
+    for series in candidate_series {
+        candidate_title_tokens.extend(match_tokens(series));
+    }
+    if tokens_overlap(&title_tokens, &candidate_title_tokens) > 0 {
+        return true;
+    }
+    !author_tokens.is_empty()
+        && tokens_overlap(&author_tokens, &candidate_author_tokens) == author_tokens.len()
+}
+
+fn acceptable_match(query_title: &str, query_author: &str, book: &MatchedBook) -> bool {
+    acceptable_match_parts(
+        query_title,
+        query_author,
+        &book.title,
+        &book.authors,
+        &book.series,
+    )
+}
+
 pub(crate) async fn automatic_match(
     client: &reqwest::Client,
     title: &str,
@@ -191,39 +303,73 @@ pub(crate) async fn automatic_match(
     asin: Option<&str>,
     duration_minutes: Option<f64>,
 ) -> Option<MatchedBook> {
-    for (title, author) in query_terms(title, author) {
+    let terms = query_terms(title, author);
+    for (query_title, query_author) in &terms {
         if let Some(book) = audible::find_book(
             client,
-            &title,
-            &author,
+            query_title,
+            query_author,
             asin,
             audible::DEFAULT_REGION,
             duration_minutes,
         )
         .await
         {
-            return Some(add_cover_fallback(client, book).await);
+            if acceptable_match(query_title, query_author, &book) {
+                return Some(add_cover_fallback(client, book).await);
+            }
+            tracing::debug!(
+                tag = "match",
+                query_title = %query_title,
+                query_author = %query_author,
+                candidate = %book.title,
+                "Audible candidate rejected for no title or author overlap"
+            );
         }
     }
-    for provider in [
-        Provider::ITunes,
-        Provider::GoogleBooks,
-        Provider::OpenLibrary,
-        Provider::FantLab,
-    ] {
-        let Some(candidate) = search(provider, client, title, author)
-            .await
-            .into_iter()
-            .next()
-        else {
-            continue;
-        };
-        let book = lookup(provider, client, &candidate.provider_id)
-            .await
-            .filter(|book| !book.title.trim().is_empty())
-            .unwrap_or(candidate);
-        return Some(add_cover_fallback(client, book).await);
+    for (query_title, query_author) in &terms {
+        for provider in [
+            Provider::ITunes,
+            Provider::GoogleBooks,
+            Provider::OpenLibrary,
+            Provider::FantLab,
+        ] {
+            for candidate in search(provider, client, query_title, query_author).await {
+                if !acceptable_match(query_title, query_author, &candidate) {
+                    tracing::debug!(
+                        tag = "match",
+                        provider = provider.key(),
+                        query_title = %query_title,
+                        query_author = %query_author,
+                        candidate = %candidate.title,
+                        "Audiobook candidate rejected for no title or author overlap"
+                    );
+                    continue;
+                }
+                let book = lookup(provider, client, &candidate.provider_id)
+                    .await
+                    .filter(|book| !book.title.trim().is_empty())
+                    .unwrap_or(candidate);
+                if acceptable_match(query_title, query_author, &book) {
+                    return Some(add_cover_fallback(client, book).await);
+                }
+                tracing::debug!(
+                    tag = "match",
+                    provider = provider.key(),
+                    query_title = %query_title,
+                    query_author = %query_author,
+                    candidate = %book.title,
+                    "Audiobook lookup rejected for no title or author overlap"
+                );
+            }
+        }
     }
+    tracing::info!(
+        tag = "match",
+        title = %title,
+        author = %author,
+        "Audiobook metadata matching found no verified candidate"
+    );
     None
 }
 
@@ -1165,5 +1311,59 @@ mod tests {
         assert_eq!(book.provider_id, "1234");
         assert_eq!(book.authors, vec!["Terry Goodkind"]);
         assert_eq!(book.published_year.as_deref(), Some("1994"));
+    }
+
+    #[test]
+    fn rejects_matches_with_no_title_author_or_series_overlap() {
+        assert!(!acceptable_match_parts(
+            "Piers Anthony - Xanth - 05 - Ogre Ogre",
+            "",
+            "Aladdin Relighted: Aladdin Trilogy, Book 1",
+            &["J. R. Rain".to_owned()],
+            &[],
+        ));
+    }
+
+    #[test]
+    fn accepts_title_or_author_overlap() {
+        assert!(acceptable_match_parts(
+            "Ogre Ogre",
+            "Piers Anthony",
+            "Ogre Ogre",
+            &["Piers Anthony".to_owned()],
+            &[],
+        ));
+        assert!(acceptable_match_parts(
+            "Unknown folder name",
+            "Piers Anthony",
+            "Ogre Ogre",
+            &["Piers Anthony".to_owned()],
+            &[],
+        ));
+        assert!(acceptable_match_parts(
+            "Xanth",
+            "",
+            "Ogre Ogre",
+            &["Piers Anthony".to_owned()],
+            &["Xanth #5".to_owned()],
+        ));
+        assert!(acceptable_match_parts(
+            "Wizards First Rule",
+            "",
+            "Wizard's First Rule",
+            &["Terry Goodkind".to_owned()],
+            &[],
+        ));
+    }
+
+    #[test]
+    fn empty_queries_never_match() {
+        assert!(!acceptable_match_parts(
+            "The Book",
+            "",
+            "Ogre Ogre",
+            &["Piers Anthony".to_owned()],
+            &[],
+        ));
     }
 }

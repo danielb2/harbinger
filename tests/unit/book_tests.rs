@@ -181,6 +181,14 @@ fn ebook_match_status_and_provider_follow_the_selection() {
 }
 
 #[test]
+fn editing_book_match_title_keeps_the_author() {
+    let script = crate::harbinger::media_card_action_script();
+    assert!(!script.contains("defaultAuthor"));
+    assert!(!script.contains("fixMatchAuthor.value = \"\""));
+    assert!(script.contains("params.set(\"author\""));
+}
+
+#[test]
 fn book_placeholder_uses_the_same_square_box_as_a_cover() {
     let style = super::api::books_style();
     assert!(style.contains(".media-card-book .media-card-cover{aspect-ratio:1/1}"));

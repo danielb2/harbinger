@@ -8924,29 +8924,25 @@ pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> 
     };
     let group_path = metadata_group_path(root, &media.path, &library.kind);
     let media_index = media_snapshot(state);
-    let representative = media_index
+    let group_candidates = media_index
         .iter()
         .filter(|candidate| {
             media_library(state, candidate).is_some_and(|(id, _)| id == library_id)
                 && metadata_group_path(root, &candidate.path, &library.kind) == group_path
         })
-        .min_by(|left, right| left.path.cmp(&right.path))
-        .map(|candidate| {
-            // The metadata scan collapses duplicate rows with the same path by
-            // taking the last snapshot entry. Mirror that choice here so the
-            // artwork lookup reads the same object directory the scan wrote.
-            media_index
-                .iter()
-                .rev()
-                .find(|item| item.path == candidate.path)
-                .unwrap_or(candidate)
-        })
-        .unwrap_or(&media);
-    let media_key = database_media_key(library_id, &representative.id);
-    let config_artwork = config_metadata_sidecar_path(state, &media_key)
-        .parent()
-        .unwrap_or(state.subtitle_checkpoints_dir.as_path())
-        .join(filename);
+        .collect::<Vec<_>>();
+    let mut config_artwork_paths = Vec::new();
+    let mut seen_config_paths = HashSet::new();
+    for candidate in std::iter::once(&media).chain(group_candidates.iter().copied()) {
+        let media_key = database_media_key(library_id, &candidate.id);
+        let path = config_metadata_sidecar_path(state, &media_key)
+            .parent()
+            .unwrap_or(state.subtitle_checkpoints_dir.as_path())
+            .join(filename);
+        if seen_config_paths.insert(path.clone()) {
+            config_artwork_paths.push(path);
+        }
+    }
     let group_directory = if group_path.is_file() {
         group_path.parent().unwrap_or(root)
     } else {
@@ -8977,13 +8973,14 @@ pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> 
         ]
     };
     let artwork_paths = if config_mode {
-        std::iter::once(config_artwork)
+        config_artwork_paths
+            .into_iter()
             .chain(media_artwork)
             .collect::<Vec<_>>()
     } else {
         media_artwork
             .into_iter()
-            .chain(std::iter::once(config_artwork))
+            .chain(config_artwork_paths)
             .collect::<Vec<_>>()
     };
     for artwork in &artwork_paths {

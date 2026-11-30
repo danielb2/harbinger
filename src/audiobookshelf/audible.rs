@@ -85,14 +85,26 @@ pub(crate) async fn find_book(
     if products.is_empty() {
         return None;
     }
-    let best = products.into_iter().max_by(|left, right| {
-        score(left, title, author, duration_minutes).total_cmp(&score(
-            right,
-            title,
-            author,
-            duration_minutes,
-        ))
-    })?;
+    let best = products
+        .into_iter()
+        .filter(|product| {
+            let candidate_authors = names(product.authors.clone());
+            super::providers::acceptable_match_parts(
+                title,
+                author,
+                product.title.as_deref().unwrap_or_default(),
+                &candidate_authors,
+                &[],
+            )
+        })
+        .max_by(|left, right| {
+            score(left, title, author, duration_minutes).total_cmp(&score(
+                right,
+                title,
+                author,
+                duration_minutes,
+            ))
+        })?;
     let asin = best.asin.as_deref()?;
     match book_by_asin(client, asin, region).await {
         Some(book) => Some(book),

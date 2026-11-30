@@ -51,6 +51,37 @@ pub(crate) struct SkipMarker {
     pub(crate) end_ms: i64,
     #[serde(rename = "final", skip_serializing_if = "is_false")]
     pub(crate) final_marker: bool,
+    #[serde(skip)]
+    pub(crate) source: String,
+}
+
+#[derive(Serialize)]
+struct WebMarker<'a> {
+    id: i64,
+    #[serde(rename = "type")]
+    kind: MarkerKind,
+    #[serde(rename = "startTimeOffset")]
+    start_ms: i64,
+    #[serde(rename = "endTimeOffset")]
+    end_ms: i64,
+    #[serde(rename = "final", skip_serializing_if = "is_false")]
+    final_marker: bool,
+    source: &'a str,
+}
+
+pub(crate) fn web_markers_json(markers: &[SkipMarker]) -> String {
+    let values = markers
+        .iter()
+        .map(|marker| WebMarker {
+            id: marker.id,
+            kind: marker.kind,
+            start_ms: marker.start_ms,
+            end_ms: marker.end_ms,
+            final_marker: marker.final_marker,
+            source: &marker.source,
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_owned())
 }
 
 fn is_false(value: &bool) -> bool {
@@ -128,7 +159,7 @@ pub(crate) fn markers_for_media(
     media_key: &str,
 ) -> Result<Vec<SkipMarker>, rusqlite::Error> {
     let mut statement = connection.prepare(
-        "SELECT marker_id, marker_type, start_ms, end_ms, final_marker
+        "SELECT marker_id, marker_type, start_ms, end_ms, final_marker, source
            FROM media_markers m
           WHERE media_key = ?1
             AND (m.source != 'introdb' OR NOT EXISTS (
@@ -145,6 +176,7 @@ pub(crate) fn markers_for_media(
             start_ms: row.get(2)?,
             end_ms: row.get(3)?,
             final_marker: row.get::<_, i64>(4)? != 0,
+            source: row.get(5)?,
         })
     })?;
     rows.collect()
@@ -270,6 +302,7 @@ pub(crate) fn create_user_marker(
         start_ms,
         end_ms,
         final_marker: is_final(kind, end_ms, duration_ms),
+        source: MarkerSource::User.as_str().to_owned(),
     })
 }
 
@@ -303,6 +336,7 @@ pub(crate) fn update_marker(
         start_ms,
         end_ms,
         final_marker,
+        source: MarkerSource::User.as_str().to_owned(),
     }))
 }
 
@@ -1408,12 +1442,16 @@ mod tests {
             start_ms: 1_000,
             end_ms: 2_000,
             final_marker: true,
+            source: MarkerSource::IntroDb.as_str().to_owned(),
         };
         let json = serde_json::to_value(&marker).unwrap();
         assert_eq!(json["type"], "credits");
         assert_eq!(json["startTimeOffset"], 1_000);
         assert_eq!(json["endTimeOffset"], 2_000);
         assert_eq!(json["final"], true);
+        assert!(json.get("source").is_none());
+        let web = serde_json::from_str::<serde_json::Value>(&web_markers_json(&[marker])).unwrap();
+        assert_eq!(web[0]["source"], "introdb");
     }
 
     #[tokio::test]
