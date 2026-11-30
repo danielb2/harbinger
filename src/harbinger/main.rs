@@ -2904,6 +2904,14 @@ pub(crate) struct RemoveLibraryFolderForm {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct EditLibraryFolderForm {
+    pub(crate) library_id: usize,
+    pub(crate) folder_index: usize,
+    pub(crate) old_path: String,
+    pub(crate) new_path: String,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct LibraryDisplayForm {
     pub(crate) library_id: usize,
     pub(crate) show_recently_added: Option<String>,

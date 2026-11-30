@@ -122,6 +122,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/settings/libraries/:id/delete", post(delete_library))
         .route("/settings/folders", post(add_library_folder))
         .route("/settings/folders/remove", post(remove_library_folder))
+        .route("/settings/folders/edit", post(edit_library_folder))
         .route("/settings/libraries/display", post(update_library_display))
         .route(
             "/settings/libraries/scan-settings",
@@ -2435,7 +2436,7 @@ pub(crate) async fn settings_page(
                 let library_settings = format!(
                     concat!(
                         "<form class=\"library-settings\" id=\"library-settings-{0}\" method=\"post\" action=\"/settings/libraries/{0}/save\" aria-label=\"Library settings\"></form><div class=\"library-rename\" style=\"display:flex;flex-wrap:nowrap;align-items:center;gap:.55rem\"><label for=\"library-name-{0}\" style=\"flex:0 0 auto\">Library name</label><input id=\"library-name-{0}\" name=\"name\" type=\"text\" form=\"library-settings-{0}\" value=\"{1}\" maxlength=\"64\" required style=\"flex:1 1 auto;width:auto;min-width:0\"></div>",
-                        "<label class=\"library-enabled-toggle\" title=\"Enable or disable this library\"><input type=\"checkbox\" name=\"enabled\" value=\"true\" form=\"library-settings-{0}\" {7} onchange=\"this.form.requestSubmit()\"><span class=\"toggle-slider\" aria-hidden=\"true\"></span><span>{8}</span></label>",
+                        "<label class=\"library-enabled-checkbox\" title=\"Enable or disable this library\" style=\"display:flex;align-items:center;gap:.45rem\"><input type=\"checkbox\" name=\"enabled\" value=\"true\" form=\"library-settings-{0}\" {7} onchange=\"this.form.requestSubmit()\"><span>{8}</span></label>",
                         "<div class=\"library-scan-settings\"><strong>Automatic scan</strong><label><input type=\"checkbox\" name=\"scan_enabled\" value=\"true\" form=\"library-settings-{0}\" {2}> Enabled</label><label>Every <input type=\"number\" name=\"scan_interval_value\" min=\"1\" value=\"{3}\" required form=\"library-settings-{0}\"><select name=\"scan_interval_unit\" form=\"library-settings-{0}\">{4}</select></label>",
                         "<div class=\"library-scan-actions\" style=\"display:flex;flex:0 0 auto;align-items:center;gap:.4rem;white-space:nowrap\"><button type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan\" formnovalidate>Scan metadata</button><button type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan-files\" formnovalidate>Scan files</button><button class=\"button-secondary\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan-files?force=true\" formnovalidate>Force scan &amp; detect</button><button class=\"button-secondary\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan?force=true\" formnovalidate>Force metadata</button></div></div>",
                         "<div class=\"library-display\" style=\"margin-top:.8rem\"><fieldset><legend>Show on Home</legend><label><input type=\"checkbox\" name=\"show_recently_added\" value=\"true\" form=\"library-settings-{0}\" {5}> Recently Added</label><label><input type=\"checkbox\" name=\"show_continue_watching\" value=\"true\" form=\"library-settings-{0}\" {6}> Continue Watching</label></fieldset></div>"
@@ -2460,7 +2461,7 @@ pub(crate) async fn settings_page(
                     .map(|(folder_index, path)| {
                         let folder_path = html(path);
                         format!(
-                            "<li class=\"library-folder-row\" style=\"display:flex;align-items:center;justify-content:space-between;gap:.55rem\"><code style=\"flex:1 1 auto;min-width:0\">{folder_path}</code><form method=\"post\" action=\"/settings/folders/remove\" class=\"inline-form\" data-settings-delete=\"folder\" style=\"margin:0\" onsubmit=\"return confirm('Remove this folder from the library? Media files will not be deleted.')\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><input type=\"hidden\" name=\"folder_index\" value=\"{folder_index}\"><input type=\"hidden\" name=\"path\" value=\"{folder_path}\"><button class=\"button-secondary\" type=\"submit\" style=\"min-height:2.2rem;padding:.45rem .65rem;font-size:.8rem\">Remove folder</button></form></li>"
+                            "<li class=\"library-folder-row\" style=\"display:flex;align-items:center;justify-content:space-between;gap:.55rem;flex-wrap:wrap\"><form method=\"post\" action=\"/settings/folders/edit\" class=\"inline-form\" data-settings-edit=\"folder\" style=\"flex:1 1 18rem;margin:0;gap:.4rem\" onsubmit=\"return confirm('Update this folder path?')\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><input type=\"hidden\" name=\"folder_index\" value=\"{folder_index}\"><input type=\"hidden\" name=\"old_path\" value=\"{folder_path}\"><label class=\"sr-only\" for=\"folder-path-{id}-{folder_index}\">Folder path</label><input id=\"folder-path-{id}-{folder_index}\" name=\"new_path\" type=\"text\" value=\"{folder_path}\" required style=\"flex:1 1 18rem;min-width:0\"><button class=\"button-secondary\" type=\"submit\" style=\"min-height:2.2rem;padding:.45rem .65rem;font-size:.8rem\">Save path</button></form><form method=\"post\" action=\"/settings/folders/remove\" class=\"inline-form\" data-settings-delete=\"folder\" style=\"margin:0\" onsubmit=\"return confirm('Remove this folder from the library? Media files will not be deleted.')\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><input type=\"hidden\" name=\"folder_index\" value=\"{folder_index}\"><input type=\"hidden\" name=\"path\" value=\"{folder_path}\"><button class=\"button-secondary\" type=\"submit\" style=\"min-height:2.2rem;padding:.45rem .65rem;font-size:.8rem\">Remove folder</button></form></li>"
                         )
                     })
                     .collect::<String>();
@@ -4160,6 +4161,92 @@ pub(crate) async fn remove_library_folder(
         &headers,
         &format!("/settings?library_open={}", form.library_id),
     )
+}
+
+pub(crate) async fn edit_library_folder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<EditLibraryFolderForm>,
+) -> Response {
+    let requested = PathBuf::from(form.new_path.trim());
+    if requested.as_os_str().is_empty() {
+        return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Folder path is required");
+    }
+    let Ok(metadata) = tokio::fs::metadata(&requested).await else {
+        return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Directory does not exist");
+    };
+    if !metadata.is_dir() {
+        return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Path is not a directory");
+    }
+    let Ok(new_path) = tokio::fs::canonicalize(requested).await else {
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Directory could not be resolved",
+        );
+    };
+
+    let Ok(mut config) = state.config.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Some(library) = config.libraries.get(form.library_id) else {
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
+    };
+    let Some(folder) = library.folders.get(form.folder_index) else {
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Folder does not exist");
+    };
+    let old_path = folder.to_string_lossy().into_owned();
+    if old_path != form.old_path {
+        return settings_action_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "Folder list changed. Reload and try again",
+        );
+    }
+    if new_path == PathBuf::from(&old_path) {
+        return settings_action_response(&headers, &format!("/settings?library_open={}", form.library_id));
+    }
+    if library
+        .folders
+        .iter()
+        .any(|folder| folder == &new_path)
+    {
+        return settings_action_error(&headers, StatusCode::CONFLICT, "That folder is already in this library");
+    }
+    let library_name = library.name.clone();
+    let mut updated_config = config.clone();
+    updated_config.libraries[form.library_id].folders[form.folder_index] = new_path.clone();
+
+    let Ok(mut connection) = state.db.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(transaction) = connection.transaction() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if transaction
+        .execute(
+            "UPDATE library_folders SET path = ?1 WHERE library_id = (SELECT id FROM library_groups WHERE name = ?2) AND path = ?3",
+            (new_path.to_string_lossy().into_owned(), &library_name, &old_path),
+        )
+        .is_err()
+        || transaction
+            .execute(
+                "UPDATE library_groups SET updated_at = MAX(updated_at + 1, CAST(strftime('%s', 'now') AS INTEGER)) WHERE name = ?1",
+                [&library_name],
+            )
+            .is_err()
+        || update_library_catalog_timestamp(&transaction).is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if save_config(&state.config_path, &updated_config).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if transaction.commit().is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    *config = updated_config;
+    settings_action_response(&headers, &format!("/settings?library_open={}", form.library_id))
 }
 
 pub(crate) async fn rename_library(
