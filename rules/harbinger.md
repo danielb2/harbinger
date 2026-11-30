@@ -22,6 +22,8 @@
   - Verify: open the folder picker, metadata storage confirmation, technical information, Fix Match, and cover picker dialogs and press Escape; click into the folder picker's iframe and press Escape; every modal closes.
 - unwatched_badge: tv-series covers show the number of unwatched episodes in the top-right corner in white font on an 80% opaque background, layered on the cover; when there are no unwatched episodes show a checkmark instead of a 0.
   - Verify: a series with unwatched episodes renders the count badge, and a fully watched series renders `✓`; both are positioned over the cover with the specified background.
+- visual_element_ids: every new or modified visual element in Harbinger's web UI must carry a stable `id` attribute so it can be referenced directly. Repeated elements must use unique ids that include the item key; classes alone are not sufficient.
+  - Verify: new or changed cards, covers, titles, headings, dialogs, info rows, buttons, and badges render with an `id`; repeated instances have distinct ids; tests assert the ids where practical.
 
 ## responsiveness
 

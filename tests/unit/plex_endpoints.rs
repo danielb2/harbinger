@@ -1578,6 +1578,63 @@ async fn tv_artwork_uses_the_earliest_episode_object_directory() {
 }
 
 #[tokio::test]
+async fn tv_artwork_finds_a_group_cover_in_any_episode_object_directory() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.metadata_storage = "config".to_owned();
+        config.libraries[0].kind = "tv".to_owned();
+    }
+    let season = fixture.root.join("media/Show/season.01");
+    std::fs::create_dir_all(&season).unwrap();
+    let first_path = season.join("e01.mkv");
+    let second_path = season.join("e02.mkv");
+    std::fs::write(&first_path, b"first").unwrap();
+    std::fs::write(&second_path, b"second").unwrap();
+    let first = Media {
+        id: "1-1".to_owned(),
+        title: "e01".to_owned(),
+        path: first_path,
+        size: 5,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+    };
+    let second = Media {
+        id: "1-2".to_owned(),
+        title: "e02".to_owned(),
+        path: second_path,
+        size: 6,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+    };
+    *fixture.state.media.write().unwrap() = Arc::new(vec![first.clone(), second.clone()]);
+    let key = super::database_media_key(1, &second.id);
+    let cover_path = super::config_metadata_sidecar_path(&fixture.state, &key)
+        .parent()
+        .unwrap()
+        .join("cover.jpg");
+    std::fs::create_dir_all(cover_path.parent().unwrap()).unwrap();
+    std::fs::write(&cover_path, b"shared cover").unwrap();
+
+    let app = build_web_listener_app(fixture.state.clone())
+        .layer(axum::middleware::from_fn(inject_test_cookie));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/web/artwork/media/1-1/cover")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), b"shared cover");
+}
+
+#[tokio::test]
 async fn missing_artwork_does_not_wait_for_a_running_inventory_scan() {
     let fixture = fixture();
     std::fs::remove_file(fixture.root.join("media/.hbgr/banner.jpg")).unwrap();
@@ -6952,7 +7009,7 @@ async fn library_media_view_starts_with_flat_cover_cards_and_progress() {
     assert!(body.contains("Cover for Demo"));
     assert!(body.contains("/web/artwork/media/1-1/cover"));
     let movie_nav = crate::media_store::short_id("1-1");
-    assert!(body.contains(&format!("/?library=0&amp;id={movie_nav}")));
+    assert!(body.contains(&format!("/?id={movie_nav}")));
     assert!(body.contains("class=\"media-card-progress-row\""));
     assert!(body.contains("class=\"media-card-percent\""));
     assert!(body.contains("margin: .3rem 0 0"));
@@ -7001,7 +7058,7 @@ async fn web_library_combines_multiple_folders_and_streams_from_the_selected_fol
     .unwrap();
     assert!(body.contains("Second Folder Movie"));
     let second_nav = crate::media_store::short_id("1-2");
-    assert!(body.contains(&format!("&amp;folder=1&amp;id={second_nav}")));
+    assert!(body.contains(&format!("folder=1&amp;id={second_nav}")));
 
     let response = send(
         &fixture.app,
@@ -8232,7 +8289,7 @@ fn media_cards_use_the_selected_media_cover_and_path() {
         false,
     );
     assert!(tv_card.contains(
-        "class=\"media-card-title\" title=\"Example Show\" style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\">Example Show</span>"
+        "class=\"media-card-title\" title=\"Example Show\" style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\" id=\"media-card-title-"
     ));
     assert!(tv_card.contains("class=\"media-card-details\" title=\"S2 · E4\">S2 · E4</span>"));
     assert!(tv_card.contains("class=\"media-card media-card-tv\""));

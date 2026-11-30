@@ -5919,7 +5919,7 @@ pub(crate) async fn web_client(
                     }) else {
                         continue;
                     };
-                    let Some((_folder_index, source_root)) = library
+                    let Some((folder_index, source_root)) = library
                         .folders
                         .iter()
                         .enumerate()
@@ -5965,8 +5965,11 @@ pub(crate) async fn web_client(
                     else {
                         continue;
                     };
+                    let folder_query = (folder_index > 0)
+                        .then(|| format!("folder={folder_index}&"))
+                        .unwrap_or_default();
                     let href = format!(
-                        "/?id={}&view=show",
+                        "/?{folder_query}id={}&view=show",
                         url_encode(&crate::media_store::short_id(&representative.id))
                     );
                     let show_year = section_metadata
@@ -9134,14 +9137,17 @@ fn media_card_render(
         .iter()
         .position(|folder| folder == root)
         .unwrap_or_default();
+    let folder_query = (folder_index > 0)
+        .then(|| format!("folder={folder_index}&"))
+        .unwrap_or_default();
     let href = if library_config.kind == "tv" {
         format!(
-            "/?id={}&view=show",
+            "/?{folder_query}id={}&view=show",
             url_encode(&crate::media_store::short_id(&media.id))
         )
     } else {
         format!(
-            "/?id={}",
+            "/?{folder_query}id={}",
             url_encode(&crate::media_store::short_id(&media.id))
         )
     };
