@@ -48,14 +48,17 @@ pub(crate) fn render_chapter(
     } else {
         section.processed_html
     };
+    let content = if super::mobi::is_mobi_family(&book.format) {
+        normalize_mobi_image_sources(&document, &content)
+    } else {
+        content
+    };
     Ok((sanitize_chapter(&content, asset_base), count))
 }
 
 fn sanitize_chapter(content: &str, asset_base: &str) -> String {
     let body = body_fragment(content);
-    let mut body = body
-        .replace("src=\"/", &format!("src=\"{asset_base}/"))
-        .replace("src='/", &format!("src='{asset_base}/"));
+    let mut body = rewrite_src_attributes(body, asset_base);
     // Chapter-internal links cannot be resolved by the reader yet; keep the
     // text but do not send the browser to a dead route.
     body = body
@@ -86,6 +89,105 @@ fn sanitize_chapter(content: &str, asset_base: &str) -> String {
         .add_tag_attributes("td", &["colspan", "rowspan"])
         .add_tag_attributes("th", &["colspan", "rowspan"]);
     builder.clean(&body).to_string()
+}
+
+fn rewrite_src_attributes(html: &str, asset_base: &str) -> String {
+    let mut output = String::with_capacity(html.len());
+    let mut index = 0;
+    while index < html.len() {
+        let rest = &html[index..];
+        let (prefix_len, quote) = if rest.starts_with("src=\"") {
+            (5, '"')
+        } else if rest.starts_with("src='") {
+            (5, '\'')
+        } else {
+            let character = rest.chars().next().unwrap_or(' ');
+            output.push(character);
+            index += character.len_utf8();
+            continue;
+        };
+        output.push_str(&rest[..prefix_len]);
+        let after = &rest[prefix_len..];
+        let Some(end) = after.find(quote) else {
+            output.push_str(after);
+            break;
+        };
+        let value = &after[..end];
+        let value = if value.is_empty()
+            || value.starts_with("data:")
+            || value.starts_with("http:")
+            || value.starts_with("https:")
+            || value.starts_with("//")
+            || value.starts_with(asset_base)
+        {
+            value.to_owned()
+        } else {
+            format!("{asset_base}/{}", value.trim_start_matches('/'))
+        };
+        output.push_str(&value);
+        output.push(quote);
+        index += prefix_len + end + 1;
+    }
+    output
+}
+
+fn normalize_mobi_image_sources(document: &EbookBook, content: &str) -> String {
+    if !content.contains("src=") {
+        return content.to_owned();
+    }
+    let keys = document
+        .archive()
+        .files()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut output = String::with_capacity(content.len());
+    let mut index = 0;
+    while index < content.len() {
+        let rest = &content[index..];
+        let (prefix_len, quote) = if rest.starts_with("src=\"") {
+            (5, '"')
+        } else if rest.starts_with("src='") {
+            (5, '\'')
+        } else {
+            let character = rest.chars().next().unwrap_or(' ');
+            output.push(character);
+            index += character.len_utf8();
+            continue;
+        };
+        output.push_str(&rest[..prefix_len]);
+        let after = &rest[prefix_len..];
+        let Some(end) = after.find(quote) else {
+            output.push_str(after);
+            break;
+        };
+        let value = &after[..end];
+        let resolved = mobi_image_key(&keys, value).unwrap_or_else(|| value.to_owned());
+        output.push_str(&resolved);
+        output.push(quote);
+        index += prefix_len + end + 1;
+    }
+    output
+}
+
+fn mobi_image_key(keys: &[String], value: &str) -> Option<String> {
+    let value = value.split('?').next().unwrap_or(value);
+    if value.is_empty()
+        || value.starts_with("data:")
+        || value.starts_with("http:")
+        || value.starts_with("https:")
+    {
+        return None;
+    }
+    if let Some(hex) = value.strip_prefix("kindle:embed:") {
+        let number = usize::from_str_radix(hex, 16).ok()?;
+        let needle = format!("img_{number:04}.");
+        return keys.iter().find(|key| key.contains(&needle)).cloned();
+    }
+    let needle = format!("/{}", value.trim_start_matches('/'));
+    keys.iter()
+        .find(|key| key.as_str() == value || key.as_str().ends_with(&needle))
+        .cloned()
 }
 
 fn body_fragment(content: &str) -> &str {
@@ -260,5 +362,51 @@ pub(crate) fn read_asset(book: &Book, asset: &str) -> Option<(Vec<u8>, &'static 
     {
         return None;
     }
-    document_for(book).ok()?.get_resource_bytes(asset).ok()
+    let document = document_for(book).ok()?;
+    if let Ok(result) = document.get_resource_bytes(asset) {
+        return Some(result);
+    }
+    let needle = format!("/{}", asset.trim_start_matches('/'));
+    let key = document
+        .archive()
+        .files()
+        .keys()
+        .find(|key| key.as_str() == asset || key.as_str().ends_with(&needle))?;
+    document.get_resource_bytes(key).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobi_images_resolve_to_archive_keys_and_asset_urls() {
+        let keys = vec![
+            "OEBPS/images/img_0010.jpg".to_owned(),
+            "OEBPS/images/img_0002.jpg".to_owned(),
+        ];
+        assert_eq!(
+            mobi_image_key(&keys, "kindle:embed:000A?mime=image/jpg").as_deref(),
+            Some("OEBPS/images/img_0010.jpg")
+        );
+        assert_eq!(
+            mobi_image_key(&keys, "images/img_0002.jpg?mime=image/jpg").as_deref(),
+            Some("OEBPS/images/img_0002.jpg")
+        );
+        let html = r#"<img src="OEBPS/images/img_0010.jpg" alt="Image">"#;
+        let sanitized = sanitize_chapter(html, "/web/book-asset/id");
+        assert!(sanitized.contains("src=\"/web/book-asset/id/OEBPS/images/img_0010.jpg\""));
+    }
+
+    #[test]
+    fn asset_src_rewrites_do_not_double_prefix() {
+        let html = r#"<img src="/web/book-asset/id/OEBPS/images/img_0002.jpg">"#;
+        let sanitized = sanitize_chapter(html, "/web/book-asset/id");
+        assert_eq!(
+            sanitized
+                .matches("/web/book-asset/id/OEBPS/images/img_0002.jpg")
+                .count(),
+            1
+        );
+    }
 }

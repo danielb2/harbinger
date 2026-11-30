@@ -124,6 +124,26 @@ fn related_titles_are_fuzzy_but_not_reckless() {
     assert!(super::api::related_title("The Martian", "Martian"));
     assert!(!super::api::related_title("The Martian", "The Matrix"));
     assert!(!super::api::related_title("It", "It Follows"));
+    assert!(!super::api::related_title(
+        "Star Wars: A New Hope",
+        "Star Wars: The Empire Strikes Back"
+    ));
+}
+
+#[test]
+fn author_names_are_order_insensitive() {
+    assert_eq!(
+        catalog::author_key("Stephen King"),
+        catalog::author_key("King, Stephen")
+    );
+    assert!(catalog::authors_compatible(
+        Some("Stephen King"),
+        Some("King, Stephen")
+    ));
+    assert_eq!(
+        catalog::work_key("It", Some("Stephen King")),
+        catalog::work_key("It", Some("King, Stephen"))
+    );
 }
 
 #[test]

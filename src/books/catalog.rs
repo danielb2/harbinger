@@ -25,6 +25,7 @@ pub(crate) struct Book {
     pub(crate) rel_path: String,
     pub(crate) path: PathBuf,
     pub(crate) format: String,
+    pub(crate) work_group: usize,
     pub(crate) title: String,
     pub(crate) author: Option<String>,
     pub(crate) chapters: Vec<Chapter>,
@@ -256,6 +257,7 @@ impl Catalog {
                 .cmp(&crate::harbinger::web_title_sort_key(&right.title))
                 .then_with(|| left.path.cmp(&right.path))
         });
+        assign_work_groups(&mut books);
         tracing::info!(
             books = books.len(),
             elapsed_ms = started.elapsed().as_millis(),
@@ -271,10 +273,9 @@ impl Catalog {
     }
 
     pub(crate) fn editions_of(&self, book: &Book) -> Vec<&Book> {
-        let key = work_key(&book.title, book.author.as_deref());
         self.books
             .iter()
-            .filter(|candidate| work_key(&candidate.title, candidate.author.as_deref()) == key)
+            .filter(|candidate| candidate.work_group == book.work_group)
             .collect()
     }
 
@@ -284,13 +285,12 @@ impl Catalog {
 
     pub(crate) fn works<'a>(&'a self, books: impl Iterator<Item = &'a Book>) -> Vec<Vec<&'a Book>> {
         let mut groups: Vec<Vec<&Book>> = Vec::new();
-        let mut indexes = HashMap::<String, usize>::new();
+        let mut indexes = HashMap::<usize, usize>::new();
         for book in books {
-            let key = work_key(&book.title, book.author.as_deref());
-            if let Some(index) = indexes.get(&key).copied() {
+            if let Some(index) = indexes.get(&book.work_group).copied() {
                 groups[index].push(book);
             } else {
-                indexes.insert(key, groups.len());
+                indexes.insert(book.work_group, groups.len());
                 groups.push(vec![book]);
             }
         }
@@ -410,6 +410,7 @@ fn load_book(
         rel_path: rel_path.to_owned(),
         path: path.to_path_buf(),
         format: format.clone(),
+        work_group: 0,
         title: fallback_title.clone(),
         author: stored_author.clone(),
         chapters: Vec::new(),
@@ -715,9 +716,213 @@ fn cover_version(path: Option<&PathBuf>) -> u64 {
 }
 
 pub(crate) fn work_key(title: &str, author: Option<&str>) -> String {
-    let title = normalize_work_text(title);
-    let author = normalize_work_text(author.unwrap_or(""));
-    format!("{title}|{author}")
+    format!(
+        "{}|{}",
+        normalize_work_text(title),
+        author_key(author.unwrap_or(""))
+    )
+}
+
+pub(crate) fn author_key(value: &str) -> String {
+    let mut names = crate::audiobookshelf::scanner::parse_names(value)
+        .into_iter()
+        .map(|name| {
+            let mut tokens = name
+                .split(|character: char| !character.is_alphanumeric())
+                .filter(|token| !token.is_empty())
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>();
+            tokens.sort_unstable();
+            tokens.dedup();
+            tokens.join(" ")
+        })
+        .filter(|key| !key.is_empty())
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        names.push(normalize_work_text(value));
+    }
+    names.sort_unstable();
+    names.dedup();
+    names.join("|")
+}
+
+pub(crate) fn authors_compatible(left: Option<&str>, right: Option<&str>) -> bool {
+    let left = left.map(author_key).unwrap_or_default();
+    let right = right.map(author_key).unwrap_or_default();
+    left.is_empty()
+        || right.is_empty()
+        || left == right
+        || left.contains(&right)
+        || right.contains(&left)
+}
+
+pub(crate) fn related_title(left: &str, right: &str) -> bool {
+    let left_tokens = title_tokens(left);
+    let right_tokens = title_tokens(right);
+    let left = normalize_work_text(left);
+    let right = normalize_work_text(right);
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+    let shorter = left.len().min(right.len());
+    let longer = left.len().max(right.len());
+    if shorter >= 8 && longer >= 12 && (left.contains(&right) || right.contains(&left)) {
+        return true;
+    }
+    if left_tokens.is_empty() || right_tokens.is_empty() {
+        return false;
+    }
+    let intersection = left_tokens
+        .iter()
+        .filter(|token| right_tokens.contains(token))
+        .count();
+    let union = left_tokens.len() + right_tokens.len() - intersection;
+    intersection >= 2 && union > 0 && (intersection as f64 / union as f64) >= 0.6
+}
+
+fn title_tokens(value: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for character in value.to_lowercase().chars() {
+        if character.is_alphanumeric() {
+            current.push(character);
+        } else if !current.is_empty() {
+            if current.len() > 2 && !matches!(current.as_str(), "the" | "and" | "for") {
+                tokens.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+    }
+    if current.len() > 2 && !matches!(current.as_str(), "the" | "and" | "for") {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn work_base_key(value: &str) -> String {
+    let lower = value.to_lowercase();
+    let cut = lower
+        .find(": ")
+        .or_else(|| lower.find(" - "))
+        .or_else(|| lower.find(" ("))
+        .or_else(|| lower.find(" ["))
+        .unwrap_or(lower.len());
+    let base = normalize_work_text(&lower[..cut]);
+    if base.is_empty() {
+        normalize_work_text(value)
+    } else {
+        base
+    }
+}
+
+fn generic_edition_suffix(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    if let Some((_, suffix)) = lower.split_once(": ") {
+        let suffix = suffix.trim();
+        if [
+            "a novel",
+            "a memoir",
+            "a story",
+            "a thriller",
+            "a mystery",
+            "a romance",
+            "an autobiography",
+            "a biography",
+            "a history",
+            "a guide",
+        ]
+        .iter()
+        .any(|prefix| suffix.starts_with(prefix))
+        {
+            return true;
+        }
+    }
+    for marker in [" (", " ["] {
+        if let Some(start) = lower.rfind(marker) {
+            let suffix = &lower[start + marker.len()..];
+            if suffix.contains('#')
+                || suffix.contains("book ")
+                || suffix.contains("volume ")
+                || suffix.contains("vol. ")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn assign_work_groups(books: &mut [Book]) {
+    let mut primary = HashMap::<String, Vec<usize>>::new();
+    for (index, book) in books.iter().enumerate() {
+        primary
+            .entry(work_key(&book.title, book.author.as_deref()))
+            .or_default()
+            .push(index);
+    }
+    let groups = primary.into_values().collect::<Vec<_>>();
+    if groups.is_empty() {
+        return;
+    }
+    fn find(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+    fn union(parent: &mut [usize], left: usize, right: usize) {
+        let left = find(parent, left);
+        let right = find(parent, right);
+        if left != right {
+            parent[right] = left;
+        }
+    }
+    let mut parent = (0..groups.len()).collect::<Vec<_>>();
+    let mut buckets = HashMap::<String, Vec<usize>>::new();
+    for (group_index, group) in groups.iter().enumerate() {
+        let representative = &books[group[0]];
+        buckets
+            .entry(work_base_key(&representative.title))
+            .or_default()
+            .push(group_index);
+    }
+    for bucket in buckets.values() {
+        if bucket.len() < 2 || bucket.len() > 64 {
+            continue;
+        }
+        for left in 0..bucket.len() {
+            for right in left + 1..bucket.len() {
+                let left_book = &books[groups[bucket[left]][0]];
+                let right_book = &books[groups[bucket[right]][0]];
+                let left_base = work_base_key(&left_book.title);
+                let right_base = work_base_key(&right_book.title);
+                let left_is_base = normalize_work_text(&left_book.title) == left_base;
+                let right_is_base = normalize_work_text(&right_book.title) == right_base;
+                let edition_variant = left_base == right_base
+                    && ((generic_edition_suffix(&left_book.title) && right_is_base)
+                        || (generic_edition_suffix(&right_book.title) && left_is_base));
+                if (related_title(&left_book.title, &right_book.title) || edition_variant)
+                    && authors_compatible(left_book.author.as_deref(), right_book.author.as_deref())
+                {
+                    union(&mut parent, bucket[left], bucket[right]);
+                }
+            }
+        }
+    }
+    let mut roots = HashMap::<usize, usize>::new();
+    for (group_index, group) in groups.iter().enumerate() {
+        let root = find(&mut parent, group_index);
+        let next = roots.len();
+        let work_group = *roots.entry(root).or_insert(next);
+        for &book_index in group {
+            books[book_index].work_group = work_group;
+        }
+    }
 }
 
 pub(crate) fn preferred_edition<'a>(editions: &[&'a Book]) -> &'a Book {

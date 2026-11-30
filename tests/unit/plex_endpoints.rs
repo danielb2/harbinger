@@ -2840,6 +2840,8 @@ async fn web_library_root_shows_audiobook_cards() {
     assert!(body.contains("Mark as unread"));
     assert!(body.contains("data-set-cover"));
     assert!(body.contains("Set cover image"));
+    assert!(body.contains("data-media-info"));
+    assert!(body.contains("File information"));
     assert!(body.contains("Match audiobook"));
     assert!(body.contains("data-book-match"));
     assert!(body.contains("tv-fix-match-provider"));
@@ -2855,6 +2857,22 @@ async fn web_library_root_shows_audiobook_cards() {
     assert!(!body.contains("No supported media or subfolders here."));
     assert!(body.contains("image.complete && image.naturalWidth === 0"));
     assert!(body.contains("replaceBrokenCoverImage"));
+
+    let info_uri = format!(
+        "/web/info?library=0&path={}",
+        super::url_encode("Author One/Book One")
+    );
+    let response = send(&fixture.app, Method::GET, &info_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(info["Files"].as_array().is_some_and(|files| {
+        files.iter().any(|file| {
+            file["Path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(".m4b"))
+        })
+    }));
 }
 
 #[tokio::test]
@@ -2921,6 +2939,10 @@ async fn audiobook_library_paginates_with_a_scroll_sentinel() {
     assert!(first.contains("id=\"library-sentinel\""));
     assert!(first.contains("data-next-offset=\"60\""));
     assert!(first.contains("IntersectionObserver"));
+    assert!(first.contains("history.scrollRestoration = \"manual\""));
+    assert!(first.contains("saveHistoryState"));
+    assert!(first.contains("contentHtml"));
+    assert!(first.contains("popstate"));
 
     let second = send(
         &fixture.app,
@@ -12254,6 +12276,17 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         .id
         .clone();
 
+    let info_uri = format!("/web/info?id={book_id}&library=1");
+    let response = send(&fixture.app, Method::GET, &info_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(info["Files"]
+        .as_array()
+        .is_some_and(|files| files.iter().any(|file| file["Path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("Author/Book.epub")))));
+
     let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
@@ -12339,6 +12372,16 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("data-chapter=\"0\""));
     assert!(body.contains("data-book-font-smaller"));
     assert!(body.contains("data-book-font-larger"));
+    assert!(body.contains("data-book-line-height-smaller"));
+    assert!(body.contains("data-book-line-height-larger"));
+    assert!(body.contains("data-book-paragraph-spacing-smaller"));
+    assert!(body.contains("data-book-paragraph-spacing-larger"));
+    assert!(body.contains("data-line-height-value"));
+    assert!(body.contains("data-paragraph-spacing-value"));
+    assert!(body.contains("--reader-line-height"));
+    assert!(body.contains("--reader-paragraph-spacing"));
+    assert!(body.contains("harbingerReaderLineHeight"));
+    assert!(body.contains("harbingerReaderParagraphSpacing"));
     assert!(body.contains("data-reader-font"));
     assert!(body.contains("reader-font-dialog"));
     assert!(body.contains("reader-chapter-dialog"));
@@ -12884,6 +12927,32 @@ async fn embedded_epub_series_survives_the_reader_engine() {
     let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
     let book = catalog.find(1, "Series.epub").unwrap();
     assert_eq!(book.series.as_deref(), Some("Test Series #2"));
+}
+
+#[tokio::test]
+async fn book_editions_group_across_author_order_and_subtitles() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/books/grouping");
+    write_test_epub_named(&books_dir.join("It.epub"), "It", "Stephen King");
+    write_test_epub_named(
+        &books_dir.join("It Novel.epub"),
+        "It: A Novel",
+        "King, Stephen",
+    );
+    add_books_library(&fixture, "Grouping", &books_dir);
+
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let works = catalog.works_for_library(1);
+    assert_eq!(works.len(), 1);
+    assert_eq!(works[0].len(), 2);
+
+    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("2 editions"));
+    assert!(body.contains("data-media-info"));
+    assert!(body.contains("File information"));
 }
 
 #[tokio::test]

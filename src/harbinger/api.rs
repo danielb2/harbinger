@@ -5530,10 +5530,10 @@ pub(crate) async fn web_client(
                         items.retain(|item| {
                             let author_ok = query.author.as_deref().is_none_or(|author| {
                                 author.trim().is_empty()
-                                    || crate::books::catalog::normalize_work_text(&item.author)
-                                        .contains(&crate::books::catalog::normalize_work_text(
-                                            author,
-                                        ))
+                                    || crate::books::catalog::authors_compatible(
+                                        Some(&item.author),
+                                        Some(author),
+                                    )
                             });
                             let series_ok = query.series.as_deref().is_none_or(|series| {
                                 series.trim().is_empty()
@@ -6345,7 +6345,7 @@ pub(crate) async fn web_client(
     {}
     {}
     {}<section class="library">{}</section>
-    <dialog id="info-modal"><form method="dialog"><button type="submit" aria-label="Close dialog" title="Close">×</button></form><h2>Technical media information</h2><div id="info-content" class="info-grid">Loading…</div></dialog>
+    <dialog id="info-modal"><form method="dialog"><button type="submit" aria-label="Close dialog" title="Close">×</button></form><h2>Media information</h2><div id="info-content" class="info-grid">Loading…</div></dialog>
     {}
     </main>
   </div>
@@ -8040,6 +8040,42 @@ pub(crate) async fn web_episode_artwork(
 }
 
 pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebPath>) -> Response {
+    let library = query
+        .library
+        .and_then(|index| s.config.lock().ok()?.libraries.get(index).cloned());
+    if library
+        .as_ref()
+        .is_some_and(|library| library.kind == "books")
+    {
+        let catalog = crate::books::catalog::Catalog::load_async(&s).await;
+        let Some(book) = crate::books::api::resolve_book(
+            &catalog,
+            query.id.as_deref(),
+            query.library,
+            query.path.as_deref(),
+        ) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let files = catalog
+            .editions_of(&book)
+            .iter()
+            .map(|edition| {
+                serde_json::json!({
+                    "Format": edition.format,
+                    "Path": edition.path.to_string_lossy(),
+                    "Relative": edition.rel_path,
+                    "Size": edition.size,
+                })
+            })
+            .collect::<Vec<_>>();
+        return Json(serde_json::json!({
+            "Title": book.title,
+            "Author": book.author,
+            "Library": book.library_name,
+            "Files": files,
+        }))
+        .into_response();
+    }
     let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -8051,6 +8087,38 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
         Ok(path) => path,
         Err(status) => return status.into_response(),
     };
+    let mut info = serde_json::json!({
+        "Path": path.to_string_lossy(),
+        "Relative": relative.to_string_lossy(),
+    });
+    if library
+        .as_ref()
+        .is_some_and(|library| library.kind == "audiobooks")
+    {
+        let catalog = crate::audiobookshelf::catalog::Catalog::load_async(&s).await;
+        if let Some(item) =
+            catalog.find_item_path(query.library.unwrap_or_default(), &relative, &root, &path)
+        {
+            info["Title"] = serde_json::json!(item.title);
+            info["Author"] = serde_json::json!(item.author);
+            info["Files"] = serde_json::Value::Array(
+                item.audio_files
+                    .iter()
+                    .map(|file| {
+                        serde_json::json!({
+                            "Path": file.path.to_string_lossy(),
+                            "Relative": file.rel_path,
+                            "Title": file.title,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+    } else if path.is_file() {
+        info["Files"] = serde_json::json!([{ "Path": path.to_string_lossy() }]);
+    } else {
+        info["Directory"] = serde_json::json!(path.to_string_lossy());
+    }
     let directory = if path.is_dir() {
         path
     } else {
@@ -8058,13 +8126,12 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf()
     };
-    let Some(info) = read_sidecar_info(&directory).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some(technical) = info.get("technical") else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    Json(technical).into_response()
+    if let Some(sidecar) = read_sidecar_info(&directory).await {
+        if let Some(technical) = sidecar.get("technical") {
+            info["Technical"] = technical.clone();
+        }
+    }
+    Json(info).into_response()
 }
 
 pub(crate) fn artwork_url(
@@ -8274,11 +8341,10 @@ pub(crate) fn web_client_item(
         String::new()
     };
     let relative_path = PathBuf::from(relative);
-    let info_path = relative_path.parent().unwrap_or(std::path::Path::new(""));
     let info_url = format!(
         "/web/info?{}path={}",
         library_query,
-        url_encode(&info_path.to_string_lossy())
+        url_encode(&relative_path.to_string_lossy())
     );
     let poster = artwork
         .map(|url| format!(r#" poster="{}""#, html(&url)))
@@ -9024,7 +9090,17 @@ pub(crate) fn book_cover_dialog_markup() -> &'static str {
 }
 
 pub(crate) fn media_card_action_script() -> &'static str {
-    r##"<script>
+    r##"<style>
+#media-info-dialog{position:fixed;inset:0;width:min(720px,calc(100vw - 2rem));max-height:calc(100vh - 2rem);margin:auto;padding:1.25rem;overflow:auto;color:#f9fafb;border:1px solid #4b5563;border-radius:.75rem;background:#111827}
+#media-info-dialog::backdrop{background:rgba(0,0,0,.72)}
+#media-info-dialog form{position:absolute;top:.65rem;right:.65rem;margin:0}
+#media-info-dialog form button{display:grid;place-items:center;width:2.3rem;height:2.3rem;border:1px solid #4b5563;border-radius:.4rem;color:#e5e7eb;background:#1f2937;font:inherit;font-size:1.1rem;cursor:pointer}
+#media-info-dialog h2{margin:0 2.5rem .9rem 0}
+#media-info-content{display:grid;gap:.35rem}
+#media-info-content .info-row{display:grid;grid-template-columns:minmax(8rem,14rem) minmax(0,1fr);gap:.6rem;padding:.35rem 0;border-top:1px solid #263244}
+#media-info-content .info-key{color:#9ca3af;font-size:.78rem;text-transform:capitalize}
+#media-info-content .info-value{min-width:0;overflow-wrap:anywhere;font-size:.82rem}
+</style><dialog id="media-info-dialog" aria-labelledby="media-info-heading"><form method="dialog"><button type="submit" aria-label="Close media information" title="Close">×</button></form><h2 id="media-info-heading">Media information</h2><div id="media-info-content">Loading…</div></dialog><script>
 window.__mplexCardActionsCleanup?.();
 const cardActionListeners = [];
 const bindCardAction = (element, type, handler, options) => {
@@ -9642,6 +9718,53 @@ window.__mplexConnectionCheckTimer = window.setInterval(async () => {
     checkingConnection = false;
   }
 }, 5000);
+const mediaInfoDialog = document.getElementById("media-info-dialog");
+const mediaInfoContent = document.getElementById("media-info-content");
+const addMediaInfoRow = (parent, key, item) => {
+  if (item && typeof item === "object") {
+    if (Array.isArray(item)) item.forEach((entry, index) => addMediaInfoRow(parent, `${key} ${index + 1}`, entry));
+    else Object.entries(item).forEach(([childKey, childValue]) => addMediaInfoRow(parent, key ? `${key} / ${childKey}` : childKey, childValue));
+    return;
+  }
+  const row = document.createElement("div");
+  row.className = "info-row";
+  const label = document.createElement("span");
+  label.className = "info-key";
+  label.textContent = key.replaceAll("_", " ");
+  const value = document.createElement("span");
+  value.className = "info-value";
+  value.textContent = String(item ?? "");
+  row.append(label, value);
+  parent.append(row);
+};
+const openMediaInfo = async button => {
+  if (!mediaInfoDialog || !mediaInfoContent) return;
+  mediaInfoContent.replaceChildren();
+  const loading = document.createElement("div");
+  loading.className = "info-row";
+  loading.innerHTML = '<span class="info-key">File information</span><span class="info-value">Loading…</span>';
+  mediaInfoContent.append(loading);
+  mediaInfoDialog.showModal();
+  const params = new URLSearchParams();
+  for (const [key, query] of [["itemId", "id"], ["library", "library"], ["folder", "folder"], ["path", "path"]]) {
+    const value = button.dataset[key];
+    if (value) params.set(query, value);
+  }
+  try {
+    const response = await fetch(`/web/info?${params.toString()}`, { cache: "no-store" });
+    if (!response.ok) throw new Error();
+    mediaInfoContent.replaceChildren();
+    addMediaInfoRow(mediaInfoContent, "", await response.json());
+  } catch (_) {
+    loading.querySelector(".info-value").textContent = "File information could not be loaded.";
+  }
+};
+bindCardAction(document, "click", event => {
+  const button = event.target.closest?.("[data-media-info]");
+  if (!button) return;
+  event.preventDefault();
+  openMediaInfo(button);
+});
 </script>"##
 }
 
@@ -9649,8 +9772,25 @@ pub(crate) fn spa_navigation_script() -> &'static str {
     r#"<style>body { background: radial-gradient(ellipse at 75% -20%, #1b3151 0, transparent 44rem), #0b1020; }</style><script>
 if (!window.__mplexSpaBound) {
 window.__mplexSpaBound = true;
+history.scrollRestoration = "manual";
 let navigationSequence = 0;
-async function navigateMplex(url, addHistory) {
+function saveHistoryState(includeContent) {
+  const state = Object.assign({}, history.state || {});
+  state.scrollY = window.scrollY;
+  if (includeContent) {
+    const content = document.querySelector(".library, .books-grid");
+    state.contentSelector = content ? (content.classList.contains("books-grid") ? ".books-grid" : ".library") : null;
+    state.contentHtml = content ? content.innerHTML : null;
+  }
+  try { history.replaceState(state, "", location.href); } catch (_) {}
+}
+let scrollSaveTimer = 0;
+window.addEventListener("scroll", () => {
+  window.clearTimeout(scrollSaveTimer);
+  scrollSaveTimer = window.setTimeout(() => saveHistoryState(false), 150);
+}, { passive: true });
+async function navigateMplex(url, addHistory, restoreScroll) {
+  if (addHistory) saveHistoryState(true);
   window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
   const sequence = ++navigationSequence;
   const response = await fetch(url, { headers: { "X-Mplex-Web-Navigation": "1" }, cache: "no-store" });
@@ -9666,25 +9806,31 @@ async function navigateMplex(url, addHistory) {
   document.title = parsed.title;
   document.head.innerHTML = parsed.head.innerHTML;
   document.body.innerHTML = parsed.body.innerHTML;
-  if (addHistory) history.pushState({}, "", url);
+  if (addHistory) history.pushState({ scrollY: 0 }, "", url);
+  const targetState = history.state || {};
+  if (restoreScroll && targetState.contentHtml && targetState.contentSelector) {
+    const content = document.querySelector(targetState.contentSelector);
+    if (content) content.innerHTML = targetState.contentHtml;
+  }
   scripts.forEach(source => {
     const script = document.createElement("script");
     script.textContent = `(() => { ${source}\n })()`;
     document.body.append(script);
   });
-  window.scrollTo(0, 0);
+  const scrollTop = restoreScroll ? (Number(targetState.scrollY) || 0) : 0;
+  requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, scrollTop)));
 }
-window.__mplexRefresh = () => navigateMplex(location.pathname + location.search + location.hash, false);
-window.__mplexNavigate = url => navigateMplex(url, true);
+window.__mplexRefresh = () => { saveHistoryState(true); return navigateMplex(location.pathname + location.search + location.hash, false, true); };
+window.__mplexNavigate = url => navigateMplex(url, true, false);
 document.addEventListener("click", event => {
   const link = event.target.closest("a[data-spa-link]");
   if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const url = new URL(link.href);
   if (url.origin !== location.origin || url.pathname !== "/") return;
   event.preventDefault();
-  navigateMplex(url.pathname + url.search + url.hash, true).catch(() => window.location.assign(url.href));
+  navigateMplex(url.pathname + url.search + url.hash, true, false).catch(() => window.location.assign(url.href));
 });
-window.addEventListener("popstate", () => navigateMplex(location.pathname + location.search + location.hash, false));
+window.addEventListener("popstate", () => navigateMplex(location.pathname + location.search + location.hash, false, true));
 }
 </script>"#
 }
@@ -10303,6 +10449,7 @@ fn audiobook_detail(
       <button type="button" class="button-secondary audiobook-match" data-book-match>Match audiobook</button>
       {matched_markup}
       <button type="button" class="button-secondary audiobook-match" data-set-cover>Set cover image</button>
+      <button type="button" class="button-secondary" data-media-info data-library="{library}" data-folder="{folder_index}" data-path="{path}">File information</button>
     </div>
   </section>
 </article>"#,
