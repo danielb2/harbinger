@@ -182,6 +182,7 @@ fn fixture() -> Fixture {
             ConfigLibrary {
                 name: "Audiobooks".to_owned(),
                 kind: "audiobooks".to_owned(),
+                enabled: true,
                 folders: vec![library_dir.clone()],
                 show_recently_added: true,
                 show_continue_watching: true,
@@ -197,6 +198,7 @@ fn fixture() -> Fixture {
             ConfigLibrary {
                 name: "Movies".to_owned(),
                 kind: "movie".to_owned(),
+                enabled: true,
                 folders: vec![movie_dir],
                 show_recently_added: true,
                 show_continue_watching: true,

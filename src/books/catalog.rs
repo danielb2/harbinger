@@ -1,6 +1,5 @@
 use crate::harbinger::{AppState, Config};
 use ebook_rs::Book as EbookBook;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -51,6 +50,10 @@ pub(crate) struct Book {
 }
 
 impl Book {
+    pub(crate) fn content_id(&self) -> String {
+        content_book_id(self.library_index, &self.content_hash)
+    }
+
     pub(crate) fn href(&self, chapter: Option<usize>) -> String {
         let mut href = format!("/?id={}", self.id);
         if let Some(chapter) = chapter {
@@ -65,16 +68,6 @@ impl Book {
 
     pub(crate) fn download_href(&self) -> String {
         format!("/web/book-download?id={}", self.id)
-    }
-
-    pub(crate) fn legacy_key(&self) -> String {
-        book_key(self.library_index, &self.rel_path)
-    }
-
-    /// The pre-content-hash item ID. Old progress, bookmarks, and links still
-    /// point at this value, so reads fall back to it.
-    pub(crate) fn legacy_id(&self) -> String {
-        book_id(self.library_index, &self.rel_path)
     }
 
     pub(crate) fn href_char(&self, chapter: Option<usize>, char_offset: Option<usize>) -> String {
@@ -206,7 +199,6 @@ impl Catalog {
 
     fn build(config: &Config, config_dir: &Path) -> Self {
         let started = Instant::now();
-        let cover_dir = config_dir.join("book-covers");
         let mut books = Vec::new();
         for (library_index, library) in config.libraries.iter().enumerate() {
             if library.kind != "books" {
@@ -231,7 +223,6 @@ impl Catalog {
                         &library.name,
                         &rel_path,
                         &path,
-                        &cover_dir,
                         config_dir,
                         &config.metadata_storage,
                     ));
@@ -239,15 +230,15 @@ impl Catalog {
             }
         }
         // Identical files legitimately exist in separate paths. A content ID
-        // cannot tell them apart, so fall back to the path-derived ID for the
-        // colliding copies. Unique books keep the rename-stable content ID.
+        // cannot tell them apart, so give the colliding copies a path-derived
+        // duplicate ID. Unique books keep the rename-stable content ID.
         let mut id_counts = HashMap::<String, usize>::new();
         for book in &books {
             *id_counts.entry(book.id.clone()).or_default() += 1;
         }
         for book in &mut books {
             if id_counts.get(&book.id).copied().unwrap_or_default() > 1 {
-                let path_id = book_id(book.library_index, &book.rel_path);
+                let path_id = duplicate_book_id(book.library_index, &book.rel_path);
                 book.id = path_id.clone();
                 book.key = path_id;
             }
@@ -304,9 +295,7 @@ impl Catalog {
     }
 
     pub(crate) fn find_id(&self, id: &str) -> Option<&Book> {
-        self.books
-            .iter()
-            .find(|book| book.id == id || book.legacy_id() == id)
+        self.books.iter().find(|book| book.id == id)
     }
 }
 
@@ -335,19 +324,12 @@ fn load_book(
     library_name: &str,
     rel_path: &str,
     path: &Path,
-    cover_dir: &Path,
     config_dir: &Path,
     storage: &str,
 ) -> Book {
     let content_hash = file_content_hash(path).unwrap_or_else(|| fallback_content_hash(rel_path));
-    let sidecar = super::metadata::sidecar_dir_for(
-        config_dir,
-        storage,
-        library_index,
-        path,
-        rel_path,
-        &content_hash,
-    );
+    let id = content_book_id(library_index, &content_hash);
+    let sidecar = super::metadata::sidecar_dir_for(config_dir, storage, path, &id);
     let stored = super::metadata::read(&sidecar);
     let stored_title = super::metadata::title(stored.as_ref());
     let stored_author = super::metadata::authors(stored.as_ref());
@@ -393,7 +375,6 @@ fn load_book(
         .as_ref()
         .map(|metadata| metadata.len())
         .unwrap_or(0);
-    let id = content_book_id(library_index, &content_hash);
     let key = id.clone();
     let fallback_title = stored_title.clone().unwrap_or_else(|| {
         path.file_stem()
@@ -522,13 +503,12 @@ fn load_book(
                 book.cover_path = book
                     .cover_path
                     .take()
-                    .or_else(|| cached_cover(&id, cover_dir))
-                    .or_else(|| extract_document_cover(&document, &id, cover_dir))
+                    .or_else(|| extract_document_cover(&document, &sidecar))
                     .or_else(|| {
                         mobi_info
                             .as_ref()
                             .and_then(|info| info.cover.as_deref())
-                            .and_then(|bytes| store_cover(bytes, &id, cover_dir))
+                            .and_then(|bytes| store_cover(bytes, &sidecar))
                     });
             }
             Err(error) => {
@@ -565,15 +545,11 @@ fn load_book(
                     } else {
                         info.published_year.clone().or(stored_year)
                     };
-                    book.cover_path = book
-                        .cover_path
-                        .take()
-                        .or_else(|| cached_cover(&id, cover_dir))
-                        .or_else(|| {
-                            info.cover
-                                .as_deref()
-                                .and_then(|bytes| store_cover(bytes, &id, cover_dir))
-                        });
+                    book.cover_path = book.cover_path.take().or_else(|| {
+                        info.cover
+                            .as_deref()
+                            .and_then(|bytes| store_cover(bytes, &sidecar))
+                    });
                 }
                 book.error = Some(error);
             }
@@ -585,38 +561,99 @@ fn load_book(
     book
 }
 
-fn cached_cover(id: &str, cover_dir: &Path) -> Option<PathBuf> {
-    let directory = cover_dir.join(&id[..2.min(id.len())]);
-    std::fs::read_dir(directory)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| stem.eq_ignore_ascii_case(id))
-                && path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| {
-                        matches!(
-                            extension.to_ascii_lowercase().as_str(),
-                            "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif"
-                        )
-                    })
-        })
+pub(crate) fn extract_document_cover(document: &EbookBook, directory: &Path) -> Option<PathBuf> {
+    let bytes = document
+        .cover_image()
+        .map(|(bytes, _)| bytes)
+        .or_else(|| embedded_cover_bytes(document))?;
+    store_cover(&bytes, directory)
 }
 
-fn extract_document_cover(document: &EbookBook, id: &str, cover_dir: &Path) -> Option<PathBuf> {
-    let (bytes, _) = document.cover_image()?;
-    store_cover(&bytes, id, cover_dir)
+fn embedded_cover_bytes(document: &EbookBook) -> Option<Vec<u8>> {
+    let opf = document.opf();
+    let mut candidates = Vec::new();
+    if let Some(href) = opf.metadata.cover_href.as_deref() {
+        candidates.push(href.to_owned());
+    }
+    if let Some(id) = opf.metadata.cover_id.as_deref() {
+        if let Some(item) = opf.manifest.get(id) {
+            candidates.push(item.full_path.clone());
+        }
+    }
+    for item in opf.manifest.values() {
+        if item
+            .properties
+            .iter()
+            .any(|property| property == "cover-image")
+        {
+            candidates.push(item.full_path.clone());
+        }
+    }
+    for href in candidates {
+        if let Some(bytes) = read_cover_resource(document, &href) {
+            return Some(bytes);
+        }
+    }
+    // Last resort for EPUBs whose cover page is not linked from metadata: pick a
+    // manifest image whose id or path clearly says "cover".
+    opf.manifest.values().find_map(|item| {
+        let name = format!("{} {}", item.id, item.href).to_ascii_lowercase();
+        (item.media_type.starts_with("image/") && name.contains("cover"))
+            .then(|| document.archive().read_bytes(&item.full_path).ok())
+            .flatten()
+    })
 }
 
-fn store_cover(bytes: &[u8], id: &str, cover_dir: &Path) -> Option<PathBuf> {
+fn read_cover_resource(document: &EbookBook, href: &str) -> Option<Vec<u8>> {
+    let mime = ebook_rs::archive::EpubArchive::get_mime_type(href);
+    if mime.starts_with("image/") {
+        return document.archive().read_bytes(href).ok();
+    }
+    if !mime.contains("html") && !href.to_ascii_lowercase().ends_with(".xhtml") {
+        return None;
+    }
+    let html = document.archive().read_string(href).ok()?;
+    let source = first_html_image_source(&html)?;
+    let base = href.rsplit_once('/').map_or("", |(base, _)| base);
+    let path = ebook_rs::archive::resolve_relative_path(base, &source);
+    document.archive().read_bytes(&path).ok()
+}
+
+fn first_html_image_source(html: &str) -> Option<String> {
+    let mut offset = 0;
+    while let Some(index) = html[offset..].find('<') {
+        let start = offset + index;
+        let rest = &html[start..];
+        if rest.starts_with("<img") || rest.starts_with("<image") {
+            let end = rest.find('>')?;
+            let tag = &rest[..end];
+            for attribute in ["src", "xlink:href", "href"] {
+                if let Some(value) = html_attribute(tag, attribute) {
+                    return Some(value.to_owned());
+                }
+            }
+        }
+        offset = start + 1;
+    }
+    None
+}
+
+fn html_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("{name}=");
+    let start = tag.find(&needle)? + needle.len();
+    let quote = tag[start..].chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let value = &tag[start + quote.len_utf8()..];
+    let end = value.find(quote)?;
+    Some(&value[..end])
+}
+
+fn store_cover(bytes: &[u8], directory: &Path) -> Option<PathBuf> {
     let extension = crate::audiobookshelf::scanner::image_extension(bytes)?;
-    let directory = cover_dir.join(&id[..2.min(id.len())]);
-    std::fs::create_dir_all(&directory).ok()?;
-    let path = directory.join(format!("{id}.{extension}"));
+    std::fs::create_dir_all(directory).ok()?;
+    let path = directory.join(format!("cover.{extension}"));
     if !path.is_file() {
         std::fs::write(&path, bytes).ok()?;
     }
@@ -674,11 +711,9 @@ fn collect_toc_labels(points: &[ebook_rs::NavPoint], labels: &mut HashMap<String
     }
 }
 
-/// The legacy path-derived item ID. Kept so progress, bookmarks, and links
-/// written before content-hash IDs continue to resolve.
-pub(crate) fn book_id(library_index: usize, rel_path: &str) -> String {
-    let hash = Sha256::digest(format!("book-item\n{library_index}\n{rel_path}"));
-    format!("{hash:x}").chars().take(32).collect()
+/// Disambiguates identical content files stored at different paths.
+fn duplicate_book_id(library_index: usize, rel_path: &str) -> String {
+    crate::media_store::short_id(&format!("book-duplicate\n{library_index}\n{rel_path}"))
 }
 
 /// Streaming XXH3-128 of the book file. The sidecar directory uses the first
@@ -702,9 +737,8 @@ fn fallback_content_hash(rel_path: &str) -> String {
     format!("{:032x}", xxhash_rust::xxh3::xxh3_128(rel_path.as_bytes()))
 }
 
-fn content_book_id(library_index: usize, content_hash: &str) -> String {
-    let hash = Sha256::digest(format!("book-content\n{library_index}\n{content_hash}"));
-    format!("{hash:x}").chars().take(32).collect()
+pub(crate) fn content_book_id(library_index: usize, content_hash: &str) -> String {
+    crate::media_store::short_id(&format!("book-content\n{library_index}\n{content_hash}"))
 }
 
 fn cover_version(path: Option<&PathBuf>) -> u64 {
@@ -940,10 +974,6 @@ pub(crate) fn normalize_work_text(value: &str) -> String {
         .chars()
         .filter(|character| character.is_alphanumeric())
         .collect()
-}
-
-pub(crate) fn book_key(library_index: usize, rel_path: &str) -> String {
-    format!("{}:{rel_path}", library_index + 1)
 }
 
 pub(crate) fn count_books(library: &crate::harbinger::ConfigLibrary) -> usize {

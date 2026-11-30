@@ -49,13 +49,21 @@ pub(crate) async fn match_library(
         return 0;
     };
     let mut matched = 0;
-    for item in pending {
-        let sidecar = super::catalog::item_sidecar_dir(state, library_index, &item);
+    let total = pending.len() as u64;
+    let scan_key = format!("library-{library_index}");
+    state
+        .metrics
+        .begin_scan(&scan_key, &library.name, "Matching audiobooks", total);
+    for (index, item) in pending.iter().enumerate() {
+        state
+            .metrics
+            .update_scan(&scan_key, "Matching audiobooks", index as u64, total);
+        let sidecar = super::catalog::item_sidecar_dir(state, library_index, item);
         if !force && recently_attempted(&sidecar) {
             continue;
         }
-        if let Some(book) = find_match(&client, &item).await {
-            if persist_match(&client, state, library_index, &item, &book, false, false).await {
+        if let Some(book) = find_match(&client, item).await {
+            if persist_match(&client, state, library_index, item, &book, false, false).await {
                 matched += 1;
                 tracing::info!(
                     library = %library.name,
@@ -73,6 +81,10 @@ pub(crate) async fn match_library(
     if matched > 0 {
         super::catalog::invalidate_cache();
     }
+    state
+        .metrics
+        .update_scan(&scan_key, "Matching audiobooks", total, total);
+    state.metrics.finish_scan(&scan_key);
     matched
 }
 

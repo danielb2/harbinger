@@ -2,19 +2,6 @@ use super::catalog;
 use super::progress::{self, ReadingProgress};
 
 #[test]
-fn book_key_is_stable_and_scoped_by_library() {
-    assert_eq!(
-        catalog::book_key(0, "Author/Book.epub"),
-        "1:Author/Book.epub"
-    );
-    assert_eq!(catalog::book_key(2, "Book.epub"), "3:Book.epub");
-    assert_ne!(
-        catalog::book_key(0, "Book.epub"),
-        catalog::book_key(1, "Book.epub")
-    );
-}
-
-#[test]
 fn readable_formats_include_pdf_kindle_and_comics() {
     for format in [
         "EPUB", "epub", "PDF", "pdf", "MOBI", "mobi", "AZW", "azw3", "CBZ", "cbz", "FB2", "fb2",
@@ -27,20 +14,11 @@ fn readable_formats_include_pdf_kindle_and_comics() {
 }
 
 #[test]
-fn book_item_id_is_stable_and_scoped() {
-    let id = catalog::book_id(0, "Author/Book.epub");
-    assert_eq!(id, catalog::book_id(0, "Author/Book.epub"));
-    assert_eq!(id.len(), 32);
-    assert_ne!(id, catalog::book_id(0, "Author/Other.epub"));
-    assert_ne!(id, catalog::book_id(1, "Author/Book.epub"));
-}
-
-#[test]
 fn library_sort_uses_shared_ordering_rules() {
     use crate::harbinger::library_sort::{compare, LibrarySort, LibrarySortKey};
     use std::cmp::Ordering;
-    let older = LibrarySortKey::new("The Older Book", 10, Some("2001"), false);
-    let newer = LibrarySortKey::new("Newer Book", 20, Some("2020"), true);
+    let older = LibrarySortKey::new("The Older Book", None, 10, Some("2001"), false);
+    let newer = LibrarySortKey::new("Newer Book", None, 20, Some("2020"), true);
     assert_eq!(
         compare(&older, &newer, LibrarySort::Title),
         Ordering::Greater
@@ -55,6 +33,35 @@ fn library_sort_uses_shared_ordering_rules() {
     );
     assert_eq!(compare(&older, &newer, LibrarySort::Status), Ordering::Less);
     assert_eq!(LibrarySort::parse(Some("watched")), LibrarySort::Status);
+    assert_eq!(LibrarySort::parse(Some("author")), LibrarySort::Author);
+
+    let king = LibrarySortKey::new("Zombie", Some("Stephen King"), 0, None, false);
+    let adams = LibrarySortKey::new("Alpha", Some("Douglas Adams"), 0, None, false);
+    assert_eq!(
+        compare(&king, &adams, LibrarySort::Author),
+        Ordering::Greater
+    );
+}
+
+#[test]
+fn library_title_sort_uses_normalized_author_as_a_tiebreaker() {
+    use crate::harbinger::library_sort::{compare, LibrarySort, LibrarySortKey};
+    use std::cmp::Ordering;
+    let first = LibrarySortKey::new("It", Some("Stephen King"), 0, None, false);
+    let same_author = LibrarySortKey::new("It", Some("King, Stephen"), 0, None, false);
+    let other_author = LibrarySortKey::new("It", Some("Other Writer"), 0, None, false);
+    assert_eq!(
+        compare(&first, &same_author, LibrarySort::Title),
+        Ordering::Equal
+    );
+    assert_eq!(
+        compare(&first, &other_author, LibrarySort::Title),
+        Ordering::Less
+    );
+    assert_eq!(
+        compare(&other_author, &same_author, LibrarySort::Title),
+        Ordering::Greater
+    );
 }
 
 #[test]
@@ -200,6 +207,24 @@ fn bookmark_offsets_are_deduplicated_by_rounding() {
 }
 
 #[test]
+fn book_object_storage_is_sharded_by_navigation_id() {
+    let root = tempfile::tempdir().unwrap();
+    let config_dir = root.path().join("config");
+    let media = root.path().join("Author/Book.epub");
+    std::fs::create_dir_all(media.parent().unwrap()).unwrap();
+    let id = "aB3xY9z";
+
+    let media_sidecar = super::metadata::sidecar_dir_for(&config_dir, "media", &media, id);
+    assert_eq!(
+        media_sidecar,
+        media.parent().unwrap().join(".hbgr/objects").join(id)
+    );
+
+    let config_sidecar = super::metadata::sidecar_dir_for(&config_dir, "config", &media, id);
+    assert_eq!(config_sidecar, config_dir.join("data").join("aB").join(id));
+}
+
+#[test]
 fn progress_helpers_do_not_panic_without_a_database() {
     // Compile-time coverage for the public surface used by the API handlers.
     let _ = progress::save_progress
@@ -213,4 +238,48 @@ fn progress_helpers_do_not_panic_without_a_database() {
             f64,
             Option<bool>,
         ) -> Result<(), ()>;
+}
+
+#[test]
+fn embedded_svg_cover_is_extracted() {
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("svg-cover.epub");
+    let file = std::fs::File::create(&path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip.start_file("mimetype", stored).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+    zip.start_file("META-INF/container.xml", deflated).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/content.opf", deflated).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:test:svg-cover</dc:identifier><dc:title>SVG Cover</dc:title><dc:creator>Test Author</dc:creator><dc:language>en</dc:language><meta name="cover" content="cover-page"/></metadata><manifest><item id="cover-page" href="titlepage.xhtml" media-type="application/xhtml+xml"/><item id="cover-image" href="cover.jpeg" media-type="image/jpeg"/><item id="ch1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="cover-page"/><itemref idref="ch1"/></spine></package>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/titlepage.xhtml", deflated).unwrap();
+    zip.write_all(
+        br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:xlink="http://www.w3.org/1999/xlink"><body><svg><image xlink:href="cover.jpeg"/></svg></body></html>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/c1.xhtml", deflated).unwrap();
+    zip.write_all(br#"<html><body><p>Chapter</p></body></html>"#)
+        .unwrap();
+    zip.start_file("OEBPS/cover.jpeg", deflated).unwrap();
+    zip.write_all(&[0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+    zip.finish().unwrap();
+
+    let document = super::mobi::open_book(&path, "EPUB").expect("epub opens");
+    let cover_dir = root.path().join("cover-out");
+    let cover = super::catalog::extract_document_cover(&document, &cover_dir)
+        .expect("svg cover is extracted");
+    assert_eq!(std::fs::read(cover).unwrap(), vec![0xFF, 0xD8, 0xFF, 0xD9]);
 }

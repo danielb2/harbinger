@@ -153,6 +153,7 @@ fn plex_media_advertises_playable_part_audio_video_and_external_subtitle() {
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
         kind: "movie".to_owned(),
+        enabled: true,
         folders: Vec::new(),
         show_recently_added: true,
         show_continue_watching: true,
@@ -304,6 +305,7 @@ fn plex_metadata_can_advertise_one_generated_bilingual_track() {
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
         kind: "movie".to_owned(),
+        enabled: true,
         folders: vec![PathBuf::from("/media")],
         show_recently_added: true,
         show_continue_watching: true,
@@ -371,6 +373,7 @@ fn plex_metadata_advertises_translation_for_embedded_text_subtitles() {
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
         kind: "movie".to_owned(),
+        enabled: true,
         folders: vec![PathBuf::from("/media")],
         show_recently_added: true,
         show_continue_watching: true,
@@ -435,6 +438,7 @@ fn plex_media_infers_average_bitrate_when_media_info_omits_it() {
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
         kind: "movie".to_owned(),
+        enabled: true,
         folders: Vec::new(),
         show_recently_added: true,
         show_continue_watching: true,
@@ -800,6 +804,7 @@ fn continue_watching_picks_the_first_unwatched_episode_for_a_show() {
     let library = ConfigLibrary {
         name: "Shows".to_owned(),
         kind: "tv".to_owned(),
+        enabled: true,
         folders: vec![root],
         show_recently_added: true,
         show_continue_watching: true,
@@ -979,7 +984,9 @@ fn sidebar_lists_libraries_directly_without_generic_library_item() {
     assert!(settings.contains(
         "<span class=\"sidebar-icon\">⚙</span><span class=\"sidebar-settings-label\">Settings</span>"
     ));
-    assert!(settings.contains("class=\"sidebar-sublink active\" href=\"/settings\""));
+    assert!(
+        settings.contains("class=\"sidebar-sublink active\" href=\"/settings#libraries-heading\"")
+    );
     assert!(settings.contains("href=\"/settings?tab=logs\""));
     assert!(settings.contains("href=\"/settings#plex-heading\""));
     assert!(settings.contains("class=\"sidebar-chevron\""));
@@ -1039,6 +1046,7 @@ fn plex_tv_library_groups_episode_files_under_show_and_season_items() {
     let library = ConfigLibrary {
         name: "TV".to_owned(),
         kind: "tv".to_owned(),
+        enabled: true,
         folders: roots,
         show_recently_added: true,
         show_continue_watching: true,
@@ -1369,6 +1377,7 @@ fn plex_extras_for_known_media_return_an_empty_json_container() {
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
         kind: "movie".to_owned(),
+        enabled: true,
         folders: Vec::new(),
         show_recently_added: true,
         show_continue_watching: true,
@@ -1515,6 +1524,7 @@ fn configured_voice_languages_choose_the_default_plex_audio_track() {
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
         kind: "movie".to_owned(),
+        enabled: true,
         folders: Vec::new(),
         show_recently_added: true,
         show_continue_watching: true,
@@ -1764,14 +1774,73 @@ fn log_events_are_formatted_as_logfmt_with_tags() {
     });
     let line = String::from_utf8(output.lock().unwrap().clone()).unwrap();
 
-    assert!(line.contains("ts=\""), "{line}");
-    assert!(line.contains("level=info"), "{line}");
-    assert!(line.contains("tag=abs"), "{line}");
+    assert!(line.contains(" [INF] tag=abs"), "{line}");
+    assert_eq!(line.as_bytes().get(4), Some(&b'-'), "{line}");
+    assert_eq!(line.as_bytes().get(7), Some(&b'-'), "{line}");
+    assert!(!line.contains("ts="), "{line}");
+    assert!(!line.contains("level="), "{line}");
     assert!(!line.contains("tag=info,abs"), "{line}");
     assert!(line.contains("event=http_request"), "{line}");
     assert!(line.contains("method=GET"), "{line}");
     assert!(line.contains("path=\"/api/libraries/a b\""), "{line}");
     assert!(line.contains("message=\"finished quickly\""), "{line}");
+}
+
+#[test]
+fn dependency_trace_logs_do_not_flood_the_log_stream() {
+    assert_eq!(
+        super::log_filter_directives("trace"),
+        "harbinger=trace,warn"
+    );
+    assert_eq!(
+        super::log_filter_directives("debug"),
+        "harbinger=debug,warn"
+    );
+    assert_eq!(super::log_filter_directives("info"), "info");
+    assert_eq!(super::log_filter_directives("warn"), "warn");
+    assert_eq!(super::log_filter_directives("error"), "error");
+}
+
+#[test]
+fn log_level_filter_respects_the_selected_threshold() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let cases = [
+        ("trace", ["TRC", "DBG", "INF", "WRN", "ERR"]),
+        ("debug", ["", "DBG", "INF", "WRN", "ERR"]),
+        ("info", ["", "", "INF", "WRN", "ERR"]),
+        ("warn", ["", "", "", "WRN", "ERR"]),
+        ("error", ["", "", "", "", "ERR"]),
+    ];
+    for (level, expected) in cases {
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::EnvFilter::new(
+                super::log_filter_directives(level),
+            ))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(CapturingMakeWriter(output.clone()))
+                    .event_format(super::LogfmtFormat {
+                        timer: super::LocalSecondTimer,
+                    }),
+            );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!("trace event");
+            tracing::debug!("debug event");
+            tracing::info!("info event");
+            tracing::warn!("warn event");
+            tracing::error!("error event");
+        });
+        let lines = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        for (code, expected) in ["TRC", "DBG", "INF", "WRN", "ERR"].iter().zip(expected) {
+            assert_eq!(
+                lines.contains(&format!("[{code}]")),
+                !expected.is_empty(),
+                "{level}: {code} in {lines}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1791,7 +1860,7 @@ fn panics_are_captured_as_log_events() {
     });
     let line = String::from_utf8(output.lock().unwrap().clone()).unwrap();
 
-    assert!(line.contains("level=error"), "{line}");
+    assert!(line.contains(" [ERR] tag=hb"), "{line}");
     assert!(line.contains("panic=true"), "{line}");
     assert!(
         line.contains("panic_message=\"swedish title boundary\""),

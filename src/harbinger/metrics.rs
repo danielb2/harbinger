@@ -70,11 +70,23 @@ pub(crate) struct ActiveActivity {
     pub(crate) elapsed_seconds: u64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ScanProgress {
+    pub(crate) key: String,
+    pub(crate) library: String,
+    pub(crate) phase: String,
+    pub(crate) processed: u64,
+    pub(crate) total: u64,
+    pub(crate) started_at: i64,
+    pub(crate) updated_at: i64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MetricsSnapshot {
     pub(crate) latest: Option<MetricSample>,
     pub(crate) series: Vec<MetricSample>,
     pub(crate) activities: Vec<ActiveActivity>,
+    pub(crate) scans: Vec<ScanProgress>,
     pub(crate) disks: Vec<DiskInfo>,
 }
 
@@ -82,6 +94,7 @@ pub(crate) struct MetricsSnapshot {
 struct MetricsInner {
     samples: VecDeque<MetricSample>,
     activities: BTreeMap<String, (String, String, String, i64)>,
+    scans: BTreeMap<String, ScanProgress>,
     disks: Vec<DiskInfo>,
 }
 
@@ -133,6 +146,48 @@ impl Metrics {
         }
     }
 
+    pub(crate) fn begin_scan(
+        &self,
+        key: impl Into<String>,
+        library: impl Into<String>,
+        phase: impl Into<String>,
+        total: u64,
+    ) {
+        let key = key.into();
+        let now = unix_seconds();
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.scans.insert(
+                key.clone(),
+                ScanProgress {
+                    key,
+                    library: library.into(),
+                    phase: phase.into(),
+                    processed: 0,
+                    total,
+                    started_at: now,
+                    updated_at: now,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn update_scan(&self, key: &str, phase: &str, processed: u64, total: u64) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(scan) = inner.scans.get_mut(key) {
+                scan.phase = phase.to_owned();
+                scan.processed = processed.min(total.max(processed));
+                scan.total = total;
+                scan.updated_at = unix_seconds();
+            }
+        }
+    }
+
+    pub(crate) fn finish_scan(&self, key: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.scans.remove(key);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> MetricsSnapshot {
         let Ok(inner) = self.inner.lock() else {
             return MetricsSnapshot::default();
@@ -154,6 +209,7 @@ impl Metrics {
             latest: inner.samples.back().cloned(),
             series: inner.samples.iter().cloned().collect(),
             activities,
+            scans: inner.scans.values().cloned().collect(),
             disks: inner.disks.clone(),
         }
     }

@@ -531,15 +531,10 @@ pub(crate) async fn update_log_level(
     State(state): State<AppState>,
     Form(form): Form<LogLevelForm>,
 ) -> Response {
-    let level = match form.level.trim() {
-        "debug" => "debug",
-        "info" => "info",
-        _ => return settings_error("Unknown log level"),
-    };
-    if let Err(error) = set_log_level(level) {
+    if let Err(error) = set_log_level(&form.level) {
         return settings_error(&error);
     }
-    store_explicit_setting(&state, "log_level", level);
+    store_explicit_setting(&state, "log_level", current_log_level());
     let mut response = Redirect::to("/settings?tab=logs").into_response();
     response.extensions_mut().insert(SuppressHttpResponseLog);
     response
@@ -1015,14 +1010,18 @@ pub(crate) async fn web_watch_action(
         .is_some_and(crate::harbinger::is_book_library)
     {
         let library = update.library.unwrap_or_default();
-        let key = crate::books::catalog::book_key(library, &relative.to_string_lossy());
+        let rel_path = relative.to_string_lossy().replace('\\', "/");
+        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        let Some(book) = catalog.find(library, &rel_path) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
         let user_id = crate::books::progress::web_user_id(&state, &headers);
         let finished = match update.action.as_str() {
             "watched" => true,
             "unwatched" => false,
             _ => return StatusCode::BAD_REQUEST.into_response(),
         };
-        return match crate::books::progress::set_finished(&state, &user_id, &key, finished) {
+        return match crate::books::progress::set_finished(&state, &user_id, &book.key, finished) {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(()) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
@@ -1136,7 +1135,7 @@ pub(crate) async fn set_audiobook_cover(
         let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        if crate::books::metadata::store_cover(&state, library_index, &book, &body).is_none() {
+        if crate::books::metadata::store_cover(&state, &book, &body).is_none() {
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
         }
         crate::books::catalog::invalidate_cache();
@@ -1230,7 +1229,7 @@ pub(crate) async fn audiobook_cover_options(
         let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let sidecar = crate::books::metadata::sidecar_dir(&state, library_index, &book);
+        let sidecar = crate::books::metadata::sidecar_dir(&state, &book);
         let stored = crate::audiobookshelf::scanner::images_in_dir(&sidecar)
             .into_iter()
             .filter_map(|path| {
@@ -1459,11 +1458,8 @@ pub(crate) async fn audiobook_cover_image(
             }
             "stored" => query.file.as_deref().and_then(|file| {
                 safe_cover_file(file).and_then(|file| {
-                    std::fs::read(
-                        crate::books::metadata::sidecar_dir(&state, library_index, &book)
-                            .join(file),
-                    )
-                    .ok()
+                    std::fs::read(crate::books::metadata::sidecar_dir(&state, &book).join(file))
+                        .ok()
                 })
             }),
             "folder" => query.file.as_deref().and_then(|file| {
@@ -1587,11 +1583,8 @@ pub(crate) async fn select_audiobook_cover(
             }
             "stored" => selection.file.as_deref().and_then(|file| {
                 safe_cover_file(file).and_then(|file| {
-                    std::fs::read(
-                        crate::books::metadata::sidecar_dir(&state, library_index, &book)
-                            .join(file),
-                    )
-                    .ok()
+                    std::fs::read(crate::books::metadata::sidecar_dir(&state, &book).join(file))
+                        .ok()
                 })
             }),
             "folder" => selection.file.as_deref().and_then(|file| {
@@ -1608,7 +1601,7 @@ pub(crate) async fn select_audiobook_cover(
         let Some(bytes) = bytes else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        if crate::books::metadata::store_cover(&state, library_index, &book, &bytes).is_none() {
+        if crate::books::metadata::store_cover(&state, &book, &bytes).is_none() {
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
         }
         crate::books::catalog::invalidate_cache();
@@ -1689,7 +1682,7 @@ pub(crate) async fn set_audiobook_cover_url(
             Ok(bytes) => bytes,
             Err(response) => return response,
         };
-        if crate::books::metadata::store_cover(&state, library_index, &book, &bytes).is_none() {
+        if crate::books::metadata::store_cover(&state, &book, &bytes).is_none() {
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
         }
         crate::books::catalog::invalidate_cache();
@@ -2380,6 +2373,7 @@ pub(crate) async fn settings_page(
                     id as i64,
                     library.name.clone(),
                     library.kind.clone(),
+                    library.enabled,
                     library
                         .folders
                         .iter()
@@ -2417,6 +2411,7 @@ pub(crate) async fn settings_page(
                 id,
                 name,
                 kind,
+                enabled,
                 folders,
                 show_recently_added,
                 show_continue_watching,
@@ -2440,6 +2435,7 @@ pub(crate) async fn settings_page(
                 let library_settings = format!(
                     concat!(
                         "<form class=\"library-settings\" id=\"library-settings-{0}\" method=\"post\" action=\"/settings/libraries/{0}/save\" aria-label=\"Library settings\"></form><div class=\"library-rename\" style=\"display:flex;flex-wrap:nowrap;align-items:center;gap:.55rem\"><label for=\"library-name-{0}\" style=\"flex:0 0 auto\">Library name</label><input id=\"library-name-{0}\" name=\"name\" type=\"text\" form=\"library-settings-{0}\" value=\"{1}\" maxlength=\"64\" required style=\"flex:1 1 auto;width:auto;min-width:0\"></div>",
+                        "<label class=\"library-enabled-toggle\" title=\"Enable or disable this library\"><input type=\"checkbox\" name=\"enabled\" value=\"true\" form=\"library-settings-{0}\" {7} onchange=\"this.form.requestSubmit()\"><span class=\"toggle-slider\" aria-hidden=\"true\"></span><span>{8}</span></label>",
                         "<div class=\"library-scan-settings\"><strong>Automatic scan</strong><label><input type=\"checkbox\" name=\"scan_enabled\" value=\"true\" form=\"library-settings-{0}\" {2}> Enabled</label><label>Every <input type=\"number\" name=\"scan_interval_value\" min=\"1\" value=\"{3}\" required form=\"library-settings-{0}\"><select name=\"scan_interval_unit\" form=\"library-settings-{0}\">{4}</select></label>",
                         "<div class=\"library-scan-actions\" style=\"display:flex;flex:0 0 auto;align-items:center;gap:.4rem;white-space:nowrap\"><button type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan\" formnovalidate>Scan metadata</button><button type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan-files\" formnovalidate>Scan files</button><button class=\"button-secondary\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan-files?force=true\" formnovalidate>Force scan &amp; detect</button><button class=\"button-secondary\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan?force=true\" formnovalidate>Force metadata</button></div></div>",
                         "<div class=\"library-display\" style=\"margin-top:.8rem\"><fieldset><legend>Show on Home</legend><label><input type=\"checkbox\" name=\"show_recently_added\" value=\"true\" form=\"library-settings-{0}\" {5}> Recently Added</label><label><input type=\"checkbox\" name=\"show_continue_watching\" value=\"true\" form=\"library-settings-{0}\" {6}> Continue Watching</label></fieldset></div>"
@@ -2452,6 +2448,8 @@ pub(crate) async fn settings_page(
                     unit_options,
                     if *show_recently_added { "checked" } else { "" },
                     if *show_continue_watching { "checked" } else { "" },
+                    if *enabled { "checked" } else { "" },
+                    if *enabled { "Enabled" } else { "Disabled" },
                 );
                 let add_folder_control = format!(
                     "<details class=\"library-add-folder\" style=\"margin:0\"><summary style=\"min-height:2.65rem;padding:.65rem .95rem;font-size:.87rem\">Add folder</summary><form method=\"post\" action=\"/settings/folders\" class=\"inline-form\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><label class=\"sr-only\" for=\"folder-{id}\">Folder path</label><input id=\"folder-{id}\" name=\"path\" type=\"text\" placeholder=\"/another/folder\" required><button type=\"submit\">Add folder</button><button class=\"button-secondary\" type=\"button\" onclick=\"this.form.reset();this.closest('details').open=false\">Cancel</button></form></details>"
@@ -2585,16 +2583,29 @@ pub(crate) async fn settings_page(
         } else {
             "<p id=\"settings-logs-empty\" class=\"note\" hidden>No log entries yet.</p>"
         };
-        let (next_level, level_label, level_title) = if debug_logging_enabled() {
-            ("info", "Disable debug", "Return logging to the info level")
-        } else {
-            ("debug", "Enable debug", "Show debug-level diagnostic logs")
-        };
+        let current_level = current_log_level();
+        let log_level_options = [
+            ("error", "Error"),
+            ("warn", "Warning"),
+            ("info", "Info"),
+            ("debug", "Debug"),
+            ("trace", "Trace"),
+        ]
+        .iter()
+        .map(|(value, label)| {
+            let selected = if *value == current_level {
+                " selected"
+            } else {
+                ""
+            };
+            format!("<option value=\"{value}\"{selected}>{label}</option>")
+        })
+        .collect::<String>();
         let log_level_control = format!(
-            "<form method=\"post\" action=\"/settings/logs/level\" style=\"margin:0\"><input type=\"hidden\" name=\"level\" value=\"{next_level}\"><button class=\"button-secondary\" type=\"submit\" title=\"{level_title}\">{level_label}</button></form>"
+            "<form method=\"post\" action=\"/settings/logs/level\" class=\"log-level-field\"><label>Log level <select id=\"settings-logs-level\" name=\"level\">{log_level_options}</select></label></form>"
         );
         format!(
-            "<section class=\"settings-card\" aria-labelledby=\"logs-heading\"><div class=\"section-heading\"><div><h2 id=\"logs-heading\">Logs</h2><p class=\"section-description\">Recent server and request events. The live view keeps up to 1000 entries; downloads include up to 20000.</p></div><span id=\"settings-logs-live\" role=\"status\">Live</span></div><div class=\"log-filters\"><label for=\"settings-logs-search\">Search log entries <input id=\"settings-logs-search\" type=\"search\" placeholder=\"Search log entries…\" autocomplete=\"off\"></label><label><input id=\"settings-logs-reverse\" type=\"checkbox\"> Reverse filter (show non-matching)</label><span id=\"settings-logs-count\" role=\"status\" aria-live=\"polite\"></span><button class=\"button-secondary\" id=\"settings-logs-copy\" type=\"button\" title=\"Copy the visible filtered log entries\">Copy visible</button><span id=\"settings-logs-copy-status\" role=\"status\" aria-live=\"polite\"></span><a class=\"button-link button-secondary\" id=\"settings-logs-download\" href=\"/settings/logs/download\" download title=\"Download the recent log history as a text file\">Download log</a>{log_level_control}<form method=\"post\" action=\"/settings/logs/clear\" style=\"margin:0\"><button class=\"button-secondary\" id=\"settings-logs-clear\" type=\"submit\" title=\"Clear the in-memory log buffer\">Clear log</button></form><button class=\"button-secondary log-follow\" id=\"settings-logs-follow\" type=\"button\" aria-label=\"Scroll to latest log entries\" title=\"Scroll to latest log entries\" hidden>↓ Latest</button></div>{empty_notice}{output}</section>"
+            "<section class=\"settings-card\" aria-labelledby=\"logs-heading\"><div class=\"section-heading\"><div><h2 id=\"logs-heading\">Logs</h2><p class=\"section-description\">Recent server and request events. The live view keeps up to 1000 entries; downloads include up to 20000.</p></div><span id=\"settings-logs-live\" role=\"status\">Live</span></div><div class=\"log-filters\"><label class=\"log-search-field\" for=\"settings-logs-search\">Search log entries <input id=\"settings-logs-search\" type=\"search\" placeholder=\"Search log entries…\" autocomplete=\"off\"></label><label class=\"log-reverse\" title=\"Reverse filter (show non-matching)\"><input id=\"settings-logs-reverse\" type=\"checkbox\"> Reverse</label>{log_level_control}<span id=\"settings-logs-count\" role=\"status\" aria-live=\"polite\"></span><div class=\"log-actions\"><button class=\"button-secondary log-icon-button\" id=\"settings-logs-pause\" type=\"button\" aria-label=\"Pause log updates\" title=\"Pause log updates\" aria-pressed=\"false\"><svg class=\"log-pause-icon\" viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><path d=\"M9 5v14\"/><path d=\"M15 5v14\"/></svg><svg class=\"log-play-icon\" viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"M8 5v14l11-7z\"/></svg></button><button class=\"button-secondary log-icon-button\" id=\"settings-logs-copy\" type=\"button\" aria-label=\"Copy visible log entries\" title=\"Copy visible log entries\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><rect x=\"9\" y=\"9\" width=\"11\" height=\"11\" rx=\"2\"/><path d=\"M5 15V5a2 2 0 0 1 2-2h10\"/></svg></button><a class=\"button-link button-secondary log-icon-button\" id=\"settings-logs-download\" href=\"/settings/logs/download\" download aria-label=\"Download log history\" title=\"Download log history\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><path d=\"M12 3v12\"/><path d=\"m7 10 5 5 5-5\"/><path d=\"M5 21h14\"/></svg></a><form method=\"post\" action=\"/settings/logs/clear\"><button class=\"button-secondary log-icon-button\" id=\"settings-logs-clear\" type=\"submit\" aria-label=\"Clear log\" title=\"Clear log\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><path d=\"M4 7h16\"/><path d=\"M9 7V4h6v3\"/><path d=\"M6 7l1 14h10l1-14\"/></svg></button></form><button class=\"button-secondary log-follow\" id=\"settings-logs-follow\" type=\"button\" aria-label=\"Scroll to latest log entries\" title=\"Scroll to latest log entries\" hidden>↓ Latest</button></div><span id=\"settings-logs-copy-status\" role=\"status\" aria-live=\"polite\"></span></div>{empty_notice}{output}</section>"
         )
     } else {
         String::new()
@@ -2819,11 +2830,17 @@ button, .button-link {{ display: inline-flex; min-height: 2.65rem; align-items: 
 .library-card {{ padding: 0; overflow: hidden; }} .library-summary {{ display: flex; width: 100%; align-items: center; justify-content: space-between; gap: .8rem; padding: 1rem 1.05rem; border: 0; border-radius: 0; color: #e8eef8; background: transparent; font-size: .95rem; text-align: left; }} .library-summary::before {{ content: none !important; }} .library-summary::after {{ content: "⌄"; margin-left: auto; color: #91a8c7; transition: transform .15s; }} .library-card[open] > .library-summary::after {{ transform: rotate(180deg); }} .library-summary-title {{ display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }} .folder-count {{ flex: 0 0 auto; color: #91a0b6; font-size: .78rem; font-weight: 500; }} .library-content {{ padding: 0 1.05rem 1.05rem; }} .library-tools {{ grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; }} .library-delete {{ display: flex; justify-content: flex-end; }} .button-danger {{ border-color: #713841; color: #ffd3d7; background: #3a202a; }} .button-danger:hover {{ border-color: #9d4b55; background: #512630; }}
 @media (max-width: 820px) {{ .library-tools {{ grid-template-columns: 1fr; }} .library-delete {{ justify-content: flex-start; }} }} @media (max-width: 700px) {{ .app-shell {{ display: block; }} .sidebar {{ position: static; height: auto; padding: .7rem; border-right: 0; border-bottom: 1px solid #263244; }} .sidebar-top {{ justify-content: flex-start; padding-bottom: .35rem; }} .sidebar-brand {{ padding: .35rem .55rem; }} .sidebar-toggle {{ display: none; }} .sidebar-label {{ display: none; }} .sidebar-collapsed .sidebar-top {{ justify-content: flex-start; }} .sidebar-collapsed .sidebar-brand {{ font-size: 1.25rem; }} .sidebar-collapsed .sidebar-link {{ justify-content: flex-start; padding-left: .7rem; padding-right: .7rem; font-size: 1rem; }} .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }} .sidebar-nav {{ display: flex; flex-wrap: wrap; gap: .35rem; padding-bottom: .2rem; }} .sidebar-link {{ min-height: 2.75rem; white-space: nowrap; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: grid; }} main {{ padding: 1.35rem 1rem max(2.5rem, calc(1.35rem + env(safe-area-inset-bottom, 0px))); }} input, select, textarea {{ font-size: 16px; }} }} @media (max-width: 560px) {{ .metadata-options, .form-grid {{ grid-template-columns: 1fr; }} .metadata-option {{ min-height: auto; }} .section-heading {{ display: block; }} .library-tools .inline-form > * {{ flex: 1 1 auto; }} .library-display fieldset {{ align-items: flex-start; }} .action-row > form, .action-row button {{ width: 100%; }} .action-row > form {{ flex: 1 1 100%; }} }}
 .library-scan-settings {{ display: flex; grid-column: 1 / -1; flex-wrap: wrap; align-items: center; gap: .4rem; padding-top: .9rem; border-top: 1px solid #26354a; }} .library-scan-settings > strong {{ margin-right: .25rem; }} .library-scan-settings label {{ display: flex; align-items: center; gap: .4rem; color: #c9d4e4; font-size: .84rem; }} .library-scan-settings input[type="number"] {{ width: 5.5rem; }} .library-scan-settings select {{ width: auto; }}
+.library-enabled-toggle {{ position: relative; display: inline-flex; align-items: center; gap: .55rem; color: #c9d4e4; font-size: .84rem; cursor: pointer; }}
+.library-enabled-toggle input {{ position: absolute; width: 1px; height: 1px; opacity: 0; }}
+.library-enabled-toggle .toggle-slider {{ position: relative; flex: 0 0 auto; width: 2.35rem; height: 1.3rem; border-radius: 999px; background: #374151; transition: background .18s ease; }}
+.library-enabled-toggle .toggle-slider::after {{ content: ""; position: absolute; top: .16rem; left: .16rem; width: .98rem; height: .98rem; border-radius: 50%; background: #fff; transition: transform .18s ease; }}
+.library-enabled-toggle input:checked + .toggle-slider {{ background: #2563eb; }}
+.library-enabled-toggle input:checked + .toggle-slider::after {{ transform: translateX(1.05rem); }}
 
 .library-add-folder[open] > summary::before {{ content: "+"; }}
 #settings-logs-live {{ color: #8fd6a7; font-size: .82rem; }} .log-follow[hidden] {{ display: none; }}
 .settings-logs .log-timestamp {{ color: #4ade80; }} .settings-logs .log-tag-source {{ color: #7dd3fc; }} .settings-logs .log-level-info {{ color: #facc15; font-weight: 700; }} .settings-logs .log-level-warn {{ color: #fb923c; font-weight: 700; }} .settings-logs .log-level-error {{ color: #f87171; font-weight: 700; }} .settings-logs .log-level-debug, .settings-logs .log-level-trace {{ color: #94a3b8; }} .settings-logs .log-key {{ color: #7dd3fc; }} .settings-logs .log-value {{ color: #c4b5fd; }}
-.log-filters {{ display: flex; flex-wrap: wrap; align-items: end; gap: 1rem; margin-bottom: 1rem; }} .log-filters > label:first-child {{ display: grid; flex: 1 1 16rem; gap: .45rem; color: #c9d4e4; font-size: .84rem; font-weight: 650; }} .log-filters > label:first-child input {{ margin-top: 0; }} .log-filters > label:nth-child(2) {{ display: flex; align-items: center; gap: .45rem; min-height: 2.75rem; color: #c9d4e4; font-size: .84rem; }} #settings-logs-count {{ margin-left: auto; color: #98a6bb; font-size: .82rem; }}
+.log-filters {{ display: flex; flex-wrap: wrap; align-items: end; gap: .55rem .8rem; margin-bottom: 1rem; }} .log-search-field {{ display: grid; flex: 1 1 18rem; gap: .35rem; color: #c9d4e4; font-size: .84rem; font-weight: 650; }} .log-search-field input {{ margin-top: 0; }} .log-reverse {{ display: flex; align-items: center; gap: .3rem; min-height: 2.4rem; color: #c9d4e4; font-size: .84rem; white-space: nowrap; }} .log-level-field {{ display: grid; gap: .3rem; margin: 0; color: #c9d4e4; font-size: .84rem; font-weight: 650; }} .log-level-field select {{ min-height: 2.4rem; }} .log-actions {{ display: flex; align-items: center; gap: .3rem; }} .log-actions form {{ margin: 0; }} .log-actions .button-secondary, .log-actions .button-link {{ display: inline-flex; align-items: center; justify-content: center; min-width: 2.4rem; min-height: 2.4rem; padding: .3rem; }} .log-actions .log-icon-button .log-play-icon {{ display: none; }} .log-actions .log-icon-button.is-paused {{ color: #fff; border-color: #3b82f6; background: #1d4ed8; }} .log-actions .log-icon-button.is-paused .log-pause-icon {{ display: none; }} .log-actions .log-icon-button.is-paused .log-play-icon {{ display: block; }} #settings-logs-count {{ margin-left: auto; color: #98a6bb; font-size: .82rem; }}
 .sidebar-settings-group {{ margin: 0; }} .sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }} .sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }} .sidebar-settings-group > summary::marker {{ content: ""; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }} .sidebar-collapsed .sidebar-chevron {{ display: none; }} .settings-logs {{ max-height: 70vh; margin: 0; padding: 1rem; overflow: auto; border: 1px solid #29364b; border-radius: .65rem; color: #d4deec; background: #0a111e; font: .8rem/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }}
 {dashboard_styles_html}
 .settings-section {{ padding: 0; overflow: hidden; }} .settings-section-summary {{ display: flex; width: 100%; align-items: center; justify-content: space-between; padding: 1.05rem; border: 0; border-radius: 0; background: transparent; text-align: left; }} .settings-section-summary span {{ display: grid; gap: .3rem; }} .settings-section-summary strong {{ color: #e8eef8; font-size: 1rem; }} .settings-section-summary small {{ color: #9aa8bf; font-size: .83rem; font-weight: 400; }} .settings-section-content {{ padding: 0 1.05rem 1.05rem; }} .settings-toggle {{ display: flex; align-items: center; gap: .55rem; color: #d4deec; }}
@@ -2856,15 +2873,39 @@ const logFollowButton = document.querySelector('#settings-logs-follow');
 const logCopyButton = document.querySelector('#settings-logs-copy');
 const logCopyStatus = document.querySelector('#settings-logs-copy-status');
 const logLiveStatus = document.querySelector('#settings-logs-live');
-if (logOutput && logSearch && logReverse && logCount && logEmpty && logFollowButton && logCopyButton && logCopyStatus && logLiveStatus) {{
+const logLevelSelect = document.querySelector('#settings-logs-level');
+const logPauseButton = document.querySelector('#settings-logs-pause');
+if (logOutput && logSearch && logReverse && logCount && logEmpty && logFollowButton && logCopyButton && logCopyStatus && logLiveStatus && logLevelSelect && logPauseButton) {{
   let logLines = logOutput.textContent ? logOutput.textContent.split("\n") : [];
   let visibleLogLines = [];
   let followLogs = true;
+  let logsPaused = false;
   let lastSequence = 0;
   const isAtBottom = () => logOutput.scrollHeight - logOutput.scrollTop - logOutput.clientHeight <= 4;
   const scrollToLatest = () => {{ logOutput.scrollTop = logOutput.scrollHeight; }};
   const updateFollowButton = () => {{ logFollowButton.hidden = isAtBottom(); }};
-  const logTimestampPattern = /^(ts="[^"]*")(\s+)level=(TRACE|DEBUG|INFO|WARN|ERROR)(\s+)tag=([^\s]+)(\s*)(.*)$/i;
+  const logTimestampPattern = /^(\d\d\d\d-\d\d-\d\d \d\d:\d\d:\d\d)(?:\s+([+-]\d\d:?\d\d))?\s+\[(TRC|DBG|INF|WRN|ERR)\]\s+tag=([^\s]+)(\s*)(.*)$/i;
+  const logLevelName = code => code.toUpperCase() === 'ERR' ? 'error' : code.toUpperCase() === 'WRN' ? 'warn' : code.toUpperCase() === 'DBG' ? 'debug' : code.toUpperCase() === 'TRC' ? 'trace' : 'info';
+  const padLogPart = value => String(value).padStart(2, '0');
+  const localLogTimestamp = (timestamp, offset) => {{
+    if (!offset) return timestamp;
+    const normalizedOffset = offset.replace(/^([+-]\d\d):?(\d\d)$/, '$1:$2');
+    const date = new Date(timestamp.replace(' ', 'T') + normalizedOffset);
+    if (Number.isNaN(date.getTime())) return timestamp;
+    return `${{date.getFullYear()}}-${{padLogPart(date.getMonth() + 1)}}-${{padLogPart(date.getDate())}} ${{padLogPart(date.getHours())}}:${{padLogPart(date.getMinutes())}}:${{padLogPart(date.getSeconds())}}`;
+  }};
+  const localLogLine = line => {{
+    const parts = line.match(logTimestampPattern);
+    if (!parts) return line;
+    return `${{localLogTimestamp(parts[1], parts[2])}} [${{parts[3].toUpperCase()}}] tag=${{parts[4]}}${{parts[5] || ' '}}${{parts[6]}}`;
+  }};
+  const levelThreshold = value => value === 'trace' ? 0 : value === 'debug' ? 1 : value === 'info' ? 2 : value === 'warn' ? 3 : 4;
+  const lineLevelRank = line => {{
+    const parts = line.match(logTimestampPattern);
+    if (!parts) return null;
+    const code = parts[3].toUpperCase();
+    return code === 'TRC' ? 0 : code === 'DBG' ? 1 : code === 'INF' ? 2 : code === 'WRN' ? 3 : 4;
+  }};
   const appendLogSpan = (parent, className, text) => {{
     const span = document.createElement('span');
     span.className = className;
@@ -2894,23 +2935,29 @@ if (logOutput && logSearch && logReverse && logCount && logEmpty && logFollowBut
         return;
       }}
       const styledLine = document.createElement('span');
-      appendLogSpan(styledLine, 'log-timestamp', parts[1]);
-      styledLine.append(document.createTextNode(parts[2]));
-      appendLogSpan(styledLine, 'log-key', 'level=');
-      appendLogSpan(styledLine, 'log-level-' + parts[3].toLowerCase(), parts[3]);
-      styledLine.append(document.createTextNode(parts[4]));
+      appendLogSpan(styledLine, 'log-timestamp', localLogTimestamp(parts[1], parts[2]));
+      styledLine.append(document.createTextNode(' '));
+      const level = parts[3].toUpperCase();
+      appendLogSpan(styledLine, 'log-level-' + logLevelName(level), `[${{level}}]`);
+      styledLine.append(document.createTextNode(' '));
       appendLogSpan(styledLine, 'log-key', 'tag=');
-      appendLogSpan(styledLine, 'log-tag-source', parts[5]);
-      if (parts[6]) styledLine.append(document.createTextNode(parts[6]));
-      else if (parts[7]) styledLine.append(document.createTextNode(' '));
-      appendLogMessage(styledLine, parts[7]);
+      appendLogSpan(styledLine, 'log-tag-source', parts[4]);
+      if (parts[5]) styledLine.append(document.createTextNode(parts[5]));
+      else if (parts[6]) styledLine.append(document.createTextNode(' '));
+      appendLogMessage(styledLine, parts[6]);
       logOutput.append(styledLine);
     }});
   }};
   const filterLogs = () => {{
     const query = logSearch.value.trim().toLocaleLowerCase();
     const reverse = logReverse.checked && query !== "";
-    visibleLogLines = query === "" ? logLines : logLines.filter(line => line.toLocaleLowerCase().includes(query) !== reverse);
+    const threshold = levelThreshold(logLevelSelect.value);
+    visibleLogLines = logLines.filter(line => {{
+      const rank = lineLevelRank(line);
+      if (rank !== null && rank < threshold) return false;
+      if (query === "") return true;
+      return line.toLocaleLowerCase().includes(query) !== reverse;
+    }});
     renderLogLines(visibleLogLines);
     logEmpty.hidden = logLines.length !== 0;
     logCount.textContent = `${{visibleLogLines.length}} of ${{logLines.length}} lines`;
@@ -2926,8 +2973,27 @@ if (logOutput && logSearch && logReverse && logCount && logEmpty && logFollowBut
     scrollToLatest();
     updateFollowButton();
   }});
+  const setLogPaused = paused => {{
+    logsPaused = paused;
+    const label = paused ? 'Resume log updates' : 'Pause log updates';
+    logPauseButton.setAttribute('aria-label', label);
+    logPauseButton.title = label;
+    logPauseButton.classList.toggle('is-paused', paused);
+    logPauseButton.setAttribute('aria-pressed', String(paused));
+    if (!paused) {{
+      followLogs = true;
+      filterLogs();
+      scrollToLatest();
+      updateFollowButton();
+    }}
+  }};
+  logPauseButton.addEventListener('click', () => setLogPaused(!logsPaused));
   logSearch.addEventListener('input', filterLogs);
   logReverse.addEventListener('change', filterLogs);
+  logLevelSelect.addEventListener('change', () => {{
+    filterLogs();
+    fetch(logLevelSelect.form.action, {{ method: 'POST', body: new URLSearchParams({{ level: logLevelSelect.value }}), redirect: 'manual' }}).catch(() => {{}});
+  }});
   const copyLogText = async text => {{
     if (navigator.clipboard?.writeText) {{
       try {{
@@ -2947,7 +3013,7 @@ if (logOutput && logSearch && logReverse && logCount && logEmpty && logFollowBut
     if (!copied) throw new Error('Clipboard copy failed');
   }};
   logCopyButton.addEventListener('click', async () => {{
-    const lines = visibleLogLines.slice();
+    const lines = visibleLogLines.map(localLogLine);
     logCopyButton.disabled = true;
     try {{
       await copyLogText(lines.join("\n"));
@@ -2979,7 +3045,7 @@ if (logOutput && logSearch && logReverse && logCount && logEmpty && logFollowBut
       }} else {{
         return;
       }}
-      filterLogs();
+      if (!logsPaused) filterLogs();
     }});
     socket.addEventListener('close', () => {{
       logLiveStatus.textContent = 'Reconnecting…';
@@ -3366,7 +3432,6 @@ pub(crate) async fn book_match_select(
         };
         if !crate::books::metadata::persist_match(
             &state,
-            library_index,
             &book,
             &matched,
             &client,
@@ -3968,6 +4033,7 @@ pub(crate) async fn create_library(
     config.libraries.push(ConfigLibrary {
         name: name.to_owned(),
         kind,
+        enabled: true,
         folders: canonical_paths,
         show_recently_added: true,
         show_continue_watching: true,
@@ -4181,6 +4247,7 @@ pub(crate) async fn save_library_settings(
     }
     let library = &mut config.libraries[library_id];
     library.name = name.to_owned();
+    library.enabled = form.enabled.is_some();
     library.scan_enabled = form.scan_enabled.is_some();
     library.scan_interval_value = form.scan_interval_value;
     library.scan_interval_unit = form.scan_interval_unit;
@@ -4855,22 +4922,26 @@ pub(crate) fn cover_artwork_markup(url: &str, label: &str) -> String {
 
 fn library_sort_markup(kind: &str, current: crate::harbinger::library_sort::LibrarySort) -> String {
     use crate::harbinger::library_sort::LibrarySort;
-    let options = [
+    let mut options = vec![
         (LibrarySort::Title, "Title A–Z"),
         (LibrarySort::Added, "Recently added"),
         (LibrarySort::Published, "Publication date"),
         (LibrarySort::Status, current.status_label(kind)),
-    ]
-    .into_iter()
-    .map(|(sort, label)| {
-        format!(
-            r#"<option value="{}"{}>{}</option>"#,
-            sort.value(),
-            if sort == current { " selected" } else { "" },
-            html(label)
-        )
-    })
-    .collect::<String>();
+    ];
+    if kind == "books" || kind == "audiobooks" {
+        options.insert(1, (LibrarySort::Author, "Author A–Z"));
+    }
+    let options = options
+        .into_iter()
+        .map(|(sort, label)| {
+            format!(
+                r#"<option value="{}"{}>{}</option>"#,
+                sort.value(),
+                if sort == current { " selected" } else { "" },
+                html(label)
+            )
+        })
+        .collect::<String>();
     format!(
         r#"<div class="library-sort-bar"><label for="library-sort">Sort</label><select id="library-sort" data-library-sort>{options}</select></div><script>
 if (!window.__mplexLibrarySortBound) {{
@@ -4894,6 +4965,29 @@ pub(crate) fn library_page_bounds(total: usize, offset: usize) -> (std::ops::Ran
     let start = offset.min(total);
     let end = (start + WEB_LIBRARY_PAGE_SIZE).min(total);
     (start..end, end < total)
+}
+
+fn media_for_item_id(state: &AppState, id: &str) -> Option<(usize, usize, PathBuf, Media)> {
+    let config = state.config.lock().ok()?.clone();
+    let media_index = media_snapshot(state);
+    for (library_index, library) in config.libraries.iter().enumerate() {
+        let Some(media) = media_index.iter().find(|media| {
+            crate::media_store::short_id(&media.id) == id && media_in_library(media, library)
+        }) else {
+            continue;
+        };
+        let folder_index = library
+            .folders
+            .iter()
+            .position(|root| media.path.starts_with(root))?;
+        return Some((
+            library_index,
+            folder_index,
+            library.folders[folder_index].clone(),
+            media.clone(),
+        ));
+    }
+    None
 }
 
 pub(crate) async fn web_client(
@@ -4922,9 +5016,46 @@ pub(crate) async fn web_client(
             default_skip_mode().as_str().to_owned(),
             default_skip_mode().as_str().to_owned(),
         ));
-    if query.id.is_some() {
-        let user_id = crate::books::progress::web_user_id(&s, &headers);
-        return crate::books::api::books_web_client(s, query, user_id).await;
+    if let Some(id) = query.id.clone() {
+        if let Some((library_index, folder_index, root, media)) = media_for_item_id(&s, &id) {
+            let Ok(relative) = media.path.strip_prefix(&root) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let is_tv = s.config.lock().is_ok_and(|config| {
+                config
+                    .libraries
+                    .get(library_index)
+                    .is_some_and(|library| library.kind == "tv")
+            });
+            let show_view = is_tv && query.view.as_deref() == Some("show");
+            query.library = Some(library_index);
+            query.folder = (folder_index > 0).then_some(folder_index);
+            if show_view {
+                let show = relative
+                    .components()
+                    .next()
+                    .map(|component| component.as_os_str().to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                query.path = Some(show);
+                query.play = None;
+                query.episode = None;
+                query.season = None;
+            } else {
+                let play = relative.to_string_lossy().replace('\\', "/");
+                let parent = relative
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new(""))
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                query.path = Some(parent);
+                query.play = Some(play);
+            }
+            query.id = None;
+            query.view = None;
+        } else {
+            let user_id = crate::books::progress::web_user_id(&s, &headers);
+            return crate::books::api::books_web_client(s, query, user_id).await;
+        }
     }
     if query.library.is_none() {
         query.library = s
@@ -5505,6 +5636,7 @@ pub(crate) async fn web_client(
                 });
                 crate::harbinger::library_sort::LibrarySortKey::new(
                     title,
+                    None,
                     item.metadata_revision as i64,
                     published,
                     metadata.map(media_card_progress).unwrap_or_default() >= 0.999,
@@ -5582,6 +5714,11 @@ pub(crate) async fn web_client(
                                 .then_with(|| {
                                     crate::harbinger::web_title_sort_key(&left.title)
                                         .cmp(&crate::harbinger::web_title_sort_key(&right.title))
+                                        .then_with(|| {
+                                            crate::books::catalog::author_key(&left.author).cmp(
+                                                &crate::books::catalog::author_key(&right.author),
+                                            )
+                                        })
                                 })
                             });
                         } else {
@@ -5591,6 +5728,7 @@ pub(crate) async fn web_client(
                                 |item| {
                                     crate::harbinger::library_sort::LibrarySortKey::new(
                                         &item.title,
+                                        Some(&item.author),
                                         item.added_ms,
                                         Some(item.metadata.published_year.as_str()),
                                         saved_progress
@@ -5679,6 +5817,7 @@ pub(crate) async fn web_client(
                         });
                     crate::harbinger::library_sort::LibrarySortKey::new(
                         &show.title,
+                        None,
                         show.episodes
                             .iter()
                             .map(|episode| episode.metadata_revision as i64)
@@ -5754,8 +5893,8 @@ pub(crate) async fn web_client(
                         .then(|| format!("&folder={folder_index}"))
                         .unwrap_or_default();
                     let href = format!(
-                        "/?library={library_index}{folder_query}&path={}",
-                        url_encode(&show_path.to_string_lossy())
+                        "/?library={library_index}{folder_query}&id={}&view=show",
+                        url_encode(&crate::media_store::short_id(&representative.id))
                     );
                     let show_year = section_metadata
                         .get(&representative.id)
@@ -8538,6 +8677,7 @@ pub(crate) fn sidebar_library_links(state: &AppState, selected_library: Option<u
                 .libraries
                 .iter()
                 .enumerate()
+                .filter(|(_, library)| library.enabled)
                 .map(|(index, library)| {
                     format!(
                         "<a class=\"sidebar-link sidebar-library {}\" data-spa-link href=\"/?library={}\"><span class=\"sidebar-icon\">{}</span>{}</a>",
@@ -8580,7 +8720,7 @@ fn sidebar_nav_markup(
         r#"<details class="sidebar-settings-group"{}>
   <summary class="sidebar-link sidebar-settings {}" aria-label="Settings" title="Settings"><span class="sidebar-icon">⚙</span><span class="sidebar-settings-label">Settings</span><span class="sidebar-chevron" aria-hidden="true">⌄</span></summary>
   <div class="sidebar-subnav">
-    <a class="sidebar-sublink{}" href="/settings">Libraries</a>
+    <a class="sidebar-sublink{}" href="/settings#libraries-heading">Libraries</a>
     <a class="sidebar-sublink{}" href="/settings#plex-heading">Plex &amp; server</a>
     <a class="sidebar-sublink{}" href="/settings#metadata-heading">Metadata</a>
     <a class="sidebar-sublink{}" href="/settings?tab=dashboard">Dashboard</a>
@@ -8866,7 +9006,7 @@ fn media_card_render(
     library_config: &ConfigLibrary,
     metadata: Option<&serde_json::Value>,
     root: &std::path::Path,
-    folder: &std::path::Path,
+    _folder: &std::path::Path,
     media_path: &std::path::Path,
     library: usize,
     show_remove_from_continue: bool,
@@ -8879,11 +9019,17 @@ fn media_card_render(
     let folder_query = (folder_index > 0)
         .then(|| format!("&folder={folder_index}"))
         .unwrap_or_default();
-    let href = format!(
-        "/?library={library}{folder_query}&path={}&play={}",
-        url_encode(&folder.to_string_lossy()),
-        url_encode(&media_path.to_string_lossy())
-    );
+    let href = if library_config.kind == "tv" {
+        format!(
+            "/?library={library}{folder_query}&id={}&view=show",
+            url_encode(&crate::media_store::short_id(&media.id))
+        )
+    } else {
+        format!(
+            "/?library={library}{folder_query}&id={}",
+            url_encode(&crate::media_store::short_id(&media.id))
+        )
+    };
     let tv = library_config.kind == "tv";
     let title = if tv {
         metadata
@@ -9606,7 +9752,9 @@ bindCardAction(document, "click", async event => {
     fixMatchDialog.dataset.library = scope?.dataset.library || trigger.dataset.library || "";
     fixMatchDialog.dataset.folder = scope?.dataset.folder || "0";
     fixMatchDialog.dataset.itemId = card?.dataset.itemId || detail?.dataset.itemId || trigger.dataset.itemId || "";
-    fixMatchDialog.dataset.path = card?.dataset.mediaPath || detail?.dataset.path || trigger.dataset.path || "";
+    fixMatchDialog.dataset.path = isBook
+      ? (card?.dataset.mediaPath || detail?.dataset.path || trigger.dataset.path || "")
+      : (trigger.dataset.path || detail?.dataset.path || card?.dataset.mediaPath || "");
     fixMatchDescription.textContent = isEbook
       ? `Search Google Books for ${title}.`
       : isAudiobook
@@ -10455,7 +10603,7 @@ fn audiobook_detail(
       <button type="button" class="button-secondary audiobook-match" data-book-match>Match audiobook</button>
       {matched_markup}
       <button type="button" class="button-secondary audiobook-match" data-set-cover>Set cover image</button>
-      <button type="button" class="button-secondary" data-media-info data-library="{library}" data-folder="{folder_index}" data-path="{path}">File information</button>
+      <button type="button" class="button-secondary" data-media-info data-library="{library}" data-folder="{folder_index}" data-path="{path}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button>
     </div>
   </section>
 </article>"#,
@@ -10739,6 +10887,7 @@ pub(crate) async fn dashboard_stats(State(state): State<AppState>) -> Response {
         "current": current,
         "series": snapshot.series,
         "activities": snapshot.activities,
+        "scans": snapshot.scans,
         "library": {
             "libraries": library_count,
             "media_items": media_count,
@@ -10764,6 +10913,12 @@ fn dashboard_styles() -> &'static str {
 .dashboard-stack .legend { display: flex; flex-wrap: wrap; gap: 1rem; margin-top: .65rem; color: #93a4bd; font-size: .78rem; } .dashboard-stack .legend span::before { display: inline-block; width: .6rem; height: .6rem; margin-right: .4rem; border-radius: 50%; background: var(--legend-color); content: ""; }
 .dashboard-stack .stat-list { display: grid; gap: .75rem; margin: 0; } .dashboard-stack .stat-row { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; padding-bottom: .6rem; border-bottom: 1px solid #243248; } .dashboard-stack .stat-row:last-child { border-bottom: 0; padding-bottom: 0; } .dashboard-stack .stat-row dt { color: #98a6bb; font-size: .84rem; } .dashboard-stack .stat-row dd { margin: 0; color: #e8eef8; font-size: .95rem; font-weight: 700; text-align: right; }
 .dashboard-stack table { width: 100%; border-collapse: collapse; font-size: .84rem; } .dashboard-stack th, .dashboard-stack td { padding: .6rem .5rem; border-bottom: 1px solid #243248; text-align: left; vertical-align: top; } .dashboard-stack th { color: #93a4bd; font-size: .72rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; } .dashboard-stack td { color: #d7e0ee; } .dashboard-stack tbody tr:last-child td { border-bottom: 0; } .dashboard-stack .empty-note { margin: .5rem 0 0; color: #8fa0b8; font-size: .85rem; }
+.scan-progress-list { display: grid; gap: .8rem; }
+.scan-progress-row { display: grid; gap: .35rem; }
+.scan-progress-header { display: flex; justify-content: space-between; gap: 1rem; color: #cbd5e1; font-size: .82rem; }
+.scan-progress-bar { height: .55rem; overflow: hidden; border-radius: 999px; background: #1f2937; }
+.scan-progress-bar span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2563eb, #22c55e); transition: width .25s ease; }
+.scan-progress-total { margin-top: .35rem; padding-top: .8rem; border-top: 1px solid #243248; }
 @media (max-width: 900px) { .chart-grid, .dashboard-grid { grid-template-columns: 1fr; } }
 "##
 }
@@ -10777,6 +10932,7 @@ fn dashboard_markup() -> &'static str {
 <section class="settings-card" aria-labelledby="network-heading"><div class="section-heading"><div><h2 id="network-heading">Network traffic</h2><p class="section-description">Aggregate non-loopback receive and transmit rates.</p></div><span id="dashboard-network-summary" class="metric-value">—</span></div><canvas id="dashboard-network-chart" role="img" aria-label="Network traffic over time"></canvas><div class="legend"><span style="--legend-color:#4ade80">Received</span><span style="--legend-color:#fbbf24">Transmitted</span></div></section>
 <section class="settings-card" aria-labelledby="disk-heading"><div class="section-heading"><div><h2 id="disk-heading">Disk activity</h2><p class="section-description">Filesystem reads and writes, plus Harbinger's own disk I/O.</p></div><span id="dashboard-disk-summary" class="metric-value">—</span></div><canvas id="dashboard-disk-chart" role="img" aria-label="Disk activity over time"></canvas><div class="legend"><span style="--legend-color:#4ade80">Read</span><span style="--legend-color:#fbbf24">Write</span><span style="--legend-color:#f472b6">Harbinger read</span></div></section>
 </div>
+<section class="settings-card" aria-labelledby="scan-progress-heading"><div class="section-heading"><div><h2 id="scan-progress-heading">Scan progress</h2><p class="section-description">Processed items for each library currently scanning.</p></div></div><div id="dashboard-scan-progress" class="scan-progress-list"></div><p id="dashboard-scan-empty" class="empty-note">No library scan is currently running.</p></section>
 <div class="dashboard-grid">
 <section class="settings-card" aria-labelledby="activity-heading"><div class="section-heading"><div><h2 id="activity-heading">Active work</h2><p class="section-description">Library scans and intro/credit detection currently running.</p></div></div><table id="dashboard-activities-table"><thead><tr><th>Type</th><th>Item</th><th>Location</th><th>Elapsed</th></tr></thead><tbody id="dashboard-activities-body"></tbody></table><p id="dashboard-activities-empty" class="empty-note">No active scans or detection tasks.</p></section>
 <section class="settings-card" aria-labelledby="library-heading"><div class="section-heading"><div><h2 id="library-heading">Library</h2><p class="section-description">Configured content and stored skip markers.</p></div></div><dl class="stat-list"><div class="stat-row"><dt>Libraries</dt><dd id="dashboard-library-count">—</dd></div><div class="stat-row"><dt>Audiobooks</dt><dd id="dashboard-audiobook-count">—</dd></div><div class="stat-row"><dt>Movies</dt><dd id="dashboard-movie-count">—</dd></div><div class="stat-row"><dt>TV series</dt><dd id="dashboard-series-count">—</dd></div><div class="stat-row"><dt>Media items</dt><dd id="dashboard-media-count">—</dd></div><div class="stat-row"><dt>Stored markers</dt><dd id="dashboard-marker-count">—</dd></div><div class="stat-row"><dt>Markers added in 24h</dt><dd id="dashboard-marker-recent">—</dd></div><div class="stat-row"><dt>Last sample</dt><dd id="dashboard-updated">—</dd></div></dl></section>
@@ -10894,6 +11050,49 @@ fn dashboard_script() -> &'static str {
     empty.hidden = rows.length > 0;
   }
 
+  function renderScans() {
+    const list = document.querySelector("#dashboard-scan-progress");
+    const empty = document.querySelector("#dashboard-scan-empty");
+    if (!list || !empty) return;
+    const scans = latest.scans || [];
+    list.replaceChildren();
+    const makeRow = (label, processed, total, totalRow) => {
+      const row = document.createElement("div");
+      row.className = totalRow ? "scan-progress-row scan-progress-total" : "scan-progress-row";
+      const header = document.createElement("div");
+      header.className = "scan-progress-header";
+      const name = document.createElement("span");
+      name.textContent = label;
+      const count = document.createElement("span");
+      count.textContent = `${processed} / ${total}`;
+      header.append(name, count);
+      const bar = document.createElement("div");
+      bar.className = "scan-progress-bar";
+      bar.setAttribute("role", "progressbar");
+      bar.setAttribute("aria-valuemin", "0");
+      bar.setAttribute("aria-valuemax", String(total));
+      bar.setAttribute("aria-valuenow", String(processed));
+      const fill = document.createElement("span");
+      fill.style.width = total > 0 ? `${Math.min(100, (processed / total) * 100)}%` : "0%";
+      bar.append(fill);
+      row.append(header, bar);
+      list.append(row);
+    };
+    let processed = 0;
+    let total = 0;
+    for (const scan of scans) {
+      const scanProcessed = Number(scan.processed) || 0;
+      const scanTotal = Number(scan.total) || 0;
+      processed += scanProcessed;
+      total += scanTotal;
+      makeRow(`${scan.library || "Library"} — ${scan.phase || "Scanning"}`, scanProcessed, scanTotal, false);
+    }
+    if (scans.length > 1) {
+      makeRow("All libraries", processed, total, true);
+    }
+    empty.hidden = scans.length > 0;
+  }
+
   function render() {
     if (!latest) return;
     const current = latest.current || {};
@@ -10917,6 +11116,7 @@ fn dashboard_script() -> &'static str {
       document.querySelector("#dashboard-activities-empty"),
       (latest.activities || []).map(activity => [activity.kind, activity.title, activity.detail, `${activity.elapsed_seconds}s`]),
     );
+    renderScans();
     fillRows(
       document.querySelector("#dashboard-disks-body"),
       document.querySelector("#dashboard-disks-empty"),

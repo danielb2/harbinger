@@ -42,6 +42,7 @@ pub fn parse_subtitles(input: &str) -> Result<Vec<Cue>, String> {
     Ok(cues)
 }
 
+#[cfg(test)]
 pub fn bilingual_vtt(cues: &[Cue], first: &[String], second: &[String]) -> Result<String, String> {
     if cues.len() != first.len() || cues.len() != second.len() {
         return Err("Translation response did not match the subtitle cue count".to_owned());
@@ -59,6 +60,7 @@ pub fn bilingual_vtt(cues: &[Cue], first: &[String], second: &[String]) -> Resul
     Ok(output)
 }
 
+#[cfg(test)]
 fn vtt_time(time: &str) -> String {
     time.replace(',', ".")
 }
@@ -66,13 +68,6 @@ fn escape_vtt(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace("-->", "—›")
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct CueCheckpoint {
-    index: usize,
-    first: Option<String>,
-    second: Option<String>,
 }
 
 /// Translate subtitles incrementally into a WebVTT checkpoint beside the video.
@@ -443,50 +438,6 @@ async fn append_staged_vtt_cue(
     tokio::fs::write(output_path, output)
         .await
         .map_err(|_| "Could not save subtitle checkpoint in the media folder".to_owned())
-}
-
-pub async fn migrate_legacy_checkpoint_to_vtt(
-    source_contents: &str,
-    legacy_checkpoint_path: &Path,
-    output_part_path: &Path,
-) -> Result<(), String> {
-    let source_cues = parse_subtitles(source_contents)?;
-    let contents = match tokio::fs::read_to_string(legacy_checkpoint_path).await {
-        Ok(contents) => contents,
-        Err(_) => return Err("Could not read previous subtitle progress".to_owned()),
-    };
-    let mut records = Vec::new();
-    for line in contents.lines() {
-        let Ok(record) = serde_json::from_str::<CueCheckpoint>(line) else {
-            break;
-        };
-        let index = record.index;
-        if index > records.len() || index >= source_cues.len() {
-            break;
-        }
-        if index == records.len() {
-            records.push(record);
-        } else {
-            records[index] = record;
-        }
-    }
-    let completed = records
-        .iter()
-        .take_while(|record| record.first.is_some() && record.second.is_some())
-        .count();
-    let records = records.into_iter().take(completed).collect::<Vec<_>>();
-    let first = records
-        .iter()
-        .map(|record| record.first.clone().unwrap_or_default())
-        .collect::<Vec<_>>();
-    let second = records
-        .iter()
-        .map(|record| record.second.clone().unwrap_or_default())
-        .collect::<Vec<_>>();
-    let vtt = bilingual_vtt(&source_cues[..completed], &first, &second)?;
-    tokio::fs::write(output_part_path, vtt)
-        .await
-        .map_err(|_| "Could not migrate subtitle progress into the media folder".to_owned())
 }
 
 #[cfg(test)]

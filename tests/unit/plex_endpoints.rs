@@ -1,10 +1,10 @@
 use super::{
     build_app, build_plex_listener_app, build_web_listener_app, group_fingerprint, introdb,
-    introdb_lookup_needed, load_cached_media, markers, media_fingerprint, migrate_library_model,
-    open_database, persist_media_records, plex_external_subtitle_id, plex_part_id,
-    plex_remux_audio_mode, sidebar_nav_with_settings, store_introdb_segments,
-    store_missing_introdb_lookup, sync_config_libraries, sync_marker_sidecars, AppState, Config,
-    ConfigLibrary, Media, PlexTls, SkipMode,
+    introdb_lookup_needed, load_cached_media, markers, media_fingerprint, open_database,
+    persist_media_records, plex_external_subtitle_id, plex_part_id, plex_remux_audio_mode,
+    sidebar_nav_with_settings, store_introdb_segments, store_missing_introdb_lookup,
+    sync_config_libraries, sync_marker_sidecars, AppState, Config, ConfigLibrary, Media, PlexTls,
+    SkipMode,
 };
 use argon2::{password_hash::PasswordHash, Argon2, PasswordVerifier};
 use axum::{
@@ -123,10 +123,10 @@ fn fixture() -> Fixture {
     let config_path = config_dir.join("config.toml");
     let (db, machine_identifier) = open_database(&config_path).unwrap();
     authorize_test_fixture(&db);
-    migrate_library_model(&db).unwrap();
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
         kind: "movie".to_owned(),
+        enabled: true,
         folders: vec![media_dir.clone()],
         show_recently_added: true,
         show_continue_watching: true,
@@ -395,12 +395,12 @@ fn tv_fixture() -> Fixture {
     let config_path = config_dir.join("config.toml");
     let (db, machine_identifier) = open_database(&config_path).unwrap();
     authorize_test_fixture(&db);
-    migrate_library_model(&db).unwrap();
     let config = Config {
         bind: "127.0.0.1:0".to_owned(),
         libraries: vec![ConfigLibrary {
             name: "Shows".to_owned(),
             kind: "tv".to_owned(),
+            enabled: true,
             folders: vec![media_dir.clone()],
             show_recently_added: true,
             show_continue_watching: true,
@@ -1111,17 +1111,24 @@ async fn settings_logs_tab_displays_recent_events() {
     assert!(body.contains("id=\"settings-logs-copy-status\""));
     assert!(body.contains("id=\"settings-logs-download\""));
     assert!(body.contains("href=\"/settings/logs/download\""));
-    assert!(body.contains("Download the recent log history as a text file"));
+    assert!(body.contains("aria-label=\"Download log history\""));
+    assert!(body.contains("aria-label=\"Copy visible log entries\""));
     assert!(body.contains("action=\"/settings/logs/level\""));
-    assert!(body.contains("id=\"settings-logs-download\""));
+    assert!(body.contains("id=\"settings-logs-level\""));
+    assert!(body.contains("Log level"));
     assert!(body.contains("id=\"settings-logs-clear\""));
+    assert!(body.contains("aria-label=\"Clear log\""));
     assert!(body.contains("action=\"/settings/logs/clear\""));
-    assert!(body.contains("visibleLogLines.slice()"));
+    assert!(body.contains("visibleLogLines.map(localLogLine)"));
     assert!(body.contains("navigator.clipboard?.writeText"));
     assert!(body.contains(".log-timestamp"));
     assert!(body.contains(".log-tag-source"));
-    assert!(body.contains("ts=\""));
-    assert!(body.contains("level=(TRACE|DEBUG|INFO|WARN|ERROR)"));
+    assert!(body.contains("const logTimestampPattern = /^(\\d\\d\\d\\d-\\d\\d-\\d\\d"));
+    assert!(body.contains("\\[(TRC|DBG|INF|WRN|ERR)\\]"));
+    assert!(body.contains("localLogTimestamp(parts[1], parts[2])"));
+    assert!(body.contains("const threshold = levelThreshold(logLevelSelect.value)"));
+    assert!(body.contains("lineLevelRank(line)"));
+    assert!(body.contains("logLevelSelect.addEventListener('change'"));
     assert!(body.contains(".log-level-info"));
     assert!(body.contains(".log-level-warn"));
     assert!(body.contains(".log-level-error"));
@@ -1134,6 +1141,17 @@ async fn settings_logs_tab_displays_recent_events() {
     assert!(body.contains("Reverse filter (show non-matching)"));
     assert!(body.contains("id=\"settings-logs-live\""));
     assert!(body.contains("id=\"settings-logs-follow\""));
+    assert!(body.contains("id=\"settings-logs-pause\""));
+    assert!(body.contains("aria-label=\"Pause log updates\""));
+    assert!(body.contains("aria-pressed=\"false\""));
+    assert!(body.contains("classList.toggle('is-paused', paused)"));
+    assert!(body.contains(".log-icon-button.is-paused"));
+    assert!(body.contains("class=\"log-actions\""));
+    assert!(body.contains("class=\"log-search-field\""));
+    assert!(body.contains("title=\"Reverse filter (show non-matching)\""));
+    assert!(body.contains("> Reverse</label>"));
+    assert!(body.contains("const setLogPaused"));
+    assert!(body.contains("if (!logsPaused) filterLogs();"));
     assert!(body.contains("/settings/logs/socket"));
     assert!(!body.contains(">Refresh</a>"));
     assert!(body.contains("<div class=\"settings-stack\" style=\"display:none\">"));
@@ -1221,7 +1239,7 @@ async fn settings_log_download_keeps_history_beyond_the_live_buffer() {
 }
 
 #[tokio::test]
-async fn settings_logs_can_toggle_debug_level() {
+async fn settings_logs_can_select_the_lowest_visible_level() {
     let _log_guard = LOG_TEST_LOCK.lock().await;
     let fixture = fixture();
     let _ = super::set_log_level("info");
@@ -1230,7 +1248,7 @@ async fn settings_logs_can_toggle_debug_level() {
         &fixture.app,
         Method::POST,
         "/settings/logs/level",
-        "level=debug",
+        "level=trace",
     )
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -1238,7 +1256,7 @@ async fn settings_logs_can_toggle_debug_level() {
         response.headers()[header::LOCATION].to_str().unwrap(),
         "/settings?tab=logs"
     );
-    assert!(super::debug_logging_enabled());
+    assert_eq!(super::current_log_level(), "trace");
     let page = send(
         &fixture.app,
         Method::GET,
@@ -1248,7 +1266,31 @@ async fn settings_logs_can_toggle_debug_level() {
     .await;
     let body = to_bytes(page.into_body(), usize::MAX).await.unwrap();
     let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(body.contains("Disable debug"));
+    assert!(body.contains("Log level"));
+    assert!(body.contains("<option value=\"error\">Error</option>"));
+    assert!(body.contains("<option value=\"trace\" selected>Trace</option>"));
+    assert!(body.find("value=\"error\"").unwrap() < body.find("value=\"trace\"").unwrap());
+    assert!(body.contains("aria-label=\"Clear log\""));
+
+    let response = send_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/logs/level",
+        "level=error",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(super::current_log_level(), "error");
+    let page = send(
+        &fixture.app,
+        Method::GET,
+        "/settings?tab=logs",
+        Body::empty(),
+    )
+    .await;
+    let body = to_bytes(page.into_body(), usize::MAX).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("<option value=\"error\" selected>Error</option>"));
 
     let response = send_form(
         &fixture.app,
@@ -1258,7 +1300,7 @@ async fn settings_logs_can_toggle_debug_level() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert!(!super::debug_logging_enabled());
+    assert_eq!(super::current_log_level(), "info");
 }
 
 #[tokio::test]
@@ -1377,12 +1419,10 @@ async fn library_rename_rejects_blank_names_and_unknown_libraries() {
 async fn plex_artwork_serves_config_sidecar_cover() {
     let fixture = fixture();
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
-    let artwork_dir = fixture
-        .state
-        .config_path
+    let artwork_dir = super::config_metadata_sidecar_path(&fixture.state, "1-1")
         .parent()
         .unwrap()
-        .join(".hbgr/1-1");
+        .to_path_buf();
     std::fs::create_dir_all(&artwork_dir).unwrap();
     std::fs::write(artwork_dir.join("cover.jpg"), b"cover bytes").unwrap();
 
@@ -1440,6 +1480,66 @@ async fn generated_video_frame_cover_is_cached_and_reused() {
 }
 
 #[tokio::test]
+async fn tv_artwork_uses_the_earliest_episode_object_directory() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.metadata_storage = "config".to_owned();
+        config.libraries[0].kind = "tv".to_owned();
+    }
+    let show = fixture.root.join("media/Show");
+    let season = show.join("season.01");
+    std::fs::create_dir_all(&season).unwrap();
+    let first_path = season.join("e01.mkv");
+    let second_path = season.join("e02.mkv");
+    std::fs::write(&first_path, b"first").unwrap();
+    std::fs::write(&second_path, b"second").unwrap();
+    let first = Media {
+        id: "1-1".to_owned(),
+        title: "e01".to_owned(),
+        path: first_path,
+        size: 5,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+    };
+    let second = Media {
+        id: "1-2".to_owned(),
+        title: "e02".to_owned(),
+        path: second_path,
+        size: 6,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+    };
+    // Put the later episode first in the snapshot. Artwork must still be read
+    // from the deterministic group representative, not the snapshot order.
+    *fixture.state.media.write().unwrap() = Arc::new(vec![second.clone(), first.clone()]);
+    let key = super::database_media_key(1, &first.id);
+    let cover_path = super::config_metadata_sidecar_path(&fixture.state, &key)
+        .parent()
+        .unwrap()
+        .join("cover.jpg");
+    std::fs::create_dir_all(cover_path.parent().unwrap()).unwrap();
+    std::fs::write(&cover_path, b"tv cover").unwrap();
+
+    let app = build_web_listener_app(fixture.state.clone())
+        .layer(axum::middleware::from_fn(inject_test_cookie));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/web/artwork/media/1-2/cover")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), b"tv cover");
+}
+
+#[tokio::test]
 async fn other_video_cover_upload_overrides_artwork() {
     let fixture = fixture();
     fixture.config.lock().unwrap().libraries[0].kind = "other".to_owned();
@@ -1491,12 +1591,10 @@ async fn other_video_cover_upload_respects_config_storage_mode() {
     .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert!(!media_cover.exists());
-    let config_cover = fixture
-        .state
-        .config_path
+    let config_cover = super::config_metadata_sidecar_path(&fixture.state, "1-1")
         .parent()
         .unwrap()
-        .join(".hbgr/1-1/cover.jpg");
+        .join("cover.jpg");
     assert_eq!(std::fs::read(config_cover).unwrap(), cover);
 
     let artwork = send(
@@ -1573,12 +1671,10 @@ async fn plex_section_composite_serves_library_artwork() {
 async fn hbweb_serves_config_sidecar_banner() {
     let fixture = fixture();
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
-    let artwork_dir = fixture
-        .state
-        .config_path
+    let artwork_dir = super::config_metadata_sidecar_path(&fixture.state, "1-1")
         .parent()
         .unwrap()
-        .join(".hbgr/1-1");
+        .to_path_buf();
     std::fs::create_dir_all(&artwork_dir).unwrap();
     std::fs::write(artwork_dir.join("banner.jpg"), b"banner bytes").unwrap();
 
@@ -2277,6 +2373,7 @@ async fn manual_scan_updates_web_and_plex_inventory_without_changing_existing_id
         .push(super::ConfigLibrary {
             name: "Other videos".to_owned(),
             kind: "other".to_owned(),
+            enabled: true,
             folders: vec![second_media_dir],
             show_recently_added: true,
             show_continue_watching: true,
@@ -3703,9 +3800,16 @@ async fn web_audiobook_cover_upload_respects_config_storage_mode() {
         .join("Author One")
         .join("Book One");
     assert!(!book_dir.join(".hbgr").exists());
-    let config_covers = std::fs::read_dir(fixture.root.join("config/.hbgr"))
+    let config_covers = std::fs::read_dir(fixture.root.join("config/data"))
         .unwrap()
         .flatten()
+        .flat_map(|shard| {
+            std::fs::read_dir(shard.path())
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+        })
         .map(|entry| entry.path().join("cover.png"))
         .filter(|path| path.is_file())
         .collect::<Vec<_>>();
@@ -5773,7 +5877,7 @@ async fn plex_selecting_generate_stream_starts_generation_and_persists_the_sourc
     let fixture = fixture();
     let media = fixture.state.media.read().unwrap()[0].clone();
     let translated_id = super::plex_translated_subtitle_id(&media, "en", "vi");
-    let source_stream_id =
+    let _source_stream_id =
         super::bilingual_generation_source_stream_id(&fixture.state, &media, translated_id)
             .await
             .expect("fixture should have an English source subtitle");
@@ -6750,7 +6854,8 @@ async fn library_media_view_starts_with_flat_cover_cards_and_progress() {
     .unwrap();
     assert!(body.contains("Cover for Demo"));
     assert!(body.contains("/web/artwork/media/1-1/cover"));
-    assert!(body.contains("/?library=0&amp;path=&amp;play=Demo.mkv"));
+    let movie_nav = crate::media_store::short_id("1-1");
+    assert!(body.contains(&format!("/?library=0&amp;id={movie_nav}")));
     assert!(body.contains("class=\"media-card-progress-row\""));
     assert!(body.contains("class=\"media-card-percent\""));
     assert!(body.contains("margin: .3rem 0 0"));
@@ -6798,12 +6903,13 @@ async fn web_library_combines_multiple_folders_and_streams_from_the_selected_fol
     )
     .unwrap();
     assert!(body.contains("Second Folder Movie"));
-    assert!(body.contains("&amp;folder=1&amp;path=&amp;play=Second.mkv"));
+    let second_nav = crate::media_store::short_id("1-2");
+    assert!(body.contains(&format!("&amp;folder=1&amp;id={second_nav}")));
 
     let response = send(
         &fixture.app,
         Method::GET,
-        "/?library=0&folder=1&path=&play=Second.mkv",
+        &format!("/?library=0&folder=1&id={second_nav}"),
         Body::empty(),
     )
     .await;
@@ -6888,7 +6994,8 @@ async fn web_tv_library_lists_and_navigates_shows_from_all_folders() {
     )
     .unwrap();
     assert!(body.contains("Another Show"));
-    assert!(body.contains("folder=1&amp;path=Another%20Show"));
+    let show_nav = crate::media_store::short_id("tv-second");
+    assert!(body.contains(&format!("folder=1&amp;id={show_nav}&amp;view=show")));
     assert!(body.contains("media-card-unwatched"));
 
     let response = send(
@@ -7682,6 +7789,23 @@ async fn tv_fix_match_rejects_invalid_show_paths_without_calling_tmdb() {
 }
 
 #[tokio::test]
+async fn tv_fix_match_accepts_episode_paths_and_uses_show_folder() {
+    let fixture = tv_fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/tv-match/search?library=0&path=Example%20Show%2FSeason%2001%2FExample.Show.S01E01.Pilot.mkv&query=Example",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("Add a TMDB bearer token"));
+    assert!(!body.contains("Invalid TV show path"));
+}
+
+#[tokio::test]
 async fn tv_season_without_description_has_no_empty_metadata_panel() {
     let fixture = tv_fixture();
     let response = send(
@@ -7707,12 +7831,10 @@ async fn tv_season_without_description_has_no_empty_metadata_panel() {
 async fn config_sidecar_metadata_renders_in_the_selected_movie_view() {
     let fixture = fixture();
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
-    let sidecar_dir = fixture
-        .state
-        .config_path
+    let sidecar_dir = super::config_metadata_sidecar_path(&fixture.state, "1-1")
         .parent()
         .unwrap()
-        .join(".hbgr/1-1");
+        .to_path_buf();
     std::fs::create_dir_all(&sidecar_dir).unwrap();
     std::fs::write(
         sidecar_dir.join("data.json"),
@@ -7898,52 +8020,6 @@ fn metadata_sidecar_reads_prefer_selected_location_and_fall_back() {
 }
 
 #[test]
-fn legacy_database_metadata_migrates_to_config_sidecars() {
-    let fixture = fixture();
-    fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
-    let media = super::media_snapshot(&fixture.state)
-        .iter()
-        .find(|media| media.path.ends_with("Demo.mkv"))
-        .unwrap()
-        .clone();
-    let media_key = super::database_media_key(1, &media.id);
-    let legacy_media_key = format!("1-{media_key}");
-    let serialized = serde_json::json!({
-        "id": 4242,
-        "title": "Legacy match",
-        "overview": "Preserved description"
-    })
-    .to_string();
-    {
-        let connection = fixture.db.lock().unwrap();
-        connection
-            .execute_batch("ALTER TABLE media ADD COLUMN metadata_json TEXT")
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO media (media_key, path, title, metadata_json) VALUES (?1, ?2, ?3, ?4)",
-                [
-                    legacy_media_key.as_str(),
-                    media.path.to_str().unwrap(),
-                    "Demo",
-                    serialized.as_str(),
-                ],
-            )
-            .unwrap();
-    }
-
-    super::migrate_legacy_database_metadata(&fixture.state);
-
-    assert_eq!(
-        super::read_config_metadata(&fixture.state, &media_key).unwrap()["id"],
-        4242
-    );
-    let root = fixture.root.join("media");
-    let group_path = super::metadata_group_path(&root, &media.path, "movie");
-    assert!(!super::metadata_sidecar_info_path(&group_path).is_file());
-}
-
-#[test]
 fn media_cards_use_the_selected_media_cover_and_path() {
     let movie = super::Media {
         id: "1-42".to_owned(),
@@ -7963,6 +8039,7 @@ fn media_cards_use_the_selected_media_cover_and_path() {
     let movie_config = super::ConfigLibrary {
         name: "Films".to_owned(),
         kind: "movie".to_owned(),
+        enabled: true,
         folders: vec![PathBuf::from("Films")],
         show_recently_added: true,
         show_continue_watching: true,
@@ -8009,7 +8086,8 @@ fn media_cards_use_the_selected_media_cover_and_path() {
         "style=\"box-sizing:border-box;height:4rem;padding-top:0;gap:0;grid-template-rows:1rem 1rem 1rem 1rem\""
     ));
     assert!(movie_card.contains("grid-row:4;height:1rem"));
-    assert!(movie_card.contains("path=Films&amp;play=Films%2FDemo%20Movie.mkv"));
+    let movie_nav = crate::media_store::short_id("1-42");
+    assert!(movie_card.contains(&format!("id={movie_nav}")));
     assert!(movie_card.contains("Cover for Demo Movie"));
     assert!(movie_card.contains(
         "class=\"media-card-title\" title=\"Demo Movie\" style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\">Demo Movie</span>"
@@ -8032,6 +8110,7 @@ fn media_cards_use_the_selected_media_cover_and_path() {
     let tv_config = super::ConfigLibrary {
         name: "Shows".to_owned(),
         kind: "tv".to_owned(),
+        enabled: true,
         folders: vec![PathBuf::from("Shows")],
         show_recently_added: true,
         show_continue_watching: true,
@@ -8486,24 +8565,6 @@ async fn library_creation_accepts_audiobooks_kind() {
     let settings_body = String::from_utf8(settings_body.to_vec()).unwrap();
     assert!(settings_body.contains("<option value=\"audiobooks\">Audiobooks</option>"));
     assert!(settings_body.contains("<span class=\"type-pill\">Audiobooks</span>"));
-}
-
-#[test]
-fn old_config_filename_migrates_to_the_new_name() {
-    let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-    let config_dir = std::env::temp_dir().join(format!(
-        "mplex-config-migration-{}-{id}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&config_dir).unwrap();
-    let old_path = config_dir.join("mplex.toml");
-    std::fs::write(&old_path, "bind = \"127.0.0.1:32400\"\n").unwrap();
-
-    let new_path = super::config_path_in_dir(&config_dir).unwrap();
-    assert_eq!(new_path.file_name().unwrap(), "config.toml");
-    assert!(!old_path.exists());
-    assert!(new_path.exists());
-    std::fs::remove_dir_all(config_dir).unwrap();
 }
 
 #[tokio::test]
@@ -10756,6 +10817,8 @@ async fn dashboard_settings_tab_shows_live_charts_without_entering_browse_naviga
         "id=\"dashboard-disk-chart\"",
         "id=\"dashboard-activities-body\"",
         "id=\"dashboard-disks-body\"",
+        "id=\"dashboard-scan-progress\"",
+        "id=\"dashboard-scan-empty\"",
         "fetch(\"/web/dashboard/stats\"",
         "window.__harbingerDashboardCleanup",
         "setInterval(refresh, 2000)",
@@ -10793,6 +10856,14 @@ async fn dashboard_stats_reports_samples_and_active_tasks() {
         "Example Show · Season 1",
         "Library: TV Shows",
     ));
+    fixture
+        .state
+        .metrics
+        .begin_scan("library-0", "Movies", "Scanning files", 10);
+    fixture
+        .state
+        .metrics
+        .update_scan("library-0", "Scanning files", 4, 10);
 
     let response = send(
         &fixture.app,
@@ -10814,6 +10885,10 @@ async fn dashboard_stats_reports_samples_and_active_tasks() {
     assert_eq!(activity["kind"], "intro detection");
     assert_eq!(activity["title"], "Example Show · Season 1");
     assert_eq!(activity["detail"], "Library: TV Shows");
+    let scan = &stats["scans"][0];
+    assert_eq!(scan["library"], "Movies");
+    assert_eq!(scan["processed"], 4);
+    assert_eq!(scan["total"], 10);
     assert!(stats["library"]["libraries"].as_u64().is_some());
     assert!(stats["library"]["media_items"].as_u64().is_some());
 }
@@ -11043,7 +11118,7 @@ fn config_storage_writes_marker_sidecar_only_to_config() {
     let media = fixture.state.media.read().unwrap().as_ref().clone();
     sync_marker_sidecars(&fixture.state, &media);
 
-    let config_sidecar = fixture.root.join("config/.hbgr/skip_markers.json");
+    let config_sidecar = fixture.root.join("config/data/skip_markers.json");
     assert!(config_sidecar.is_file());
     let sidecar: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&config_sidecar).unwrap()).unwrap();
@@ -11078,10 +11153,7 @@ fn config_storage_detection_export_writes_only_to_config() {
         super::export_marker_sidecar(&fixture.state, &media, &db, None).unwrap();
     }
 
-    assert!(fixture
-        .root
-        .join("config/.hbgr/skip_markers.json")
-        .is_file());
+    assert!(fixture.root.join("config/data/skip_markers.json").is_file());
     assert!(!fixture.root.join("media/.hbgr/skip_markers.json").exists());
 }
 
@@ -11231,6 +11303,7 @@ fn marker_fingerprints_ignore_local_identity_and_scan_revisions() {
     let library = ConfigLibrary {
         name: "Shows".to_owned(),
         kind: "tv".to_owned(),
+        enabled: true,
         folders: vec![root.clone()],
         show_recently_added: true,
         show_continue_watching: true,
@@ -11668,66 +11741,6 @@ async fn settings_user_password_change_syncs_the_web_sign_in() {
     assert!(Argon2::default()
         .verify_password(b"admin-new-password", &parsed)
         .is_ok());
-}
-
-#[test]
-fn legacy_watch_progress_migrates_to_admin_without_losing_newer_rows() {
-    assert_eq!(crate::harbinger::USER_ID, "admin");
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "harbinger-progress-migration-{}-{nonce}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let config_path = dir.join("config.toml");
-    {
-        let (db, _) = open_database(&config_path).unwrap();
-        db.execute(
-            "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES ('mplex-user', 'Demo.mkv', 2500, 10000, 0, 0, 200)",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES ('admin', 'Demo.mkv', 1000, 10000, 0, 0, 100)",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES ('mplex-user', 'Other.mkv', 500, 1000, 0, 0, 50)",
-            [],
-        )
-        .unwrap();
-    }
-    let (db, _) = open_database(&config_path).unwrap();
-    let merged = db
-        .query_row(
-            "SELECT position_ms, updated_at FROM watch_progress WHERE user_id = 'admin' AND media_key = 'Demo.mkv'",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .unwrap();
-    assert_eq!(merged, (2500, 200));
-    let copied = db
-        .query_row(
-            "SELECT position_ms FROM watch_progress WHERE user_id = 'admin' AND media_key = 'Other.mkv'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap();
-    assert_eq!(copied, 500);
-    let legacy_count = db
-        .query_row(
-            "SELECT COUNT(*) FROM watch_progress WHERE user_id = 'mplex-user'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap();
-    assert_eq!(legacy_count, 0);
-    drop(db);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
@@ -12217,6 +12230,7 @@ fn add_books_library(fixture: &Fixture, name: &str, directory: &Path) {
         config.libraries.push(ConfigLibrary {
             name: name.to_owned(),
             kind: "books".to_owned(),
+            enabled: true,
             folders: vec![canonical],
             show_recently_added: true,
             show_continue_watching: true,
@@ -12559,52 +12573,6 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let body = to_bytes(response.into_body(), 200_000).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("char=64"));
 
-    let legacy_key = crate::books::catalog::book_key(1, "Author/Book.epub");
-    fixture
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE book_reading_progress SET book_key = ?1 WHERE user_id = 'admin' AND book_key = ?2",
-            (&legacy_key, book_id.as_str()),
-        )
-        .unwrap();
-    let response = send(
-        &fixture.app,
-        Method::GET,
-        &format!("/?id={book_id}"),
-        Body::empty(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    eprintln!("IDBODY {}", &body[..body.len().min(300)]);
-    assert!(body.contains("data-offset=\"0.5\""));
-    assert!(body.contains("data-char-offset=\"42\""));
-    let legacy_bookmark = crate::books::progress::add_bookmark(
-        &fixture.state,
-        "admin",
-        &legacy_key,
-        1,
-        0,
-        0.4,
-        "Legacy bookmark",
-    )
-    .unwrap();
-    let bookmarks_by_id = format!("/web/book-bookmarks?id={book_id}");
-    let response = send(&fixture.app, Method::GET, &bookmarks_by_id, Body::empty()).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("Legacy bookmark"));
-    let response = send_json(
-        &fixture.app,
-        "/web/book-bookmarks/delete",
-        serde_json::json!({ "item_id": book_id, "id": legacy_bookmark }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-
     let mut matched = crate::audiobookshelf::providers::MatchedBook::default();
     matched.provider = "google".to_owned();
     matched.provider_id = "google-book-1".to_owned();
@@ -12621,7 +12589,6 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(
         crate::books::metadata::persist_match(
             &fixture.state,
-            1,
             &book,
             &matched,
             &client,
@@ -12653,7 +12620,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, 1, &book);
+    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, &book);
     assert!(crate::books::metadata::cover(&sidecar).is_some());
     crate::books::catalog::clear_cache();
     let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
@@ -12741,7 +12708,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let bytes = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     assert!(bytes.starts_with(b"PK"));
 
-    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, 1, &book);
+    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, &book);
     std::fs::create_dir_all(&sidecar).unwrap();
     let cover = sidecar.join("cover.png");
     std::fs::write(&cover, b"keep-me").unwrap();
@@ -12749,7 +12716,6 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(
         crate::books::metadata::persist_match(
             &fixture.state,
-            1,
             &book,
             &matched,
             &client,
@@ -12976,6 +12942,7 @@ async fn embedded_book_metadata_outranks_automatic_match_until_manual_override()
         config.libraries.push(ConfigLibrary {
             name: "Embedded Trust".to_owned(),
             kind: "books".to_owned(),
+            enabled: true,
             folders: vec![canonical_books],
             show_recently_added: false,
             show_continue_watching: false,
@@ -13009,7 +12976,6 @@ async fn embedded_book_metadata_outranks_automatic_match_until_manual_override()
     assert!(
         crate::books::metadata::persist_match(
             &fixture.state,
-            library_index,
             &book,
             &matched,
             &client,
@@ -13034,7 +13000,6 @@ async fn embedded_book_metadata_outranks_automatic_match_until_manual_override()
     assert!(
         crate::books::metadata::persist_match(
             &fixture.state,
-            library_index,
             &book,
             &matched,
             &client,
@@ -13071,6 +13036,7 @@ async fn book_related_endpoint_finds_matching_audiobook() {
         config.libraries.push(ConfigLibrary {
             name: "Ebooks".to_owned(),
             kind: "books".to_owned(),
+            enabled: true,
             folders: vec![canonical_books],
             show_recently_added: true,
             show_continue_watching: true,
@@ -13141,6 +13107,7 @@ async fn cross_reference_links_every_medium_in_both_directions() {
         config.libraries.push(ConfigLibrary {
             name: "Ebooks".to_owned(),
             kind: "books".to_owned(),
+            enabled: true,
             folders: vec![canonical(&books_dir)],
             show_recently_added: true,
             show_continue_watching: true,
@@ -13157,6 +13124,7 @@ async fn cross_reference_links_every_medium_in_both_directions() {
         config.libraries.push(ConfigLibrary {
             name: "Films".to_owned(),
             kind: "movie".to_owned(),
+            enabled: true,
             folders: vec![canonical(&movie_dir)],
             show_recently_added: true,
             show_continue_watching: true,
@@ -13178,6 +13146,7 @@ async fn cross_reference_links_every_medium_in_both_directions() {
         config.libraries.push(ConfigLibrary {
             name: "Shows".to_owned(),
             kind: "tv".to_owned(),
+            enabled: true,
             folders: vec![canonical(&tv_dir)],
             show_recently_added: true,
             show_continue_watching: true,
@@ -13324,6 +13293,7 @@ async fn nested_book_folders_do_not_duplicate_a_book() {
         config.libraries.push(ConfigLibrary {
             name: "Nested Ebooks".to_owned(),
             kind: "books".to_owned(),
+            enabled: true,
             folders: vec![
                 std::fs::canonicalize(&nested).unwrap(),
                 std::fs::canonicalize(&books_dir).unwrap(),
@@ -13356,13 +13326,19 @@ async fn book_rename_keeps_content_identity_and_sidecar_metadata() {
     let books_dir = fixture.root.join("rename-books");
     let old_path = books_dir.join("Author/Old Name.epub");
     write_test_epub_named(&old_path, "Embedded Title", "Embedded Author");
-    let legacy_sidecar = books_dir.join("Author/.hbgr/books/Old Name.epub");
-    std::fs::create_dir_all(&legacy_sidecar).unwrap();
+    let content_hash = crate::books::catalog::file_content_hash(&old_path).unwrap();
+    let sidecar_library_index = fixture.config.lock().unwrap().libraries.len();
+    let book_object_id =
+        crate::books::catalog::content_book_id(sidecar_library_index, &content_hash);
+    let hashed_sidecar = books_dir.join(format!("Author/.hbgr/objects/{book_object_id}"));
+    std::fs::create_dir_all(&hashed_sidecar).unwrap();
     std::fs::write(
-        legacy_sidecar.join("metadata.json"),
+        hashed_sidecar.join("metadata.json"),
         serde_json::json!({
+            "id": book_object_id,
             "title": "Manual Title",
             "authors": ["Manual Author"],
+            "contentHash": content_hash,
             "matchManual": true
         })
         .to_string(),
@@ -13374,6 +13350,7 @@ async fn book_rename_keeps_content_identity_and_sidecar_metadata() {
         config.libraries.push(ConfigLibrary {
             name: "Rename Ebooks".to_owned(),
             kind: "books".to_owned(),
+            enabled: true,
             folders: vec![std::fs::canonicalize(&books_dir).unwrap()],
             show_recently_added: true,
             show_continue_watching: true,
@@ -13398,10 +13375,7 @@ async fn book_rename_keeps_content_identity_and_sidecar_metadata() {
     assert_eq!(book.title, "Manual Title");
     assert_eq!(book.author.as_deref(), Some("Manual Author"));
     let book_id = book.id.clone();
-    let prefix = book.content_hash.chars().take(7).collect::<String>();
-    let hashed_sidecar = books_dir.join(format!("Author/.hbgr/books/{prefix}-Old Name.epub"));
     assert!(hashed_sidecar.is_dir());
-    assert!(!legacy_sidecar.exists());
 
     let response = send_json(
         &fixture.app,
@@ -13426,8 +13400,7 @@ async fn book_rename_keeps_content_identity_and_sidecar_metadata() {
     assert_eq!(renamed.rel_path, "Author/New Name.epub");
     assert_eq!(renamed.title, "Manual Title");
     assert_eq!(renamed.author.as_deref(), Some("Manual Author"));
-    let renamed_sidecar = books_dir.join(format!("Author/.hbgr/books/{prefix}-New Name.epub"));
-    assert!(renamed_sidecar.is_dir());
+    assert!(hashed_sidecar.is_dir());
 
     let response = send(
         &fixture.app,

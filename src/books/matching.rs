@@ -19,11 +19,20 @@ pub(crate) async fn match_library(
         return 0;
     };
     let mut matched_count = 0usize;
-    for book in catalog.for_library(library_index) {
+    let books = catalog.for_library(library_index).collect::<Vec<_>>();
+    let total = books.len() as u64;
+    let scan_key = format!("library-{library_index}");
+    state
+        .metrics
+        .begin_scan(&scan_key, &library.name, "Matching books", total);
+    for (index, book) in books.iter().enumerate() {
+        state
+            .metrics
+            .update_scan(&scan_key, "Matching books", index as u64, total);
         if book.error.is_some() {
             continue;
         }
-        let dir = metadata::sidecar_dir(state, library_index, book);
+        let dir = metadata::sidecar_dir(state, book);
         let stored = metadata::read(&dir);
         let already_matched = stored.as_ref().is_some_and(|metadata| {
             metadata
@@ -43,7 +52,6 @@ pub(crate) async fn match_library(
             Some(matched) => {
                 if metadata::persist_match(
                     state,
-                    library_index,
                     book,
                     &matched,
                     &client,
@@ -65,6 +73,10 @@ pub(crate) async fn match_library(
             None => metadata::record_attempt(&dir),
         }
     }
+    state
+        .metrics
+        .update_scan(&scan_key, "Matching books", total, total);
+    state.metrics.finish_scan(&scan_key);
     matched_count
 }
 

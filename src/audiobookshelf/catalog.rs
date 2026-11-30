@@ -1,6 +1,5 @@
 use super::scanner::{self, BookFiles, ParsedBookPath};
-use crate::harbinger::{database_media_key, is_audiobook_library, is_hidden_path, AppState};
-use serde::{Deserialize, Serialize};
+use crate::harbinger::{is_audiobook_library, is_hidden_path, AppState};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -147,48 +146,41 @@ static CATALOG_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
 static CATALOG_BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 type AudioDurationCache = Mutex<HashMap<PathBuf, (u64, i64, Option<f64>)>>;
 static AUDIO_DURATION_CACHE: OnceLock<AudioDurationCache> = OnceLock::new();
-static AUDIO_DURATION_CACHE_LOADED: Mutex<Option<PathBuf>> = Mutex::new(None);
+static AUDIO_DURATION_CACHE_LOADED: AtomicBool = AtomicBool::new(false);
 static AUDIO_DURATION_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
 static CATALOG_REFRESH_RUNNING: AtomicBool = AtomicBool::new(false);
 
-#[derive(Serialize, Deserialize)]
-struct StoredAudioDuration {
-    size: u64,
-    modified: i64,
-    duration: Option<f64>,
-}
-
-fn audio_duration_cache_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("audio-durations.json")
-}
-
-fn load_audio_duration_cache(path: &Path) {
-    let already_loaded = AUDIO_DURATION_CACHE_LOADED
-        .lock()
-        .ok()
-        .is_some_and(|loaded| loaded.as_deref() == Some(path));
-    if already_loaded {
+fn load_audio_duration_cache(state: &AppState) {
+    if AUDIO_DURATION_CACHE_LOADED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let parsed = fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<HashMap<String, StoredAudioDuration>>(&raw).ok())
-        .unwrap_or_default();
+    let Ok(db) = state.db.lock() else {
+        return;
+    };
+    let Ok(mut statement) =
+        db.prepare("SELECT path, size, modified, duration FROM audio_durations")
+    else {
+        return;
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Option<f64>>(3)?,
+        ))
+    }) else {
+        return;
+    };
     let cache = AUDIO_DURATION_CACHE.get_or_init(Default::default);
     if let Ok(mut guard) = cache.lock() {
-        for (path, entry) in parsed {
-            guard.insert(
-                PathBuf::from(path),
-                (entry.size, entry.modified, entry.duration),
-            );
+        for row in rows.flatten() {
+            guard.insert(PathBuf::from(row.0), (row.1, row.2, row.3));
         }
-    }
-    if let Ok(mut loaded) = AUDIO_DURATION_CACHE_LOADED.lock() {
-        *loaded = Some(path.to_path_buf());
     }
 }
 
-fn save_audio_duration_cache(path: &Path) {
+fn save_audio_duration_cache(state: &AppState) {
     if !AUDIO_DURATION_CACHE_DIRTY.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -199,23 +191,32 @@ fn save_audio_duration_cache(path: &Path) {
             .map(|(path, (size, modified, duration))| {
                 (
                     path.to_string_lossy().into_owned(),
-                    StoredAudioDuration {
-                        size: *size,
-                        modified: *modified,
-                        duration: *duration,
-                    },
+                    *size,
+                    *modified,
+                    *duration,
                 )
             })
-            .collect::<HashMap<_, _>>(),
+            .collect::<Vec<_>>(),
         Err(_) => return,
     };
-    let Ok(bytes) = serde_json::to_vec(&snapshot) else {
+    let Ok(mut db) = state.db.lock() else {
         return;
     };
-    let temporary = path.with_extension("json.tmp");
-    if fs::write(&temporary, bytes).is_ok() {
-        let _ = fs::rename(&temporary, path);
+    let Ok(transaction) = db.transaction() else {
+        return;
+    };
+    for (path, size, modified, duration) in snapshot {
+        let _ = transaction.execute(
+            "INSERT INTO audio_durations (path, size, modified, duration)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(path) DO UPDATE SET
+                size = excluded.size,
+                modified = excluded.modified,
+                duration = excluded.duration",
+            rusqlite::params![path, size, modified, duration],
+        );
     }
+    let _ = transaction.commit();
 }
 
 pub(crate) fn refresh_catalog_in_background(state: AppState) {
@@ -353,15 +354,14 @@ impl Catalog {
         let cover_settings = CoverSettings {
             config_mode: config.metadata_storage == "config",
             config_dir: state
-                .subtitle_checkpoints_dir
+                .config_path
                 .parent()
-                .unwrap_or(state.subtitle_checkpoints_dir.as_path())
+                .unwrap_or_else(|| std::path::Path::new("."))
                 .to_path_buf(),
         };
-        let duration_cache = audio_duration_cache_path(&cover_settings.config_dir);
-        load_audio_duration_cache(&duration_cache);
+        load_audio_duration_cache(state);
         let catalog = Arc::new(build_catalog(&config.libraries, &cover_settings));
-        save_audio_duration_cache(&duration_cache);
+        save_audio_duration_cache(state);
         if let Ok(mut guard) = cache.lock() {
             *guard = Some(CacheEntry {
                 key,
@@ -754,9 +754,9 @@ fn stored_metadata_path(
         return Some(fallback);
     }
     if !book.is_file {
-        let legacy = book.path.join("metadata.json");
-        if legacy.is_file() {
-            return Some(legacy);
+        let item_metadata = book.path.join("metadata.json");
+        if item_metadata.is_file() {
+            return Some(item_metadata);
         }
     }
     None
@@ -764,22 +764,25 @@ fn stored_metadata_path(
 
 fn sidecar_dir(
     settings: &CoverSettings,
-    source_index: usize,
+    _source_index: usize,
     item_id: &str,
     item_path: &Path,
     is_file: bool,
 ) -> PathBuf {
     if settings.config_mode {
-        settings
-            .config_dir
-            .join(".hbgr")
-            .join(database_media_key(source_index + 1, item_id))
+        crate::media_store::object_dir(
+            &settings.config_dir,
+            "config",
+            std::path::Path::new(""),
+            item_id,
+        )
     } else if is_file {
         item_path
             .parent()
             .unwrap_or(item_path)
             .join(".hbgr")
-            .join(item_id)
+            .join("objects")
+            .join(crate::media_store::short_id(item_id))
     } else {
         item_path.join(".hbgr")
     }
@@ -794,9 +797,9 @@ pub(crate) fn item_sidecar_dir(state: &AppState, source_index: usize, item: &Ite
         &CoverSettings {
             config_mode,
             config_dir: state
-                .subtitle_checkpoints_dir
+                .config_path
                 .parent()
-                .unwrap_or(state.subtitle_checkpoints_dir.as_path())
+                .unwrap_or_else(|| std::path::Path::new("."))
                 .to_path_buf(),
         },
         source_index,
@@ -974,14 +977,7 @@ fn read_book_metadata(path: &Path) -> BookMetadata {
     let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
         return BookMetadata::default();
     };
-    let mut merged = parsed.clone();
-    if let Some(legacy) = parsed.get("metadata").and_then(Value::as_object) {
-        if let Some(target) = merged.as_object_mut() {
-            for (key, value) in legacy {
-                target.insert(key.clone(), value.clone());
-            }
-        }
-    }
+    let merged = parsed;
     let string = |key: &str| -> String {
         match merged.get(key) {
             Some(Value::String(value)) => value.clone(),
@@ -1328,41 +1324,11 @@ mod tests {
     }
 
     #[test]
-    fn hbgr_metadata_is_preferred_over_legacy_item_metadata() {
-        let root = catalog_temp_dir("hbgr-metadata");
-        let book_dir = root.join("Author").join("Book");
-        fs::create_dir_all(book_dir.join(".hbgr")).unwrap();
-        fs::write(book_dir.join("Chapter 01.mp3"), b"not real audio").unwrap();
-        fs::write(
-            book_dir.join("metadata.json"),
-            r#"{"title":"Legacy Title"}"#,
-        )
-        .unwrap();
-        fs::write(
-            book_dir.join(".hbgr/metadata.json"),
-            r#"{"title":"Sidecar Title"}"#,
-        )
-        .unwrap();
-
-        let books = scanner::scan_library(&root);
-        let path = stored_metadata_path(&books[0], "li_metadata", 0, &cover_settings(&root))
-            .expect("stored metadata is found");
-        assert_eq!(path, book_dir.join(".hbgr/metadata.json"));
-        assert_eq!(
-            read_book_metadata(&path).title.as_deref(),
-            Some("Sidecar Title")
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn config_metadata_lives_under_the_config_hbgr_directory() {
         let root = catalog_temp_dir("config-metadata");
         let book_dir = root.join("Author").join("Book");
-        let sidecar = root
-            .join("config")
-            .join(".hbgr")
-            .join("1-li_config_metadata");
+        let id = crate::media_store::short_id("li_config_metadata");
+        let sidecar = root.join("config").join("data").join(&id[..2]).join(&id);
         fs::create_dir_all(&book_dir).unwrap();
         fs::create_dir_all(&sidecar).unwrap();
         fs::write(book_dir.join("Chapter 01.mp3"), b"not real audio").unwrap();
@@ -1488,40 +1454,5 @@ mod tests {
         .unwrap();
         assert_eq!(cover, store.join("cover.png"));
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn metadata_json_accepts_legacy_nested_metadata() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "mplex-nested-book-metadata-{}-{nonce}.json",
-            std::process::id()
-        ));
-        fs::write(
-            &path,
-            serde_json::json!({
-                "metadata": {
-                    "title": "Nested Title",
-                    "authors": ["Nested Author"],
-                    "publishedYear": 2022,
-                    "chapters": [{"id": 7, "title": "Opening", "start": 0.0, "end": 10.0}]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let metadata = read_book_metadata(&path);
-        fs::remove_file(&path).unwrap();
-
-        assert_eq!(metadata.title.as_deref(), Some("Nested Title"));
-        assert_eq!(
-            metadata.authors.first().map(String::as_str),
-            Some("Nested Author")
-        );
-        assert_eq!(metadata.published_year, "2022");
-        assert_eq!(metadata.chapters[0].id, 7);
     }
 }

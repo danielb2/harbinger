@@ -2854,6 +2854,7 @@ pub(crate) async fn plex_create_section(
     updated_config.libraries.push(ConfigLibrary {
         name,
         kind: kind.to_owned(),
+        enabled: true,
         folders: canonical_locations,
         show_recently_added: true,
         show_continue_watching: true,
@@ -8878,9 +8879,20 @@ pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> 
     let media_index = media_snapshot(state);
     let representative = media_index
         .iter()
-        .find(|candidate| {
+        .filter(|candidate| {
             media_library(state, candidate).is_some_and(|(id, _)| id == library_id)
                 && metadata_group_path(root, &candidate.path, &library.kind) == group_path
+        })
+        .min_by(|left, right| left.path.cmp(&right.path))
+        .map(|candidate| {
+            // The metadata scan collapses duplicate rows with the same path by
+            // taking the last snapshot entry. Mirror that choice here so the
+            // artwork lookup reads the same object directory the scan wrote.
+            media_index
+                .iter()
+                .rev()
+                .find(|item| item.path == candidate.path)
+                .unwrap_or(candidate)
         })
         .unwrap_or(&media);
     let media_key = database_media_key(library_id, &representative.id);
@@ -9003,21 +9015,22 @@ pub(crate) async fn plex_section_composite_versioned(
 
 /// Cache path for a generated video-frame thumbnail.
 pub(crate) fn plex_frame_cover_cache_path(state: &AppState, media: &Media) -> PathBuf {
-    let cache_dir = state
+    let config_dir = state
         .config_path
         .parent()
-        .unwrap_or(std::path::Path::new("config"))
-        .join("artwork-cache");
+        .unwrap_or(std::path::Path::new("config"));
     let cache_key = format!(
         "{:x}",
         Sha256::digest(format!(
-            "frame:v1:{}:{}:{}",
+            "frame:v2:{}:{}:{}",
             media.id,
             media.size,
             media_modified_at(media)
         ))
     );
-    cache_dir.join(format!("{cache_key}.jpg"))
+    crate::media_store::object_dir(config_dir, "config", std::path::Path::new(""), &media.id)
+        .join("derived")
+        .join(format!("{cache_key}.jpg"))
 }
 
 static FRAME_COVER_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -9060,7 +9073,8 @@ pub(crate) async fn plex_frame_cover_with_ffmpeg(
 
     let result = async {
         let _permit = FRAME_COVER_LIMIT.acquire().await.ok()?;
-        let bytes = extract_video_frame_jpeg(ffmpeg, &media.path).await?;
+        let timestamp = frame_capture_timestamp(crate::harbinger::media_duration_ms(media).await);
+        let bytes = extract_video_frame_jpeg(ffmpeg, &media.path, timestamp).await?;
         let parent = cache_path.parent()?;
         tokio::fs::create_dir_all(parent).await.ok()?;
         let temporary = cache_path.with_extension(format!("{}.tmp", std::process::id()));
@@ -9090,7 +9104,19 @@ fn release_frame_cover_lock(cache_path: &std::path::Path, lock: &Arc<tokio::sync
     }
 }
 
-async fn extract_video_frame_jpeg(ffmpeg: &str, path: &std::path::Path) -> Option<Vec<u8>> {
+/// Cover frames are a fallback, so pick a frame that is representative rather
+/// than the often-dark opening frame. Ten percent into the runtime usually
+/// clears titles and fade-ins while staying close to the start of the media.
+fn frame_capture_timestamp(duration_ms: Option<i64>) -> Option<f64> {
+    let duration_ms = duration_ms.filter(|duration| *duration > 0)?;
+    Some(duration_ms as f64 * 0.10 / 1000.0)
+}
+
+async fn extract_video_frame_jpeg(
+    ffmpeg: &str,
+    path: &std::path::Path,
+    timestamp: Option<f64>,
+) -> Option<Vec<u8>> {
     let mut command = tokio::process::Command::new(ffmpeg);
     command
         .arg("-nostdin")
@@ -9098,7 +9124,11 @@ async fn extract_video_frame_jpeg(ffmpeg: &str, path: &std::path::Path) -> Optio
         .arg("-loglevel")
         .arg("error")
         .arg("-threads")
-        .arg("1")
+        .arg("1");
+    if let Some(timestamp) = timestamp {
+        command.arg("-ss").arg(format!("{timestamp:.3}"));
+    }
+    command
         .arg("-i")
         .arg(path)
         .arg("-vf")
@@ -9148,7 +9178,9 @@ pub(crate) fn plex_section_directories(state: &AppState) -> (usize, Vec<serde_js
     let directories_json = libraries
         .iter()
         .enumerate()
-        .filter(|(_, library)| !crate::harbinger::is_book_library(&library.kind))
+        .filter(|(_, library)| {
+            library.enabled && !crate::harbinger::is_book_library(&library.kind)
+        })
         .map(|(index, library)| {
             let section = index + 1;
             let (stable_id, scanned_at, updated_at) =
@@ -9380,4 +9412,56 @@ pub(crate) fn plex_video_json(
         }
     }
     item
+}
+
+#[cfg(test)]
+mod frame_capture_tests {
+    use super::{extract_video_frame_jpeg, frame_capture_timestamp};
+
+    #[test]
+    fn frame_capture_uses_ten_percent_of_the_runtime() {
+        assert_eq!(frame_capture_timestamp(Some(3_600_000)), Some(360.0));
+        assert_eq!(frame_capture_timestamp(Some(90_000)), Some(9.0));
+        assert_eq!(frame_capture_timestamp(Some(0)), None);
+        assert_eq!(frame_capture_timestamp(None), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn extractor_seeks_before_reading_the_input() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory =
+            std::env::temp_dir().join(format!("harbinger-frame-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let args_path = directory.join("args.txt");
+        let script = directory.join("ffmpeg");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'frame'",
+                args_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bytes = extract_video_frame_jpeg(
+            script.to_str().unwrap(),
+            &directory.join("input.mkv"),
+            Some(123.5),
+        )
+        .await;
+        assert_eq!(bytes.as_deref(), Some(b"frame".as_slice()));
+
+        let args = std::fs::read_to_string(&args_path).unwrap();
+        let args = args.lines().collect::<Vec<_>>();
+        let seek = args.iter().position(|arg| *arg == "-ss").unwrap();
+        assert_eq!(args[seek + 1], "123.500");
+        let input = args.iter().position(|arg| *arg == "-i").unwrap();
+        assert!(seek < input);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }

@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 pub(crate) enum LibrarySort {
     #[default]
     Title,
+    Author,
     Added,
     Published,
     Status,
@@ -13,6 +14,7 @@ impl LibrarySort {
     pub(crate) fn parse(value: Option<&str>) -> Self {
         match value.unwrap_or("title") {
             "added" => Self::Added,
+            "author" => Self::Author,
             "published" => Self::Published,
             "status" | "read" | "watched" => Self::Status,
             _ => Self::Title,
@@ -22,6 +24,7 @@ impl LibrarySort {
     pub(crate) fn value(self) -> &'static str {
         match self {
             Self::Title => "title",
+            Self::Author => "author",
             Self::Added => "added",
             Self::Published => "published",
             Self::Status => "status",
@@ -39,19 +42,35 @@ impl LibrarySort {
 
 pub(crate) struct LibrarySortKey {
     pub(crate) title: String,
+    pub(crate) author: String,
     pub(crate) added: i64,
     pub(crate) published: i64,
     pub(crate) status: u8,
 }
 
 impl LibrarySortKey {
-    pub(crate) fn new(title: &str, added: i64, published: Option<&str>, finished: bool) -> Self {
+    pub(crate) fn new(
+        title: &str,
+        author: Option<&str>,
+        added: i64,
+        published: Option<&str>,
+        finished: bool,
+    ) -> Self {
         Self {
             title: crate::harbinger::web_title_sort_key(title),
+            author: author
+                .map(crate::books::catalog::author_key)
+                .unwrap_or_default(),
             added,
             published: published_year(published),
             status: u8::from(finished),
         }
+    }
+
+    fn title_author(&self, other: &Self) -> Ordering {
+        self.title
+            .cmp(&other.title)
+            .then_with(|| self.author.cmp(&other.author))
     }
 }
 
@@ -70,11 +89,12 @@ pub(crate) fn compare(
 ) -> Ordering {
     let primary = match sort {
         LibrarySort::Title => Ordering::Equal,
+        LibrarySort::Author => left.author.cmp(&right.author),
         LibrarySort::Added => right.added.cmp(&left.added),
         LibrarySort::Published => right.published.cmp(&left.published),
         LibrarySort::Status => left.status.cmp(&right.status),
     };
-    primary.then_with(|| left.title.cmp(&right.title))
+    primary.then_with(|| left.title_author(right))
 }
 
 /// Sequence number from a stored series label (`"Name #2"`, `"Name, Book 2"`).

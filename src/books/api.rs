@@ -136,8 +136,6 @@ fn progress_for_book(
     book: &super::catalog::Book,
 ) -> Option<ReadingProgress> {
     progress::get_progress(state, user_id, &book.key)
-        .or_else(|| progress::get_progress(state, user_id, &book.legacy_id()))
-        .or_else(|| progress::get_progress(state, user_id, &book.legacy_key()))
 }
 
 fn bookmarks_for_book(
@@ -145,18 +143,7 @@ fn bookmarks_for_book(
     user_id: &str,
     book: &super::catalog::Book,
 ) -> Vec<Bookmark> {
-    let mut bookmarks = progress::bookmarks(state, user_id, &book.key);
-    for legacy in [book.legacy_id(), book.legacy_key()] {
-        if legacy == book.key {
-            continue;
-        }
-        for bookmark in progress::bookmarks(state, user_id, &legacy) {
-            if bookmarks.iter().all(|saved| saved.id != bookmark.id) {
-                bookmarks.push(bookmark);
-            }
-        }
-    }
-    bookmarks
+    progress::bookmarks(state, user_id, &book.key)
 }
 
 fn delete_bookmark_for_book(
@@ -166,18 +153,13 @@ fn delete_bookmark_for_book(
     bookmark_id: &str,
 ) -> Result<(), ()> {
     progress::delete_bookmark(state, user_id, &book.key, bookmark_id)
-        .or_else(|_| progress::delete_bookmark(state, user_id, &book.legacy_id(), bookmark_id))
-        .or_else(|_| progress::delete_bookmark(state, user_id, &book.legacy_key(), bookmark_id))
 }
 
 fn map_progress<'a>(
     saved: &'a std::collections::HashMap<String, ReadingProgress>,
     book: &super::catalog::Book,
 ) -> Option<&'a ReadingProgress> {
-    saved
-        .get(&book.key)
-        .or_else(|| saved.get(&book.legacy_id()))
-        .or_else(|| saved.get(&book.legacy_key()))
+    saved.get(&book.key)
 }
 
 fn library_response(
@@ -481,7 +463,7 @@ async fn overview_response(
         crate::harbinger::media_card_action_script()
     );
     let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page overview-page" data-item-id="{item_id}" data-library="{library}" data-path="{path}" data-author="{author_name}"><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">by {author}</p>{series}{rating}{matched}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-media-info data-item-id="{item_id}" data-library="{library}" data-path="{path}">File information</button><button type="button" class="button-secondary" data-set-cover>Set cover</button><button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page overview-page" data-item-id="{item_id}" data-library="{library}" data-path="{path}" data-author="{author_name}"><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">by {author}</p>{series}{rating}{matched}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-media-info data-item-id="{item_id}" data-library="{library}" data-path="{path}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button><button type="button" class="button-secondary" data-set-cover>Set cover</button><button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
         title = html(&book.title),
         name = html(library_name),
         style = format!(
@@ -721,9 +703,24 @@ pub(crate) fn library_cards(
             let right_sequence = series_sequence(right, series_order.unwrap_or_default());
             crate::harbinger::library_sort::compare_series(left_sequence, right_sequence).then_with(
                 || {
-                    crate::harbinger::web_title_sort_key(&display_edition(left).title).cmp(
-                        &crate::harbinger::web_title_sort_key(&display_edition(right).title),
-                    )
+                    let left_book = display_edition(left);
+                    let right_book = display_edition(right);
+                    crate::harbinger::web_title_sort_key(&left_book.title)
+                        .cmp(&crate::harbinger::web_title_sort_key(&right_book.title))
+                        .then_with(|| {
+                            left_book
+                                .author
+                                .as_deref()
+                                .map(crate::books::catalog::author_key)
+                                .unwrap_or_default()
+                                .cmp(
+                                    &right_book
+                                        .author
+                                        .as_deref()
+                                        .map(crate::books::catalog::author_key)
+                                        .unwrap_or_default(),
+                                )
+                        })
                 },
             )
         });
@@ -733,6 +730,7 @@ pub(crate) fn library_cards(
             let finished = work_progress(&progress, editions).is_some_and(|saved| saved.finished);
             crate::harbinger::library_sort::LibrarySortKey::new(
                 &book.title,
+                book.author.as_deref(),
                 editions
                     .iter()
                     .map(|edition| edition.modified as i64)

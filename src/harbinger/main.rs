@@ -96,7 +96,7 @@ use std::{
     path::{Component, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -369,6 +369,8 @@ pub(crate) fn effective_plex_language_settings(
 pub(crate) struct ConfigLibrary {
     pub(crate) name: String,
     pub(crate) kind: String,
+    #[serde(default = "default_true")]
+    pub(crate) enabled: bool,
     #[serde(default)]
     pub(crate) folders: Vec<PathBuf>,
     #[serde(default = "default_true")]
@@ -622,7 +624,7 @@ impl FormatTime for LocalSecondTimer {
         write!(
             writer,
             "{}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z")
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
         )
     }
 }
@@ -736,7 +738,14 @@ where
     ) -> std::fmt::Result {
         let mut timestamp = String::new();
         self.timer.format_time(&mut Writer::new(&mut timestamp))?;
-        write!(writer, "ts={}", logfmt_value(&timestamp))?;
+        let level = match *event.metadata().level() {
+            tracing::Level::ERROR => "ERR",
+            tracing::Level::WARN => "WRN",
+            tracing::Level::INFO => "INF",
+            tracing::Level::DEBUG => "DBG",
+            tracing::Level::TRACE => "TRC",
+        };
+        write!(writer, "{timestamp} [{level}]")?;
 
         let mut recorded = LogfmtFields::default();
         event.record(&mut recorded);
@@ -751,10 +760,8 @@ where
             }
         }
 
-        let level = event.metadata().level().as_str().to_ascii_lowercase();
         let source =
             source_tag.unwrap_or_else(|| default_log_tag(event.metadata().target()).to_owned());
-        write!(writer, " level={}", logfmt_value(&level))?;
         write!(writer, " tag={}", logfmt_value(&source))?;
         for (name, value) in fields {
             write!(writer, " {}={}", name, logfmt_value(&value))?;
@@ -942,25 +949,54 @@ fn recent_log_snapshot() -> (u64, Vec<String>) {
 
 type LogFilterHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
 static LOG_FILTER: OnceLock<LogFilterHandle> = OnceLock::new();
-static DEBUG_LOGGING: AtomicBool = AtomicBool::new(false);
+const LOG_LEVEL_TRACE: u8 = 0;
+const LOG_LEVEL_DEBUG: u8 = 1;
+const LOG_LEVEL_INFO: u8 = 2;
+const LOG_LEVEL_WARN: u8 = 3;
+const LOG_LEVEL_ERROR: u8 = 4;
+static LOG_LEVEL_RANK: AtomicU8 = AtomicU8::new(LOG_LEVEL_INFO);
+
+fn log_level_name(rank: u8) -> &'static str {
+    match rank {
+        LOG_LEVEL_TRACE => "trace",
+        LOG_LEVEL_DEBUG => "debug",
+        LOG_LEVEL_WARN => "warn",
+        LOG_LEVEL_ERROR => "error",
+        _ => "info",
+    }
+}
+
+pub(crate) fn current_log_level() -> &'static str {
+    log_level_name(LOG_LEVEL_RANK.load(Ordering::Relaxed))
+}
+
+fn log_filter_directives(level: &str) -> &'static str {
+    match level {
+        "trace" => "harbinger=trace,warn",
+        "debug" => "harbinger=debug,warn",
+        "warn" => "warn",
+        "error" => "error",
+        _ => "info",
+    }
+}
 
 pub(crate) fn set_log_level(level: &str) -> Result<(), String> {
-    let (level, debug_enabled) = match level.trim().to_ascii_lowercase().as_str() {
-        "debug" => ("debug", true),
-        "info" | "" => ("info", false),
+    let normalized = level.trim().to_ascii_lowercase();
+    let rank = match normalized.as_str() {
+        "trace" => LOG_LEVEL_TRACE,
+        "debug" => LOG_LEVEL_DEBUG,
+        "info" | "" => LOG_LEVEL_INFO,
+        "warn" => LOG_LEVEL_WARN,
+        "error" => LOG_LEVEL_ERROR,
         _ => return Err("Unknown log level".to_owned()),
     };
-    DEBUG_LOGGING.store(debug_enabled, Ordering::Relaxed);
+    LOG_LEVEL_RANK.store(rank, Ordering::Relaxed);
     let Some(handle) = LOG_FILTER.get() else {
         return Ok(());
     };
     handle
-        .modify(|filter| *filter = EnvFilter::new(level))
+        .modify(|filter| *filter = EnvFilter::new(log_filter_directives(log_level_name(rank))))
         .map_err(|error| error.to_string())
-}
-
-pub(crate) fn debug_logging_enabled() -> bool {
-    DEBUG_LOGGING.load(Ordering::Relaxed)
 }
 
 /// Panics normally bypass the log pipeline, so a worker can die with only a
@@ -1015,7 +1051,8 @@ fn install_panic_hook() {
 
 pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (filter, handle) = reload::Layer::new(
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new(log_filter_directives("info"))),
     );
     tracing_subscriber::registry()
         .with(filter)
@@ -1049,12 +1086,7 @@ enum RunOutcome {
 }
 
 fn config_path_in_dir(config_dir: &std::path::Path) -> Result<PathBuf, std::io::Error> {
-    let new_path = config_dir.join("config.toml");
-    let old_path = config_dir.join("mplex.toml");
-    if !new_path.exists() && old_path.exists() {
-        std::fs::rename(old_path, &new_path)?;
-    }
-    Ok(new_path)
+    Ok(config_dir.join("config.toml"))
 }
 
 async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>> {
@@ -1094,7 +1126,6 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             |row| row.get::<_, String>(0),
         )
         .unwrap_or_else(|_| "harbinger".to_owned());
-    migrate_library_model(&db)?;
     sync_config_libraries(&db, &config)?;
     let root = config
         .libraries
@@ -1127,7 +1158,8 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             config_path
                 .parent()
                 .unwrap_or(std::path::Path::new("."))
-                .join("translated_subtitles"),
+                .join("data")
+                .join("subtitles"),
         ),
         config_path: Arc::new(config_path),
         db: Arc::new(Mutex::new(db)),
@@ -1151,12 +1183,6 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
 
         plex_tls,
     };
-    let migration_started = Instant::now();
-    migrate_legacy_database_metadata(&state);
-    info!(
-        elapsed_ms = migration_started.elapsed().as_millis(),
-        "startup metadata migration finished"
-    );
     let scan_state = state.clone();
     let inventory_scan_task = tokio::spawn(library_scan_scheduler(scan_state));
     let metrics_task = tokio::spawn(metrics::run_sampler(state.metrics.clone()));
@@ -1783,7 +1809,6 @@ fn assign_media_ids(
     let section = library_section as i64;
     let id_prefix = format!("{library_section}-");
     let mut identity_by_path = HashMap::<String, String>::new();
-    let mut legacy_by_path = HashMap::<String, Vec<String>>::new();
     let mut reserved_keys = std::collections::HashSet::new();
     let mut assigned_keys = std::collections::HashSet::new();
     let mut next_id = 1_u64;
@@ -1806,27 +1831,6 @@ fn assign_media_ids(
             identity_by_path.insert(path, media_key);
         }
     }
-    {
-        let mut statement =
-            transaction.prepare("SELECT media_key, path FROM media WHERE media_key LIKE ?1")?;
-        let rows = statement.query_map([format!("{id_prefix}%")], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (media_key, relative_path) = row?;
-            if let Some(item_id) = media_key
-                .strip_prefix(&id_prefix)
-                .and_then(|value| value.parse::<u64>().ok())
-            {
-                next_id = next_id.max(item_id.saturating_add(1));
-            }
-            reserved_keys.insert(media_key.clone());
-            legacy_by_path
-                .entry(relative_path)
-                .or_default()
-                .push(media_key);
-        }
-    }
     for item in media {
         let relative_path = item
             .path
@@ -1838,17 +1842,7 @@ fn assign_media_ids(
             .join(&relative_path)
             .to_string_lossy()
             .into_owned();
-        let legacy_path = relative_path.to_string_lossy().into_owned();
-        let existing_key = identity_by_path.get(&canonical_path).cloned().or_else(|| {
-            legacy_by_path.get(&legacy_path).and_then(|keys| {
-                keys.iter()
-                    .find(|key| {
-                        !assigned_keys.contains(*key)
-                            && !identity_by_path.values().any(|existing| existing == *key)
-                    })
-                    .cloned()
-            })
-        });
+        let existing_key = identity_by_path.get(&canonical_path).cloned();
         let id_is_non_numeric = item.id.split_once('-').map_or_else(
             || item.id.parse::<u64>().is_err(),
             |(section, item_id)| section.parse::<u64>().is_err() || item_id.parse::<u64>().is_err(),
@@ -1928,6 +1922,10 @@ pub(crate) async fn scan_library_inventory(
         library.name.clone(),
         "Scanning configured folders",
     );
+    let scan_key = format!("library-{library_id}");
+    state
+        .metrics
+        .begin_scan(&scan_key, &library.name, "Scanning files", 0);
     if is_audiobook_library(&library.kind) {
         let count_library = library.clone();
         let count = tokio::task::spawn_blocking(move || {
@@ -1974,6 +1972,10 @@ pub(crate) async fn scan_library_inventory(
             crate::audiobookshelf::catalog::invalidate_cache();
         }
         info!(library = %library.name, count, matched, "audiobook file scan completed");
+        state
+            .metrics
+            .update_scan(&scan_key, "Scanning files", count as u64, count as u64);
+        state.metrics.finish_scan(&scan_key);
         return Ok(count);
     }
     if is_book_library(&library.kind) {
@@ -2023,6 +2025,10 @@ pub(crate) async fn scan_library_inventory(
             let _ = mark_library_updated(&connection, &library.name, true);
         }
         info!(library = %library.name, count, matched, "book file scan completed");
+        state
+            .metrics
+            .update_scan(&scan_key, "Scanning files", count as u64, count as u64);
+        state.metrics.finish_scan(&scan_key);
         return Ok(count);
     }
     let mut roots = Vec::with_capacity(library.folders.len());
@@ -2102,6 +2108,10 @@ pub(crate) async fn scan_library_inventory(
         .into_iter()
         .flat_map(|(_, _, media)| media)
         .collect::<Vec<_>>();
+    let scanned_total = scanned.len() as u64;
+    state
+        .metrics
+        .update_scan(&scan_key, "Indexing files", scanned_total, scanned_total);
     let sidecar_state = state.clone();
     let sidecar_items = scanned.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || {
@@ -2280,6 +2290,10 @@ pub(crate) async fn scan_library_inventory(
             }
         });
     }
+    state
+        .metrics
+        .update_scan(&scan_key, "Scan complete", scanned_total, scanned_total);
+    state.metrics.finish_scan(&scan_key);
     Ok(scanned_count)
 }
 
@@ -2302,6 +2316,10 @@ async fn library_scan_scheduler(state: AppState) {
         let now = tokio::time::Instant::now();
         last_scans.retain(|index, _| *index < libraries.len());
         for (index, library) in libraries.iter().enumerate() {
+            if !library.enabled {
+                last_scans.remove(&index);
+                continue;
+            }
             if !library.scan_enabled {
                 last_scans.remove(&index);
                 continue;
@@ -2347,21 +2365,11 @@ fn load_config(path: &std::path::Path) -> Result<Config, Box<dyn std::error::Err
     }
     let contents = std::fs::read_to_string(path)?;
     let mut config: Config = toml::from_str(&contents)?;
-    let legacy: toml::Value = toml::from_str(&contents)?;
-    if legacy.get("metadata_storage").is_none()
-        && legacy
-            .get("metadata_in_media_folder")
-            .and_then(toml::Value::as_bool)
-            == Some(true)
-    {
-        config.metadata_storage = "media".to_owned();
-    } else {
-        config.metadata_storage = match config.metadata_storage.as_str() {
-            "database" | "config" => "config".to_owned(),
-            "sidecar" | "media" => "media".to_owned(),
-            _ => default_metadata_storage(),
-        };
-    }
+    config.metadata_storage = match config.metadata_storage.as_str() {
+        "config" => "config".to_owned(),
+        "media" => "media".to_owned(),
+        _ => default_metadata_storage(),
+    };
     Ok(config)
 }
 
@@ -2655,6 +2663,7 @@ fn open_database(
              watched INTEGER NOT NULL DEFAULT 0,
              hidden_from_continue INTEGER NOT NULL DEFAULT 0,
              updated_at INTEGER NOT NULL,
+             finished_at INTEGER,
              PRIMARY KEY (user_id, media_key)
          );
          CREATE TABLE IF NOT EXISTS stream_selections (
@@ -2668,17 +2677,17 @@ fn open_database(
              value TEXT NOT NULL,
              updated_at INTEGER NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS audio_durations (
+             path TEXT PRIMARY KEY,
+             size INTEGER NOT NULL,
+             modified INTEGER NOT NULL,
+             duration REAL
+         );
          CREATE TABLE IF NOT EXISTS marker_sidecar_state (
              path TEXT PRIMARY KEY,
              modified_ns INTEGER NOT NULL,
              len INTEGER NOT NULL,
              updated_at INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS libraries (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             path TEXT NOT NULL UNIQUE,
-             kind TEXT NOT NULL DEFAULT 'other',
-             added_at INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS library_groups (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2808,100 +2817,6 @@ fn open_database(
     )?;
     markers::ensure_marker_schema(&connection)?;
 
-    let _ = connection.execute(
-        "ALTER TABLE server_identity ADD COLUMN plex_last_error TEXT",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE libraries ADD COLUMN kind TEXT NOT NULL DEFAULT 'other'",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE watch_progress ADD COLUMN hidden_from_continue INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE watch_progress ADD COLUMN finished_at INTEGER",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE abs_playback_sessions ADD COLUMN start_time REAL NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE library_groups ADD COLUMN scanned_at INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE library_groups ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = connection.execute("ALTER TABLE users ADD COLUMN username TEXT", []);
-    let _ = connection.execute("ALTER TABLE users ADD COLUMN password_hash TEXT", []);
-    let _ = connection.execute(
-        "ALTER TABLE users ADD COLUMN user_type TEXT NOT NULL DEFAULT 'guest'",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE users ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE users ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE users ADD COLUMN permissions TEXT NOT NULL DEFAULT '{}'",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE users ADD COLUMN libraries TEXT NOT NULL DEFAULT '[]'",
-        [],
-    );
-    let _ = connection.execute("ALTER TABLE web_sessions ADD COLUMN user_id TEXT", []);
-    let _ = connection.execute(
-        "ALTER TABLE book_reading_progress ADD COLUMN char_offset INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = connection.execute(
-        "ALTER TABLE book_bookmarks ADD COLUMN char_offset INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = connection.execute(
-        "INSERT OR IGNORE INTO users (id, name, username, password_hash, user_type)
-         SELECT 'admin', 'Administrator', 'admin', password_hash, 'admin'
-         FROM web_admin WHERE id = 1
-           AND NOT EXISTS (SELECT 1 FROM users WHERE password_hash IS NOT NULL)",
-        [],
-    );
-    // Web and Plex progress used a single shared identity before accounts were
-    // wired into sessions. Keep the newest row under the administrator identity.
-    let _ = connection.execute(
-        "INSERT INTO watch_progress
-            (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at)
-         SELECT 'admin', media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at
-           FROM watch_progress WHERE user_id = 'mplex-user'
-         ON CONFLICT(user_id, media_key) DO UPDATE SET
-            position_ms = excluded.position_ms,
-            duration_ms = excluded.duration_ms,
-            watched = excluded.watched,
-            hidden_from_continue = excluded.hidden_from_continue,
-            updated_at = excluded.updated_at
-         WHERE excluded.updated_at > watch_progress.updated_at",
-        [],
-    );
-    let _ = connection.execute(
-        "DELETE FROM watch_progress WHERE user_id = 'mplex-user'",
-        [],
-    );
-    connection.execute(
-        "UPDATE library_groups SET updated_at = added_at WHERE updated_at = 0",
-        [],
-    )?;
     connection.execute(
         "INSERT OR IGNORE INTO library_catalog_state (id, updated_at) VALUES (1, strftime('%s', 'now'))",
         [],
@@ -2916,48 +2831,18 @@ fn open_database(
             if !matches!(error, rusqlite::Error::QueryReturnedNoRows) {
                 return Err(error);
             }
-            let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| {
-                rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-            })?;
-            let generated = format!("mplex-{:x}", timestamp.as_nanos());
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            let generated =
+                plex_machine_identifier(&format!("harbinger-{:x}", timestamp.as_nanos()));
             connection.execute(
                 "INSERT INTO server_identity (id, machine_identifier, server_name) VALUES (1, ?1, 'harbinger')",
                 [&generated],
             )?;
             Ok(generated)
         })?;
-    let machine_identifier = if machine_identifier.len() == 40
-        && machine_identifier
-            .chars()
-            .all(|character| character.is_ascii_hexdigit())
-    {
-        machine_identifier
-    } else {
-        let migrated = plex_machine_identifier(&machine_identifier);
-        connection.execute(
-            "UPDATE server_identity SET machine_identifier = ?1 WHERE id = 1",
-            [&migrated],
-        )?;
-        migrated
-    };
     Ok((connection, machine_identifier))
-}
-
-fn migrate_library_model(connection: &Connection) -> Result<(), rusqlite::Error> {
-    connection.execute(
-        "INSERT OR IGNORE INTO library_groups (name, kind, added_at) VALUES ('Default Library', 'other', strftime('%s', 'now'))",
-        [],
-    )?;
-    let default_id: i64 = connection.query_row(
-        "SELECT id FROM library_groups WHERE name = 'Default Library'",
-        [],
-        |row| row.get(0),
-    )?;
-    connection.execute(
-        "INSERT OR IGNORE INTO library_folders (library_id, path, added_at) SELECT ?1, path, added_at FROM libraries",
-        [default_id],
-    )?;
-    Ok(())
 }
 
 pub(crate) fn is_metadata_library(kind: &str) -> bool {
@@ -3028,6 +2913,7 @@ struct RenameLibraryForm {
 #[derive(Deserialize)]
 pub(crate) struct LibrarySettingsForm {
     pub(crate) name: String,
+    pub(crate) enabled: Option<String>,
     pub(crate) scan_enabled: Option<String>,
     pub(crate) scan_interval_value: u32,
     pub(crate) scan_interval_unit: String,
@@ -3517,17 +3403,6 @@ async fn translate_subtitle_cached_with_progress(
         second,
         source_key,
     )?;
-    let mut hash = Sha256::new();
-    hash.update(&media.id);
-    hash.update(contents);
-    hash.update(source.as_bytes());
-    hash.update(first.as_bytes());
-    hash.update(second.as_bytes());
-    let checkpoint_key = hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
     let cache_lock = TRANSLATION_CACHE_LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -3545,41 +3420,10 @@ async fn translate_subtitle_cached_with_progress(
             return Ok(vtt);
         }
     }
-    let legacy_cache_path = state
-        .subtitle_checkpoints_dir
-        .join(format!("{checkpoint_key}.vtt"));
-    if let Ok(cached) = tokio::fs::read_to_string(&legacy_cache_path).await {
-        finalize_bilingual_translation(
-            &sidecar_path,
-            &sidecar_part_path,
-            &cached,
-            &output_extension,
-        )
-        .await?;
-        write_subtitle_source_marker(&sidecar_path, &fingerprint, source_key, None).await?;
-        send_vtt_progress(progress.as_ref(), &cached)?;
-        return Ok(cached);
-    }
     let client = translation_http_client()?;
     tokio::fs::create_dir_all(state.subtitle_checkpoints_dir.as_path())
         .await
         .map_err(|_| "Could not create subtitle checkpoint directory".to_owned())?;
-    if tokio::fs::metadata(&sidecar_part_path).await.is_err() {
-        for suffix in ["jsonl.part", "vtt.part"] {
-            let legacy_checkpoint_path = state
-                .subtitle_checkpoints_dir
-                .join(format!("{checkpoint_key}.{suffix}"));
-            if tokio::fs::metadata(&legacy_checkpoint_path).await.is_ok() {
-                let _ = subtitles::migrate_legacy_checkpoint_to_vtt(
-                    &translation_input,
-                    &legacy_checkpoint_path,
-                    &sidecar_part_path,
-                )
-                .await;
-                break;
-            }
-        }
-    }
     prepare_translation_checkpoint(
         &sidecar_part_path,
         &translation_input,
@@ -4796,6 +4640,9 @@ pub(crate) async fn scan_library_metadata(
             let group_path = metadata_group_path(folder, &media.path, kind);
             groups.entry(group_path).or_default().push(media);
         }
+        for group in groups.values_mut() {
+            group.sort_by(|left, right| left.path.cmp(&right.path));
+        }
         for (group_path, group) in groups {
             if let Some(target_path) = &target_path {
                 let group_relative = group_path.strip_prefix(folder).unwrap_or(&group_path);
@@ -5291,14 +5138,16 @@ fn tv_match_target(
         }
     })?;
     if library.kind == "tv" {
-        if relative.components().count() != 1 {
-            return Err("Invalid TV show path".to_owned());
-        }
+        let show_relative = relative
+            .components()
+            .next()
+            .map(|component| PathBuf::from(component.as_os_str()))
+            .ok_or_else(|| "Invalid TV show path".to_owned())?;
         let (root, show_directory) = library
             .folders
             .iter()
             .find_map(|root| {
-                let show_directory = root.join(&relative);
+                let show_directory = root.join(&show_relative);
                 show_directory
                     .is_dir()
                     .then(|| (root.clone(), show_directory))
@@ -5412,12 +5261,11 @@ pub(crate) fn database_media_key(section_id: usize, media_id: &str) -> String {
 }
 
 pub(crate) fn config_metadata_sidecar_path(state: &AppState, media_key: &str) -> PathBuf {
-    state
-        .subtitle_checkpoints_dir
+    let config_dir = state
+        .config_path
         .parent()
-        .unwrap_or(state.subtitle_checkpoints_dir.as_path())
-        .join(".hbgr")
-        .join(media_key)
+        .unwrap_or_else(|| std::path::Path::new("."));
+    crate::media_store::object_dir(config_dir, "config", std::path::Path::new(""), media_key)
         .join("data.json")
 }
 
@@ -5573,82 +5421,6 @@ async fn persist_media_technical_info(
     .map_err(|error| format!("Could not save technical metadata: {error}"))?;
     store_media_info(state, media, technical);
     Ok(true)
-}
-
-fn migrate_legacy_database_metadata(state: &AppState) {
-    if !state
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "config")
-    {
-        return;
-    }
-    let current_keys_by_path = {
-        let Ok(config) = state.config.lock() else {
-            return;
-        };
-        let media_index = media_snapshot(state);
-        let mut keys = HashMap::new();
-        for (library_index, library) in config.libraries.iter().enumerate() {
-            let section = library_index + 1;
-            for media in media_index
-                .iter()
-                .filter(|media| media_in_library(media, library))
-            {
-                let media_key = database_media_key(section, &media.id);
-                keys.insert(
-                    (section, media.path.to_string_lossy().into_owned()),
-                    media_key.clone(),
-                );
-                for folder in &library.folders {
-                    if let Ok(relative) = media.path.strip_prefix(folder) {
-                        keys.insert(
-                            (section, relative.to_string_lossy().into_owned()),
-                            media_key.clone(),
-                        );
-                    }
-                }
-            }
-        }
-        keys
-    };
-    let records = {
-        let Ok(connection) = state.db.lock() else {
-            return;
-        };
-        let Ok(mut statement) = connection.prepare(
-            "SELECT media_key, path, metadata_json FROM media WHERE metadata_json IS NOT NULL",
-        ) else {
-            return;
-        };
-        let Ok(rows) = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        }) else {
-            return;
-        };
-        rows.filter_map(Result::ok).collect::<Vec<_>>()
-    };
-    for (legacy_key, path, serialized) in records {
-        let section = legacy_key
-            .split_once('-')
-            .and_then(|(section, _)| section.parse::<usize>().ok());
-        let media_key = section
-            .and_then(|section| current_keys_by_path.get(&(section, path)).cloned())
-            .unwrap_or(legacy_key);
-        if config_metadata_sidecar_path(state, &media_key).is_file() {
-            continue;
-        }
-        let Ok(metadata) = serde_json::from_str(&serialized) else {
-            continue;
-        };
-        if !write_config_metadata(state, &media_key, &metadata) {
-            warn!(%media_key, "legacy metadata could not be migrated to the config sidecar");
-        }
-    }
 }
 
 fn metadata_group_title(group: &std::path::Path, root: &PathBuf) -> String {
@@ -9044,7 +8816,7 @@ pub(crate) fn media_card_with_options(
         .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
         .unwrap_or_default();
     let info_action = format!(
-        r#"<button type="button" data-media-info data-path="{path}" data-library="{library}" data-folder="{folder_index}"{info_item}>File information</button>"#
+        r#"<button type="button" data-media-info data-path="{path}" data-library="{library}" data-folder="{folder_index}"{info_item} aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button>"#
     );
     let menu = format!(
         r#"<details class="media-card-menu"><summary aria-label="More options" title="More options">⋮</summary><div class="media-card-menu-items">{info_action}<button type="button" data-watch-action="watched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{watched_label}</button><button type="button" data-watch-action="unwatched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{unwatched_label}</button>{set_cover_action}{remove_action}{fix_match_action}</div></details>"#
@@ -9612,10 +9384,10 @@ fn marker_sidecar_target(
 
 fn config_hbgr_dir(state: &AppState) -> PathBuf {
     state
-        .subtitle_checkpoints_dir
+        .config_path
         .parent()
-        .unwrap_or(state.subtitle_checkpoints_dir.as_path())
-        .join(".hbgr")
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("data")
 }
 
 fn config_marker_sidecar_path(state: &AppState) -> PathBuf {
