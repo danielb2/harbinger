@@ -692,7 +692,14 @@ fn strip_year_suffix(value: &str) -> &str {
             }
         }
         let trimmed = value.trim_end();
-        if trimmed.len() >= 5 {
+        // Only split when the final four bytes are ASCII digits. Slicing at
+        // `len - 4` blindly panics on titles whose last four bytes start in the
+        // middle of a multi-byte character (for example "Sä 12").
+        if trimmed.len() >= 5
+            && trimmed.as_bytes()[trimmed.len() - 4..]
+                .iter()
+                .all(u8::is_ascii_digit)
+        {
             let (head, year) = trimmed.split_at(trimmed.len() - 4);
             if is_year(year) && head.ends_with([' ', '-', ':']) {
                 value = head.trim_end_matches([' ', '-', ':']);
@@ -902,5 +909,13 @@ mod tests {
             "silentharbor"
         );
         assert_eq!(normalize_title("1917"), "1917");
+    }
+
+    #[test]
+    fn title_normalization_handles_multibyte_before_year_suffix() {
+        assert_eq!(strip_year_suffix("Sä 12"), "Sä 12");
+        assert_eq!(strip_year_suffix("Å 12"), "Å 12");
+        assert_eq!(strip_year_suffix("Sä 2024"), "Sä");
+        assert_eq!(normalize_title("Sä 12"), "sä12");
     }
 }

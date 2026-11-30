@@ -1773,3 +1773,29 @@ fn log_events_are_formatted_as_logfmt_with_tags() {
     assert!(line.contains("path=\"/api/libraries/a b\""), "{line}");
     assert!(line.contains("message=\"finished quickly\""), "{line}");
 }
+
+#[test]
+fn panics_are_captured_as_log_events() {
+    super::install_panic_hook();
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(CapturingMakeWriter(output.clone()))
+        .event_format(super::LogfmtFormat {
+            timer: super::LocalSecondTimer,
+        })
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let result = std::panic::catch_unwind(|| panic!("swedish title boundary"));
+        assert!(result.is_err());
+    });
+    let line = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+
+    assert!(line.contains("level=error"), "{line}");
+    assert!(line.contains("panic=true"), "{line}");
+    assert!(
+        line.contains("panic_message=\"swedish title boundary\""),
+        "{line}"
+    );
+    assert!(line.contains("message=\"panic captured\""), "{line}");
+}

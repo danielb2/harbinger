@@ -963,6 +963,56 @@ pub(crate) fn debug_logging_enabled() -> bool {
     DEBUG_LOGGING.load(Ordering::Relaxed)
 }
 
+/// Panics normally bypass the log pipeline, so a worker can die with only a
+/// stderr trace that never reaches the log viewer. Route every panic through
+/// the same logfmt event stream before the default hook prints it.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        let location = info
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_else(|| "unknown".to_owned());
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let backtrace = std::env::var("RUST_BACKTRACE")
+            .ok()
+            .filter(|value| value != "0")
+            .map(|_| std::backtrace::Backtrace::force_capture().to_string());
+        match backtrace {
+            Some(backtrace) => tracing::error!(
+                panic = true,
+                thread = %thread_name,
+                location = %location,
+                panic_message = %message,
+                backtrace = %backtrace,
+                "panic captured"
+            ),
+            None => tracing::error!(
+                panic = true,
+                thread = %thread_name,
+                location = %location,
+                panic_message = %message,
+                "panic captured"
+            ),
+        }
+        default_hook(info);
+    }));
+}
+
 pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (filter, handle) = reload::Layer::new(
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -979,6 +1029,7 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let _ = LOG_FILTER.set(handle);
+    install_panic_hook();
     if let Ok(build_date) = std::env::var("IMAGE_BUILD_DATE") {
         if build_date != "unknown" {
             info!(image_build_date = %build_date, "image build date");
