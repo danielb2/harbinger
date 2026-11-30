@@ -61,11 +61,10 @@ Named rules in `rules/*.md` are mandatory requirements, not suggestions.
 - `src/main.rs`: configuration, media/library state, Plex routes, shared media serving, playback, and the built-in web client.
 - `src/plex_tls.rs`: Plex discovery, TLS, and HTTP/WebSocket serving.
 - `README.md`: user-facing project overview, setup, connection, playback, and current limitations.
-- `ROADMAP.md`: full PMS compatibility checklist and client validation status.
 - `CHANGELOG.md`: features and fixes from release to releast. shouldn't mirror a git commit history
 
 ## Documentation and UI rules
-- Keep `README.md` user-focused. Put detailed implementation notes, technical compatibility status, and technical reflections in `ROADMAP.md`.
+- Keep `README.md` user-focused. Put detailed implementation notes, technical compatibility status, and technical reflections in commit messages and code comments.
 
-- Update `README.md` and `ROADMAP.md` only when preparing a requested commit. In `ROADMAP.md`, record a brief reflection with what changed, why, and the checks run. Do not update `CHANGELOG.md` unless explicitly requested.
+- Update `README.md` only when preparing a requested commit. Do not update `CHANGELOG.md` unless explicitly requested.
 - Dialog close controls must stay fixed at the dialog's top-right corner, have an accessible label and tooltip, and close on Escape.

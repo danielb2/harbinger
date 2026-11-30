@@ -1,22 +1,24 @@
 <img src="./assets/logo.avif" width="100" alt="Logo">
 
-Harbinger is a self-hosted media server for organizing and streaming your personal video and audiobook library. It scans folders on your computer or NAS, organizes movies, TV shows, and audiobooks into libraries, and adds available metadata and artwork. You can browse and play supported media in its built-in web client, connect compatible Plex clients, or connect Audiobookshelf apps to your audiobook libraries.
+Harbinger is a self-hosted media server for organizing and streaming your personal video, audiobook, and ebook library. It scans folders on your computer or NAS, organizes movies, TV shows, audiobooks, and ebooks into libraries, and adds available metadata and artwork. You can browse and play supported media in its built-in web client, read ebooks in the built-in reader, connect [Plezy](https://github.com/edde746/plezy) as your Plex client, or connect Audiobookshelf apps to your audiobook libraries.
 
-Harbinger is an alternative, independent implementation of Plex Media Server. It is not affiliated with Plex, Inc. Harbinger is under active development: its supported media formats, playback options, and client compatibility are still limited. See [Current limitations](#current-limitations) for details.
+Harbinger is an alternative, independent implementation of Plex Media Server. It is not affiliated with Plex, Inc. Harbinger is under active development: its supported media formats and playback options are still limited. [Plezy](https://github.com/edde746/plezy) is the only supported Plex client; other Plex clients are not supported. See [Current limitations](#current-limitations) for details.
 
 ## What you can do
 
-- Watch movies/tv media with [Plezy](https://github.com/edde746/plezy) or Plex desktop
+- Watch movies and TV with [Plezy](https://github.com/edde746/plezy), the only supported Plex client.
+- Read EPUB ebooks in the built-in paginated reader, with chapter navigation, bookmarks, adjustable fonts, and saved reading progress.
 - Listen to audiobooks with an Audiobookshelf app or the built-in web player, including chapters, playback speed, and saved progress.
-- Create movie, TV, audiobook, and other libraries from folders on your server.
+- Create movie, TV, audiobook, ebook, and other libraries from folders on your server.
 - Browse cover artwork and folders in the built-in web client.
-- Connect compatible Plex clients and Audiobookshelf apps to your server.
+- Sort any library by title, recently added, publication date, or read/watched state.
 - Scan libraries manually or on a schedule.
-- Match movie and TV titles with TMDB metadata, and audiobooks with Audible, iTunes, Google Books, OpenLibrary, and FantLab.
+- Match movie and TV titles with TMDB metadata, audiobooks with Audible, iTunes, Google Books, Open Library, and FantLab, and ebooks with Google Books and Open Library.
 - Store matched metadata in the server database or beside your media files as portable sidecars.
 - Play supported files directly, with seeking and playback progress.
-- Use Plex Desktop for playback of supported H.264 Matroska media, including optional AAC audio.
+- Use Plezy for playback of supported H.264 Matroska media, including optional AAC audio.
 - Configure optional bilingual subtitles for language learning or others.
+- See when the same work exists as a book, audiobook, movie, or TV show and jump to the other copy.
 
 ## Run Harbinger
 
@@ -28,7 +30,7 @@ cargo run
 
 Harbinger reads its settings from `./config/config.toml` and creates its state database in the same directory. By default, the Plex API listens on port `32400`, the Harbinger web client listens on port `4826`, and the Audiobookshelf-compatible API listens on port `13378`. At startup, it prints all three addresses.
 
-Open `http://<server>:4826/` in a browser on your network. Use **Settings** to create a library and add a folder on the server. Choose **Audiobooks** as the content type for an audiobook library. Run **Scan all libraries** to index the files, or leave automatic scanning enabled.
+Open `http://<server>:4826/` in a browser on your network. Use **Settings** to create a library and add a folder on the server. Choose **Audiobooks** or **Books** as the content type for audiobook or ebook libraries. Run **Scan all libraries** to index the files, or leave automatic scanning enabled.
 
 ### Reset the web admin password
 
@@ -75,15 +77,15 @@ Bilingual subtitle generation writes progress and the finished sidecar beside th
 
 Harbinger currently indexes visible `.mp4`, `.m4v`, `.mkv`, and `.webm` files. The **Files** view also shows other visible files in your library folders.
 
-## Connect a Plex app
+## Connect Plezy
 
-In the Plex app, connect to your server at:
+[Plezy](https://github.com/edde746/plezy) is the only supported Plex client. In Plezy, connect to your server at:
 
 ```text
 http://<server>:32400
 ```
 
-Replace `<server>` with the hostname or IP address of the machine running Harbinger. You can link a Plex.tv account from Settings if the app needs account discovery.
+Replace `<server>` with the hostname or IP address of the machine running Harbinger. You can link a Plex.tv account from Settings if Plezy needs account discovery. Other Plex clients are not supported.
 
 ## Connect an Audiobookshelf app
 
@@ -93,7 +95,7 @@ Harbinger includes an Audiobookshelf-compatible API for audiobook libraries. In 
 http://<server>:13378
 ```
 
-Sign in with a Harbinger user account. The administrator account created for the web client works, and additional accounts can be added under **Settings → Users**. Audiobook libraries appear in the app as book libraries with covers, chapters, playback progress, and Continue Listening. Progress is shared with the built-in web player.
+Sign in with a Harbinger user account. The administrator account created for the web client works, and additional accounts can be added under **Settings → Users**. Audiobook libraries appear in the app as book libraries with covers, chapters, playback progress, and Continue Listening. Progress is shared with the built-in web player. The API also supports collections, playlists, bookmarks, and listening stats.
 
 ## Audiobook libraries
 
@@ -107,16 +109,30 @@ Audio files directly under the library root are treated as single-file books. `D
 
 Harbinger indexes MP3, M4A/M4B, AAC, FLAC, Ogg/Opus, WAV, WMA, and AIFF audio. A book's audio files become its chapters, and stored chapter metadata is used when available.
 
-Books without stored metadata are matched automatically during a scan against Audible (through Audnexus), iTunes, Google Books, OpenLibrary, and FantLab, with AudiobookCovers as a cover fallback. Automatic matching never overwrites existing metadata or a chosen cover. Use a book's menu to match it manually or to choose a cover from stored images, the embedded cover, images in the book folder, a URL, or an upload. Matched metadata and covers are stored in `.hbgr` folders beside the books, or under the config directory when metadata storage is set to config mode.
+Books without stored metadata are matched automatically during a scan against Audible (through Audnexus), iTunes, Google Books, OpenLibrary, and FantLab, with AudiobookCovers as a cover fallback. Automatic matching never overwrites existing metadata or a chosen cover. Use a book's menu to match it manually or to choose a cover from stored images, the embedded cover, images in the book folder, a URL, or an upload; each image choice shows its pixel resolution. Matched metadata and covers are stored in `.hbgr` folders beside the books, or under the config directory when metadata storage is set to config mode.
+
+## Book libraries
+
+Create a library with the **Books** content type. Harbinger indexes EPUB ebooks and shows other common ebook formats in the library with an unsupported-format notice until a reader is available.
+
+EPUB embedded metadata and cover art take precedence over automatic matches. Unmatched books are matched automatically during scans against Google Books and Open Library, without overwriting stored metadata or a chosen cover. Use **Match book** on a book's overview to match it manually, and **Set cover** to choose the embedded cover, stored images, images in the book folder, a URL, or an upload; each image choice shows its pixel resolution.
+
+Selecting a book opens an overview with its description, series, tags, formats, and per-format downloads. **Read** opens the built-in reader, which paginates reflowable EPUBs into fixed pages with chapter navigation, bookmarks, adjustable font family and size, and per-user reading progress restored across browsers and restarts. Reading progress and bookmarks are stored under the book's content identity, so renaming the file keeps them.
+
+Ebook libraries appear only in the built-in web client. Plezy and Audiobookshelf apps cannot browse them.
 
 ## Metadata and files
 
-TMDB matching is available for movie and TV libraries, and audiobooks use the provider matching described above. Other libraries are not matched. To keep metadata with your media when moving it, select sidecar metadata storage; Harbinger stores it in `.harbinger` folders beside media files. Audiobook metadata and covers use the `.hbgr` folders described above. Back up the `config` directory to keep server settings, identity, and database-backed state.
+TMDB matching is available for movie and TV libraries. Audiobooks and ebooks use the provider matching described above. Other libraries are not matched. To keep metadata with your media when moving it, select sidecar metadata storage; Harbinger stores it in `.harbinger` folders beside media files. Audiobook and ebook metadata and covers use the `.hbgr` folders described above. Back up the `config` directory to keep server settings, identity, and database-backed state.
+
+Items that represent the same work link to each other across libraries and media types. Their cards show related-work links and detail pages show an **Also available as** section; selecting a link opens the other copy in its own library.
 
 Removing a folder from a library only detaches it. It does not delete the media files. Removing media from a folder is detected by a later scan.
 
 ## Current limitations
 
-Harbinger is under active development. Plex Desktop and [Plezy](https://github.com/edde746/plezy) work well. Plex Web and Plex for Android have issues.
+Harbinger is under active development. [Plezy](https://github.com/edde746/plezy) is the only supported Plex client; Plex Web, Plex Desktop, Plex for Android, and other Plex clients are not supported.
 
-The Audiobookshelf-compatible API covers library browsing, item detail, covers, playback, and progress. Audiobookshelf administration, uploads, podcasts, and e-reader features are not implemented.
+EPUB is the only readable ebook format. Other ebook formats are listed in book libraries but marked unsupported.
+
+The Audiobookshelf-compatible API covers library browsing, item detail, covers, playback, progress, collections, playlists, bookmarks, and listening stats. Audiobookshelf administration, uploads, podcasts, and e-reader features are not implemented.
