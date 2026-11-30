@@ -4237,7 +4237,8 @@ async fn web_and_plex_clients_share_playback_progress() {
     .await;
     let progress: serde_json::Value =
         serde_json::from_slice(&to_bytes(progress.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(progress["positionMs"], 9500);
+    assert_eq!(progress["positionMs"], 0);
+    assert_eq!(progress["watched"], true);
 }
 
 #[tokio::test]
@@ -4800,6 +4801,65 @@ async fn plex_dashboard_shows_the_next_episode_after_an_episode_is_watched() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["index"], 2);
     assert_eq!(items[0]["title"], "Episode 1");
+}
+
+#[tokio::test]
+async fn plex_timeline_at_ninety_percent_marks_episode_watched_and_advances_continue_watching() {
+    let fixture = tv_fixture();
+    let first_episode = fixture
+        .state
+        .media
+        .read()
+        .unwrap()
+        .iter()
+        .find(|media| media.path.ends_with("Example.Show.S01E01.Pilot.mkv"))
+        .unwrap()
+        .clone();
+    let rating_key = super::plex_rating_key(&first_episode).to_string();
+    for state in ["playing", "stopped"] {
+        let timeline = send(
+            &fixture.app,
+            Method::POST,
+            &format!("/:/timeline?ratingKey={rating_key}&time=9000&duration=10000&state={state}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(timeline.status(), StatusCode::OK);
+    }
+
+    let dashboard = send(
+        &fixture.app,
+        Method::GET,
+        "/hubs/continueWatching",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(dashboard.status(), StatusCode::OK);
+    let dashboard: serde_json::Value =
+        serde_json::from_slice(&to_bytes(dashboard.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let items = dashboard["MediaContainer"]["Hub"][0]["Metadata"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["index"], 2);
+    assert_eq!(items[0]["title"], "Episode 1");
+    assert!(items
+        .iter()
+        .all(|item| item["ratingKey"] != serde_json::json!(rating_key)));
+
+    let metadata = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/library/metadata/{rating_key}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(metadata.status(), StatusCode::OK);
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&to_bytes(metadata.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(metadata["MediaContainer"]["Metadata"][0]["viewCount"], 1);
+    assert_eq!(metadata["MediaContainer"]["Metadata"][0]["viewOffset"], 0);
 }
 
 #[tokio::test]

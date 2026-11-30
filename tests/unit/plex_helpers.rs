@@ -986,11 +986,10 @@ fn sidebar_lists_libraries_directly_without_generic_library_item() {
     assert!(settings.contains(
         "<span class=\"sidebar-icon\">⚙</span><span class=\"sidebar-settings-label\">Settings</span>"
     ));
-    assert!(
-        settings.contains("class=\"sidebar-sublink active\" href=\"/settings#libraries-heading\"")
-    );
+    assert!(settings.contains("class=\"sidebar-sublink active\" href=\"/settings\">General</a>"));
     assert!(settings.contains("href=\"/settings?tab=logs\""));
-    assert!(settings.contains("href=\"/settings#plex-heading\""));
+    assert!(!settings.contains("href=\"/settings#plex-heading\""));
+    assert!(!settings.contains("href=\"/settings#metadata-heading\""));
     assert!(settings.contains("class=\"sidebar-chevron\""));
     assert!(settings.contains("sidebar-mobile-toggle"));
     assert!(settings.contains("id=\"app-sidebar-panel\""));

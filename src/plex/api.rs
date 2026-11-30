@@ -2147,12 +2147,15 @@ pub(crate) fn plex_timeline(
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_default();
+    let watched =
+        duration.is_some_and(|duration| plex_scrobble_threshold_reached(position, duration));
+    let stored_position = if watched { 0 } else { position };
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if connection.execute(
-        "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = excluded.position_ms, duration_ms = COALESCE(excluded.duration_ms, watch_progress.duration_ms), watched = 0, hidden_from_continue = 0, updated_at = excluded.updated_at",
-        (USER_ID, path, position, duration, updated_at),
+        "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = excluded.position_ms, duration_ms = COALESCE(excluded.duration_ms, watch_progress.duration_ms), watched = excluded.watched, hidden_from_continue = 0, updated_at = excluded.updated_at",
+        (USER_ID, path, stored_position, duration, watched, updated_at),
     ).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -2176,9 +2179,7 @@ pub(crate) fn plex_timeline(
             }
         }
     }
-    if duration.is_some_and(|duration| plex_scrobble_threshold_reached(position, duration))
-        && plex_scrobble_webhook_once(state, &media_id, &headers)
-    {
+    if watched && plex_scrobble_webhook_once(state, &media_id, &headers) {
         spawn_plex_webhook_delivery(
             state,
             "media.scrobble",

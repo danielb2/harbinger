@@ -8836,14 +8836,12 @@ fn sidebar_nav_markup(
     library_links: &str,
     settings_tab: Option<&str>,
 ) -> String {
-    let settings_tab = settings_tab.unwrap_or("libraries");
+    let settings_tab = settings_tab.unwrap_or("general");
     let settings_group = format!(
         r#"<details class="sidebar-settings-group"{}>
   <summary class="sidebar-link sidebar-settings {}" aria-label="Settings" title="Settings"><span class="sidebar-icon">⚙</span><span class="sidebar-settings-label">Settings</span><span class="sidebar-chevron" aria-hidden="true">⌄</span></summary>
   <div class="sidebar-subnav">
-    <a class="sidebar-sublink{}" href="/settings#libraries-heading">Libraries</a>
-    <a class="sidebar-sublink{}" href="/settings#plex-heading">Plex &amp; server</a>
-    <a class="sidebar-sublink{}" href="/settings#metadata-heading">Metadata</a>
+    <a class="sidebar-sublink{}" href="/settings">General</a>
     <a class="sidebar-sublink{}" href="/settings?tab=dashboard">Dashboard</a>
     <a class="sidebar-sublink{}" href="/settings?tab=users">Users</a>
     <a class="sidebar-sublink{}" href="/settings?tab=logs">Logs</a>
@@ -8851,17 +8849,7 @@ fn sidebar_nav_markup(
 </details>"#,
         if settings_active { " open" } else { "" },
         if settings_active { "active" } else { "" },
-        if settings_tab == "libraries" {
-            " active"
-        } else {
-            ""
-        },
-        if settings_tab == "plex" {
-            " active"
-        } else {
-            ""
-        },
-        if settings_tab == "metadata" {
+        if settings_tab == "general" {
             " active"
         } else {
             ""
