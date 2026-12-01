@@ -6034,13 +6034,11 @@ pub(crate) async fn inspect_media(path: &std::path::Path) -> Option<serde_json::
     let started = Instant::now();
     let inspect_path = path.to_owned();
     let result = tokio::task::spawn_blocking(move || {
-        let json = vuio_media_info::inspect(&inspect_path)
+        vuio_media_info::inspect(&inspect_path)
             .ok()?
             .to_json()
-            .ok()?;
-        let mut value: serde_json::Value = serde_json::from_str(&json).ok()?;
-        fill_missing_matroska_languages(&inspect_path, &mut value);
-        Some(value)
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
     })
     .await
     .ok()
@@ -6057,78 +6055,63 @@ pub(crate) async fn inspect_media(path: &std::path::Path) -> Option<serde_json::
     result
 }
 
-/// vuio sometimes reports Matroska text tracks without their language tag even
-/// though the track has one. Fill only missing/unknown languages from the
-/// container header so the subtitle picker and translation source agree with
-/// ffprobe without running an external process.
-fn fill_missing_matroska_languages(path: &std::path::Path, info: &mut serde_json::Value) {
-    let Ok(file) = std::fs::File::open(path) else {
-        return;
-    };
-    let Ok(container) = MatroskaFile::open(file) else {
-        return;
-    };
-    let languages = container
-        .tracks()
-        .iter()
-        .filter_map(|track| {
-            let language = track.language_bcp47().or_else(|| track.language())?;
-            let (code, _) = plex_language(language);
-            (code != "und").then(|| (track.track_number().get(), code.to_owned()))
-        })
-        .collect::<HashMap<_, _>>();
-    if languages.is_empty() {
-        return;
-    }
-    fill_missing_track_languages(info, &languages);
-}
-
-fn fill_missing_track_languages(info: &mut serde_json::Value, languages: &HashMap<u64, String>) {
-    let Some(tracks) = info
-        .get_mut("media")
-        .and_then(|media| media.get_mut("track"))
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return;
-    };
-    for track in tracks {
-        if track
-            .get("Language")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|language| plex_language(language).0 != "und")
-        {
-            continue;
-        }
-        let id = track
-            .get("ID")
-            .or_else(|| track.get("StreamOrder"))
-            .and_then(serde_json::Value::as_str)
-            .and_then(|id| id.parse::<u64>().ok());
-        if let Some(language) = id.and_then(|id| languages.get(&id)) {
-            track["Language"] = serde_json::json!(language);
-        }
-    }
-}
-
 #[cfg(test)]
-mod subtitle_language_tests {
-    use super::fill_missing_track_languages;
-    use std::collections::HashMap;
+mod media_info_language_tests {
+    use std::io::Write;
 
+    fn element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 0x7F);
+        let mut out = id.to_vec();
+        out.push(0x80 | payload.len() as u8);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn text_track(number: u8, legacy: Option<&[u8]>, bcp47: Option<&[u8]>) -> Vec<u8> {
+        let mut entry = element(&[0xD7], &[number]); // TrackNumber
+        entry.extend(element(&[0x83], &[17])); // TrackType = subtitle
+        entry.extend(element(&[0x86], b"S_TEXT/UTF8")); // CodecID
+        if let Some(language) = legacy {
+            entry.extend(element(&[0x22, 0xB5, 0x9C], language));
+        }
+        if let Some(language) = bcp47 {
+            entry.extend(element(&[0x22, 0xB5, 0x9D], language));
+        }
+        element(&[0xAE], &entry)
+    }
+
+    /// A BCP 47-only Matroska track language must survive inspection without
+    /// the former header-reading workaround (vuio-media-info issue #6).
     #[test]
-    fn fills_missing_matroska_languages_without_overwriting_known_ones() {
-        let mut info = serde_json::json!({
-            "media": {
-                "track": [
-                    {"ID": "3", "@type": "Text", "Format": "UTF-8"},
-                    {"ID": "4", "@type": "Text", "Language": "chi"}
-                ]
-            }
-        });
-        let languages = HashMap::from([(3, "en".to_owned()), (4, "zh".to_owned())]);
-        fill_missing_track_languages(&mut info, &languages);
-        assert_eq!(info["media"]["track"][0]["Language"], "en");
-        assert_eq!(info["media"]["track"][1]["Language"], "chi");
+    fn vuio_reports_matroska_language_from_bcp47() {
+        let mut tracks = Vec::new();
+        tracks.extend(text_track(1, None, Some(b"en")));
+        tracks.extend(text_track(2, Some(b"jpn"), Some(b"ja")));
+        tracks.extend(text_track(3, Some(b"kor\0\0"), None));
+        let segment = element(&[0x16, 0x54, 0xAE, 0x6B], &tracks);
+
+        let path = std::env::temp_dir().join(format!(
+            "harbinger-vuio-language-{}.mkv",
+            std::process::id()
+        ));
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(&[0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01])
+                .unwrap();
+            file.write_all(&element(&[0x18, 0x53, 0x80, 0x67], &segment))
+                .unwrap();
+        }
+        let json = vuio_media_info::inspect(&path).unwrap().to_json().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let info: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let languages: Vec<Option<&str>> = info["media"]["track"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|track| track["@type"] == "Text")
+            .map(|track| track["Language"].as_str())
+            .collect();
+        assert_eq!(languages, [Some("en"), Some("ja"), Some("kor")]);
     }
 }
 
@@ -7605,15 +7588,10 @@ pub(crate) async fn cached_media_info(
     }
     let read_state = state.clone();
     let read_media = media.clone();
-    let info = tokio::task::spawn_blocking(move || {
-        sidecar_media_info(&read_state, &read_media).map(|mut info| {
-            fill_missing_matroska_languages(&read_media.path, &mut info);
-            info
-        })
-    })
-    .await
-    .ok()
-    .flatten()?;
+    let info = tokio::task::spawn_blocking(move || sidecar_media_info(&read_state, &read_media))
+        .await
+        .ok()
+        .flatten()?;
     store_media_info(state, media, info.clone());
     Some(info)
 }

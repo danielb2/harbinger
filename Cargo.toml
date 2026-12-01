@@ -36,7 +36,7 @@ webpki-roots = "1"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-vuio-media-info = "0.1.4"
+vuio-media-info = "0.1.8"
 bytes = "1"
 broadcast-common = "11.0.0"
 matroska-demuxer = "0.8.1"

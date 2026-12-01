@@ -3264,7 +3264,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
- "serde",
 ]
 
 [[package]]
@@ -4917,24 +4916,19 @@ checksum = "65dd7eed29412da847b0f78bcec0ac98588165988a8cfe41d4ea1d429f8ccfff"
 
 [[package]]
 name = "vuio-media-info"
-version = "0.1.4"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5928f55626e5f8da677a14b7e0d4ae55b7e2794f6d4d8e1cdf79f36ea6c25ed"
+checksum = "33d99129f84ff8068c00e8f44b66d0c4b944f39bd9d8954d43b76c1fdcce4795"
 dependencies = [
- "bitflags",
- "byteorder",
  "clap",
  "colored",
  "jwalk",
  "memchr",
  "memmap2",
- "quick-xml 0.42.0",
  "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
