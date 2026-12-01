@@ -5804,8 +5804,13 @@ pub(crate) async fn web_client(
     let library_offset = query.offset.unwrap_or(0);
     let sort_mode = crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref());
     let mut library_has_more = false;
-    let (_, audio_language_primary, audio_language_secondary, _, _) =
-        effective_plex_language_settings(&s);
+    let (
+        _,
+        audio_language_primary,
+        audio_language_secondary,
+        subtitle_language_primary,
+        subtitle_language_secondary,
+    ) = effective_plex_language_settings(&s);
     let (bilingual_enabled, language_primary, language_secondary) =
         configured_bilingual_languages(&s);
     let (skip_intro_mode, skip_credits_mode) = s
@@ -5959,6 +5964,8 @@ pub(crate) async fn web_client(
             .as_deref()
             .is_some_and(|kind| kind == "movie" || kind == "tv");
     let mut player_article = String::new();
+    let mut watch_audio_summary = TrackSummary::default();
+    let mut watch_subtitle_summary = TrackSummary::default();
     let episode_banner_directory = selected_relative.as_deref().and_then(|selected| {
         let selected_path = library_root.join(selected);
         tv_episode_show_directory(&library_root, &selected_path)
@@ -7004,6 +7011,16 @@ pub(crate) async fn web_client(
             );
             if watch_page {
                 player_article = player_markup;
+                watch_audio_summary = audio_track_summary(
+                    &audio_tracks,
+                    &audio_language_primary,
+                    audio_language_secondary.as_deref(),
+                );
+                watch_subtitle_summary = subtitle_track_summary(
+                    &subtitles,
+                    &subtitle_language_primary,
+                    &subtitle_language_secondary,
+                );
             } else {
                 items.push_str(&player_markup);
             }
@@ -7089,13 +7106,34 @@ pub(crate) async fn web_client(
             })
         })
         .flatten();
-    let rail_metadata = watch_media.and_then(|media| section_metadata.get(&media.id));
-    let rail_audio_label = metadata_text(rail_metadata, &["audio", "Audio", "audio_codec"])
-        .unwrap_or_else(|| "Embedded tracks".to_owned());
-    let rail_subtitle_label = metadata_text(rail_metadata, &["subtitles", "Subtitles"])
-        .unwrap_or_else(|| "Available tracks".to_owned());
-    let secondary_rail_markup = watch_media
-        .map(|media| {
+    let watch_info = match watch_media {
+        Some(media) => media_info_for(&s, media).await,
+        None => None,
+    };
+    let watch_detail = watch_media.map(|media| {
+        let metadata = section_metadata.get(&media.id);
+        let root = library_config
+            .as_ref()
+            .and_then(|library| {
+                library
+                    .folders
+                    .iter()
+                    .find(|root| media.path.starts_with(*root))
+            })
+            .cloned()
+            .unwrap_or_else(|| library_root.clone());
+        watch_detail(
+            library_kind.as_deref().unwrap_or("movie"),
+            &root,
+            media,
+            metadata,
+            watch_info.as_ref(),
+            &watch_audio_summary,
+            &watch_subtitle_summary,
+        )
+    });
+    let secondary_rail_markup =
+        if let (Some(media), Some(detail)) = (watch_media, watch_detail.as_ref()) {
             let artwork = media_cover_url(&media.id);
             watch_rail_markup(
                 media_index.as_slice(),
@@ -7103,30 +7141,29 @@ pub(crate) async fn web_client(
                 library_config.as_ref(),
                 query.library,
                 Some(media),
-                selected_relative.as_deref(),
                 Some(&artwork),
-                &rail_audio_label,
-                &rail_subtitle_label,
+                detail,
             )
-        })
-        .unwrap_or_default();
-    let movie_info_strip_markup = if watch_page {
-        let title = watch_media.map(|m| m.title.as_str()).unwrap_or("Untitled");
-        let media_id = watch_media.map(|m| m.id.as_str()).unwrap_or("—");
-        let year = metadata_text(rail_metadata, &["year", "Year"]).unwrap_or_else(|| "—".to_owned());
-        let duration = metadata_text(rail_metadata, &["duration", "Duration", "runtime", "Runtime"])
-            .unwrap_or_else(|| "—".to_owned());
-        let resolution = metadata_text(rail_metadata, &["resolution", "Resolution", "video_resolution"])
-            .unwrap_or_else(|| "Direct Play".to_owned());
-        let vcodec = metadata_text(rail_metadata, &["video_codec", "VideoCodec", "codec"]);
-        let acodec = metadata_text(rail_metadata, &["audio_codec", "AudioCodec", "audio", "Audio"]);
-        let codec_label = match (vcodec, acodec) {
-            (Some(v), Some(a)) => format!("{v} • {a}"),
-            (Some(v), None) | (None, Some(v)) => v,
-            (None, None) => "Auto".to_owned(),
+        } else {
+            String::new()
         };
-        let synopsis = metadata_text(rail_metadata, &["summary", "Summary", "overview", "description"])
-            .unwrap_or_else(|| "No synopsis available yet.".to_owned());
+    let movie_info_strip_markup = if watch_page {
+        let detail = watch_detail.as_ref();
+        let title = detail
+            .map(|detail| detail.title.as_str())
+            .unwrap_or("Untitled");
+        let media_id = watch_media.map(|m| m.id.as_str()).unwrap_or("—");
+        let year = detail.map(|detail| detail.year.as_str()).unwrap_or("—");
+        let duration = detail.map(|detail| detail.runtime.as_str()).unwrap_or("—");
+        let resolution = detail
+            .map(|detail| detail.resolution.as_str())
+            .unwrap_or("—");
+        let codec_label = detail.map(|detail| detail.codec.as_str()).unwrap_or("—");
+        let synopsis = metadata_text(
+            watch_media.and_then(|media| section_metadata.get(&media.id)),
+            &["summary", "Summary", "overview", "description"],
+        )
+        .unwrap_or_else(|| "No synopsis available yet.".to_owned());
         let rel_str = selected_relative
             .as_deref()
             .and_then(|p| p.to_str())
@@ -7134,7 +7171,10 @@ pub(crate) async fn web_client(
         let lib_str = query.library.map(|i| i.to_string()).unwrap_or_default();
         let info_url = format!(
             "/web/info?{}path={}",
-            query.library.map(|i| format!("library={i}&")).unwrap_or_default(),
+            query
+                .library
+                .map(|i| format!("library={i}&"))
+                .unwrap_or_default(),
             url_encode(rel_str)
         );
         format!(
@@ -10138,127 +10178,537 @@ fn metadata_text(metadata: Option<&serde_json::Value>, keys: &[&str]) -> Option<
     None
 }
 
+#[derive(Default)]
+struct TrackSummary {
+    display: String,
+    full: String,
+}
+
+struct WatchDetail {
+    title: String,
+    year: String,
+    runtime: String,
+    resolution: String,
+    codec: String,
+    genres: String,
+    audio: String,
+    subtitles: String,
+    subtitles_full: String,
+}
+
+fn metadata_year(metadata: Option<&serde_json::Value>) -> Option<u32> {
+    for key in ["year", "release_date", "first_air_date"] {
+        let Some(value) = metadata.and_then(|metadata| metadata.get(key)) else {
+            continue;
+        };
+        if let Some(year) = value.as_str().and_then(release_year) {
+            return Some(year);
+        }
+        if let Some(year) = value.as_u64().and_then(|year| u32::try_from(year).ok()) {
+            return Some(year);
+        }
+    }
+    None
+}
+
+fn runtime_minutes_label(minutes: u64) -> String {
+    let hours = minutes / 60;
+    let minutes = minutes % 60;
+    match (hours, minutes) {
+        (0, minutes) => format!("{minutes}m"),
+        (hours, 0) => format!("{hours}h"),
+        (hours, minutes) => format!("{hours}h {minutes}m"),
+    }
+}
+
+fn detail_runtime(
+    metadata: Option<&serde_json::Value>,
+    info: Option<&serde_json::Value>,
+) -> String {
+    if let Some(duration) = info
+        .and_then(technical_duration_ms)
+        .filter(|value| *value > 0)
+    {
+        return runtime_minutes_label((duration / 60_000) as u64);
+    }
+    if let Some(duration) = metadata
+        .and_then(|metadata| metadata.get("mplex_duration"))
+        .and_then(serde_json::Value::as_i64)
+        .filter(|value| *value > 0)
+    {
+        return runtime_minutes_label((duration / 60_000) as u64);
+    }
+    for key in ["runtime", "Runtime"] {
+        let Some(value) = metadata.and_then(|metadata| metadata.get(key)) else {
+            continue;
+        };
+        if let Some(minutes) = value.as_i64().filter(|value| *value > 0) {
+            return runtime_minutes_label(minutes as u64);
+        }
+        if let Some(text) = value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            if let Ok(minutes) = text.parse::<i64>() {
+                if minutes > 0 {
+                    return runtime_minutes_label(minutes as u64);
+                }
+            }
+            return text.to_owned();
+        }
+    }
+    "—".to_owned()
+}
+
+fn video_track(info: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
+    info.and_then(|info| {
+        technical_tracks(info)
+            .iter()
+            .find(|track| technical_text(track, "@type") == Some("Video"))
+    })
+}
+
+fn detail_resolution(
+    metadata: Option<&serde_json::Value>,
+    info: Option<&serde_json::Value>,
+) -> String {
+    let Some(track) = video_track(info) else {
+        return metadata_text(metadata, &["resolution", "Resolution", "video_resolution"])
+            .unwrap_or_else(|| "—".to_owned());
+    };
+    let height = technical_text(track, "Height")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_default();
+    match height {
+        0 => metadata_text(metadata, &["resolution", "Resolution", "video_resolution"])
+            .unwrap_or_else(|| "—".to_owned()),
+        1..=480 => "480p".to_owned(),
+        481..=576 => "576p".to_owned(),
+        577..=720 => "720p".to_owned(),
+        721..=1080 => "1080p".to_owned(),
+        _ => "4K".to_owned(),
+    }
+}
+
+fn detail_codec(metadata: Option<&serde_json::Value>, info: Option<&serde_json::Value>) -> String {
+    let Some(track) = video_track(info) else {
+        return metadata_text(metadata, &["video_codec", "VideoCodec", "codec"])
+            .unwrap_or_else(|| "—".to_owned());
+    };
+    let Some(value) = technical_text(track, "Format").or_else(|| technical_text(track, "CodecID"))
+    else {
+        return metadata_text(metadata, &["video_codec", "VideoCodec", "codec"])
+            .unwrap_or_else(|| "—".to_owned());
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "avc" | "h.264" | "h264" => "H.264".to_owned(),
+        "hevc" | "h.265" | "h265" => "H.265".to_owned(),
+        "av1" => "AV1".to_owned(),
+        "vp9" => "VP9".to_owned(),
+        "mpeg4" => "MPEG-4".to_owned(),
+        "vc-1" => "VC-1".to_owned(),
+        _ => value.to_ascii_uppercase(),
+    }
+}
+
+fn display_language_code(code: &str) -> String {
+    let code = code.trim();
+    if code.is_empty() || code.eq_ignore_ascii_case("und") {
+        return "??".to_owned();
+    }
+    let code = code.split('-').next().unwrap_or(code);
+    // Media UIs commonly label Japanese as JP even though its ISO 639-1 code is ja.
+    if code.eq_ignore_ascii_case("ja") {
+        "JP".to_owned()
+    } else {
+        code.to_ascii_uppercase()
+    }
+}
+
+fn audio_track_detail(track: &AudioTrack) -> String {
+    track
+        .label
+        .rsplit_once(" (")
+        .and_then(|(_, detail)| detail.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty())
+        .unwrap_or(&track.label)
+        .to_owned()
+}
+
+fn audio_track_summary(
+    tracks: &[AudioTrack],
+    primary: &str,
+    secondary: Option<&str>,
+) -> TrackSummary {
+    let primary = display_language_code(primary);
+    let secondary = secondary.map(display_language_code);
+    let mut ordered = tracks.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|track| {
+        let code = display_language_code(&track.language);
+        if code == primary {
+            0
+        } else if secondary.as_deref() == Some(code.as_str()) {
+            1
+        } else {
+            2
+        }
+    });
+    let mut groups = Vec::<(String, Vec<String>)>::new();
+    for track in ordered {
+        let detail = audio_track_detail(track);
+        let code = display_language_code(&track.language);
+        if let Some((_, languages)) = groups.iter_mut().find(|(existing, _)| existing == &detail) {
+            if !languages.contains(&code) {
+                languages.push(code);
+            }
+        } else {
+            groups.push((detail, vec![code]));
+        }
+    }
+    let display = groups
+        .iter()
+        .map(|(detail, languages)| {
+            if detail.is_empty() {
+                languages.join("/")
+            } else {
+                format!("{} {}", languages.join("/"), detail)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" / ");
+    TrackSummary {
+        full: display.clone(),
+        display,
+    }
+}
+
+fn subtitle_track_summary(
+    tracks: &[SubtitleTrack],
+    primary: &str,
+    secondary: &str,
+) -> TrackSummary {
+    let primary = display_language_code(primary);
+    let secondary = display_language_code(secondary);
+    let mut codes = Vec::new();
+    for track in tracks {
+        let code = if track.bilingual || track.pending_bilingual || track.generating {
+            if primary == "??" || secondary == "??" {
+                "BIL".to_owned()
+            } else {
+                format!("{secondary}+{primary}")
+            }
+        } else {
+            display_language_code(track.language.as_deref().unwrap_or("und"))
+        };
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    codes.sort_by_key(|code| {
+        if code == &primary {
+            0
+        } else if code == &secondary {
+            1
+        } else if code.contains('+') {
+            2
+        } else {
+            3
+        }
+    });
+    let full = codes.join(",");
+    let display = if codes.len() > 4 {
+        format!("{},...", codes[..4].join(","))
+    } else {
+        full.clone()
+    };
+    TrackSummary { display, full }
+}
+
+fn genres_from_metadata(metadata: Option<&serde_json::Value>) -> std::collections::HashSet<String> {
+    metadata_text(metadata, &["genres", "Genre"])
+        .map(|value| {
+            value
+                .split(',')
+                .map(|genre| genre.trim().to_ascii_lowercase())
+                .filter(|genre| !genre.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tv_next_episode_title(media: &Media, metadata: Option<&serde_json::Value>) -> String {
+    metadata_text(metadata, &["mplex_episode_title"])
+        .or_else(|| {
+            metadata
+                .and_then(|metadata| metadata.get("mplex_episode_metadata"))
+                .and_then(|metadata| metadata.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| metadata_text(metadata, &["title", "name"]))
+        .unwrap_or_else(|| tv_episode_display_name(&media.title))
+}
+
+fn up_next_item(media: &Media, href: &str, title: &str, sub: &str) -> String {
+    format!(
+        r#"<a id="up-next-item-{}" class="up-next-item" role="listitem" data-spa-link href="{}"><span class="up-next-thumb"><img src="{}" alt="" loading="lazy"></span><span class="up-next-info"><span id="up-next-title-{}" class="up-next-title">{}</span><span id="up-next-sub-{}" class="up-next-sub tabular-nums">{}</span></span></a>"#,
+        html(&media.id),
+        html(href),
+        html(&media_cover_url(&media.id)),
+        html(&media.id),
+        html(title),
+        html(&media.id),
+        html(sub)
+    )
+}
+
+fn watch_detail(
+    kind: &str,
+    root: &std::path::PathBuf,
+    media: &Media,
+    metadata: Option<&serde_json::Value>,
+    info: Option<&serde_json::Value>,
+    audio: &TrackSummary,
+    subtitles: &TrackSummary,
+) -> WatchDetail {
+    let title = if kind == "tv" {
+        tv_show_title(root, &media.path)
+    } else {
+        metadata_text(metadata, &["title", "name"]).unwrap_or_else(|| media.title.clone())
+    };
+    let year = metadata_year(metadata)
+        .or_else(|| title_year(&title))
+        .or_else(|| title_year(&media.title))
+        .map(|year| year.to_string())
+        .unwrap_or_else(|| "—".to_owned());
+    let audio = if audio.display.is_empty() {
+        metadata_text(metadata, &["audio", "Audio", "audio_codec"])
+            .unwrap_or_else(|| "—".to_owned())
+    } else {
+        audio.display.clone()
+    };
+    let subtitles_display = if subtitles.display.is_empty() {
+        metadata_text(metadata, &["subtitles", "Subtitles"]).unwrap_or_else(|| "—".to_owned())
+    } else {
+        subtitles.display.clone()
+    };
+    let subtitles_full = if subtitles.full.is_empty() {
+        subtitles_display.clone()
+    } else {
+        subtitles.full.clone()
+    };
+    WatchDetail {
+        title,
+        year,
+        runtime: detail_runtime(metadata, info),
+        resolution: detail_resolution(metadata, info),
+        codec: detail_codec(metadata, info),
+        genres: metadata_text(metadata, &["genres", "Genre"])
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "—".to_owned()),
+        audio,
+        subtitles: subtitles_display,
+        subtitles_full,
+    }
+}
+
 fn watch_rail_markup(
     media_index: &[Media],
     section_metadata: &HashMap<String, serde_json::Value>,
     library_config: Option<&ConfigLibrary>,
     library_index: Option<usize>,
     selected: Option<&Media>,
-    selected_relative: Option<&std::path::Path>,
     artwork: Option<&str>,
-    audio_label: &str,
-    subtitle_label: &str,
+    detail: &WatchDetail,
 ) -> String {
     let Some(library) = library_config else {
         return String::new();
     };
-    let metadata = selected.and_then(|media| section_metadata.get(&media.id));
-    let title = metadata_text(metadata, &["title", "name"])
-        .or_else(|| selected.map(|media| media.title.clone()))
-        .unwrap_or_else(|| "Media details".to_owned());
-    let year = metadata_text(metadata, &["year", "release_date", "first_air_date"])
-        .and_then(|value| release_year(&value).map(|year| year.to_string()))
-        .unwrap_or_else(|| "—".to_owned());
-    let genres = metadata_text(metadata, &["genres", "Genre"])
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "—".to_owned());
     let poster = if let Some(url) = artwork {
         format!(
             r#"<img src="{}" alt="{} poster" loading="lazy">"#,
             html(url),
-            html(&title)
+            html(&detail.title)
         )
     } else {
         format!(
             r#"<div class="poster-thumb-placeholder" aria-hidden="true">{}</div>"#,
-            html(&title.chars().next().unwrap_or('H').to_string())
+            html(&detail.title.chars().next().unwrap_or('H').to_string())
         )
     };
     let library_index = library_index.unwrap_or_default();
-    let selected_show = selected_relative
+    let selected_root = selected.and_then(|media| {
+        library
+            .folders
+            .iter()
+            .find(|root| media.path.starts_with(*root))
+    });
+    let selected_show = selected_root
+        .and_then(|root| selected.and_then(|media| media.path.strip_prefix(root).ok()))
         .and_then(|relative| relative.components().next())
         .and_then(|component| component.as_os_str().to_str())
         .map(str::to_owned);
     let mut up_next = String::new();
     let mut count = 0usize;
-    for media in media_index {
-        if count >= 4 {
-            break;
-        }
-        if selected.is_some_and(|selected| selected.id == media.id) {
-            continue;
-        }
-        let Some(root) = library
-            .folders
-            .iter()
-            .find(|root| media.path.starts_with(*root))
-        else {
-            continue;
-        };
-        let Ok(relative) = media.path.strip_prefix(root) else {
-            continue;
-        };
-        if library.kind == "tv" {
-            let Some(show) = selected_show.as_deref() else {
+    if library.kind == "tv" {
+        let current_end = selected_root
+            .zip(selected)
+            .and_then(|(root, media)| tv_episode_info(root, &media.path))
+            .map(|episode| {
+                (
+                    episode.season,
+                    episode.episode_end.unwrap_or(episode.episode),
+                )
+            });
+        let mut seen_episodes = std::collections::HashSet::new();
+        let mut candidates = Vec::new();
+        for media in media_index {
+            if !media_in_library(media, library) {
+                continue;
+            }
+            if selected.is_some_and(|selected| selected.id == media.id) {
+                continue;
+            }
+            let Some(root) = library
+                .folders
+                .iter()
+                .find(|root| media.path.starts_with(*root))
+            else {
+                continue;
+            };
+            if selected_root.is_some_and(|selected_root| selected_root != root) {
+                continue;
+            }
+            let Ok(relative) = media.path.strip_prefix(root) else {
                 continue;
             };
             let media_show = relative
                 .components()
                 .next()
                 .and_then(|component| component.as_os_str().to_str());
-            if media_show != Some(show) {
+            if let Some(show) = selected_show.as_deref() {
+                if media_show != Some(show) {
+                    continue;
+                }
+            }
+            let Some(info) = tv_episode_info(root, &media.path) else {
+                continue;
+            };
+            if !seen_episodes.insert((info.season, info.episode)) {
                 continue;
             }
+            candidates.push((media, info, relative.to_path_buf()));
         }
-        let item_metadata = section_metadata.get(&media.id);
-        let item_title =
-            metadata_text(item_metadata, &["title", "name"]).unwrap_or_else(|| media.title.clone());
-        let item_year = metadata_text(item_metadata, &["year", "release_date", "first_air_date"])
-            .and_then(|value| release_year(&value).map(|year| year.to_string()))
-            .unwrap_or_default();
-        let folder = relative
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new(""));
-        let href = if library.kind == "tv" {
-            format!(
+        candidates.sort_by_key(|(_, info, _)| (info.season, info.episode));
+        for (media, info, relative) in candidates {
+            if let Some((season, episode)) = current_end {
+                if (info.season, info.episode) <= (season, episode) {
+                    continue;
+                }
+            }
+            let item_metadata = section_metadata.get(&media.id);
+            let title = tv_next_episode_title(media, item_metadata);
+            let sub = match info.episode_end.filter(|end| *end > info.episode) {
+                Some(end) => format!("S{:02}E{:02}-E{:02}", info.season, info.episode, end),
+                None => format!("S{:02}E{:02}", info.season, info.episode),
+            };
+            let folder = relative
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(""));
+            let href = format!(
                 "/?library={}&path={}&episode={}",
                 library_index,
                 url_encode(&folder.to_string_lossy()),
                 url_encode(&relative.to_string_lossy())
-            )
-        } else {
-            format!(
+            );
+            up_next.push_str(&up_next_item(media, &href, &title, &sub));
+            count += 1;
+            if count == 4 {
+                break;
+            }
+        }
+    } else {
+        let selected_genres =
+            genres_from_metadata(selected.and_then(|media| section_metadata.get(&media.id)));
+        let mut candidates = Vec::new();
+        for media in media_index {
+            if !media_in_library(media, library) {
+                continue;
+            }
+            if selected.is_some_and(|selected| selected.id == media.id) {
+                continue;
+            }
+            let Some(root) = library
+                .folders
+                .iter()
+                .find(|root| media.path.starts_with(*root))
+            else {
+                continue;
+            };
+            let Ok(relative) = media.path.strip_prefix(root) else {
+                continue;
+            };
+            let item_metadata = section_metadata.get(&media.id);
+            let title = metadata_text(item_metadata, &["title", "name"])
+                .unwrap_or_else(|| media.title.clone());
+            let score = genres_from_metadata(item_metadata)
+                .intersection(&selected_genres)
+                .count();
+            let year = metadata_year(item_metadata)
+                .or_else(|| title_year(&title))
+                .or_else(|| title_year(&media.title));
+            candidates.push((
+                score,
+                title.to_lowercase(),
+                media,
+                relative.to_path_buf(),
+                title,
+                year,
+            ));
+        }
+        candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        for (_, _, media, relative, title, year) in candidates {
+            let href = format!(
                 "/?library={}&path={}",
                 library_index,
                 url_encode(&relative.to_string_lossy())
-            )
-        };
-        let sub = if item_year.is_empty() {
-            library.kind.to_owned()
-        } else {
-            item_year
-        };
-        up_next.push_str(&format!(
-            r#"<a class="up-next-item" role="listitem" data-spa-link href="{}"><span class="up-next-thumb"><img src="{}" alt="" loading="lazy"></span><span class="up-next-info"><span class="up-next-title">{}</span><span class="up-next-sub tabular-nums">{}</span></span></a>"#,
-            html(&href),
-            html(&media_cover_url(&media.id)),
-            html(&item_title),
-            html(&sub)
-        ));
-        count += 1;
+            );
+            let sub = year
+                .map(|year| year.to_string())
+                .unwrap_or_else(|| "Movie".to_owned());
+            up_next.push_str(&up_next_item(media, &href, &title, &sub));
+            count += 1;
+            if count == 4 {
+                break;
+            }
+        }
     }
     if up_next.is_empty() {
-        up_next.push_str(r#"<p class="note">No other media in this library yet.</p>"#);
+        up_next.push_str(if library.kind == "tv" {
+            r#"<p class="note">No later episodes in this show yet.</p>"#
+        } else {
+            r#"<p class="note">No other movies in this library yet.</p>"#
+        });
     }
+    let rail_title = if library.kind == "tv" {
+        "Up Next"
+    } else {
+        "Related Movies"
+    };
     format!(
-        r#"<aside class="secondary-rail" aria-label="Poster summary and related library items"><section class="rail-card"><div class="poster-summary-box"><div class="poster-thumb-wrap">{poster}</div><div class="poster-meta-list"><div class="poster-meta-title">{title}</div><div class="poster-meta-row"><span class="poster-meta-key">Year:</span><span class="poster-meta-val tabular-nums">{year}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Genres:</span><span class="poster-meta-val">{genres}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Audio:</span><span class="poster-meta-val">{audio}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Subs:</span><span class="poster-meta-val">{subs}</span></div></div></div></section><section class="rail-card"><h2 class="rail-section-title"><span>Up Next / Related in Library</span><span class="tabular-nums" style="font-size:11px;color:var(--hb-text-muted);">{count} items</span></h2><div class="up-next-list" role="list">{items}</div></section></aside>"#,
+        r#"<aside id="secondary-rail" class="secondary-rail" aria-label="Poster summary and related library items"><section id="rail-poster-summary" class="rail-card"><div class="poster-summary-box"><div class="poster-thumb-wrap">{poster}</div><div class="poster-meta-list"><div id="poster-meta-title-display" class="poster-meta-title">{title}</div><div class="poster-meta-row"><span class="poster-meta-key">Year:</span><span id="poster-meta-year" class="poster-meta-val tabular-nums">{year}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Genres:</span><span id="poster-meta-genres" class="poster-meta-val">{genres}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Audio:</span><span id="poster-meta-audio" class="poster-meta-val" title="{audio_full}">{audio}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Subs:</span><span id="poster-meta-subs" class="poster-meta-val" title="{subs_full}">{subs}</span></div></div></div></section><section id="rail-up-next" class="rail-card"><h2 id="rail-up-next-title" class="rail-section-title"><span>{rail_title}</span><span id="up-next-count" class="tabular-nums" style="font-size:11px;color:var(--hb-text-muted);">{count} items</span></h2><div id="up-next-list" class="up-next-list" role="list">{items}</div></section></aside>"#,
         poster = poster,
-        title = html(&title),
-        year = html(&year),
-        genres = html(&genres),
-        audio = html(audio_label),
-        subs = html(subtitle_label),
-        count = count.min(4),
+        title = html(&detail.title),
+        year = html(&detail.year),
+        genres = html(&detail.genres),
+        audio = html(&detail.audio),
+        audio_full = html(&detail.audio),
+        subs = html(&detail.subtitles),
+        subs_full = html(&detail.subtitles_full),
+        rail_title = rail_title,
+        count = count,
         items = up_next
     )
 }

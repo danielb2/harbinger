@@ -6150,7 +6150,7 @@ pub(crate) fn technical_track_id(track: &serde_json::Value) -> u64 {
         .unwrap_or_default()
 }
 
-fn technical_duration_ms(info: &serde_json::Value) -> Option<i64> {
+pub(crate) fn technical_duration_ms(info: &serde_json::Value) -> Option<i64> {
     technical_tracks(info)
         .iter()
         .find(|track| technical_text(track, "@type") == Some("General"))

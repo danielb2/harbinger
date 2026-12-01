@@ -13851,3 +13851,168 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     assert!(body.contains("if (isTyping(event.target) || event.metaKey"));
     assert!(body.contains(".app-shell.theater-mode .secondary-rail { order: 4; }"));
 }
+
+#[tokio::test]
+async fn watch_page_populates_detail_chips_and_track_lists() {
+    let fixture = fixture();
+    std::fs::write(
+        fixture.root.join("media/.hbgr/data.json"),
+        serde_json::json!({
+            "metadata_json": {
+                "title": "Demo Movie",
+                "release_date": "2024-05-01",
+                "genres": [{"name": "Action"}, {"name": "Adventure"}]
+            },
+            "technical": {
+                "media": {
+                    "track": [
+                        {"@type": "General", "Duration": "3661"},
+                        {"@type": "Video", "Format": "AVC", "Width": "1920", "Height": "1080"},
+                        {"@type": "Audio", "Format": "AAC", "CodecID": "A_AAC", "Channels": "6", "Language": "en", "Default": "Yes"},
+                        {"@type": "Audio", "Format": "AAC", "CodecID": "A_AAC", "Channels": "6", "Language": "ja"},
+                        {"@type": "Text", "Format": "UTF-8", "CodecID": "S_TEXT/UTF8", "Language": "en"},
+                        {"@type": "Text", "Format": "UTF-8", "CodecID": "S_TEXT/UTF8", "Language": "vi"}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&play=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(body.contains(r#"<h1 id="movie-title" class="movie-title">Demo Movie</h1>"#));
+    assert!(body.contains(r#"<span id="meta-year" class="meta-chip tabular-nums">2024</span>"#));
+    assert!(body.contains(r#"<span id="meta-runtime" class="meta-chip tabular-nums">1h 1m</span>"#));
+    assert!(
+        body.contains(r#"<span id="meta-res" class="meta-chip accent tabular-nums">1080p</span>"#)
+    );
+    assert!(body.contains(r#"<span id="meta-codec" class="meta-chip">H.264</span>"#));
+    assert!(body.contains(
+        r#"<span id="poster-meta-audio" class="poster-meta-val" title="EN/JP AAC 5.1">EN/JP AAC 5.1</span>"#
+    ));
+    assert!(body.contains(
+        r#"<span id="poster-meta-subs" class="poster-meta-val" title="EN,VI,VI+EN">EN,VI,VI+EN</span>"#
+    ));
+    assert!(body.contains("id=\"rail-up-next\""));
+    assert!(body.contains("id=\"up-next-list\""));
+    assert!(body.contains("No other movies in this library yet."));
+}
+
+#[tokio::test]
+async fn movie_watch_page_lists_related_movies() {
+    let fixture = fixture();
+    let other_path = fixture.root.join("media/Other.mkv");
+    std::fs::write(&other_path, b"0123456789abcdef").unwrap();
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut items = media.as_ref().clone();
+        items.push(Media {
+            id: "1-2".to_owned(),
+            title: "Other Movie".to_owned(),
+            path: other_path,
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+        });
+        *media = Arc::new(items);
+    }
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&play=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(body.contains("id=\"up-next-item-1-2\""));
+    assert!(body.contains("Other Movie"));
+    assert!(body.contains("1 items"));
+}
+
+#[tokio::test]
+async fn tv_watch_page_lists_the_four_next_episodes_in_order() {
+    let fixture = tv_fixture();
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut items = media.as_ref().clone();
+        for (index, episode) in [(2, "03"), (3, "04"), (4, "05"), (5, "06")] {
+            let relative = format!("Example Show/Season 01/Example.Show.S01E{episode}.Episode.mkv");
+            let path = fixture.root.join("media").join(&relative);
+            std::fs::write(&path, b"0123456789abcdef").unwrap();
+            items.push(Media {
+                id: format!("tv-{index}"),
+                title: format!("Episode {episode}"),
+                path,
+                size: 16,
+                container: "mkv".to_owned(),
+                mime: "video/x-matroska".to_owned(),
+                metadata_revision: 0,
+            });
+        }
+        *media = Arc::new(items);
+    }
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show%2FSeason%2001&episode=Example%20Show%2FSeason%2001%2FExample.Show.S01E01.Pilot.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(body.contains("id=\"rail-up-next\""));
+    assert!(body.contains("4 items"));
+    assert!(!body.contains("id=\"up-next-item-tv-0\""));
+    assert!(!body.contains("id=\"up-next-item-tv-5\""));
+    let expected = [
+        "id=\"up-next-item-tv-1\"",
+        "id=\"up-next-item-tv-2\"",
+        "id=\"up-next-item-tv-3\"",
+        "id=\"up-next-item-tv-4\"",
+    ];
+    let mut last = 0;
+    for marker in expected {
+        let position = body.find(marker).expect(marker);
+        assert!(position > last, "{marker} must follow the previous episode");
+        last = position;
+    }
+    assert!(body.contains(">S01E02<"));
+    assert!(body.contains(">S01E03<"));
+    assert!(body.contains(">S01E04<"));
+    assert!(body.contains(">S01E05<"));
+    assert!(!body.contains(">S01E06<"));
+}
