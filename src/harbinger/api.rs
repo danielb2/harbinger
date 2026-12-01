@@ -4,7 +4,18 @@ use axum::routing::{any, get, post};
 const FAVICON: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/favicon.ico"));
 const SIDEBAR_MOBILE_CSS: &str = r#"
 .sidebar-mobile-toggle { display: none; }
-.sidebar-panel { min-width: 0; }
+.sidebar { display: flex; flex-direction: column; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+.sidebar-panel { display: flex; min-width: 0; min-height: 0; flex: 1 1 auto; flex-direction: column; }
+.sidebar-scroll { min-height: 0; flex: 1 1 auto; overflow-y: auto; }
+.sidebar-footer { display: grid; gap: .2rem; margin-top: .75rem; padding-top: .75rem; border-top: 1px solid #263449; }
+.sidebar-signout { width: 100%; border: 0; background: transparent; text-align: left; cursor: pointer; }
+.sidebar-version { padding: .1rem .7rem 0; overflow: hidden; color: #64748b; font: 500 .68rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-collapsed .sidebar-version { display: none; }
+.sidebar-version-commit { color: #94a3b8; }
+.sidebar-icon { display: inline-flex; align-items: center; justify-content: center; }
+.sidebar-icon svg { display: block; width: 1rem; height: 1rem; }
+.sidebar-settings-group > summary::before { content: none; }
+.harbinger-build-info { display: none !important; }
 .sidebar-chevron { margin-left: auto; color: #7f8ea3; transform: rotate(-90deg); transition: transform .15s ease; }
 .sidebar-settings-group[open] > summary .sidebar-chevron { transform: rotate(0deg); }
 .sidebar-subnav { display: grid; gap: .15rem; margin: .2rem 0 .35rem 1.15rem; padding-left: .65rem; border-left: 1px solid #263244; }
@@ -25,6 +36,9 @@ const SIDEBAR_MOBILE_CSS: &str = r#"
   html.nav-js .sidebar-link { white-space: normal; }
 }
 "#;
+const SIDEBAR_HOME_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"/></svg>"#;
+const SIDEBAR_SETTINGS_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>"#;
+const SIDEBAR_SIGNOUT_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"/></svg>"#;
 const SIDEBAR_MOBILE_SCRIPT: &str = r#"<script>
 (() => {
   const root = document.documentElement;
@@ -9330,9 +9344,11 @@ fn sidebar_nav_markup(
     settings_tab: Option<&str>,
 ) -> String {
     let settings_tab = settings_tab.unwrap_or("general");
+    let version = env!("CARGO_PKG_VERSION");
+    let commit = env!("HARBINGER_GIT_COMMIT");
     let settings_group = format!(
         r#"<details class="sidebar-settings-group"{}>
-  <summary class="sidebar-link sidebar-settings {}" aria-label="Settings" title="Settings"><span class="sidebar-icon">⚙</span><span class="sidebar-settings-label">Settings</span><span class="sidebar-chevron" aria-hidden="true">⌄</span></summary>
+  <summary class="sidebar-link sidebar-settings {}" id="sidebar-settings-summary" aria-label="Settings" title="Settings"><span class="sidebar-icon" id="sidebar-settings-icon">{SIDEBAR_SETTINGS_ICON}</span><span class="sidebar-settings-label" id="sidebar-settings-label">Settings</span><span class="sidebar-chevron" id="sidebar-settings-chevron" aria-hidden="true">⌄</span></summary>
   <div class="sidebar-subnav">
     <a class="sidebar-sublink{}" href="/settings">General</a>
     <a class="sidebar-sublink{}" href="/settings?tab=dashboard">Dashboard</a>
@@ -9371,13 +9387,18 @@ fn sidebar_nav_markup(
     <button class="sidebar-toggle" type="button" aria-label="Collapse sidebar" aria-expanded="true" title="Collapse sidebar">‹</button>
   </div>
   <div class="sidebar-panel" id="app-sidebar-panel">
-    <div class="sidebar-label">Browse</div>
-    <nav class="sidebar-nav" aria-label="Main navigation">
-      <a class="sidebar-link {}" data-spa-link href="/"><span class="sidebar-icon">⌂</span>Home</a>
-      {}
-      {}
-    </nav>
-    <form method="post" action="/auth/logout" style="margin-top:1rem"><button type="submit" class="sidebar-link" style="width:100%;border:0;background:transparent;text-align:left;cursor:pointer"><span class="sidebar-icon">↪</span>Sign out</button></form>
+    <div class="sidebar-scroll" id="sidebar-scroll">
+      <div class="sidebar-label" id="sidebar-browse-label">Browse</div>
+      <nav class="sidebar-nav" id="sidebar-main-nav" aria-label="Main navigation">
+        <a class="sidebar-link {}" id="sidebar-home-link" data-spa-link href="/"><span class="sidebar-icon" id="sidebar-home-icon">{SIDEBAR_HOME_ICON}</span>Home</a>
+        {}
+        {}
+      </nav>
+    </div>
+    <div class="sidebar-footer" id="sidebar-footer">
+      <form method="post" action="/auth/logout" id="sidebar-signout-form"><button type="submit" class="sidebar-link sidebar-signout" id="sidebar-signout-button"><span class="sidebar-icon" id="sidebar-signout-icon">{SIDEBAR_SIGNOUT_ICON}</span>Sign out</button></form>
+      <div class="sidebar-version" id="sidebar-version">Harbinger v{version} · <span class="sidebar-version-commit" id="sidebar-version-commit">{commit}</span></div>
+    </div>
   </div>
 </aside>{script}"#,
         if home_active && !settings_active {

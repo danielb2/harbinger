@@ -11156,6 +11156,41 @@ async fn web_ui_pages_show_the_build_version_and_commit() {
 }
 
 #[tokio::test]
+async fn web_sidebar_uses_reference_icons_signout_and_version() {
+    let fixture = fixture();
+    let expected_version = format!(
+        "Harbinger v{} · <span class=\"sidebar-version-commit\" id=\"sidebar-version-commit\">{}</span>",
+        env!("CARGO_PKG_VERSION"),
+        env!("HARBINGER_GIT_COMMIT")
+    );
+    for path in ["/", "/settings"] {
+        let response = send(&fixture.app, Method::GET, path, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("id=\"sidebar-home-icon\""), "{path}");
+        assert!(body.contains("id=\"sidebar-settings-icon\""), "{path}");
+        assert!(body.contains("id=\"sidebar-signout-icon\""), "{path}");
+        assert!(body.contains("id=\"sidebar-footer\""), "{path}");
+        assert!(body.contains("id=\"sidebar-version\""), "{path}");
+        assert!(body.contains(&expected_version), "{path}");
+        assert!(
+            body.find("id=\"sidebar-main-nav\"").unwrap()
+                < body.find("id=\"sidebar-footer\"").unwrap(),
+            "{path}"
+        );
+        assert!(
+            body.contains(".sidebar { display: flex; flex-direction: column; font-family: Inter,"),
+            "{path}"
+        );
+        assert!(
+            body.contains(".harbinger-build-info { display: none !important; }"),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn marker_routes_create_edit_delete_and_project_markers() {
     let fixture = fixture();
     let create = send(

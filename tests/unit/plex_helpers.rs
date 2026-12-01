@@ -978,13 +978,18 @@ fn sidebar_lists_libraries_directly_without_generic_library_item() {
     assert!(!sidebar.contains("href=\"/library\""));
     assert!(!sidebar.contains(">Library</a>"));
     let home = sidebar_nav_with_library_links(true, false, library_links);
-    assert!(home.contains("<a class=\"sidebar-link active\" data-spa-link href=\"/\""));
+    assert!(home.contains(
+        "<a class=\"sidebar-link active\" id=\"sidebar-home-link\" data-spa-link href=\"/\""
+    ));
     assert!(sidebar.contains("sidebar-toggle"));
     let settings = sidebar_nav_with_settings(true);
     assert!(settings.contains("class=\"sidebar-settings-group\" open"));
     assert!(settings.contains("aria-label=\"Settings\" title=\"Settings\""));
     assert!(settings.contains(
-        "<span class=\"sidebar-icon\">⚙</span><span class=\"sidebar-settings-label\">Settings</span>"
+        "<span class=\"sidebar-icon\" id=\"sidebar-settings-icon\"><svg class=\"sidebar-icon-svg\""
+    ));
+    assert!(settings.contains(
+        "<span class=\"sidebar-settings-label\" id=\"sidebar-settings-label\">Settings</span>"
     ));
     assert!(settings.contains("class=\"sidebar-sublink active\" href=\"/settings\">General</a>"));
     assert!(settings.contains("href=\"/settings?tab=logs\""));
