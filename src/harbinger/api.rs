@@ -7114,14 +7114,12 @@ pub(crate) async fn web_client(
         format!(
             r#"<div class="watch-grid">
   <div class="primary-column">
-    {breadcrumb}
     {player}
     <div class="below-theater-row">{info}{heading}{sort}</div>
     <section class="library">{items}</section>
   </div>
   {rail}
 </div>"#,
-            breadcrumb = breadcrumb_markup,
             player = player_article,
             info = info_panel,
             heading = page_heading,
@@ -8512,7 +8510,7 @@ pub(crate) async fn web_client(
         media_card_action_script(),
         spa_navigation_script(),
         universal_style = universal_ui_style(),
-        global_topbar = global_topbar_for(watch_page),
+        global_topbar = global_topbar_markup(),
         shell_script = app_shell_script(),
         content_markup = content_markup
         ))),
@@ -9493,34 +9491,21 @@ pub(crate) fn web_client_item(
         </div>
         <div class="controls-right">
           {}
-          <button type="button" id="btn-player-theater" class="ctrl-btn" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)"><span class="theater-label">Theater</span></button>
+          <button type="button" id="btn-player-theater" class="ctrl-btn" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)" aria-label="Theatrical view (T)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/></svg></button>
           <button type="button" id="btn-fullscreen" class="ctrl-btn" data-fullscreen="true" aria-label="Toggle fullscreen" title="Fullscreen">⛶</button>
+          <button type="button" class="ctrl-btn info-button" data-info-url="{}" data-skip-markers="{}" title="Show media information" aria-label="Show media information">ⓘ</button>
+          <button type="button" id="btn-toggle-match" class="ctrl-btn" data-toggle-match='#match-drawer' aria-expanded="false" aria-controls="match-drawer" title="Match Metadata">Match</button>
         </div>
       </div>
       {}
     </div>
   </section>
-  <section class="movie-info-strip" aria-label="Media details and actions">
-    <div class="info-header-row">
-      <div>
-        <h1 id="movie-title" class="movie-title">{}</h1>
-        <div class="meta-badges-row"><span class="meta-chip">Harbinger</span><span class="meta-chip accent">Direct Play</span></div>
-      </div>
-      <div class="quick-actions-row">
-        <button type="button" class="action-chip-btn resume-button" title="Resume from saved position" aria-label="Resume from saved position" hidden>↪ Resume</button>
-        <button type="button" class="action-chip-btn start-button" title="Play from beginning" aria-label="Play from beginning">▶ Play</button>
-        <button type="button" class="action-chip-btn theatre-button" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)"><span class="theater-label">Theater</span></button>
-        <button type="button" class="action-chip-btn info-button" data-info-url="{}" data-skip-markers="{}" title="Show media information" aria-label="Show media information">ⓘ Info</button>
-        <button type="button" id="btn-toggle-match" class="action-chip-btn" data-toggle-match='#match-drawer' aria-expanded="false" aria-controls="match-drawer">Match Metadata</button>
-      </div>
-    </div>
-    <form id="match-drawer" class="match-form collapsible-drawer" method="post" action="/settings/media/scan" aria-label="Metadata match form">
-      <input type="hidden" name="path" value="{}"><input type="hidden" name="library" value="{}">
-      <div class="drawer-field"><label for="match-query-input">Identify title or external ID</label><input id="match-query-input" class="compact-input" name="title" value="{}" aria-label="Metadata match title"></div>
-      <button type="submit" class="ctrl-btn primary">Apply Match</button>
-      <span id="match-status" class="status-note" role="status" aria-live="polite"></span>
-    </form>
-  </section>
+  <form id="match-drawer" class="match-form collapsible-drawer" method="post" action="/settings/media/scan" aria-label="Metadata match form">
+    <input type="hidden" name="path" value="{}"><input type="hidden" name="library" value="{}">
+    <div class="drawer-field"><label for="match-query-input">Identify title or external ID</label><input id="match-query-input" class="compact-input" name="title" value="{}" aria-label="Metadata match title"></div>
+    <button type="submit" class="ctrl-btn primary">Apply Match</button>
+    <span id="match-status" class="status-note" role="status" aria-live="polite"></span>
+  </form>
   <a class="sr-only" href="/web/stream?{}path={}">Open stream</a>
 </article>"##,
         library.map(|index| index.to_string()).unwrap_or_default(),
@@ -9537,10 +9522,9 @@ pub(crate) fn web_client_item(
         library_query,
         url_encode(relative),
         track_selectors,
-        translation_controls,
-        html(name),
         html(&info_url),
         html(&marker_json),
+        translation_controls,
         html(relative),
         library.map(|index| index.to_string()).unwrap_or_default(),
         html(name),
