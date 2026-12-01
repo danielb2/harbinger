@@ -8,3 +8,6 @@ plex-log-*
 PLAN-*.md
 .DS_Store
 tmp/
+*.html
+*.txt
+*.png

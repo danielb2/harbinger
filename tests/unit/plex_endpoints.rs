@@ -229,6 +229,50 @@ fn cached_media_is_loaded_from_database_without_scanning() {
     assert_eq!(cached[0].title, media.title);
 }
 
+#[test]
+fn cached_media_skips_records_whose_files_are_missing() {
+    let fixture = fixture();
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let media_dir = media.path.parent().unwrap().to_path_buf();
+    let canonical_dir = std::fs::canonicalize(&media_dir).unwrap();
+    {
+        let db = fixture.db.lock().unwrap();
+        let mut items = vec![media.clone()];
+        super::assign_media_ids(&db, 1, &canonical_dir, &media_dir, &mut items).unwrap();
+        persist_media_records(&db, &media_dir, &items).unwrap();
+    }
+    std::fs::remove_file(&media.path).unwrap();
+    let config = fixture.config.lock().unwrap().clone();
+    let cached = load_cached_media(&fixture.db.lock().unwrap(), &config).unwrap();
+    assert!(cached.is_empty());
+}
+
+#[test]
+fn cached_media_ignores_entries_outside_library_folders() {
+    let fixture = fixture();
+    let stray = fixture.root.join("outside/Stray.mkv");
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::fs::write(&stray, b"0123456789abcdef").unwrap();
+    let canonical = std::fs::canonicalize(&stray).unwrap();
+    let canonical = canonical.to_string_lossy().into_owned();
+    {
+        let db = fixture.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO media_identity (library_section, canonical_path, media_key) VALUES (?1, ?2, ?3)",
+            (1_i64, canonical.as_str(), "1-999"),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO media (media_key, path, title) VALUES (?1, ?2, ?3)",
+            ("1-999", canonical.as_str(), "Stray"),
+        )
+        .unwrap();
+    }
+    let config = fixture.config.lock().unwrap().clone();
+    let cached = load_cached_media(&fixture.db.lock().unwrap(), &config).unwrap();
+    assert!(!cached.iter().any(|media| media.path == stray));
+}
+
 #[tokio::test]
 async fn media_info_for_uses_sidecar_without_inspection() {
     let fixture = fixture();
@@ -290,6 +334,85 @@ async fn web_info_summarizes_technical_codec_and_bitrate() {
     assert_eq!(info["Technical"]["Sample rate"], "44.1 kHz");
     assert_eq!(info["Technical"]["Channels"], 2);
     assert_eq!(info["Technical"]["Duration"], "0:12");
+}
+
+#[tokio::test]
+async fn web_info_includes_detailed_video_audio_and_subtitle_tracks() {
+    let fixture = fixture();
+    std::fs::write(
+        fixture.root.join("media/.hbgr/data.json"),
+        serde_json::json!({
+            "technical": {
+                "media": {
+                    "track": [
+                        {"@type": "General", "Format": "Matroska", "Duration": "3661", "FileSize": "123456789", "BitRate": "5000000", "Title": "Demo"},
+                        {"@type": "Video", "Format": "AVC", "Format_Profile": "High@L4.1", "Format_Level": "4.1", "Width": "1920", "Height": "1080", "FrameRate": "23.976", "BitRate": "4500000", "BitDepth": "10", "ColorSpace": "YUV", "ChromaSubsampling": "4:2:0", "HDR_Format": "HDR10", "ScanType": "Progressive", "DisplayAspectRatio": "1.778"},
+                        {"@type": "Audio", "Format": "AAC", "CodecID": "A_AAC", "Channels": "6", "ChannelLayout": "5.1", "SamplingRate": "48000", "BitRate": "384000", "Language": "en", "Title": "Surround", "Default": "Yes"},
+                        {"@type": "Audio", "Format": "E-AC-3", "CodecID": "A_EAC3", "Channels": "8", "ChannelLayout": "7.1", "SamplingRate": "48000", "BitRate": "640000", "Language": "ja", "Default": "No"},
+                        {"@type": "Text", "Format": "UTF-8", "CodecID": "S_TEXT/UTF8", "Language": "en", "Title": "English", "Default": "Yes"},
+                        {"@type": "Text", "Format": "UTF-8", "CodecID": "S_TEXT/UTF8", "Language": "es", "Title": "Spanish", "Forced": "No"}
+                    ]
+                },
+                "menus": [{
+                    "stream_id": 1,
+                    "duration_ms": 3661000.0,
+                    "chapters": [
+                        {"timestamp_ms": 0.0, "title": "Opening", "language": null},
+                        {"timestamp_ms": 60000.0, "title": "Part 1", "language": null}
+                    ]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/info?library=0&path=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(info["Files"][0]["Size"], 16);
+    assert_eq!(info["Files"][0]["Container"], "mkv");
+    assert_eq!(info["Technical"]["Overall bitrate"], "5000 kbps");
+    assert_eq!(info["Technical"]["Video profile"], "High@L4.1");
+    assert_eq!(info["Technical"]["Bit depth"], "10");
+    assert_eq!(info["Technical"]["HDR format"], "HDR10");
+    assert_eq!(info["Technical"]["Resolution"], "1920×1080");
+    assert_eq!(info["Technical"]["Audio language"], "English (en)");
+    assert_eq!(
+        info["Technical"]["Audio tracks"][0]["Language"],
+        "English (en)"
+    );
+    assert_eq!(info["Technical"]["Audio tracks"][0]["Channels"], "6");
+    assert_eq!(
+        info["Technical"]["Audio tracks"][0]["Channel layout"],
+        "5.1"
+    );
+    assert_eq!(
+        info["Technical"]["Audio tracks"][1]["Language"],
+        "Japanese (ja)"
+    );
+    assert_eq!(
+        info["Technical"]["Subtitle tracks"][0]["Codec ID"],
+        "S_TEXT/UTF8"
+    );
+    assert_eq!(
+        info["Technical"]["Subtitle tracks"][0]["Language"],
+        "English (en)"
+    );
+    assert_eq!(
+        info["Technical"]["Subtitle tracks"][1]["Language"],
+        "Spanish (es)"
+    );
+    assert_eq!(info["Technical"]["Chapters"][0]["Start"], "0:00");
+    assert_eq!(info["Technical"]["Chapters"][0]["Title"], "Opening");
+    assert_eq!(info["Technical"]["Chapters"][1]["Start"], "1:00");
 }
 
 #[tokio::test]
@@ -5258,7 +5381,7 @@ async fn web_and_plex_clients_share_subtitle_selection() {
     )));
     assert!(!web_player.contains("Translate while playing"));
     assert!(web_player.contains("Generate bilingual subtitle"));
-    assert!(web_player.contains("class=\"translation-progress\""));
+    assert!(web_player.contains("class=\"translation-progress sr-only\""));
     assert!(web_player.contains("new WebSocket(subtitleSocketUrl)"));
     assert!(!web_player.contains("setInterval(syncSubtitleSelection, 3000)"));
     assert!(web_player.contains(
@@ -7241,7 +7364,8 @@ async fn web_tv_library_lists_and_navigates_shows_from_all_folders() {
     )
     .unwrap();
     assert!(body.contains("Season 01"));
-    assert!(body.contains("path=Another%20Show&amp;folder=1&amp;season=1"));
+    assert!(body.contains("view=season&amp;season=1"));
+    assert!(!body.contains("path=Another%20Show&amp;folder=1&amp;season=1"));
 }
 
 #[tokio::test]
@@ -7294,9 +7418,10 @@ async fn tv_season_navigation_renders_episode_cover_cards() {
     assert!(body.contains(
         "data-watch-scope=\"item\" data-watch-key=\"Example Show/Season 01/Example.Show.S01E01.Pilot.mkv\""
     ));
-    assert!(body.contains(
-        "href=\"/?library=0&amp;path=Example%20Show%2FSeason%2001&amp;episode=Example%20Show%2FSeason%2001%2FExample.Show.S01E01.Pilot.mkv\""
-    ));
+    assert!(body.contains(&format!(
+        "href=\"/?id={}\"",
+        crate::media_store::short_id("tv-0")
+    )));
     assert!(body.contains(
         "class=\"media-cover-placeholder\" role=\"img\" aria-label=\"Cover unavailable for New\">No cover available"
     ));
@@ -7358,7 +7483,8 @@ async fn hbweb_episode_uses_tmdb_details_still_and_show_banner() {
             .to_vec(),
     )
     .unwrap();
-    assert!(episode_body.contains("TMDB Episode Title"));
+    assert!(episode_body
+        .contains(r#"<h1 id="movie-title" class="movie-title">TMDB Episode Title</h1>"#));
     assert!(episode_body.contains("TMDB episode summary"));
     assert!(episode_body.contains("kind=banner"));
     assert!(episode_body.contains("<main style=\"background-size:cover"));
@@ -7437,7 +7563,8 @@ async fn hbweb_episode_metadata_and_still_use_config_storage() {
             .to_vec(),
     )
     .unwrap();
-    assert!(episode_body.contains("Config Episode Title"));
+    assert!(episode_body
+        .contains(r#"<h1 id="movie-title" class="movie-title">Config Episode Title</h1>"#));
     assert!(episode_body.contains("Config episode summary"));
 
     let still_response = send(
@@ -7494,7 +7621,8 @@ async fn flat_tv_files_still_navigate_as_show_season_and_episode() {
     )
     .unwrap();
     assert!(show_body.contains("Season 01"));
-    assert!(show_body.contains("path=Example%20Show&amp;season=1"));
+    assert!(show_body.contains("view=season&amp;season=1"));
+    assert!(!show_body.contains("path=Example%20Show&amp;season=1"));
 
     let season_response = send(
         &fixture.app,
@@ -7653,18 +7781,22 @@ async fn home_page_search_returns_matching_media_and_empty_state() {
     assert!(body.contains("input, select, textarea { font-size: 16px; }"));
     assert!(body.contains("@media(max-width:700px){.harbinger-build-info{display:none}}"));
     assert!(
-        body.find("<aside class=\"sidebar\">").unwrap()
-            < body.find("class=\"global-topbar\"").unwrap()
+        body.find("class=\"global-topbar\"").unwrap()
+            < body.find("<aside class=\"sidebar\">").unwrap()
     );
-    assert!(body.find("<main").unwrap() < body.find("class=\"global-topbar\"").unwrap());
+    assert!(body.find("<aside class=\"sidebar\">").unwrap() < body.find("<main").unwrap());
     assert!(
-        body.contains("position:sticky;top:0;z-index:30;width:100%;min-height:0;margin:0 0 .65rem")
+        body.contains(".global-topbar { position: fixed; top: 0; left: 0; right: 0; z-index: 60;")
     );
-    assert!(body.contains(".global-topbar-form{position:relative;width:100%}"));
-    assert!(body.contains("min-height:2.15rem"));
-    assert!(body.contains("background:transparent;border-bottom:0"));
-    assert!(body.contains("background:rgba(17,24,39,.8)"));
-    assert!(body.contains(".with-global-topbar{padding-top:0!important}"));
+    assert!(body.contains(
+        ".global-topbar-form { position: relative; flex: 1 1 auto; width: 100%; max-width: 520px; }"
+    ));
+    assert!(body
+        .contains("#global-media-search { box-sizing: border-box; width: 100%; min-height: 36px;"));
+    assert!(body.contains("background: var(--hb-bg-glass); backdrop-filter: blur(14px);"));
+    assert!(body.contains("id=\"mobile-menu-btn\""));
+    assert!(!body.contains("id=\"btn-topbar-theater\""));
+    assert!(body.contains("class=\"brand-link\""));
     assert!(body.contains("/web/search?query="));
     assert!(!body.contains("id=\"media-search\""));
     assert!(body.contains("<h2>Search results</h2>"));
@@ -7937,9 +8069,8 @@ async fn tv_episode_view_uses_episode_description_in_the_shared_card_location() 
             .to_vec(),
     )
     .unwrap();
-    let panel = body.find("class=\"metadata-panel\"").unwrap();
-    let items = body.find("class=\"library\"").unwrap();
-    assert!(panel < items);
+    assert!(!body.contains("class=\"metadata-panel\""));
+    assert!(body.contains(r#"<h1 id="movie-title" class="movie-title">Pilot</h1>"#));
     assert!(body.contains("An episode description"));
     assert!(!body.contains("A season description"));
     assert!(!body.contains("A show description"));
@@ -7956,6 +8087,39 @@ async fn movie_fix_match_accepts_movie_paths_without_calling_tmdb() {
         &fixture.app,
         Method::GET,
         "/web/tv-match/search?library=0&path=Demo.mkv&query=Demo",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("Add a TMDB bearer token"));
+}
+
+#[tokio::test]
+async fn movie_fix_match_accepts_movie_file_paths_inside_folders() {
+    let fixture = fixture();
+    let nested = fixture.root.join("media/Films/Nested.mkv");
+    std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    std::fs::write(&nested, b"0123456789abcdef").unwrap();
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut items = media.as_ref().clone();
+        items.push(Media {
+            id: "1-3".to_owned(),
+            title: "Nested".to_owned(),
+            path: nested,
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+        });
+        *media = Arc::new(items);
+    }
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/tv-match/search?library=0&path=Films%2FNested.mkv&query=Nested",
         Body::empty(),
     )
     .await;
@@ -8095,12 +8259,10 @@ async fn config_sidecar_metadata_renders_in_the_selected_movie_view() {
             .to_vec(),
     )
     .unwrap();
-    assert!(body.contains("<h2>Config Film</h2>"));
+    assert!(body.contains(r#"<h1 id="movie-title" class="movie-title">Config Film</h1>"#));
     assert!(body.contains("Stored film description"));
-    assert!(body.contains("2024-03-14"));
-    let cover = body.find("class=\"metadata-panel-cover\"").unwrap();
-    let title = body.find("<h2>Config Film</h2>").unwrap();
-    assert!(cover < title);
+    assert!(body.contains(r#"<span id="meta-year" class="meta-chip tabular-nums">2024</span>"#));
+    assert!(!body.contains("class=\"metadata-panel\""));
 }
 
 #[tokio::test]
@@ -13798,4 +13960,555 @@ async fn saved_bilingual_sidecar_is_listed_once_and_its_stream_loads() {
     .unwrap();
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert!(body.contains("Xin chào"));
+}
+
+#[tokio::test]
+async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
+    let fixture = fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&play=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(body.contains("class=\"global-topbar\""));
+    assert!(body.contains("id=\"mobile-menu-btn\""));
+    assert!(body.contains("class=\"brand-link\""));
+    assert!(body.contains("id=\"global-media-search\""));
+    assert!(!body.contains("id=\"btn-topbar-theater\""));
+    assert!(body.contains("class=\"sidebar-version-compact\""));
+
+    assert!(body.contains("<div class=\"watch-grid\">"));
+    assert!(body.contains("class=\"primary-column\""));
+    assert!(body.contains("class=\"secondary-rail\""));
+    assert!(body.contains("id=\"player-card\""));
+    assert!(body.contains("id=\"stage-mode-badge\""));
+    assert!(body.contains("id=\"seek-bar\""));
+    assert!(body.contains("id=\"time-readout\""));
+    assert!(body.contains("data-player-control=\"play-pause\""));
+    assert!(body.contains("id=\"btn-player-theater\""));
+    assert!(body.contains("id=\"btn-fullscreen\""));
+    assert!(body.contains("id=\"btn-fix-match\""));
+    assert!(body.contains("data-fix-match"));
+    assert!(
+        body.contains("data-fix-match data-library=\"0\" data-folder=\"\" data-path=\"Demo.mkv\"")
+    );
+    assert!(body.contains("id=\"tv-fix-match-dialog\""));
+    assert!(!body.contains("id=\"match-drawer\""));
+    assert!(!body.contains("Applying match…"));
+    assert!(body.contains("media-info-chapters"));
+    assert!(body.contains("mplex-not-found"));
+    assert!(body.contains("class=\"media-info-dialog\""));
+    assert!(body.contains("aria-label=\"Close dialog\""));
+    assert!(body.contains("title=\"Close\""));
+
+    assert!(body.contains("window.__mplexToggleTheater"));
+    assert!(body.contains("if (isTyping(event.target) || event.metaKey"));
+    assert!(body.contains(".app-shell.theater-mode .secondary-rail { order: 4; }"));
+}
+
+#[tokio::test]
+async fn tv_watch_page_populates_detail_chips_from_episode_technical_info() {
+    let fixture = tv_fixture();
+    let technical_path = fixture
+        .root
+        .join("media/Example Show/Season 01/.hbgr/episodes/s01e01.json");
+    std::fs::create_dir_all(technical_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &technical_path,
+        serde_json::json!({
+            "name": "Pilot",
+            "technical": {
+                "media": {
+                    "track": [
+                        {"@type": "General", "Duration": "2520"},
+                        {"@type": "Video", "Format": "HEVC", "Width": "1920", "Height": "1080"},
+                        {"@type": "Audio", "Format": "AAC", "CodecID": "A_AAC", "Channels": "2", "Language": "en"}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show%2FSeason%2001&episode=Example%20Show%2FSeason%2001%2FExample.Show.S01E01.Pilot.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains(r#"<span id="meta-runtime" class="meta-chip tabular-nums">42m</span>"#));
+    assert!(
+        body.contains(r#"<span id="meta-res" class="meta-chip accent tabular-nums">1080p</span>"#)
+    );
+    assert!(body.contains(r#"<span id="meta-codec" class="meta-chip">H.265 • AAC Stereo</span>"#));
+    assert!(body.contains(r#"<h1 id="movie-title" class="movie-title">Pilot</h1>"#));
+    assert!(body
+        .contains(r#"<span id="meta-episode" class="meta-chip tabular-nums">EP: S01E01</span>"#));
+    assert!(!body.contains("class=\"below-theater-row\""));
+}
+
+#[tokio::test]
+async fn tv_episode_title_falls_back_to_series_and_episode() {
+    let fixture = tv_fixture();
+    let relative = "Example Show/Season 01/Example.Show.S01E02.1080p.mkv";
+    let path = fixture.root.join("media").join(relative);
+    std::fs::write(&path, b"0123456789abcdef").unwrap();
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut items = media.as_ref().clone();
+        items.push(Media {
+            id: "tv-9".to_owned(),
+            title: "1080p".to_owned(),
+            path,
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+        });
+        *media = Arc::new(items);
+    }
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/?library=0&path=Example%20Show%2FSeason%2001&episode={}",
+            super::url_encode(relative)
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains(r#"<h1 id="movie-title" class="movie-title">Example Show S01E02</h1>"#));
+}
+
+#[tokio::test]
+async fn book_overview_renders_from_the_id_link() {
+    let fixture = fixture();
+    let books_dir = fixture.root.join("books");
+    let book_path = books_dir.join("Author/Overview.epub");
+    std::fs::create_dir_all(book_path.parent().unwrap()).unwrap();
+    write_test_epub_named(&book_path, "Overview Title", "Test Author");
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.title == "Overview Title")
+        .expect("book catalog entry");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}&view=overview", book.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("overview-page"));
+    assert!(body.contains("Overview Title"));
+}
+
+#[tokio::test]
+async fn library_cards_keep_the_cover_menu_above_the_sidebar() {
+    let fixture = fixture();
+    let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("z-index: 80"));
+    assert!(body.contains("z-index: 81"));
+    assert!(body.contains("position: relative; z-index: 1"));
+}
+
+#[tokio::test]
+async fn tv_season_view_uses_show_cover_when_season_cover_is_missing() {
+    let fixture = tv_fixture();
+    let cover = fixture.root.join("media/Example Show/.hbgr/cover.jpg");
+    std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
+    std::fs::write(&cover, b"cover").unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show&season=1",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("metadata-panel-cover"));
+    assert!(body.contains("path=Example%20Show&amp;kind=cover"));
+}
+
+#[tokio::test]
+async fn tv_season_view_does_not_list_subfolders() {
+    let fixture = tv_fixture();
+    std::fs::create_dir_all(fixture.root.join("media/Example Show/Season 01/Subs")).unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show%2FSeason%2001",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!body.contains("class=\"folder-card\""));
+    assert!(!body.contains("Subs"));
+}
+
+#[tokio::test]
+async fn season_id_link_opens_the_season_view() {
+    let fixture = tv_fixture();
+    let id = crate::media_store::short_id("tv-0");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={id}&view=season&season=1"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("Season 01"));
+    assert!(body.contains("Pilot"));
+    assert!(body.contains("Next"));
+}
+
+#[tokio::test]
+async fn season_view_renders_only_one_breadcrumb_trail() {
+    let fixture = tv_fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show&season=1",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(body.matches("class=\"breadcrumb\"").count(), 1);
+}
+
+#[tokio::test]
+async fn home_hides_disabled_libraries() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        let mut disabled = config.libraries[0].clone();
+        disabled.name = "Hidden Library".to_owned();
+        disabled.enabled = false;
+        config.libraries.push(disabled);
+    }
+    let response = send(&fixture.app, Method::GET, "/", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("Movies"));
+    assert!(!body.contains("Hidden Library"));
+}
+
+#[tokio::test]
+async fn missing_media_id_renders_an_in_page_not_found() {
+    let fixture = fixture();
+    let response = send(&fixture.app, Method::GET, "/?id=ZZZZZZZ", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("id=\"mplex-not-found\""));
+    assert!(body.contains("That media is no longer available"));
+}
+
+#[tokio::test]
+async fn movie_id_link_opens_the_watch_page() {
+    let fixture = fixture();
+    let id = crate::media_store::short_id("1-1");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<div class=\"watch-grid\">"));
+    assert!(body.contains("id=\"movie-title\""));
+    assert!(body.contains("Demo"));
+}
+
+#[tokio::test]
+async fn movie_file_path_without_play_opens_the_watch_page() {
+    let fixture = fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<div class=\"watch-grid\">"));
+    assert!(body.contains("id=\"player-card\""));
+    assert!(body.contains("id=\"movie-title\""));
+}
+
+#[tokio::test]
+async fn watch_page_populates_detail_chips_and_track_lists() {
+    let fixture = fixture();
+    std::fs::write(
+        fixture.root.join("media/.hbgr/data.json"),
+        serde_json::json!({
+            "metadata_json": {
+                "title": "Demo Movie",
+                "release_date": "2024-05-01",
+                "vote_average": 8.2,
+                "genres": [{"name": "Action"}, {"name": "Adventure"}]
+            },
+            "technical": {
+                "media": {
+                    "track": [
+                        {"@type": "General", "Duration": "3661"},
+                        {"@type": "Video", "Format": "AVC", "Width": "1920", "Height": "1080"},
+                        {"@type": "Audio", "Format": "AAC", "CodecID": "A_AAC", "Channels": "6", "Language": "en", "Default": "Yes"},
+                        {"@type": "Audio", "Format": "AAC", "CodecID": "A_AAC", "Channels": "6", "Language": "ja"},
+                        {"@type": "Text", "Format": "UTF-8", "CodecID": "S_TEXT/UTF8", "Language": "en"},
+                        {"@type": "Text", "Format": "UTF-8", "CodecID": "S_TEXT/UTF8", "Language": "vi"}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&play=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(body.contains(r#"<h1 id="movie-title" class="movie-title">Demo Movie</h1>"#));
+    assert!(body.contains(r#"<span id="meta-year" class="meta-chip tabular-nums">2024</span>"#));
+    assert!(body.contains(
+        r#"<span id="meta-rating" class="meta-chip tabular-nums" title="Rating">★ 8.2</span>"#
+    ));
+    assert!(body.contains(r#"<span id="meta-runtime" class="meta-chip tabular-nums">1h 1m</span>"#));
+    assert!(
+        body.contains(r#"<span id="meta-res" class="meta-chip accent tabular-nums">1080p</span>"#)
+    );
+    assert!(body.contains(r#"<span id="meta-codec" class="meta-chip">H.264 • AAC 5.1</span>"#));
+    assert!(body.contains(
+        r#"<span id="poster-meta-audio" class="poster-meta-val" title="EN/JP AAC 5.1">EN/JP AAC 5.1</span>"#
+    ));
+    assert!(body.contains(
+        r#"<span id="poster-meta-subs" class="poster-meta-val" title="EN,VI,VI+EN">EN,VI,VI+EN</span>"#
+    ));
+    assert!(body.contains("id=\"rail-up-next\""));
+    assert!(body.contains("id=\"up-next-list\""));
+    assert!(body.contains("No other movies in this library yet."));
+}
+
+#[tokio::test]
+async fn movie_watch_page_lists_related_movies() {
+    let fixture = fixture();
+    let other_path = fixture.root.join("media/Other.mkv");
+    std::fs::write(&other_path, b"0123456789abcdef").unwrap();
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut items = media.as_ref().clone();
+        items.push(Media {
+            id: "1-2".to_owned(),
+            title: "Other Movie".to_owned(),
+            path: other_path,
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+        });
+        *media = Arc::new(items);
+    }
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&play=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(body.contains("id=\"up-next-item-1-2\""));
+    assert!(body.contains("Other Movie"));
+    assert!(body.contains(&format!(
+        "href=\"/?id={}\"",
+        crate::media_store::short_id("1-2")
+    )));
+    assert!(!body.contains("path=Other.mkv"));
+    assert!(!body.contains("play=Other.mkv"));
+    assert!(body.contains("1 items"));
+}
+
+#[tokio::test]
+async fn tv_watch_page_lists_the_four_next_episodes_in_order() {
+    let fixture = tv_fixture();
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut items = media.as_ref().clone();
+        for (index, episode) in [(2, "03"), (3, "04"), (4, "05"), (5, "06")] {
+            let relative = format!("Example Show/Season 01/Example.Show.S01E{episode}.Episode.mkv");
+            let path = fixture.root.join("media").join(&relative);
+            std::fs::write(&path, b"0123456789abcdef").unwrap();
+            items.push(Media {
+                id: format!("tv-{index}"),
+                title: format!("Episode {episode}"),
+                path,
+                size: 16,
+                container: "mkv".to_owned(),
+                mime: "video/x-matroska".to_owned(),
+                metadata_revision: 0,
+            });
+        }
+        *media = Arc::new(items);
+    }
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show%2FSeason%2001&episode=Example%20Show%2FSeason%2001%2FExample.Show.S01E01.Pilot.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(body.contains("id=\"rail-up-next\""));
+    assert!(body.contains("4 items"));
+    assert!(!body.contains("id=\"up-next-item-tv-0\""));
+    assert!(!body.contains("id=\"up-next-item-tv-5\""));
+    let expected = [
+        "id=\"up-next-item-tv-1\"",
+        "id=\"up-next-item-tv-2\"",
+        "id=\"up-next-item-tv-3\"",
+        "id=\"up-next-item-tv-4\"",
+    ];
+    let mut last = 0;
+    for marker in expected {
+        let position = body.find(marker).expect(marker);
+        assert!(position > last, "{marker} must follow the previous episode");
+        last = position;
+    }
+    assert!(body.contains(">S01E02<"));
+    assert!(body.contains(">S01E03<"));
+    assert!(body.contains(">S01E04<"));
+    assert!(body.contains(">S01E05<"));
+    assert!(!body.contains(">S01E06<"));
 }

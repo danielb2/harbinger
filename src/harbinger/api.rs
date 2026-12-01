@@ -36,9 +36,236 @@ const SIDEBAR_MOBILE_CSS: &str = r#"
   html.nav-js .sidebar-link { white-space: normal; }
 }
 "#;
-const SIDEBAR_HOME_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"/></svg>"#;
-const SIDEBAR_SETTINGS_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>"#;
-const SIDEBAR_SIGNOUT_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"/></svg>"#;
+const SIDEBAR_HOME_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>"#;
+const SIDEBAR_SETTINGS_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"#;
+const SIDEBAR_SIGNOUT_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>"#;
+const UNIVERSAL_UI_CSS: &str = r#"
+:root {
+  color-scheme: dark;
+  --hb-bg-canvas: #090b10;
+  --hb-bg-surface: #0f131c;
+  --hb-bg-elevated: #151b28;
+  --hb-bg-hover: #1d2638;
+  --hb-bg-glass: rgba(10, 14, 22, .86);
+  --hb-border: rgba(148, 163, 184, .14);
+  --hb-border-strong: rgba(148, 163, 184, .28);
+  --hb-text: #f1f5f9;
+  --hb-text-secondary: #94a3b8;
+  --hb-text-muted: #64748b;
+  --hb-accent: #3b82f6;
+  --hb-accent-hover: #60a5fa;
+  --hb-accent-active: #1d4ed8;
+  --hb-accent-soft: rgba(59, 130, 246, .14);
+  --hb-accent-ring: rgba(59, 130, 246, .35);
+  --hb-sidebar-width: 224px;
+  --hb-sidebar-collapsed-width: 68px;
+  --hb-topbar-height: 56px;
+  --hb-radius-sm: 8px;
+  --hb-radius-md: 12px;
+  --hb-font-sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; scrollbar-gutter: stable; }
+body { margin: 0; min-height: 100vh; background: var(--hb-bg-canvas); color: var(--hb-text); font-family: var(--hb-font-sans); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; overflow-x: hidden; }
+:focus-visible { outline: 2px solid var(--hb-accent); outline-offset: 2px; }
+.tabular-nums { font-variant-numeric: tabular-nums; }
+.sr-only { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0, 0, 0, 0) !important; white-space: nowrap !important; border: 0 !important; }
+
+.app-shell { display: grid; grid-template-columns: var(--hb-sidebar-width) minmax(0, 1fr); min-height: 100vh; padding-top: var(--hb-topbar-height); background: var(--hb-bg-canvas); }
+.app-shell.sidebar-collapsed { grid-template-columns: var(--hb-sidebar-collapsed-width) minmax(0, 1fr); }
+.app-shell > main { grid-column: 2; min-width: 0; width: 100%; max-width: none; margin: 0; padding: 1.15rem 1.35rem 3rem; }
+.app-shell > main.with-global-topbar { padding-top: 1.15rem !important; }
+.app-shell.theater-mode > main { padding-top: .75rem; }
+
+.global-topbar { position: fixed; top: 0; left: 0; right: 0; z-index: 60; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: var(--hb-topbar-height); padding: 0 14px; border-bottom: 1px solid var(--hb-border); background: var(--hb-bg-glass); backdrop-filter: blur(14px); }
+.topbar-left, .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-sm); color: var(--hb-text); background: var(--hb-bg-elevated); cursor: pointer; }
+.icon-btn:hover { background: var(--hb-bg-hover); border-color: var(--hb-border-strong); }
+.icon-btn svg { display: block; width: 17px; height: 17px; }
+.brand-link { display: inline-flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: var(--hb-radius-sm); color: var(--hb-text); text-decoration: none; font-size: 16px; font-weight: 700; letter-spacing: -.02em; }
+.brand-link:hover { background: var(--hb-bg-hover); }
+.brand-logo { display: block; width: 24px; height: 24px; border-radius: 6px; object-fit: contain; }
+#sidebar-collapse-desktop .collapse-icon { transform: rotate(180deg); }
+.sidebar-collapsed #sidebar-collapse-desktop .collapse-icon { transform: rotate(0deg); }
+
+.global-topbar-form { position: relative; flex: 1 1 auto; width: 100%; max-width: 520px; }
+.search-input-wrap { position: relative; display: flex; align-items: center; }
+.search-icon { position: absolute; left: 12px; width: 15px; height: 15px; color: var(--hb-text-muted); pointer-events: none; }
+#global-media-search { box-sizing: border-box; width: 100%; min-height: 36px; padding: 0 32px 0 36px; border: 1px solid var(--hb-border); border-radius: 999px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 13px; }
+#global-media-search::placeholder { color: var(--hb-text-muted); }
+#global-media-search:focus { outline: none; background: var(--hb-bg-hover); border-color: var(--hb-accent); box-shadow: 0 0 0 3px var(--hb-accent-ring); }
+.search-clear-btn { position: absolute; right: 8px; display: none; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 999px; color: var(--hb-text-muted); background: transparent; cursor: pointer; }
+.search-clear-btn.is-visible { display: inline-flex; }
+.search-clear-btn:hover { color: var(--hb-text); background: rgba(148, 163, 184, .16); }
+#global-media-search-results { position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 70; max-height: 320px; padding: 4px; overflow-y: auto; border: 1px solid var(--hb-border-strong); border-radius: var(--hb-radius-md); background: #121722; box-shadow: 0 18px 40px rgba(0, 0, 0, .7); }
+#global-media-search-results[hidden] { display: none; }
+.search-result-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: var(--hb-radius-sm); color: var(--hb-text); background: transparent; text-align: left; cursor: pointer; }
+.search-result-row:hover { background: var(--hb-bg-hover); }
+.search-result-title { font-size: 13px; font-weight: 600; }
+.search-result-meta { color: var(--hb-text-secondary); font-size: 11.5px; }
+.search-result-badge { padding: 2px 7px; border-radius: 999px; color: #bfdbfe; background: var(--hb-accent-soft); font-size: 10.5px; font-weight: 600; white-space: nowrap; }
+.btn-pill { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 12px; border: 1px solid var(--hb-border); border-radius: 999px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 12.5px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.btn-pill:hover { background: var(--hb-bg-hover); border-color: var(--hb-border-strong); }
+.btn-pill[aria-pressed="true"], .action-chip-btn[aria-pressed="true"], .ctrl-btn[aria-pressed="true"] { border-color: rgba(59, 130, 246, .5); color: #bfdbfe; background: var(--hb-accent-soft); }
+.kbd-hint { padding: 1px 5px; border-radius: 5px; color: var(--hb-text-secondary); background: rgba(148, 163, 184, .14); font-size: 10.5px; font-weight: 600; }
+
+.mobile-drawer-backdrop { display: none; position: fixed; inset: 0; z-index: 55; background: rgba(2, 6, 15, .72); }
+.mobile-drawer-backdrop.is-open { display: block; }
+.sidebar { position: fixed; top: var(--hb-topbar-height); left: 0; bottom: 0; z-index: 56; display: flex; flex-direction: column; width: var(--hb-sidebar-width); height: calc(100vh - var(--hb-topbar-height)); padding: 12px 10px; border-right: 1px solid var(--hb-border); background: linear-gradient(180deg, #0c1018, #080b11); transition: width .2s ease, transform .24s ease; }
+.sidebar-top { display: none !important; }
+.app-shell.sidebar-collapsed .sidebar { width: var(--hb-sidebar-collapsed-width); padding: 12px 8px; }
+.sidebar-panel { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; flex-direction: column; }
+.sidebar-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.section-label, .sidebar-label { padding: 4px 10px 6px; color: var(--hb-text-muted); font-size: .68rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }
+.sidebar-nav { display: grid; gap: 2px; padding: 0; }
+.sidebar-link { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 1px solid transparent; border-radius: var(--hb-radius-sm); color: var(--hb-text-secondary); background: transparent; font: inherit; font-size: 13px; font-weight: 500; text-align: left; text-decoration: none; cursor: pointer; }
+.sidebar-link:hover { color: var(--hb-text); background: var(--hb-bg-hover); }
+.sidebar-link.active, .sidebar-sublink.active { color: var(--hb-accent-hover); background: var(--hb-accent-soft); border: 1px solid var(--hb-accent-ring); font-weight: 600; }
+.sidebar-library { overflow-wrap: anywhere; }
+.sidebar-icon { display: inline-flex; align-items: center; justify-content: center; width: 17px; height: 17px; flex-shrink: 0; font-size: 1.1rem; text-align: center; }
+.sidebar-icon svg { display: block; width: 1rem; height: 1rem; }
+.sidebar-collapsed .section-label, .sidebar-collapsed .sidebar-label, .sidebar-collapsed .sidebar-link span:not(.sidebar-icon), .sidebar-collapsed .sidebar-chevron, .sidebar-collapsed .sidebar-subnav { display: none; }
+.sidebar-collapsed .sidebar-link { justify-content: center; padding: 9px; }
+.sidebar-settings-group { margin-top: 4px; }
+.sidebar-settings-group > summary { list-style: none; cursor: pointer; }
+.sidebar-settings-group > summary::before, .sidebar-settings-group > summary::-webkit-details-marker { content: none; display: none; }
+.sidebar-settings-group[open] > summary .sidebar-chevron { transform: rotate(0deg); }
+.sidebar-chevron { margin-left: auto; color: #7f8ea3; transform: rotate(-90deg); transition: transform .15s ease; }
+.sidebar-subnav { display: grid; gap: 2px; margin: .2rem 0 .35rem 1.15rem; padding-left: .65rem; border-left: 1px solid #263244; }
+.sidebar-sublink { display: flex; align-items: center; min-height: 2rem; padding: 6px 10px; border-radius: var(--hb-radius-sm); color: var(--hb-text-secondary); font-size: 12.5px; font-weight: 500; text-decoration: none; }
+.sidebar-sublink:hover { color: var(--hb-text); background: var(--hb-bg-hover); }
+.sidebar-footer { display: grid; flex-shrink: 0; gap: .25rem; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--hb-border); }
+.sidebar-signout { width: 100%; border: 0; background: transparent; text-align: left; cursor: pointer; }
+.sidebar-version { padding: .1rem .7rem 0; overflow: hidden; color: #64748b; font: 500 .68rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-version-commit { color: #94a3b8; }
+.sidebar-version-compact { display: none; }
+.app-shell.sidebar-collapsed .sidebar-version { display: block; padding: .1rem 0 0; font-size: 0; text-align: center; }
+.app-shell.sidebar-collapsed .sidebar-version-compact { display: inline; font-size: .68rem; }
+.harbinger-build-info { display: none !important; }
+
+.watch-grid { display: grid; grid-template-columns: minmax(0, 2.25fr) minmax(300px, 1fr); gap: 20px; max-width: 1440px; margin: 0 auto; align-items: start; }
+.primary-column { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.below-theater-row { min-width: 0; }
+.secondary-rail { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.app-shell.theater-mode .watch-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.app-shell.theater-mode .primary-column { display: contents; }
+.app-shell.theater-mode .player-card { order: 1; max-width: 100%; box-shadow: 0 24px 60px rgba(0, 0, 0, .85); }
+.app-shell.theater-mode .player-stage { max-height: 76vh; }
+.app-shell.theater-mode .below-theater-row { order: 2; display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr); gap: 18px; align-items: start; }
+.app-shell.theater-mode .watch-grid > section.library { order: 3; }
+.app-shell.theater-mode .secondary-rail { order: 4; }
+.standard-layout { max-width: 1440px; margin: 0 auto; }
+.sidebar .sidebar-top { display: none; }
+.app-shell.theater-mode article:not(.theatre-card), .app-shell.theater-mode .breadcrumb, .app-shell.theater-mode .folder-card { display: revert; }
+
+.player-card { overflow: hidden; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: var(--hb-bg-surface); box-shadow: 0 12px 32px rgba(0, 0, 0, .45); }
+.player-stage { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; background: #06080d; }
+.player-stage video { position: relative; z-index: 1; display: block; width: 100%; height: 100%; object-fit: contain; }
+.stage-overlay { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; justify-content: space-between; padding: 12px 14px; pointer-events: none; }
+.stage-top-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.stage-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid rgba(148, 163, 184, .22); border-radius: 999px; color: var(--hb-text); background: rgba(8, 11, 18, .78); font-size: 11px; font-weight: 600; }
+.skip-controls { position: absolute; right: 1rem; bottom: 1rem; z-index: 3; display: flex; gap: .5rem; }
+.player-controls { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px 10px; border-top: 1px solid var(--hb-border); background: var(--hb-bg-surface); }
+.seek-row, .controls-bar { display: flex; align-items: center; gap: 10px; }
+.controls-bar { justify-content: space-between; flex-wrap: wrap; }
+.controls-left, .controls-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+input[type="range"].seek-slider, input[type="range"].volume-slider { -webkit-appearance: none; appearance: none; background: transparent; cursor: pointer; }
+input[type="range"].seek-slider { flex: 1; height: 18px; }
+input[type="range"].seek-slider::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: linear-gradient(90deg, var(--hb-accent) var(--seek-pct, 0%), rgba(148, 163, 184, .24) var(--seek-pct, 0%)); }
+input[type="range"].seek-slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 12px; height: 12px; margin-top: -4px; border-radius: 999px; background: var(--hb-accent-hover); box-shadow: 0 0 0 2px #090b10; }
+input[type="range"].volume-slider { width: 68px; height: 16px; }
+input[type="range"].volume-slider::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: rgba(148, 163, 184, .28); }
+input[type="range"].volume-slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 11px; height: 11px; margin-top: -3.5px; border-radius: 999px; background: var(--hb-text); }
+.ctrl-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 30px; padding: 0 9px; border: 1px solid transparent; border-radius: 6px; color: var(--hb-text); background: transparent; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.ctrl-btn:hover { border-color: var(--hb-border); background: var(--hb-bg-hover); }
+.ctrl-btn.primary { color: #fff; background: #2563eb; }
+.ctrl-btn.primary:hover { background: #3b82f6; }
+.volume-group { display: inline-flex; align-items: center; gap: 4px; }
+.time-readout { padding: 0 4px; color: var(--hb-text-secondary); font-size: 12px; }
+.compact-select { min-width: 0; width: auto; max-width: 100%; min-height: 28px; padding: 4px 24px 4px 8px; border: 1px solid var(--hb-border); border-radius: 6px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 12px; cursor: pointer; }
+.subtitle-translation { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.subtitle-translation label { display: inline-flex; align-items: center; gap: 4px; color: var(--hb-text-secondary); font-size: 11px; }
+.subtitle-translation select { min-width: 0; width: auto; max-width: 100%; min-height: 28px; padding: 4px 24px 4px 8px; border: 1px solid var(--hb-border); border-radius: 6px; color: var(--hb-text); background: var(--hb-bg-elevated); font-size: 12px; }
+.subtitle-translation button { min-height: 28px; }
+.translation-strip { display: none; align-items: center; gap: 10px; padding: 6px 10px; border: 1px solid var(--hb-border); border-radius: 6px; color: var(--hb-text-secondary); background: rgba(21, 27, 40, .9); font-size: 11.5px; }
+.translation-strip.is-active { display: flex; }
+.progress-mini-track { flex: 1; max-width: 160px; height: 5px; overflow: hidden; border-radius: 999px; background: rgba(148, 163, 184, .2); }
+.progress-mini-fill { width: 0; height: 100%; background: var(--hb-accent); transition: width .22s ease; }
+
+.movie-info-strip, .rail-card { padding: 12px 14px; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: var(--hb-bg-surface); }
+.info-header-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.movie-title { margin: 0; color: var(--hb-text); font-size: 18px; font-weight: 700; letter-spacing: -.02em; line-height: 1.25; }
+.meta-badges-row, .quick-actions-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.meta-chip { display: inline-flex; align-items: center; padding: 2px 7px; border: 1px solid var(--hb-border); border-radius: 5px; color: var(--hb-text-secondary); background: var(--hb-bg-elevated); font-size: 11.5px; font-weight: 500; }
+.meta-chip.accent { border-color: rgba(59, 130, 246, .4); color: #bfdbfe; background: var(--hb-accent-soft); font-weight: 600; }
+.action-chip-btn { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 1px solid var(--hb-border); border-radius: 999px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.action-chip-btn:hover { border-color: var(--hb-border-strong); background: var(--hb-bg-hover); }
+.compact-synopsis { margin: 0; padding: 8px 10px; border: 1px solid rgba(148, 163, 184, .08); border-radius: var(--hb-radius-sm); color: #cbd5e1; background: rgba(15, 20, 31, .7); font-size: 13px; line-height: 1.5; }
+.collapsible-drawer { display: none; padding-top: 8px; gap: 12px; flex-wrap: wrap; align-items: flex-end; border-top: 1px solid var(--hb-border); }
+.collapsible-drawer.is-open { display: flex; }
+.drawer-field { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 180px; }
+.drawer-field label { color: var(--hb-text-secondary); font-size: 11px; font-weight: 600; }
+.compact-input { width: 100%; height: 30px; padding: 0 9px; border: 1px solid var(--hb-border); border-radius: 6px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 12px; }
+.compact-input:focus { outline: none; border-color: var(--hb-accent); }
+.status-note { min-height: 16px; color: #bfdbfe; font-size: 11.5px; }
+.post-summary-box, .poster-summary-box { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 12px; align-items: start; }
+.poster-thumb-wrap { width: 78px; aspect-ratio: 2 / 3; overflow: hidden; border: 1px solid var(--hb-border-strong); border-radius: 6px; background: var(--hb-bg-elevated); }
+.poster-thumb-wrap img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.poster-meta-list { display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+.poster-meta-title { color: var(--hb-text); font-size: 13px; font-weight: 700; line-height: 1.3; }
+.poster-meta-row { display: flex; gap: 5px; line-height: 1.35; }
+.poster-meta-key { color: var(--hb-text-muted); flex-shrink: 0; }
+.poster-meta-val { color: #cbd5e1; font-weight: 500; }
+.rail-section-title { display: flex; align-items: center; justify-content: space-between; margin: 0 0 10px; color: var(--hb-text-secondary); font-size: 12.5px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+.up-next-list { display: flex; flex-direction: column; gap: 8px; }
+.up-next-item { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 10px; align-items: center; width: 100%; padding: 6px; border: 1px solid transparent; border-radius: var(--hb-radius-sm); color: var(--hb-text); background: rgba(15, 20, 31, .65); text-align: left; cursor: pointer; }
+.up-next-item:hover { border-color: var(--hb-border); background: var(--hb-bg-hover); }
+.up-next-item.is-selected { border-color: rgba(59, 130, 246, .45); background: var(--hb-accent-soft); }
+.up-next-thumb { position: relative; width: 104px; aspect-ratio: 16 / 9; overflow: hidden; border: 1px solid var(--hb-border); border-radius: 5px; background: var(--hb-bg-elevated); }
+.up-next-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.up-next-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.up-next-title { display: -webkit-box; overflow: hidden; color: var(--hb-text); font-size: 12.5px; font-weight: 600; line-height: 1.3; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.up-next-sub { color: var(--hb-text-secondary); font-size: 11px; }
+
+dialog.media-info-dialog { position: fixed; width: min(480px, calc(100vw - 24px)); margin: auto; padding: 0; border: 1px solid var(--hb-border-strong); border-radius: var(--hb-radius-md); color: var(--hb-text); background: #111622; box-shadow: 0 24px 60px rgba(0, 0, 0, .8); }
+dialog.media-info-dialog::backdrop { background: rgba(2, 6, 15, .78); }
+dialog.media-info-dialog > form { position: absolute; top: 8px; right: 8px; margin: 0; }
+dialog.media-info-dialog > form button { width: 28px; height: 28px; min-height: 28px; padding: 0; font-size: 18px; line-height: 1; }
+.dialog-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--hb-border); }
+.dialog-title { margin: 0; font-size: 14px; font-weight: 700; }
+.dialog-body { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; color: #cbd5e1; font-size: 12.5px; }
+.dialog-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.dialog-cell { padding: 8px 10px; border: 1px solid var(--hb-border); border-radius: 6px; background: rgba(15, 20, 31, .85); }
+.dialog-cell span { display: block; color: var(--hb-text-muted); font-size: 10.5px; text-transform: uppercase; }
+.dialog-cell strong { color: var(--hb-text); font-size: 12.5px; }
+.media-card:hover, .media-card:focus-within { z-index: 70; transform: none; }
+dialog, #book-cover-dialog, #tv-fix-match-dialog { z-index: 200; }
+.dialog-footer { display: flex; justify-content: flex-end; padding: 0 16px 14px; }
+
+@media (max-width: 1024px) {
+  .watch-grid, .app-shell.theater-mode .watch-grid, .app-shell.theater-mode .below-theater-row { grid-template-columns: minmax(0, 1fr); }
+  .app-shell.theater-mode .primary-column { display: flex; }
+}
+@media (max-width: 820px) {
+  .global-topbar { padding: 0 10px; gap: 8px; }
+  #sidebar-collapse-desktop { display: none; }
+  .brand-link span:last-child { display: none; }
+  .app-shell { display: block; }
+  .sidebar, html.nav-js .sidebar { position: fixed; top: var(--hb-topbar-height); left: 0; bottom: 0; width: var(--hb-sidebar-width); height: calc(100vh - var(--hb-topbar-height)); transform: translateX(-100%); z-index: 56; padding: 12px 10px; border-right: 1px solid var(--hb-border); border-bottom: 0; }
+  html.nav-js .sidebar-panel { position: static; top: auto; right: auto; bottom: auto; width: auto; max-height: none; padding: 0; border: 0; background: transparent; box-shadow: none; transform: none; }
+  .app-shell.mobile-drawer-open .sidebar { transform: translateX(0); }
+  .app-shell > main, .app-shell.sidebar-collapsed > main { grid-column: 1; padding: 1rem .9rem max(2rem, calc(1.25rem + env(safe-area-inset-bottom, 0px))); }
+  .kbd-hint { display: none; }
+  input, select, textarea { font-size: 16px; }
+}
+@media (min-width: 821px) { #mobile-menu-btn { display: none; } }
+@media (max-width: 560px) { .meta-badges-row, .quick-actions-row { align-items: flex-start; } .poster-summary-box { grid-template-columns: 64px minmax(0, 1fr); } .poster-thumb-wrap { width: 64px; } .up-next-item { grid-template-columns: 80px minmax(0, 1fr); } .up-next-thumb { width: 80px; } }
+"#;
+
+pub(crate) fn universal_ui_style() -> String {
+    format!("<style>{UNIVERSAL_UI_CSS}</style>")
+}
+
 const SIDEBAR_MOBILE_SCRIPT: &str = r#"<script>
 (() => {
   const root = document.documentElement;
@@ -3265,8 +3492,8 @@ button, .button-link {{ display: inline-flex; min-height: 2.65rem; align-items: 
 .sidebar-settings-group {{ margin: 0; }} .sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }} .sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }} .sidebar-settings-group > summary::marker {{ content: ""; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }} .sidebar-collapsed .sidebar-chevron {{ display: none; }} .settings-logs {{ max-height: 70vh; margin: 0; padding: 1rem; overflow: auto; border: 1px solid #29364b; border-radius: .65rem; color: #d4deec; background: #0a111e; font: .8rem/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }}
 {dashboard_styles_html}
 .settings-section {{ padding: 0; overflow: hidden; }} .settings-section-summary {{ display: flex; width: 100%; align-items: center; justify-content: space-between; padding: 1.05rem; border: 0; border-radius: 0; background: transparent; text-align: left; }} .settings-section-summary span {{ display: grid; gap: .3rem; }} .settings-section-summary strong {{ color: #e8eef8; font-size: 1rem; }} .settings-section-summary small {{ color: #9aa8bf; font-size: .83rem; font-weight: 400; }} .settings-section-content {{ padding: 0 1.05rem 1.05rem; }} .settings-toggle {{ display: flex; align-items: center; gap: .55rem; color: #d4deec; }}
-{SETTINGS_REDESIGN_CSS}{SIDEBAR_MOBILE_CSS}</style></head><body><div class="app-shell">{}
-<main class="with-global-topbar">{}{}{}
+{SETTINGS_REDESIGN_CSS}{SIDEBAR_MOBILE_CSS}</style>{universal_style}</head><body><div class="app-shell">{global_topbar}{}
+<main class="with-global-topbar">{}{}
 <div class="settings-stack"{}>{settings_header_html}
 {libraries_section_html}{server_section_html}
 {metadata_section_html}
@@ -3274,9 +3501,6 @@ button, .button-link {{ display: inline-flex; min-height: 2.65rem; align-items: 
 {add_library_dialog}
 </div>{}{dashboard_content_html}
 {users_content_html} </main></div><script>
-const shell = document.querySelector('.app-shell'); const toggle = document.querySelector('.sidebar-toggle');
-if (localStorage.getItem('mplex-sidebar-collapsed') === 'true') shell.classList.add('sidebar-collapsed');
-toggle?.addEventListener('click', () => {{ const collapsed = shell.classList.toggle('sidebar-collapsed'); localStorage.setItem('mplex-sidebar-collapsed', collapsed ? 'true' : 'false'); }});
 const pathList = document.querySelector('#new-library-paths'); const updatePathButtons = () => {{ const rows = [...pathList.querySelectorAll('.path-row')]; rows.forEach((row, index) => {{ const button = row.querySelector('.remove-path'); button.disabled = rows.length === 1; button.setAttribute('aria-label', `Remove folder path ${{index + 1}}`); button.title = `Remove folder path ${{index + 1}}`; }}); }};
 document.querySelector('#add-path')?.addEventListener('click', () => {{ const index = pathList.querySelectorAll('.path-row').length; const row = document.createElement('div'); row.className = 'path-row'; row.innerHTML = `<label class="sr-only" for="new-path-${{index}}">Folder path</label><input id="new-path-${{index}}" name="path[]" type="text" placeholder="/path/to/folder" required><a class="button-link button-secondary" href="/settings/browse">Browse</a><button type="button" class="button-quiet remove-path">−</button>`; row.querySelector('.remove-path').addEventListener('click', () => {{ row.remove(); updatePathButtons(); }}); pathList.appendChild(row); updatePathButtons(); }});
 const logOutput = document.querySelector('#settings-logs-output');
@@ -3476,15 +3700,17 @@ if (logOutput && logSearch && logReverse && logCount && logEmpty && logFollowBut
   filterLogs();
   connectLogs();
 }}
-</script>{settings_redesign_script}{dashboard_script_html}</body></html>"#,
+</script>{settings_redesign_script}{dashboard_script_html}{shell_script}</body></html>"#,
         sidebar_nav_for_settings(&state, query.tab.as_deref()),
-        format!("{}{}", global_search_markup(), global_search_top_style()),
         error,
         notice,
         settings_stack_style,
         subtitle_settings,
         skip_settings,
-        logs_content
+        logs_content,
+        universal_style = universal_ui_style(),
+        global_topbar = global_topbar_markup(),
+        shell_script = app_shell_script()
     )))
     .into_response()
 }
@@ -4941,6 +5167,9 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
         .collect::<Vec<_>>();
     let mut libraries = String::new();
     for (index, library) in config.libraries.iter().enumerate() {
+        if !library.enabled {
+            continue;
+        }
         let artwork = library_artwork(&state, library, index).await;
         let artwork_markup = artwork
             .map(|(cover, banner)| {
@@ -5016,7 +5245,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
     for library in config
         .libraries
         .iter()
-        .filter(|library| library.kind == "tv")
+        .filter(|library| library.enabled && library.kind == "tv")
     {
         for root in &library.folders {
             for media in media_index.iter() {
@@ -5050,7 +5279,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
                 .iter()
                 .enumerate()
                 .find_map(|(index, library)| {
-                    if !library.show_continue_watching {
+                    if !library.enabled || !library.show_continue_watching {
                         return None;
                     }
                     library.folders.iter().find_map(|root| {
@@ -5110,7 +5339,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
                 .iter()
                 .enumerate()
                 .find_map(|(index, library)| {
-                    if !library.show_recently_added {
+                    if !library.enabled || !library.show_recently_added {
                         return None;
                     }
                     library
@@ -5186,7 +5415,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
         ),
     );
     let mut home_page = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>harbinger</title><style>{}body {{ margin: 0; color: #f9fafb; background: #111827; font-family: system-ui, sans-serif; }} .app-shell {{ display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; }} .sidebar {{ position: sticky; top: 0; height: 100vh; box-sizing: border-box; padding: 1.25rem .9rem; border-right: 1px solid #263244; background: #0d1421; }} .sidebar-brand {{ display: block; padding: .5rem .7rem 1.5rem; color: #f9fafb; font-size: 1.25rem; font-weight: 700; text-decoration: none; }} .sidebar-top {{ display: flex; justify-content: space-between; align-items: center; }} .sidebar-toggle {{ background: none; border: 0; color: #cbd5e1; font-size: 1.3rem; cursor: pointer; }} .sidebar-label {{ padding: 1rem .7rem .4rem; color: #6b7280; font-size: .7rem; text-transform: uppercase; }} .sidebar-nav {{ display: grid; gap: .25rem; }} .sidebar-link {{ display: flex; gap: .7rem; padding: .65rem .7rem; border-radius: .5rem; color: #cbd5e1; text-decoration: none; }} .sidebar-link.active, .sidebar-link:hover {{ background: #1d4ed8; color: #fff; }} .sidebar-icon {{ width: 1.3rem; text-align: center; }} .sidebar-settings-group {{ margin: 0; }} .sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }} .sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }} .sidebar-settings-group > summary::marker {{ content: ""; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }} .sidebar-collapsed .sidebar-chevron {{ display: none; }} main {{ max-width: 1100px; width: 100%; box-sizing: border-box; margin: auto; padding: 2rem 1rem; }} a {{ color: #93c5fd; text-decoration: none; }} h1 {{ margin-top: 0; }} .section {{ margin: 2rem 0; }} .library-grid, .recent-grid, .continue-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax({}px, 1fr)); gap: 1rem; }} .library-card {{ display: flex; flex-direction: column; gap: .4rem; padding: 1rem; border: 1px solid #374151; border-radius: .7rem; background: #1f2937; }} .media-card {{ position: relative; min-width: 0; padding: .7rem; border: 1px solid transparent; border-radius: .6rem; background: #1f2937; transition: border-color .15s, transform .15s; }} .media-card:hover {{ border-color: #374151; transform: translateY(-2px); }} .media-card-artwork {{ position: relative; }} .media-card-info {{ display: grid; gap: .12rem; padding: .55rem 0 1.6rem; color: inherit; text-align: center; text-decoration: none; }} .media-card-title {{ display: block; height: 2.4em; overflow: hidden; margin: .25rem 0 .15rem; font-size: .8rem; font-weight: 500; line-height: 1.2; }} .media-card-tv .media-card-title {{ height: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }} .media-card-subtitle, .media-card-details {{ overflow: hidden; color: #9ca3af; font-size: .75rem; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }} .media-card-progress-row {{ display: flex; align-items: center; gap: .45rem; margin: .3rem 0 .4rem; }} .media-card-progress {{ flex: 1 1 auto; min-width: 0; height: .3rem; border-radius: 999px; background: #374151; overflow: hidden; }} .media-card-progress span {{ display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2563eb, #22c55e); }} .media-card-percent {{ flex: 0 0 auto; color: #93c5fd; font-size: .68rem; line-height: 1; }} .media-card-menu {{ position: absolute; right: .45rem; bottom: .45rem; z-index: 4; }} .media-card-menu summary {{ display: grid; width: 1.65rem; height: 1.65rem; place-items: center; border: 1px solid rgba(255,255,255,.25); border-radius: 50%; color: #f9fafb; background: rgba(17,24,39,.58); backdrop-filter: blur(3px); font-size: 1rem; font-weight: 800; line-height: 1; list-style: none; cursor: pointer; }} .media-card-menu summary::-webkit-details-marker {{ display: none; }} .media-card-menu-items {{ position: absolute; right: 0; bottom: calc(100% + .35rem); display: grid; min-width: 12.5rem; gap: .2rem; padding: .35rem; border: 1px solid #374151; border-radius: .5rem; background: #111827; box-shadow: 0 8px 24px #0008; }} .media-card-menu-items button {{ padding: .55rem .65rem; border: 0; border-radius: .3rem; color: #e5e7eb; background: transparent; font: inherit; font-size: .78rem; text-align: left; cursor: pointer; }} .media-card-menu-items button:hover {{ background: #263244; }} .library-icon {{ font-size: 2rem; }} .note {{ color: #9ca3af; }} .empty-state {{ padding: 1.5rem; border: 1px dashed #4b5563; border-radius: .7rem; }} .continue-grid > .empty-state {{ grid-column: 1 / -1; }} @media (max-width: 700px) {{ .app-shell {{ display: block; }} .sidebar {{ position: static; height: auto; width: 100%; padding: .7rem; border-right: 0; border-bottom: 1px solid #263244; }} .sidebar-top {{ justify-content: flex-start; padding-bottom: .35rem; }} .sidebar-brand {{ display: inline-block; padding: .35rem .55rem; }} .sidebar-toggle {{ display: none; }} .sidebar-label {{ display: none; }} .sidebar-collapsed .sidebar-top {{ justify-content: flex-start; }} .sidebar-collapsed .sidebar-brand {{ font-size: 1.25rem; }} .sidebar-collapsed .sidebar-link {{ justify-content: flex-start; padding-left: .7rem; padding-right: .7rem; font-size: 1rem; }} .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }} .sidebar-nav {{ display: flex; flex-wrap: wrap; gap: .35rem; padding-bottom: .2rem; }} .sidebar-link {{ min-height: 2.75rem; white-space: nowrap; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: grid; }} main {{ padding: 1rem .9rem max(2rem, calc(1.25rem + env(safe-area-inset-bottom, 0px))); }} h1 {{ font-size: clamp(1.65rem, 7vw, 2rem); line-height: 1.15; overflow-wrap: anywhere; }} .library-grid, .recent-grid, .continue-grid {{ gap: .7rem; }} .media-card {{ padding: .55rem; }} .media-card-menu summary {{ min-width: 2.5rem; min-height: 2.5rem; padding: .45rem; }} .media-card-menu-items {{ right: 0; min-width: 9rem; max-width: calc(100vw - 2rem); }} .media-card-menu-items button {{ min-height: 2.5rem; }} input, select, textarea {{ font-size: 16px; }} }}{SIDEBAR_MOBILE_CSS}</style></head><body><div class="app-shell">{}<main><form class="section" method="get" action="/" role="search"><label for="media-search">Search all media</label><div style="display:flex;gap:.5rem;margin-top:.5rem"><input id="media-search" name="search" type="search" value="{}" style="flex:1;min-width:0;padding:.7rem;border:1px solid #374151;border-radius:.45rem;color:#fff;background:#0d1421" autocomplete="off"><button type="submit">Search</button></div></form>{}<section class="section"><h2>Continue watching</h2><div class="continue-grid">{}</div></section><section class="section"><h2>Recently added</h2><div class="recent-grid">{}</div></section><section class="section"><h2>Your libraries</h2><div class="library-grid">{}</div></section></main></div>{}{}{}<script>const shell=document.querySelector('.app-shell'), toggle=document.querySelector('.sidebar-toggle'); if(localStorage.getItem('mplex-sidebar-collapsed')==='true') shell.classList.add('sidebar-collapsed'); toggle?.addEventListener('click',()=>{{shell.classList.toggle('sidebar-collapsed');localStorage.setItem('mplex-sidebar-collapsed',shell.classList.contains('sidebar-collapsed')?'true':'false')}});</script></body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>harbinger</title><style>{}body {{ margin: 0; color: #f9fafb; background: #111827; font-family: system-ui, sans-serif; }} .app-shell {{ display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; }} .sidebar {{ position: sticky; top: 0; height: 100vh; box-sizing: border-box; padding: 1.25rem .9rem; border-right: 1px solid #263244; background: #0d1421; }} .sidebar-brand {{ display: block; padding: .5rem .7rem 1.5rem; color: #f9fafb; font-size: 1.25rem; font-weight: 700; text-decoration: none; }} .sidebar-top {{ display: flex; justify-content: space-between; align-items: center; }} .sidebar-toggle {{ background: none; border: 0; color: #cbd5e1; font-size: 1.3rem; cursor: pointer; }} .sidebar-label {{ padding: 1rem .7rem .4rem; color: #6b7280; font-size: .7rem; text-transform: uppercase; }} .sidebar-nav {{ display: grid; gap: .25rem; }} .sidebar-link {{ display: flex; gap: .7rem; padding: .65rem .7rem; border-radius: .5rem; color: #cbd5e1; text-decoration: none; }} .sidebar-link.active, .sidebar-link:hover {{ background: #1d4ed8; color: #fff; }} .sidebar-icon {{ width: 1.3rem; text-align: center; }} .sidebar-settings-group {{ margin: 0; }} .sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }} .sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }} .sidebar-settings-group > summary::marker {{ content: ""; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }} .sidebar-collapsed .sidebar-chevron {{ display: none; }} main {{ max-width: 1100px; width: 100%; box-sizing: border-box; margin: auto; padding: 2rem 1rem; }} a {{ color: #93c5fd; text-decoration: none; }} h1 {{ margin-top: 0; }} .section {{ margin: 2rem 0; }} .library-grid, .recent-grid, .continue-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax({}px, 1fr)); gap: 1rem; }} .library-card {{ display: flex; flex-direction: column; gap: .4rem; padding: 1rem; border: 1px solid #374151; border-radius: .7rem; background: #1f2937; }} .media-card {{ position: relative; min-width: 0; padding: .7rem; border: 1px solid transparent; border-radius: .6rem; background: #1f2937; transition: border-color .15s, transform .15s; }} .media-card:hover {{ border-color: #374151; transform: translateY(-2px); }} .media-card-artwork {{ position: relative; }} .media-card-info {{ display: grid; gap: .12rem; padding: .55rem 0 1.6rem; color: inherit; text-align: center; text-decoration: none; }} .media-card-title {{ display: block; height: 2.4em; overflow: hidden; margin: .25rem 0 .15rem; font-size: .8rem; font-weight: 500; line-height: 1.2; }} .media-card-tv .media-card-title {{ height: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }} .media-card-subtitle, .media-card-details {{ overflow: hidden; color: #9ca3af; font-size: .75rem; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }} .media-card-progress-row {{ display: flex; align-items: center; gap: .45rem; margin: .3rem 0 .4rem; }} .media-card-progress {{ flex: 1 1 auto; min-width: 0; height: .3rem; border-radius: 999px; background: #374151; overflow: hidden; }} .media-card-progress span {{ display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2563eb, #22c55e); }} .media-card-percent {{ flex: 0 0 auto; color: #93c5fd; font-size: .68rem; line-height: 1; }} .media-card-menu {{ position: absolute; right: .45rem; bottom: .45rem; z-index: 4; }} .media-card-menu summary {{ display: grid; width: 1.65rem; height: 1.65rem; place-items: center; border: 1px solid rgba(255,255,255,.25); border-radius: 50%; color: #f9fafb; background: rgba(17,24,39,.58); backdrop-filter: blur(3px); font-size: 1rem; font-weight: 800; line-height: 1; list-style: none; cursor: pointer; }} .media-card-menu summary::-webkit-details-marker {{ display: none; }} .media-card-menu-items {{ position: absolute; right: 0; bottom: calc(100% + .35rem); display: grid; min-width: 12.5rem; gap: .2rem; padding: .35rem; border: 1px solid #374151; border-radius: .5rem; background: #111827; box-shadow: 0 8px 24px #0008; }} .media-card-menu-items button {{ padding: .55rem .65rem; border: 0; border-radius: .3rem; color: #e5e7eb; background: transparent; font: inherit; font-size: .78rem; text-align: left; cursor: pointer; }} .media-card-menu-items button:hover {{ background: #263244; }} .library-icon {{ font-size: 2rem; }} .note {{ color: #9ca3af; }} .empty-state {{ padding: 1.5rem; border: 1px dashed #4b5563; border-radius: .7rem; }} .continue-grid > .empty-state {{ grid-column: 1 / -1; }} @media (max-width: 700px) {{ .app-shell {{ display: block; }} .sidebar {{ position: static; height: auto; width: 100%; padding: .7rem; border-right: 0; border-bottom: 1px solid #263244; }} .sidebar-top {{ justify-content: flex-start; padding-bottom: .35rem; }} .sidebar-brand {{ display: inline-block; padding: .35rem .55rem; }} .sidebar-toggle {{ display: none; }} .sidebar-label {{ display: none; }} .sidebar-collapsed .sidebar-top {{ justify-content: flex-start; }} .sidebar-collapsed .sidebar-brand {{ font-size: 1.25rem; }} .sidebar-collapsed .sidebar-link {{ justify-content: flex-start; padding-left: .7rem; padding-right: .7rem; font-size: 1rem; }} .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }} .sidebar-nav {{ display: flex; flex-wrap: wrap; gap: .35rem; padding-bottom: .2rem; }} .sidebar-link {{ min-height: 2.75rem; white-space: nowrap; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: grid; }} main {{ padding: 1rem .9rem max(2rem, calc(1.25rem + env(safe-area-inset-bottom, 0px))); }} h1 {{ font-size: clamp(1.65rem, 7vw, 2rem); line-height: 1.15; overflow-wrap: anywhere; }} .library-grid, .recent-grid, .continue-grid {{ gap: .7rem; }} .media-card {{ padding: .55rem; }} .media-card-menu summary {{ min-width: 2.5rem; min-height: 2.5rem; padding: .45rem; }} .media-card-menu-items {{ right: 0; min-width: 9rem; max-width: calc(100vw - 2rem); }} .media-card-menu-items button {{ min-height: 2.5rem; }} input, select, textarea {{ font-size: 16px; }} }}{SIDEBAR_MOBILE_CSS}</style>{universal_style}</head><body><div class="app-shell">{global_topbar}{}<main><form class="section" method="get" action="/" role="search"><label for="media-search">Search all media</label><div style="display:flex;gap:.5rem;margin-top:.5rem"><input id="media-search" name="search" type="search" value="{}" style="flex:1;min-width:0;padding:.7rem;border:1px solid #374151;border-radius:.45rem;color:#fff;background:#0d1421" autocomplete="off"><button type="submit">Search</button></div></form>{}<section class="section"><h2>Continue watching</h2><div class="continue-grid">{}</div></section><section class="section"><h2>Recently added</h2><div class="recent-grid">{}</div></section><section class="section"><h2>Your libraries</h2><div class="library-grid">{}</div></section></main></div>{}{}{}{shell_script}</body></html>"#,
         crate::harbinger::cross_reference::style(),
         POSTER_CARD_MIN_WIDTH,
         sidebar_markup,
@@ -5201,7 +5430,10 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
             book_cover_dialog_markup()
         ),
         media_card_action_script(),
-        spa_navigation_script()
+        spa_navigation_script(),
+        universal_style = universal_ui_style(),
+        global_topbar = search_markup,
+        shell_script = app_shell_script()
     );
     if let Some(start) =
         home_page.find("<form class=\"section\" method=\"get\" action=\"/\" role=\"search\">")
@@ -5210,10 +5442,6 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
             home_page.replace_range(start..start + end + "</form>".len(), "");
         }
     }
-    home_page = home_page.replace(
-        "<main>",
-        &format!("<main class=\"with-global-topbar\">{}", search_markup),
-    );
     Html(add_build_info_footer(home_page)).into_response()
 }
 
@@ -5242,7 +5470,7 @@ pub(crate) fn web_title_sort_key(title: &str) -> String {
 }
 
 fn global_search_top_style() -> &'static str {
-    r#"<style>.with-global-topbar{padding-top:0!important}.app-shell:has(.global-topbar) main{padding-top:0!important}.global-topbar{position:sticky;top:0;z-index:30;width:100%;min-height:0;margin:0 0 .65rem;padding:.2rem 0;background:transparent;border-bottom:0}</style>"#
+    ""
 }
 
 pub(crate) async fn web_search(
@@ -5555,7 +5783,8 @@ fn media_for_item_id(state: &AppState, id: &str) -> Option<(usize, usize, PathBu
     let media_index = media_snapshot(state);
     for (library_index, library) in config.libraries.iter().enumerate() {
         let Some(media) = media_index.iter().find(|media| {
-            crate::media_store::short_id(&media.id) == id && media_in_library(media, library)
+            (crate::media_store::short_id(&media.id) == id || media.id == id)
+                && media_in_library(media, library)
         }) else {
             continue;
         };
@@ -5581,8 +5810,13 @@ pub(crate) async fn web_client(
     let library_offset = query.offset.unwrap_or(0);
     let sort_mode = crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref());
     let mut library_has_more = false;
-    let (_, audio_language_primary, audio_language_secondary, _, _) =
-        effective_plex_language_settings(&s);
+    let (
+        _,
+        audio_language_primary,
+        audio_language_secondary,
+        subtitle_language_primary,
+        subtitle_language_secondary,
+    ) = effective_plex_language_settings(&s);
     let (bilingual_enabled, language_primary, language_secondary) =
         configured_bilingual_languages(&s);
     let (skip_intro_mode, skip_credits_mode) = s
@@ -5599,6 +5833,7 @@ pub(crate) async fn web_client(
             default_skip_mode().as_str().to_owned(),
             default_skip_mode().as_str().to_owned(),
         ));
+    let mut missing_media_id = false;
     if let Some(id) = query.id.clone() {
         if let Some((library_index, folder_index, root, media)) = media_for_item_id(&s, &id) {
             let Ok(relative) = media.path.strip_prefix(&root) else {
@@ -5611,9 +5846,10 @@ pub(crate) async fn web_client(
                     .is_some_and(|library| library.kind == "tv")
             });
             let show_view = is_tv && query.view.as_deref() == Some("show");
+            let season_view = is_tv && query.season.is_some();
             query.library = Some(library_index);
             query.folder = (folder_index > 0).then_some(folder_index);
-            if show_view {
+            if show_view || season_view {
                 let show = relative
                     .components()
                     .next()
@@ -5622,7 +5858,9 @@ pub(crate) async fn web_client(
                 query.path = Some(show);
                 query.play = None;
                 query.episode = None;
-                query.season = None;
+                if show_view {
+                    query.season = None;
+                }
             } else {
                 let play = relative.to_string_lossy().replace('\\', "/");
                 let parent = relative
@@ -5637,7 +5875,16 @@ pub(crate) async fn web_client(
             query.view = None;
         } else {
             let user_id = crate::books::progress::web_user_id(&s, &headers);
-            return crate::books::api::books_web_client(s, query, user_id).await;
+            let response =
+                crate::books::api::books_web_client(s.clone(), query.clone(), user_id).await;
+            if response.status() != StatusCode::NOT_FOUND {
+                return response;
+            }
+            missing_media_id = true;
+            query = WebPath {
+                library: query.library,
+                ..WebPath::default()
+            };
         }
     }
     if query.library.is_none() {
@@ -5693,12 +5940,28 @@ pub(crate) async fn web_client(
         Ok(path) => path,
         Err(status) => return status.into_response(),
     };
+    let requested_relative = relative.clone();
+    let direct_media_selection = query.play.is_none()
+        && query.episode.is_none()
+        && library_kind
+            .as_deref()
+            .is_some_and(|kind| kind == "movie" || kind == "tv")
+        && requested_path.is_file()
+        && web_media_type(&requested_path).is_some();
+    let relative = if direct_media_selection {
+        relative
+            .parent()
+            .unwrap_or(std::path::Path::new(""))
+            .to_path_buf()
+    } else {
+        relative
+    };
     let audiobook_request = query.play.is_none()
         && query.episode.is_none()
         && library_kind.as_deref().is_some_and(is_audiobook_library);
     let directory = if requested_path.is_dir() {
         requested_path.clone()
-    } else if requested_path.is_file() && audiobook_request {
+    } else if requested_path.is_file() && (audiobook_request || direct_media_selection) {
         requested_path
             .parent()
             .map(std::path::Path::to_path_buf)
@@ -5723,13 +5986,23 @@ pub(crate) async fn web_client(
         .episode
         .as_deref()
         .or(query.play.as_deref())
-        .and_then(clean_relative_path);
+        .and_then(clean_relative_path)
+        .or_else(|| direct_media_selection.then_some(requested_relative));
     if let Some(selected_relative) = selected_relative.as_deref() {
         match web_path(&s, &library_root, selected_relative).await {
             Ok(path) if path.is_file() && web_media_type(&path).is_some() => {}
             _ => return StatusCode::NOT_FOUND.into_response(),
         }
     }
+    let watch_page = !audiobook_request
+        && selected_relative.is_some()
+        && library_kind
+            .as_deref()
+            .is_some_and(|kind| kind == "movie" || kind == "tv");
+    let mut player_article = String::new();
+    let mut watch_audio_summary = TrackSummary::default();
+    let mut watch_subtitle_summary = TrackSummary::default();
+    let mut watch_marker_json = "[]".to_owned();
     let episode_banner_directory = selected_relative.as_deref().and_then(|selected| {
         let selected_path = library_root.join(selected);
         tv_episode_show_directory(&library_root, &selected_path)
@@ -5833,28 +6106,51 @@ pub(crate) async fn web_client(
             .flatten();
         let selected_metadata = tv_show_view.then_some(show_metadata.as_ref()).flatten();
         let cover_url = if tv_show_view {
-            let config_cover = media_index
-                .iter()
-                .find(|media| media.path.starts_with(&show_metadata_directory))
-                .and_then(|media| {
-                    let (library_id, _) = media_library(&s, media)?;
-                    let media_key = database_media_key(library_id, &media.id);
-                    config_metadata_sidecar_path(&s, &media_key)
-                        .parent()
-                        .map(|directory| directory.join("cover.jpg"))
-                });
-            let media_cover_exists =
-                tokio::fs::metadata(show_metadata_directory.join(".hbgr/cover.jpg"))
-                    .await
-                    .is_ok();
-            let config_cover_exists = if let Some(path) = config_cover {
-                tokio::fs::metadata(path).await.is_ok()
-            } else {
-                false
-            };
-            (media_cover_exists || config_cover_exists)
+            group_cover_exists(&s, &media_index, &show_metadata_directory)
+                .await
                 .then(|| artwork_url(&relative, query.library, "cover"))
-        } else if !tv_season_view {
+        } else if tv_season_view {
+            let season = query
+                .season
+                .or_else(|| {
+                    relative
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(parse_tv_season_directory)
+                })
+                .unwrap_or(1);
+            let directory_is_season = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(parse_tv_season_directory)
+                .is_some();
+            let season_directory = if directory_is_season {
+                directory.clone()
+            } else {
+                tv_season_directory(&directory, season, &directory)
+            };
+            let season_relative = season_directory
+                .strip_prefix(&library_root)
+                .unwrap_or(&relative)
+                .to_path_buf();
+            let season_cover_exists = tokio::fs::metadata(season_directory.join(".hbgr/cover.jpg"))
+                .await
+                .is_ok();
+            let show_relative = relative
+                .components()
+                .next()
+                .map(|component| PathBuf::from(component.as_os_str()))
+                .unwrap_or_default();
+            let show_cover_exists =
+                group_cover_exists(&s, &media_index, &library_root.join(&show_relative)).await;
+            if season_cover_exists {
+                Some(artwork_url(&season_relative, query.library, "cover"))
+            } else if show_cover_exists {
+                Some(artwork_url(&show_relative, query.library, "cover"))
+            } else {
+                None
+            }
+        } else {
             media_index
                 .iter()
                 .filter(|media| {
@@ -5878,8 +6174,6 @@ pub(crate) async fn web_client(
                             .is_ok_and(|canonical| canonical == directory)
                 })
                 .map(|media| media_cover_url(&media.id))
-        } else {
-            None
         };
         let panel_directory = query
             .season
@@ -5963,11 +6257,16 @@ pub(crate) async fn web_client(
                         })
                 }
                 .unwrap_or_else(|| serde_json::json!({"name": format!("Season {season}")}));
-                panel = render_season_description_panel(
+                let season_panel = render_season_description_panel(
                     &season_metadata,
                     season,
                     show_metadata.as_ref(),
                 );
+                panel = if season_panel.is_empty() {
+                    metadata_cover_only(cover_url.as_deref())
+                } else {
+                    metadata_panel_with_cover(season_panel, cover_url.as_deref())
+                };
             }
         }
         panel
@@ -6009,13 +6308,18 @@ pub(crate) async fn web_client(
     files.sort_by_key(|(name, _, _)| name.to_ascii_lowercase());
 
     let mut items = String::new();
-    if audiobook_detail_item.is_none() {
-        items.push_str(&breadcrumb_nav(
+    let breadcrumb_markup = if audiobook_detail_item.is_none() {
+        breadcrumb_nav(
             &relative,
             &query,
             selected_relative.as_deref(),
             library_kind.as_deref(),
-        ));
+        )
+    } else {
+        String::new()
+    };
+    if !watch_page {
+        items.push_str(&breadcrumb_markup);
     }
     let sidebar_library = query.library.or_else(|| {
         s.config
@@ -6070,10 +6374,6 @@ pub(crate) async fn web_client(
         .map(|index| plex_section_metadata(&s, index + 1))
         .unwrap_or_default();
     let mut virtual_seasons = BTreeMap::<u32, Vec<&Media>>::new();
-    let folder_query = query
-        .folder
-        .map(|folder| format!("&folder={folder}"))
-        .unwrap_or_default();
     if virtual_tv_view {
         let mut seen_episodes = std::collections::HashSet::new();
         for media in media_index.iter() {
@@ -6103,16 +6403,13 @@ pub(crate) async fn web_client(
         }
     }
     if tv_show_view {
-        let show_path = relative.to_string_lossy();
         for (season, episodes) in &virtual_seasons {
             let Some(representative) = episodes.first() else {
                 continue;
             };
             let href = format!(
-                "/?library={}&path={}{}&season={season}",
-                query.library.unwrap_or_default(),
-                url_encode(&show_path),
-                folder_query
+                "/?id={}&view=season&season={season}",
+                url_encode(&crate::media_store::short_id(&representative.id))
             );
             let representative_path = representative
                 .path
@@ -6133,6 +6430,7 @@ pub(crate) async fn web_client(
                 "item",
                 false,
                 true,
+                false,
             ));
         }
         has_content = !folder_cards.is_empty();
@@ -6151,12 +6449,8 @@ pub(crate) async fn web_client(
                 tv_episode_card_labels(&library_root, &episode.path, item_metadata);
             let title = episode_title.unwrap_or_else(|| episode.title.clone());
             let href = format!(
-                "/?library={}&path={}{}&season={}&episode={}",
-                query.library.unwrap_or_default(),
-                url_encode(&relative.to_string_lossy()),
-                folder_query,
-                query.season.unwrap_or_default(),
-                url_encode(&episode_path.to_string_lossy())
+                "/?id={}",
+                url_encode(&crate::media_store::short_id(&episode.id))
             );
             items.push_str(&media_cover_card(
                 Some(&episode.id),
@@ -6172,6 +6466,7 @@ pub(crate) async fn web_client(
                 true,
                 "item",
                 false,
+                true,
                 true,
             ));
         }
@@ -6520,6 +6815,7 @@ pub(crate) async fn web_client(
                         false,
                         true,
                         &related,
+                        false,
                     ));
                 }
             } else {
@@ -6555,6 +6851,9 @@ pub(crate) async fn web_client(
         }
     }
     for (name, child_relative) in directories {
+        if library_kind.as_deref() == Some("tv") {
+            continue;
+        }
         has_content = true;
         let directory = directory.join(&name);
         if library_kind.as_deref() == Some("tv") && parse_tv_season_directory(&name).is_some() {
@@ -6607,6 +6906,7 @@ pub(crate) async fn web_client(
                             "item",
                             false,
                             true,
+                            false,
                         )
                     })
                     .unwrap_or_default();
@@ -6660,11 +6960,21 @@ pub(crate) async fn web_client(
                     .map(|component| component.as_os_str().to_string_lossy().into_owned());
                 let folder = child_relative.parent().unwrap_or(std::path::Path::new(""));
                 let library = query.library.unwrap_or_default();
-                let href = format!(
-                    "/?library={library}&path={}&episode={}",
-                    url_encode(&folder.to_string_lossy()),
-                    url_encode(&child_relative.to_string_lossy())
-                );
+                let href = matched_media
+                    .as_ref()
+                    .map(|media| {
+                        format!(
+                            "/?id={}",
+                            url_encode(&crate::media_store::short_id(&media.id))
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        format!(
+                            "/?library={library}&path={}&episode={}",
+                            url_encode(&folder.to_string_lossy()),
+                            url_encode(&child_relative.to_string_lossy())
+                        )
+                    });
                 let progress = item_metadata.map(media_card_progress).unwrap_or_default();
                 items.push_str(&media_cover_card(
                     matched_media.as_ref().map(|media| media.id.as_str()),
@@ -6680,6 +6990,7 @@ pub(crate) async fn web_client(
                     true,
                     "item",
                     false,
+                    true,
                     true,
                 ));
                 continue;
@@ -6747,7 +7058,7 @@ pub(crate) async fn web_client(
                 })
                 .map(|markers| markers::web_markers_json(&markers))
                 .unwrap_or_else(|| "[]".to_owned());
-            items.push_str(&web_client_item(
+            let player_markup = web_client_item(
                 player_title,
                 &child_relative.to_string_lossy(),
                 mime,
@@ -6767,7 +7078,23 @@ pub(crate) async fn web_client(
                 &marker_json,
                 &skip_intro_mode,
                 &skip_credits_mode,
-            ));
+            );
+            if watch_page {
+                player_article = player_markup;
+                watch_marker_json = marker_json;
+                watch_audio_summary = audio_track_summary(
+                    &audio_tracks,
+                    &audio_language_primary,
+                    audio_language_secondary.as_deref(),
+                );
+                watch_subtitle_summary = subtitle_track_summary(
+                    &subtitles,
+                    &subtitle_language_primary,
+                    &subtitle_language_secondary,
+                );
+            } else {
+                items.push_str(&player_markup);
+            }
         }
     }
     if tv_show_view {
@@ -6838,6 +7165,210 @@ pub(crate) async fn web_client(
     if !has_content {
         items.push_str(r#"<p class="note">No supported media or subfolders here.</p>"#);
     }
+    let watch_media = watch_page
+        .then(|| {
+            media_index.iter().find(|media| {
+                media.path
+                    == library_root.join(
+                        selected_relative
+                            .as_deref()
+                            .unwrap_or(std::path::Path::new("")),
+                    )
+            })
+        })
+        .flatten();
+    let watch_info = match watch_media {
+        Some(media) => media_info_for(&s, media).await,
+        None => None,
+    };
+    let watch_detail = watch_media.map(|media| {
+        let metadata = section_metadata.get(&media.id);
+        let root = library_config
+            .as_ref()
+            .and_then(|library| {
+                library
+                    .folders
+                    .iter()
+                    .find(|root| media.path.starts_with(*root))
+            })
+            .cloned()
+            .unwrap_or_else(|| library_root.clone());
+        watch_detail(
+            library_kind.as_deref().unwrap_or("movie"),
+            &root,
+            media,
+            metadata,
+            watch_info.as_ref(),
+            &watch_audio_summary,
+            &watch_subtitle_summary,
+        )
+    });
+    let secondary_rail_markup =
+        if let (Some(media), Some(detail)) = (watch_media, watch_detail.as_ref()) {
+            let artwork = media_cover_url(&media.id);
+            watch_rail_markup(
+                media_index.as_slice(),
+                &section_metadata,
+                library_config.as_ref(),
+                Some(media),
+                Some(&artwork),
+                detail,
+            )
+        } else {
+            String::new()
+        };
+    let movie_info_strip_markup = if watch_page {
+        let detail = watch_detail.as_ref();
+        let title = detail
+            .map(|detail| detail.title.as_str())
+            .unwrap_or("Untitled");
+        let media_id = watch_media.map(|m| m.id.as_str()).unwrap_or("—");
+        let year = detail.map(|detail| detail.year.as_str()).unwrap_or("—");
+        let duration = detail.map(|detail| detail.runtime.as_str()).unwrap_or("—");
+        let resolution = detail
+            .map(|detail| detail.resolution.as_str())
+            .unwrap_or("—");
+        let codec_label = detail.map(|detail| detail.codec.as_str()).unwrap_or("—");
+        let watch_metadata = watch_media.and_then(|media| section_metadata.get(&media.id));
+        let episode_overview = if library_kind.as_deref() == Some("tv") {
+            match selected_relative.as_deref() {
+                Some(relative) => tv_episode_overview(&s, &library_root, relative).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let synopsis = if library_kind.as_deref() == Some("tv") {
+            episode_overview.or_else(|| {
+                metadata_text(
+                    watch_metadata.and_then(|metadata| metadata.get("mplex_episode_metadata")),
+                    &["overview", "description", "summary"],
+                )
+            })
+        } else {
+            metadata_text(
+                watch_metadata,
+                &["summary", "Summary", "overview", "description"],
+            )
+        }
+        .unwrap_or_else(|| "No synopsis available yet.".to_owned());
+        let rel_str = selected_relative
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .unwrap_or("");
+        let lib_str = query.library.map(|i| i.to_string()).unwrap_or_default();
+        let info_url = format!(
+            "/web/info?{}{}path={}",
+            query
+                .library
+                .map(|i| format!("library={i}&"))
+                .unwrap_or_default(),
+            query
+                .folder
+                .map(|i| format!("folder={i}&"))
+                .unwrap_or_default(),
+            url_encode(rel_str)
+        );
+        let episode_chip = detail
+            .and_then(|detail| detail.episode.as_deref())
+            .map(|episode| {
+                format!(
+                    r#"<span id="meta-episode" class="meta-chip tabular-nums">{}</span>"#,
+                    html(episode)
+                )
+            })
+            .unwrap_or_default();
+        let rating_chip = detail
+            .and_then(|detail| detail.rating.as_deref())
+            .map(|rating| {
+                format!(
+                    r#"<span id="meta-rating" class="meta-chip tabular-nums" title="Rating">★ {}</span>"#,
+                    html(rating)
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            r##"<section class="movie-info-strip" aria-label="Movie details and actions">
+  <div class="info-header-row">
+    <div>
+      <h1 id="movie-title" class="movie-title">{title}</h1>
+      <div class="meta-badges-row">
+        <span id="meta-year" class="meta-chip tabular-nums">{year}</span>
+        {rating_chip}
+        <span id="meta-runtime" class="meta-chip tabular-nums">{duration}</span>
+        <span id="meta-res" class="meta-chip accent tabular-nums">{resolution}</span>
+        <span id="meta-codec" class="meta-chip">{codec_label}</span>
+        {episode_chip}
+        <span id="meta-id" class="meta-chip tabular-nums">ID: {media_id}</span>
+      </div>
+    </div>
+    <div class="quick-actions-row">
+      <button type="button" id="btn-watched" class="action-chip-btn" aria-pressed="false">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+        <span id="label-watched">Watched</span>
+      </button>
+      <button type="button" id="btn-favorite" class="action-chip-btn" aria-pressed="false">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path></svg>
+        <span id="label-favorite">Favorite</span>
+      </button>
+      <button type="button" id="btn-fix-match" class="action-chip-btn" data-fix-match data-library="{lib_str}" data-folder="{folder_str}" data-path="{rel_escaped}"><span>Match Metadata</span></button>
+      <button type="button" id="btn-open-info" class="action-chip-btn info-button" data-info-url="{info_url}" data-skip-markers="{marker_json}"><span>Stream Info</span></button>
+    </div>
+  </div>
+  <p id="movie-synopsis" class="compact-synopsis">{synopsis}</p>
+</section>"##,
+            title = html(title),
+            year = html(&year),
+            duration = html(&duration),
+            resolution = html(&resolution),
+            codec_label = html(&codec_label),
+            episode_chip = episode_chip,
+            rating_chip = rating_chip,
+            media_id = html(media_id),
+            info_url = html(&info_url),
+            marker_json = html(&watch_marker_json),
+            synopsis = html(&synopsis),
+            rel_escaped = html(rel_str),
+            lib_str = html(&lib_str),
+            folder_str = query
+                .folder
+                .map(|folder| folder.to_string())
+                .unwrap_or_default(),
+        )
+    } else {
+        String::new()
+    };
+    let content_markup = if missing_media_id {
+        r#"<div class="standard-layout"><section class="library" id="mplex-not-found"><h1 id="mplex-not-found-title">Not found</h1><p class="note" id="mplex-not-found-message">That media is no longer available. It may have been moved or deleted.</p><p><a class="ctrl-btn" id="mplex-not-found-home" data-spa-link href="/">Back to home</a></p></section></div>"#.to_owned()
+    } else if watch_page {
+        format!(
+            r#"<div class="watch-grid">
+  <div class="primary-column">
+    {breadcrumb}
+    {player}
+    {movie_info_strip}
+    <section class="library">{items}</section>
+  </div>
+  {rail}
+</div>"#,
+            breadcrumb = breadcrumb_markup,
+            player = player_article,
+            movie_info_strip = movie_info_strip_markup,
+            items = items,
+            rail = secondary_rail_markup
+        )
+    } else {
+        format!(
+            r#"<div class="standard-layout">
+  {heading}{info}{sort}
+  <section class="library">{items}</section>
+</div>"#,
+            heading = page_heading,
+            info = info_panel,
+            sort = sort_toolbar,
+            items = items
+        )
+    };
     (
         [(header::CACHE_CONTROL, "no-store")],
         Html(add_build_info_footer(format!(
@@ -6881,7 +7412,7 @@ pub(crate) async fn web_client(
     .sidebar-settings-group > summary::marker {{ content: ""; }}
     .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }}
     .sidebar-collapsed .sidebar-chevron {{ display: none; }}
-    main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; margin: 0 auto; padding: 2rem 1rem; }}
+    main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; margin: 0 auto; padding: 2rem 1rem; position: relative; z-index: 1; }}
     h1 {{ margin-top: 0; overflow-wrap: anywhere; }}
     .brand {{ color: inherit; text-decoration: none; }}
     .library {{ display: grid; grid-template-columns: repeat(auto-fill, minmax({}px, 1fr)); align-items: start; gap: 1rem; }}
@@ -6900,10 +7431,10 @@ pub(crate) async fn web_client(
     .media-card-progress {{ flex: 1 1 auto; min-width: 0; height: .3rem; border-radius: 999px; background: #374151; overflow: hidden; }}
     .media-card-progress span {{ display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2563eb, #22c55e); }}
     .media-card-percent {{ flex: 0 0 auto; color: #93c5fd; font-size: .68rem; line-height: 1; }}
-    .media-card-menu {{ position: absolute; right: 0; bottom: 0; z-index: 4; }}
+    .media-card-menu {{ position: absolute; right: 0; bottom: 0; z-index: 80; }}
     .media-card-menu summary {{ display: grid; min-width: 1.5rem; padding: .2rem .4rem; place-items: center; border: 0; border-radius: .35rem 0 0 0; color: #fff; background: rgba(17,24,39,.8); font-size: .85rem; font-weight: 700; line-height: 1; list-style: none; cursor: pointer; }}
     .media-card-menu summary::-webkit-details-marker {{ display: none; }}
-    .media-card-menu-items {{ position: absolute; right: 0; bottom: calc(100% + .35rem); display: grid; min-width: 12.5rem; gap: .2rem; padding: .35rem; border: 1px solid #374151; border-radius: .5rem; background: #111827; box-shadow: 0 8px 24px #0008; }}
+    .media-card-menu-items {{ position: absolute; right: 0; bottom: calc(100% + .35rem); z-index: 81; display: grid; min-width: 12.5rem; gap: .2rem; padding: .35rem; border: 1px solid #374151; border-radius: .5rem; background: #111827; box-shadow: 0 8px 24px #0008; }}
     .media-card-menu-items button {{ padding: .55rem .65rem; border: 0; border-radius: .3rem; color: #e5e7eb; background: transparent; font: inherit; font-size: .78rem; text-align: left; cursor: pointer; }}
     .media-card-menu-items button:hover {{ background: #263244; }}
     .tv-season {{ min-width: 0; }}
@@ -7060,27 +7591,20 @@ pub(crate) async fn web_client(
     }}
 {SIDEBAR_MOBILE_CSS}
   </style>
+  {universal_style}
 </head>
 <body>
   <div class="app-shell">
+    {global_topbar}
     {}
-    <main{}>{}
-    {}
-    {}
-    {}<section class="library">{}</section>
-    <dialog id="info-modal"><form method="dialog"><button type="submit" aria-label="Close dialog" title="Close">×</button></form><h2>Media information</h2><div id="info-content" class="info-grid">Loading…</div></dialog>
+    <main{}>
+      {content_markup}
+      <dialog id="info-modal" class="media-info-dialog" aria-labelledby="info-modal-title"><form method="dialog"><button type="submit" aria-label="Close dialog" title="Close">×</button></form><h2 id="info-modal-title">Media information</h2><div id="info-content" class="info-grid">Loading…</div></dialog>
     {}
     </main>
   </div>
+  {shell_script}
   <script>
-    const shell = window.document.querySelector(".app-shell");
-    const sidebarToggle = window.document.querySelector(".sidebar-toggle");
-    if (window.localStorage.getItem("mplex-sidebar-collapsed") === "true") shell.classList.add("sidebar-collapsed");
-    sidebarToggle?.addEventListener("click", () => {{
-      const collapsed = shell.classList.toggle("sidebar-collapsed");
-      window.localStorage.setItem("mplex-sidebar-collapsed", collapsed ? "true" : "false");
-      sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
-    }});
     const infoModal = document.querySelector('#info-modal');
     const infoContent = document.querySelector('#info-content');
     if (!window.__mplexInfoEscapeBound) {{
@@ -7127,6 +7651,7 @@ pub(crate) async fn web_client(
       }}
       const row = document.createElement("div");
       row.className = "info-row";
+      row.id = `media-info-row-${{parent.children.length}}`;
       const label = document.createElement("span");
       label.className = "info-key";
       label.textContent = key.replaceAll("_", " ");
@@ -7139,7 +7664,33 @@ pub(crate) async fn web_client(
     }}
     function renderTechnicalInfo(value, append = false) {{
       if (!append) infoContent.replaceChildren();
-      addInfoRow(infoContent, "", value);
+      if (value && typeof value === "object" && Array.isArray(value.Chapters)) {{
+        const {{ Chapters, ...rest }} = value;
+        addInfoRow(infoContent, "", rest);
+        const details = document.createElement("details");
+        details.className = "info-chapters";
+        details.id = "media-info-chapters";
+        const summary = document.createElement("summary");
+        summary.id = "media-info-chapters-summary";
+        summary.textContent = `Chapters (${{Chapters.length}})`;
+        details.append(summary);
+        Chapters.forEach((chapter, index) => {{
+          const row = document.createElement("div");
+          row.className = "info-row";
+          row.id = `media-info-chapter-${{index}}`;
+          const label = document.createElement("span");
+          label.className = "info-key";
+          label.textContent = chapter.Start || "";
+          const content = document.createElement("span");
+          content.className = "info-value";
+          content.textContent = chapter.Title || `Chapter ${{index + 1}}`;
+          row.append(label, content);
+          details.append(row);
+        }});
+        infoContent.append(details);
+      }} else {{
+        addInfoRow(infoContent, "", value);
+      }}
     }}
     function formatMarkerTime(value) {{
       const seconds = Math.max(0, Math.round(Number(value) / 1000));
@@ -7186,7 +7737,7 @@ pub(crate) async fn web_client(
     }});
     document.querySelectorAll("video").forEach(video => {{
       video.volume = 1;
-      video.muted = !video.controls;
+      video.muted = !video.controls && !video.closest(".player-card");
       const capturePoster = () => {{
         if (video.poster || video.videoWidth === 0 || video.videoHeight === 0) return;
         const canvas = document.createElement("canvas");
@@ -7756,13 +8307,6 @@ pub(crate) async fn web_client(
       const article = video.closest("article");
       const resumeButton = article?.querySelector(".resume-button");
       const startButton = article?.querySelector(".start-button");
-      const theatreButton = article?.querySelector(".theatre-button");
-      theatreButton?.addEventListener("click", () => {{
-        const active = document.body.classList.toggle("theatre-mode");
-        article.classList.toggle("theatre-card", active);
-        theatreButton.textContent = active ? "▣ Exit theatre" : "▣ Theatre";
-        theatreButton.setAttribute("aria-label", active ? "Exit theatre mode" : "Theatre mode");
-      }});
       const playAt = position => {{
         const start = () => {{
           video.currentTime = position;
@@ -7773,6 +8317,70 @@ pub(crate) async fn web_client(
       }};
       startButton?.addEventListener("click", () => playAt(0));
       resumeButton?.addEventListener("click", () => playAt(Number(resumeButton.dataset.position || 0)));
+      const seekBar = article?.querySelector('#seek-bar');
+      const playPauseButton = article?.querySelector("[data-player-control='play-pause']");
+      const playButtonText = article?.querySelector('#play-btn-text');
+      const stageStateLabel = article?.querySelector('#stage-state-label');
+      const muteButton = article?.querySelector("[data-player-control='mute']");
+      const volumeSlider = article?.querySelector('#volume-slider');
+      const timeReadout = article?.querySelector('#time-readout');
+      const formatTime = seconds => {{
+        const total = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+        const hours = Math.floor(total / 3600);
+        const minutes = Math.floor((total % 3600) / 60);
+        const secs = total % 60;
+        const pad = value => String(value).padStart(2, "0");
+        return hours > 0 ? `${{pad(hours)}}:${{pad(minutes)}}:${{pad(secs)}}` : `${{pad(minutes)}}:${{pad(secs)}}`;
+      }};
+      const syncPlaybackControls = () => {{
+        const duration = Number.isFinite(video.duration) ? video.duration : 0;
+        const current = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+        const percent = duration > 0 ? Math.min(100, Math.max(0, (current / duration) * 100)) : 0;
+        if (seekBar) {{
+          seekBar.max = "1000";
+          seekBar.value = String(Math.round(percent * 10));
+          seekBar.style.setProperty("--seek-pct", `${{percent.toFixed(2)}}%`);
+        }}
+        if (timeReadout) timeReadout.textContent = `${{formatTime(current)}} / ${{formatTime(duration)}}`;
+        const playing = !video.paused && !video.ended;
+        playPauseButton?.setAttribute("aria-pressed", String(playing));
+        playPauseButton?.setAttribute("aria-label", playing ? "Pause" : "Play");
+        if (playButtonText) playButtonText.textContent = playing ? "Pause" : "Play";
+        if (stageStateLabel) stageStateLabel.textContent = playing ? "Playing" : "Paused";
+        if (muteButton) {{
+          muteButton.setAttribute("aria-pressed", String(video.muted));
+          muteButton.textContent = video.muted ? "🔇" : "🔊";
+        }}
+        if (volumeSlider) volumeSlider.value = String(Math.round((video.muted ? 0 : video.volume) * 100));
+      }};
+      ["loadedmetadata", "timeupdate", "play", "pause", "ended", "volumechange"].forEach(type => video.addEventListener(type, syncPlaybackControls));
+      syncPlaybackControls();
+      seekBar?.addEventListener("input", event => {{
+        if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+        video.currentTime = (Number(event.currentTarget.value) / 1000) * video.duration;
+      }});
+      playPauseButton?.addEventListener("click", () => {{
+        if (video.paused || video.ended) video.play().catch(() => {{}});
+        else video.pause();
+      }});
+      article?.querySelector("[data-player-control='back-10']")?.addEventListener("click", () => {{ video.currentTime = Math.max(0, video.currentTime - 10); }});
+      article?.querySelector("[data-player-control='forward-10']")?.addEventListener("click", () => {{ if (Number.isFinite(video.duration)) video.currentTime = Math.min(video.duration, video.currentTime + 10); }});
+      muteButton?.addEventListener("click", () => {{ video.muted = !video.muted; }});
+      volumeSlider?.addEventListener("input", event => {{ video.volume = Number(event.currentTarget.value) / 100; video.muted = false; }});
+      const translationProgress = article?.querySelector(".translation-progress");
+      const translationStrip = article?.querySelector(".translation-strip");
+      if (translationProgress && translationStrip) {{
+        const syncTranslationStrip = () => {{
+          const active = !translationProgress.hidden;
+          translationStrip.classList.toggle("is-active", active);
+          const fill = translationStrip.querySelector("[data-translation-fill]");
+          if (fill) fill.style.width = `${{Number(translationProgress.value || 0)}}%`;
+          const label = translationStrip.querySelector(".translation-progress-label");
+          if (label) label.textContent = `${{Number(translationProgress.value || 0)}}%`;
+        }};
+        new MutationObserver(syncTranslationStrip).observe(translationProgress, {{ attributes: true, attributeFilter: ["hidden", "value"] }});
+        syncTranslationStrip();
+      }}
       const progressQuery = new URLSearchParams({{ path }});
       if (library) progressQuery.set("library", library);
       if (folder) progressQuery.set("folder", folder);
@@ -8037,15 +8645,10 @@ pub(crate) async fn web_client(
       }}
       if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true']")) return;
       const fullscreen = event.key.toLowerCase() === "f";
-      const theatre = event.key.toLowerCase() === "t";
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.code !== "Space" && !fullscreen && !theatre) return;
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.code !== "Space" && !fullscreen) return;
       const video = window.__mplexSelectedVideo || window.document.querySelector("video");
       if (!video) return;
       event.preventDefault();
-      if (theatre) {{
-        video.closest("article")?.querySelector(".theatre-button")?.click();
-        return;
-      }}
       if (fullscreen) {{
         if (window.document.fullscreenElement) window.document.exitFullscreen();
         else video.requestFullscreen().catch(() => {{}});
@@ -8159,14 +8762,13 @@ pub(crate) async fn web_client(
         POSTER_CARD_MIN_WIDTH,
         sidebar,
         pane_banner,
-        format!("{}{}", global_search_markup(), global_search_top_style()),
-        page_heading,
-        info_panel,
-        sort_toolbar,
-        items,
         format!("{}{}", fix_match_dialog_markup(), book_cover_dialog_markup()),
         media_card_action_script(),
-        spa_navigation_script()
+        spa_navigation_script(),
+        universal_style = universal_ui_style(),
+        global_topbar = global_topbar_markup(),
+        shell_script = app_shell_script(),
+        content_markup = content_markup
         ))),
     )
         .into_response()
@@ -8280,7 +8882,7 @@ pub(crate) async fn media_info_panel(
         }
         return metadata_panel_with_cover(
             format!(
-                r#"<section class="metadata-panel"><h2>{}</h2>{}<div class="metadata-details">{}</div></section>"#,
+                r#"<section id="metadata-panel-info" class="metadata-panel"><h2>{}</h2>{}<div class="metadata-details">{}</div></section>"#,
                 html(title),
                 description,
                 details
@@ -8300,10 +8902,21 @@ pub(crate) fn metadata_panel_with_cover(panel: String, cover_artwork: Option<&st
         return panel;
     };
     format!(
-        r#"<div class="metadata-panel-layout"><img class="metadata-panel-cover" src="{}" alt="Cover artwork" onerror="this.parentElement.classList.add('metadata-panel-layout-no-cover');this.remove()">{}</div>"#,
+        r#"<div id="metadata-panel-layout" class="metadata-panel-layout"><img id="metadata-panel-cover" class="metadata-panel-cover" src="{}" alt="Cover artwork" onerror="this.parentElement.classList.add('metadata-panel-layout-no-cover');this.remove()">{}</div>"#,
         html(cover_artwork),
         panel
     )
+}
+
+pub(crate) fn metadata_cover_only(cover_artwork: Option<&str>) -> String {
+    cover_artwork
+        .map(|cover_artwork| {
+            format!(
+                r#"<div id="metadata-panel-layout" class="metadata-panel-layout"><img id="metadata-panel-cover" class="metadata-panel-cover" src="{}" alt="Cover artwork" onerror="this.parentElement.classList.add('metadata-panel-layout-no-cover');this.remove()"></div>"#,
+                html(cover_artwork)
+            )
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn render_tv_show_metadata_details(metadata: &serde_json::Value) -> String {
@@ -8449,7 +9062,7 @@ pub(crate) fn render_metadata_info_panel(
         })
         .collect::<String>();
     format!(
-        r#"<section class="metadata-panel"><h2>{}</h2>{}<div class="metadata-details">{}</div></section>"#,
+        r#"<section id="metadata-panel-details" class="metadata-panel"><h2>{}</h2>{}<div class="metadata-details">{}</div></section>"#,
         html(title),
         description,
         details
@@ -8482,11 +9095,105 @@ pub(crate) fn render_season_description_panel(
         r#"<div class="metadata-detail"><strong>season</strong><span>{season}</span></div>"#
     );
     format!(
-        r#"<section class="metadata-panel"><h2>{}</h2><p class="metadata-description">{}</p><div class="metadata-details">{}</div></section>"#,
+        r#"<section id="metadata-panel-season" class="metadata-panel"><h2>{}</h2><p class="metadata-description">{}</p><div class="metadata-details">{}</div></section>"#,
         html(&title),
         html(description),
         details
     )
+}
+
+async fn group_cover_exists(
+    state: &AppState,
+    media_index: &[Media],
+    directory: &std::path::Path,
+) -> bool {
+    if tokio::fs::metadata(directory.join(".hbgr/cover.jpg"))
+        .await
+        .is_ok()
+    {
+        return true;
+    }
+    let config_cover = media_index
+        .iter()
+        .find(|media| media.path.starts_with(directory))
+        .and_then(|media| {
+            let (library_id, _) = media_library(state, media)?;
+            let media_key = database_media_key(library_id, &media.id);
+            config_metadata_sidecar_path(state, &media_key)
+                .parent()
+                .map(|directory| directory.join("cover.jpg"))
+        });
+    match config_cover {
+        Some(path) => tokio::fs::metadata(path).await.is_ok(),
+        None => false,
+    }
+}
+
+async fn tv_episode_overview(
+    state: &AppState,
+    root: &std::path::Path,
+    relative: &std::path::Path,
+) -> Option<String> {
+    let path = root.join(relative);
+    let episode = tv_episode_info(&root.to_path_buf(), &path)?;
+    let media_index = media_snapshot(state);
+    let show_directory = relative
+        .components()
+        .next()
+        .map(|component| root.join(component.as_os_str()));
+    let sidecar_mode = state
+        .config
+        .lock()
+        .is_ok_and(|config| config.metadata_storage == "media");
+    let selected_metadata = media_index
+        .iter()
+        .find(|media| media.path == path)
+        .and_then(|media| {
+            let (library_id, library) = media_library(state, media)?;
+            let root = library
+                .folders
+                .iter()
+                .find(|folder| media.path.starts_with(folder))?;
+            let media_key = database_media_key(library_id, &media.id);
+            let group_path = metadata_group_path(root, &media.path, &library.kind);
+            read_metadata_sidecar(state, &media_key, &group_path)
+        });
+    let season_directory = show_directory
+        .as_deref()
+        .map(|directory| tv_season_directory(directory, episode.season, &path))
+        .unwrap_or_else(|| path.parent().unwrap_or(root).to_path_buf());
+    let season_metadata = if sidecar_mode {
+        read_sidecar_info(&season_directory)
+            .await
+            .and_then(|info| info.get("metadata_json").cloned())
+    } else {
+        None
+    };
+    let metadata = season_metadata.as_ref().or(selected_metadata.as_ref());
+    let details = metadata
+        .and_then(|metadata| metadata.get("mplex_episode_metadata"))
+        .or_else(|| {
+            metadata
+                .and_then(|metadata| metadata.get("episodes"))
+                .and_then(serde_json::Value::as_array)
+                .and_then(|episodes| {
+                    episodes.iter().find(|item| {
+                        item.get("episode_number")
+                            .and_then(serde_json::Value::as_u64)
+                            == Some(episode.episode as u64)
+                    })
+                })
+        });
+    details
+        .and_then(|details| {
+            details
+                .get("overview")
+                .or_else(|| details.get("description"))
+                .or_else(|| details.get("summary"))
+        })
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 pub(crate) async fn episode_info_panel(
@@ -8883,7 +9590,26 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
             }
         }
     } else if path.is_file() {
-        info["Files"] = serde_json::json!([{ "Path": path.to_string_lossy() }]);
+        let media = media_snapshot(&s)
+            .iter()
+            .find(|media| {
+                media.path == path
+                    || media
+                        .path
+                        .strip_prefix(&root)
+                        .is_ok_and(|media_relative| media_relative == relative)
+            })
+            .cloned();
+        info["Files"] = serde_json::json!([{
+            "Path": path.to_string_lossy(),
+            "Size": media.as_ref().map(|media| media.size),
+            "Container": media.as_ref().map(|media| media.container.clone()),
+        }]);
+        if let Some(media) = media.as_ref() {
+            if let Some(technical) = media_info_for(&s, media).await {
+                info["Technical"] = technical_summary(&technical);
+            }
+        }
     } else {
         info["Directory"] = serde_json::json!(path.to_string_lossy());
     }
@@ -8894,9 +9620,11 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf()
     };
-    if let Some(sidecar) = read_sidecar_info(&directory).await {
-        if let Some(technical) = sidecar.get("technical") {
-            info["Technical"] = technical_summary(technical);
+    if info.get("Technical").is_none() {
+        if let Some(sidecar) = read_sidecar_info(&directory).await {
+            if let Some(technical) = sidecar.get("technical") {
+                info["Technical"] = technical_summary(technical);
+            }
         }
     }
     Json(info).into_response()
@@ -9047,7 +9775,7 @@ pub(crate) fn web_client_item(
         r#"<span class="audio-note">No embedded audio tracks detected.</span>"#.to_owned()
     } else {
         format!(
-            r#"<label class="audio-picker">Voice <select class="audio-select" data-progress-path="{}" data-library="{}" data-selected-stream-id="{}" aria-label="Voice track"><option value="-1" data-stream-id="0" data-track-index="-1"{}>Default</option>{}</select></label><span class="audio-note" role="status" aria-live="polite"></span>"#,
+            r#"<label class="audio-picker">Voice <select id="audio-switcher" class="compact-select audio-select" data-progress-path="{}" data-library="{}" data-selected-stream-id="{}" aria-label="Voice track"><option value="-1" data-stream-id="0" data-track-index="-1"{}>Default</option>{}</select></label><span class="audio-note" role="status" aria-live="polite"></span>"#,
             html(relative),
             library.map(|index| index.to_string()).unwrap_or_default(),
             effective_audio_stream_id,
@@ -9085,7 +9813,7 @@ pub(crate) fn web_client_item(
             .to_owned()
     } else {
         format!(
-            r#"<label class="subtitle-picker">Subtitles <select class="subtitle-select" data-progress-path="{}" data-library="{}" data-selected-stream-id="{}" data-bilingual-stream-id="{}"><option value="-1" data-stream-id="0"{}>Off</option>{}</select></label><span class="subtitle-note">External subtitle selection syncs with Plex clients.</span>"#,
+            r#"<label class="subtitle-picker">Subtitles <select id="subtitle-switcher" class="compact-select subtitle-select" data-progress-path="{}" data-library="{}" data-selected-stream-id="{}" data-bilingual-stream-id="{}" aria-label="Subtitle track switcher"><option value="-1" data-stream-id="0"{}>Off</option>{}</select></label><span class="subtitle-note sr-only" role="status" aria-live="polite">External subtitle selection syncs with Plex clients.</span>"#,
             html(relative),
             library.map(|index| index.to_string()).unwrap_or_default(),
             selected_subtitle_stream_id,
@@ -9101,7 +9829,7 @@ pub(crate) fn web_client_item(
     let track_selectors = format!("{}{}", audio_selector, subtitle_picker);
     let translation_controls = if bilingual_enabled {
         format!(
-            r#"<div class="subtitle-translation"><label>First language <select class="translation-first">{}</select></label><label>Second language <select class="translation-second">{}</select></label><button type="button" class="translate-prepare">Generate bilingual subtitle</button><span class="translation-source-label" role="status" aria-live="polite"></span><progress class="translation-progress" max="100" value="0" hidden aria-label="Bilingual subtitle generation progress"></progress><span class="translation-progress-label" role="status" aria-live="polite"></span><span class="translation-status" role="status" aria-live="polite"></span></div>"#,
+            r#"<div class="subtitle-translation"><label>From <select class="translation-first">{}</select></label><label>To <select id="translate-lang-select" class="translation-second">{}</select></label><button type="button" class="translate-prepare ctrl-btn" aria-label="Generate bilingual subtitle" title="Generate bilingual subtitle">Translate</button><span class="translation-source-label sr-only" role="status" aria-live="polite"></span><div class="translation-strip" role="status" aria-live="polite"><span>Translating…</span><div class="progress-mini-track"><div class="progress-mini-fill" data-translation-fill></div></div><span class="translation-progress-label">0%</span></div><progress class="translation-progress sr-only" max="100" value="0" hidden aria-label="Bilingual subtitle generation progress"></progress><span class="translation-status" role="status" aria-live="polite"></span></div>"#,
             translation_language_options(language_primary),
             translation_language_options(language_secondary)
         )
@@ -9109,7 +9837,7 @@ pub(crate) fn web_client_item(
         String::new()
     };
     let relative_path = PathBuf::from(relative);
-    let info_url = format!(
+    let _info_url = format!(
         "/web/info?{}path={}",
         library_query,
         url_encode(&relative_path.to_string_lossy())
@@ -9118,21 +9846,42 @@ pub(crate) fn web_client_item(
         .map(|url| format!(r#" poster="{}""#, html(&url)))
         .unwrap_or_default();
     format!(
-        r#"<article>
-  <div class="player-stage">
-    <video controls preload="auto" data-library="{}" data-folder="{}" data-progress-path="{}" data-skip-markers="{}" data-skip-intro-mode="{}" data-skip-credits-mode="{}"{} src="/web/stream?{}path={}" type="{}">
+        r##"<article class="theatre-card">
+  <section class="player-card" id="player-card" aria-label="Video player">
+    <div class="player-stage" id="player-stage">
+      <video preload="auto" playsinline data-library="{}" data-folder="{}" data-progress-path="{}" data-skip-markers="{}" data-skip-intro-mode="{}" data-skip-credits-mode="{}"{} src="/web/stream?{}path={}" type="{}">
       {}
       Your browser does not support HTML video. <a href="/web/stream?{}path={}">Open the stream</a>.
-    </video>
-    <div class="skip-controls" role="group" aria-label="Skip controls"><button type="button" class="skip-intro-button" data-skip-kind="intro" title="Skip to two seconds before the intro ends" aria-label="Skip intro" hidden>Skip Intro</button><button type="button" class="skip-credits-button" data-skip-kind="credits" title="Skip to two seconds before the credits end" aria-label="Skip credits" hidden>Skip Credits</button></div>
-  </div>
-  <div class="details">
-    <h2>{}</h2>
-    <div class="play-actions"><button type="button" class="resume-button" title="Resume from saved position" aria-label="Resume from saved position" hidden>↪ Resume</button><button type="button" class="start-button" title="Play from beginning" aria-label="Play from beginning">▶ Play from beginning</button><button type="button" class="theatre-button" title="Theatre mode" aria-label="Theatre mode">▣ Theatre</button><button type="button" class="info-button" data-info-url="{}" data-skip-markers="{}" title="Show media information" aria-label="Show media information">ⓘ Info</button>{}</div>{}
-    <form class="match-form" method="post" action="/settings/media/scan"><input type="hidden" name="path" value="{}"><input type="hidden" name="library" value="{}"><input name="title" value="{}" aria-label="Metadata match title"><button type="submit">↻ Match metadata</button></form>
-    <a href="/web/stream?{}path={}">Open stream</a>
-  </div>
-</article>"#,
+      </video>
+      <div class="stage-overlay" aria-hidden="true">
+        <div class="stage-top-row">
+          <span class="stage-badge"><span id="stage-state-label">Paused</span><span aria-hidden="true">•</span><span class="tabular-nums">Harbinger Stream</span></span>
+          <span class="stage-badge" id="stage-mode-badge">Standard View</span>
+        </div>
+      </div>
+      <div class="skip-controls" role="group" aria-label="Skip controls"><button type="button" class="skip-intro-button" data-skip-kind="intro" title="Skip to two seconds before the intro ends" aria-label="Skip intro" hidden>Skip Intro</button><button type="button" class="skip-credits-button" data-skip-kind="credits" title="Skip to two seconds before the credits end" aria-label="Skip credits" hidden>Skip Credits</button></div>
+    </div>
+    <div class="player-controls">
+      <div class="seek-row"><input type="range" id="seek-bar" class="seek-slider" min="0" max="1000" value="0" aria-label="Seek timeline"></div>
+      <div class="controls-bar">
+        <div class="controls-left">
+          <button type="button" id="btn-play-pause" class="ctrl-btn primary" data-player-control="play-pause" aria-pressed="false" aria-label="Play" title="Play / Pause"><span id="play-btn-text">Play</span></button>
+          <button type="button" class="ctrl-btn" data-player-control="back-10" title="Back 10 seconds">-10s</button>
+          <button type="button" class="ctrl-btn" data-player-control="forward-10" title="Forward 10 seconds">+10s</button>
+          <div class="volume-group"><button type="button" id="btn-mute" class="ctrl-btn" data-player-control="mute" aria-pressed="false" aria-label="Mute or unmute" title="Mute / Unmute">🔊</button><input type="range" id="volume-slider" class="volume-slider" min="0" max="100" value="100" aria-label="Volume"></div>
+          <span id="time-readout" class="time-readout tabular-nums">00:00 / 00:00</span>
+        </div>
+        <div class="controls-right">
+          {}
+          <button type="button" id="btn-player-theater" class="ctrl-btn" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)" aria-label="Theatrical view (T)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/></svg></button>
+          <button type="button" id="btn-fullscreen" class="ctrl-btn" data-fullscreen="true" aria-label="Toggle fullscreen" title="Fullscreen">⛶</button>
+        </div>
+      </div>
+      {}
+    </div>
+  </section>
+  <a class="sr-only" href="/web/stream?{}path={}">Open stream</a>
+</article>"##,
         library.map(|index| index.to_string()).unwrap_or_default(),
         folder.map(|index| index.to_string()).unwrap_or_default(),
         html(relative),
@@ -9146,14 +9895,8 @@ pub(crate) fn web_client_item(
         tracks,
         library_query,
         url_encode(relative),
-        html(name),
-        html(&info_url),
-        html(&marker_json),
         track_selectors,
         translation_controls,
-        html(relative),
-        library.map(|index| index.to_string()).unwrap_or_default(),
-        html(name),
         library_query,
         url_encode(relative)
     )
@@ -9220,7 +9963,7 @@ fn voice_language_options(selected: Option<&str>) -> String {
 
 pub(crate) fn app_shell_style() -> String {
     let mut style = format!(
-        r#":root {{ color-scheme: dark; }}
+        r#"<style>:root {{ color-scheme: dark; }}
 html {{ -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }}
 body {{ margin: 0; background: #111827; color: #f9fafb; }}
 a, button, summary, select {{ touch-action: manipulation; }}
@@ -9257,24 +10000,113 @@ main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; ma
         SIDEBAR_MOBILE_CSS
     );
     style.push_str(crate::harbinger::cross_reference::style());
+    style.push_str("</style>");
+    style.push_str(&universal_ui_style());
     style
 }
 
 pub(crate) fn app_shell_script() -> &'static str {
-    r#"<script>
+    r##"<script>
 if (!window.__mplexShellBound) {
   window.__mplexShellBound = true;
-  const shell = document.querySelector('.app-shell');
-  const toggle = document.querySelector('.sidebar-toggle');
-  if (shell && toggle) {
-    if (localStorage.getItem('mplex-sidebar-collapsed') === 'true') shell.classList.add('sidebar-collapsed');
-    toggle.addEventListener('click', () => {
-      shell.classList.toggle('sidebar-collapsed');
-      localStorage.setItem('mplex-sidebar-collapsed', shell.classList.contains('sidebar-collapsed') ? 'true' : 'false');
+  const shellState = { drawer: false };
+  const isTyping = target => target instanceof Element && !!target.closest("input, textarea, select, [contenteditable='true']");
+  const shell = () => window.document.querySelector(".app-shell");
+  const setTheater = active => {
+    const root = shell();
+    if (!root || !root.querySelector(".player-card, video, audio")) return;
+    root.classList.toggle("theater-mode", active);
+    window.document.body.classList.toggle("theatre-mode", active);
+    window.document.querySelectorAll("article").forEach(article => {
+      article.classList.toggle("theatre-card", active && !!article.querySelector(".player-card"));
     });
-  }
+    window.document.querySelectorAll("[data-theater-toggle], .theatre-button").forEach(button => {
+      button.setAttribute("aria-pressed", String(active));
+      const label = button.querySelector(".theater-label");
+      if (label) label.textContent = active ? "Exit Theater" : button.id === "btn-topbar-theater" ? "Theatrical" : "Theater";
+    });
+    const badge = window.document.querySelector("#stage-mode-badge");
+    if (badge) badge.textContent = active ? "Theatrical View" : "Standard View";
+  };
+  const setDrawer = open => {
+    shellState.drawer = open;
+    shell()?.classList.toggle("mobile-drawer-open", open);
+    window.document.querySelector("#mobile-drawer-backdrop")?.classList.toggle("is-open", open);
+    window.document.querySelector("#mobile-menu-btn")?.setAttribute("aria-expanded", String(open));
+  };
+  const setCollapsed = collapsed => {
+    const root = shell();
+    if (!root) return;
+    root.classList.toggle("sidebar-collapsed", collapsed);
+    try { window.localStorage.setItem("mplex-sidebar-collapsed", collapsed ? "true" : "false"); } catch (_) {}
+    window.document.querySelectorAll(".sidebar-toggle, [data-sidebar-collapse]").forEach(button => button.setAttribute("aria-expanded", String(!collapsed)));
+  };
+  const initShell = () => {
+    const root = shell();
+    if (!root) return;
+    let collapsed = false;
+    try { collapsed = window.localStorage.getItem("mplex-sidebar-collapsed") === "true"; } catch (_) {}
+    root.classList.toggle("sidebar-collapsed", collapsed);
+    window.document.querySelectorAll(".sidebar-toggle, [data-sidebar-collapse]").forEach(button => button.setAttribute("aria-expanded", String(!collapsed)));
+    setDrawer(false);
+    const active = root.classList.contains("theater-mode");
+    window.document.querySelectorAll("[data-theater-toggle], .theatre-button").forEach(button => button.setAttribute("aria-pressed", String(active)));
+  };
+  window.__mplexShellInit = initShell;
+  window.__mplexSetTheater = setTheater;
+  window.__mplexToggleTheater = () => setTheater(!shell()?.classList.contains("theater-mode"));
+  window.document.addEventListener("click", event => {
+    if (event.target.closest?.(".sidebar-toggle, [data-sidebar-collapse]")) {
+      event.preventDefault();
+      setCollapsed(!shell()?.classList.contains("sidebar-collapsed"));
+      return;
+    }
+    if (event.target.closest?.("#mobile-menu-btn")) {
+      event.preventDefault();
+      setDrawer(!shellState.drawer);
+      return;
+    }
+    if (event.target.closest?.("#mobile-drawer-backdrop")) {
+      setDrawer(false);
+      return;
+    }
+    if (event.target.closest?.("[data-theater-toggle]")) {
+      event.preventDefault();
+      window.__mplexToggleTheater();
+      return;
+    }
+    if (event.target.closest?.("[data-fullscreen]")) {
+      event.preventDefault();
+      const card = event.target.closest("[data-fullscreen]").closest(".player-card") || window.document.querySelector(".player-card");
+      if (window.document.fullscreenElement) window.document.exitFullscreen?.();
+      else card?.requestFullscreen?.().catch(() => {});
+      return;
+    }
+    if (event.target.closest?.("[data-toggle-match]")) {
+      event.preventDefault();
+      const button = event.target.closest("[data-toggle-match]");
+      const drawer = window.document.querySelector(button.dataset.toggleMatch);
+      if (drawer) {
+        const open = drawer.classList.toggle("is-open");
+        button.setAttribute("aria-expanded", String(open));
+        if (open) drawer.querySelector("input")?.focus();
+      }
+    }
+  });
+  window.document.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      setDrawer(false);
+      return;
+    }
+    if (isTyping(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (String(event.key).toLowerCase() === "t") {
+      event.preventDefault();
+      window.__mplexToggleTheater();
+    }
+  });
+  initShell();
 }
-</script>"#
+</script>"##
 }
 
 pub(crate) fn sidebar_nav_for(
@@ -9308,7 +10140,7 @@ pub(crate) fn sidebar_library_links(state: &AppState, selected_library: Option<u
                 .filter(|(_, library)| library.enabled)
                 .map(|(index, library)| {
                     format!(
-                        "<a class=\"sidebar-link sidebar-library {}\" data-spa-link href=\"/?library={}\"><span class=\"sidebar-icon\">{}</span>{}</a>",
+                        "<a class=\"sidebar-link sidebar-library {}\" data-spa-link href=\"/?library={}\"><span class=\"sidebar-icon\">{}</span><span>{}</span></a>",
                         if selected_library == Some(index) {
                             "active"
                         } else {
@@ -9390,14 +10222,14 @@ fn sidebar_nav_markup(
     <div class="sidebar-scroll" id="sidebar-scroll">
       <div class="sidebar-label" id="sidebar-browse-label">Browse</div>
       <nav class="sidebar-nav" id="sidebar-main-nav" aria-label="Main navigation">
-        <a class="sidebar-link {}" id="sidebar-home-link" data-spa-link href="/"><span class="sidebar-icon" id="sidebar-home-icon">{SIDEBAR_HOME_ICON}</span>Home</a>
+        <a class="sidebar-link {}" id="sidebar-home-link" data-spa-link href="/"><span class="sidebar-icon" id="sidebar-home-icon">{SIDEBAR_HOME_ICON}</span><span>Home</span></a>
         {}
         {}
       </nav>
     </div>
     <div class="sidebar-footer" id="sidebar-footer">
-      <form method="post" action="/auth/logout" id="sidebar-signout-form"><button type="submit" class="sidebar-link sidebar-signout" id="sidebar-signout-button"><span class="sidebar-icon" id="sidebar-signout-icon">{SIDEBAR_SIGNOUT_ICON}</span>Sign out</button></form>
-      <div class="sidebar-version" id="sidebar-version">Harbinger v{version} · <span class="sidebar-version-commit" id="sidebar-version-commit">{commit}</span></div>
+      <form method="post" action="/auth/logout" id="sidebar-signout-form"><button type="submit" class="sidebar-link sidebar-signout" id="sidebar-signout-button"><span class="sidebar-icon" id="sidebar-signout-icon">{SIDEBAR_SIGNOUT_ICON}</span><span>Sign out</span></button></form>
+      <div class="sidebar-version" id="sidebar-version">Harbinger v{version} · <span class="sidebar-version-commit" id="sidebar-version-commit">{commit}</span><span class="sidebar-version-compact" aria-hidden="true">v{version}</span></div>
     </div>
   </div>
 </aside>{script}"#,
@@ -9413,24 +10245,59 @@ fn sidebar_nav_markup(
     markup
 }
 
-fn global_search_markup() -> &'static str {
-    r##"<style>.global-topbar{position:relative;display:flex;align-items:center;justify-content:flex-start;width:100%;min-height:0;margin:0 0 .65rem;padding:.2rem 0;border-bottom:0;background:transparent}.global-topbar-form{position:relative;width:100%}.global-topbar-form input{box-sizing:border-box;width:100%;min-height:2.15rem;padding:.35rem .65rem;border:1px solid #374151;border-radius:.5rem;color:#fff;background:rgba(17,24,39,.8)}@media(max-width:700px){.global-topbar{margin-bottom:.5rem}.global-topbar-form input{min-height:2.75rem;font-size:16px}}</style><header class="global-topbar"><form class="global-topbar-form" id="global-media-search-form" role="search" action="/" method="get"><input id="global-media-search" name="search" type="search" value="" placeholder="Search…" aria-label="Search all media" autocomplete="off"><div id="global-media-search-results" role="status" aria-live="polite" hidden style="position:absolute;top:calc(100% + .4rem);left:0;right:0;z-index:60;max-height:65vh;overflow:auto;padding:.55rem;border:1px solid #374151;border-radius:.55rem;background:#0b1020;box-shadow:0 12px 28px #0009"></div></form></header><script>
+pub(crate) fn global_topbar_markup() -> String {
+    global_topbar_for(false)
+}
+
+pub(crate) fn global_topbar_for(show_theater: bool) -> String {
+    let theater_button = if show_theater {
+        r##"<button type="button" id="btn-topbar-theater" class="btn-pill" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M7 5v14M17 5v14"/></svg><span class="theater-label">Theatrical</span><span class="kbd-hint">T</span></button>"##
+    } else {
+        ""
+    };
+    format!(
+        r##"<header class="global-topbar" aria-label="Global navigation">
+  <div class="topbar-left">
+    <button type="button" id="sidebar-collapse-desktop" class="icon-btn sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true" title="Collapse sidebar"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button>
+    <button type="button" id="mobile-menu-btn" class="icon-btn" aria-label="Open navigation" aria-expanded="false" aria-controls="app-sidebar-panel" title="Open navigation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+    <a class="brand-link" data-spa-link href="/" aria-label="harbinger home"><img src="/favicon.ico" alt="" class="brand-logo" width="24" height="24"><span>harbinger</span></a>
+  </div>
+  <form class="global-topbar-form" id="global-media-search-form" role="search" action="/" method="get">
+    <div class="search-input-wrap">
+      <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+      <input id="global-media-search" name="search" type="search" value="" placeholder="Search movies, shows, books…" aria-label="Search all media" autocomplete="off">
+      <button type="button" id="global-search-clear" class="search-clear-btn" aria-label="Clear search" title="Clear search">×</button>
+      <div id="global-media-search-results" role="status" aria-live="polite" hidden></div>
+    </div>
+  </form>
+  <div class="topbar-right">{theater_button}</div>
+</header><div id="mobile-drawer-backdrop" class="mobile-drawer-backdrop" aria-hidden="true"></div>"##
+    ) + r##"<script>
 if (!window.__mplexGlobalSearchBound) {
   window.__mplexGlobalSearchBound = true;
   let searchTimer;
   let searchRequest = 0;
+  const hideResults = () => {
+    const results = document.querySelector("#global-media-search-results");
+    if (!results) return;
+    results.hidden = true;
+    results.replaceChildren();
+    document.querySelector("#global-media-search")?.setAttribute("aria-expanded", "false");
+  };
   document.addEventListener("input", event => {
     const input = event.target.closest?.("#global-media-search");
     if (!input) return;
     const results = document.querySelector("#global-media-search-results");
     if (!results) return;
     const query = input.value.trim();
+    document.querySelector("#global-search-clear")?.classList.toggle("is-visible", query.length > 0);
     clearTimeout(searchTimer);
-    if (!query) { results.replaceChildren(); results.hidden = true; return; }
+    if (!query) { hideResults(); return; }
     searchTimer = setTimeout(async () => {
       const request = ++searchRequest;
       results.hidden = false;
       results.textContent = "Searching…";
+      input.setAttribute("aria-expanded", "true");
       try {
         const response = await fetch(`/web/search?query=${encodeURIComponent(query)}`, { cache: "no-store" });
         if (!response.ok) throw new Error("Search failed.");
@@ -9442,15 +10309,29 @@ if (!window.__mplexGlobalSearchBound) {
       }
     }, 180);
   });
+  document.addEventListener("click", event => {
+    if (event.target.closest?.("#global-search-clear")) {
+      const input = document.querySelector("#global-media-search");
+      if (input) { input.value = ""; input.focus(); }
+      document.querySelector("#global-search-clear")?.classList.remove("is-visible");
+      hideResults();
+      return;
+    }
+    if (!event.target.closest?.("#global-media-search-form")) hideResults();
+  });
   document.addEventListener("focusout", event => {
     if (event.target.closest?.("#global-media-search-form")) return;
-    document.querySelector("#global-media-search-results")?.setAttribute("hidden", "");
+    hideResults();
   });
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape") document.querySelector("#global-media-search-results")?.setAttribute("hidden", "");
+    if (event.key === "Escape") hideResults();
   });
 }
 </script>"##
+}
+
+fn global_search_markup() -> String {
+    global_topbar_markup()
 }
 
 pub(crate) fn breadcrumb_nav(
@@ -9528,6 +10409,663 @@ pub(crate) fn breadcrumb_nav(
     }
     nav.push_str("</nav>");
     nav
+}
+
+fn metadata_text(metadata: Option<&serde_json::Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        let Some(value) = metadata.and_then(|item| item.get(*key)) else {
+            continue;
+        };
+        if let Some(text) = value.as_str().filter(|text| !text.trim().is_empty()) {
+            return Some(text.to_owned());
+        }
+        if let Some(values) = value.as_array() {
+            let joined = values
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .as_str()
+                        .or_else(|| entry.get("name")?.as_str())
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !joined.is_empty() {
+                return Some(joined);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct TrackSummary {
+    display: String,
+    full: String,
+    detail: String,
+}
+
+struct WatchDetail {
+    title: String,
+    year: String,
+    runtime: String,
+    resolution: String,
+    codec: String,
+    genres: String,
+    audio: String,
+    subtitles: String,
+    subtitles_full: String,
+    episode: Option<String>,
+    rating: Option<String>,
+}
+
+fn metadata_year(metadata: Option<&serde_json::Value>) -> Option<u32> {
+    for key in ["year", "release_date", "first_air_date"] {
+        let Some(value) = metadata.and_then(|metadata| metadata.get(key)) else {
+            continue;
+        };
+        if let Some(year) = value.as_str().and_then(release_year) {
+            return Some(year);
+        }
+        if let Some(year) = value.as_u64().and_then(|year| u32::try_from(year).ok()) {
+            return Some(year);
+        }
+    }
+    None
+}
+
+fn metadata_rating(metadata: Option<&serde_json::Value>) -> Option<String> {
+    for key in [
+        "vote_average",
+        "rating",
+        "audienceRating",
+        "audience_rating",
+    ] {
+        let Some(value) = metadata.and_then(|metadata| metadata.get(key)) else {
+            continue;
+        };
+        let Some(rating) = value
+            .as_f64()
+            .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
+        else {
+            continue;
+        };
+        if rating.is_finite() && rating > 0.0 {
+            return Some(format!("{rating:.1}"));
+        }
+    }
+    None
+}
+
+fn runtime_minutes_label(minutes: u64) -> String {
+    let hours = minutes / 60;
+    let minutes = minutes % 60;
+    match (hours, minutes) {
+        (0, minutes) => format!("{minutes}m"),
+        (hours, 0) => format!("{hours}h"),
+        (hours, minutes) => format!("{hours}h {minutes}m"),
+    }
+}
+
+fn detail_runtime(
+    metadata: Option<&serde_json::Value>,
+    info: Option<&serde_json::Value>,
+) -> String {
+    if let Some(duration) = info
+        .and_then(technical_duration_ms)
+        .filter(|value| *value > 0)
+    {
+        return runtime_minutes_label((duration / 60_000) as u64);
+    }
+    if let Some(duration) = metadata
+        .and_then(|metadata| metadata.get("mplex_duration"))
+        .and_then(serde_json::Value::as_i64)
+        .filter(|value| *value > 0)
+    {
+        return runtime_minutes_label((duration / 60_000) as u64);
+    }
+    for key in ["runtime", "Runtime"] {
+        let Some(value) = metadata.and_then(|metadata| metadata.get(key)) else {
+            continue;
+        };
+        if let Some(minutes) = value.as_i64().filter(|value| *value > 0) {
+            return runtime_minutes_label(minutes as u64);
+        }
+        if let Some(text) = value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            if let Ok(minutes) = text.parse::<i64>() {
+                if minutes > 0 {
+                    return runtime_minutes_label(minutes as u64);
+                }
+            }
+            return text.to_owned();
+        }
+    }
+    "—".to_owned()
+}
+
+fn video_track(info: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
+    info.and_then(|info| {
+        technical_tracks(info)
+            .iter()
+            .find(|track| technical_text(track, "@type") == Some("Video"))
+    })
+}
+
+fn detail_resolution(
+    metadata: Option<&serde_json::Value>,
+    info: Option<&serde_json::Value>,
+) -> String {
+    let Some(track) = video_track(info) else {
+        return metadata_text(metadata, &["resolution", "Resolution", "video_resolution"])
+            .unwrap_or_else(|| "—".to_owned());
+    };
+    let height = technical_text(track, "Height")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_default();
+    match height {
+        0 => metadata_text(metadata, &["resolution", "Resolution", "video_resolution"])
+            .unwrap_or_else(|| "—".to_owned()),
+        1..=480 => "480p".to_owned(),
+        481..=576 => "576p".to_owned(),
+        577..=720 => "720p".to_owned(),
+        721..=1080 => "1080p".to_owned(),
+        _ => "4K".to_owned(),
+    }
+}
+
+fn detail_codec(metadata: Option<&serde_json::Value>, info: Option<&serde_json::Value>) -> String {
+    let Some(track) = video_track(info) else {
+        return metadata_text(metadata, &["video_codec", "VideoCodec", "codec"])
+            .unwrap_or_else(|| "—".to_owned());
+    };
+    let Some(value) = technical_text(track, "Format").or_else(|| technical_text(track, "CodecID"))
+    else {
+        return metadata_text(metadata, &["video_codec", "VideoCodec", "codec"])
+            .unwrap_or_else(|| "—".to_owned());
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "avc" | "h.264" | "h264" => "H.264".to_owned(),
+        "hevc" | "h.265" | "h265" => "H.265".to_owned(),
+        "av1" => "AV1".to_owned(),
+        "vp9" => "VP9".to_owned(),
+        "mpeg4" => "MPEG-4".to_owned(),
+        "vc-1" => "VC-1".to_owned(),
+        _ => value.to_ascii_uppercase(),
+    }
+}
+
+fn display_language_code(code: &str) -> String {
+    let code = code.trim();
+    if code.is_empty() || code.eq_ignore_ascii_case("und") {
+        return "??".to_owned();
+    }
+    let code = code.split('-').next().unwrap_or(code);
+    // Media UIs commonly label Japanese as JP even though its ISO 639-1 code is ja.
+    if code.eq_ignore_ascii_case("ja") {
+        "JP".to_owned()
+    } else {
+        code.to_ascii_uppercase()
+    }
+}
+
+fn audio_track_detail(track: &AudioTrack) -> String {
+    track
+        .label
+        .rsplit_once(" (")
+        .and_then(|(_, detail)| detail.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty())
+        .unwrap_or(&track.label)
+        .to_owned()
+}
+
+fn audio_track_summary(
+    tracks: &[AudioTrack],
+    primary: &str,
+    secondary: Option<&str>,
+) -> TrackSummary {
+    let primary = display_language_code(primary);
+    let secondary = secondary.map(display_language_code);
+    let mut ordered = tracks.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|track| {
+        let code = display_language_code(&track.language);
+        if code == primary {
+            0
+        } else if secondary.as_deref() == Some(code.as_str()) {
+            1
+        } else {
+            2
+        }
+    });
+    let mut groups = Vec::<(String, Vec<String>)>::new();
+    for track in ordered {
+        let detail = audio_track_detail(track);
+        let code = display_language_code(&track.language);
+        if let Some((_, languages)) = groups.iter_mut().find(|(existing, _)| existing == &detail) {
+            if !languages.contains(&code) {
+                languages.push(code);
+            }
+        } else {
+            groups.push((detail, vec![code]));
+        }
+    }
+    let display = groups
+        .iter()
+        .map(|(detail, languages)| {
+            if detail.is_empty() {
+                languages.join("/")
+            } else {
+                format!("{} {}", languages.join("/"), detail)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" / ");
+    TrackSummary {
+        full: display.clone(),
+        display,
+        detail: groups
+            .first()
+            .map(|(detail, _)| detail.clone())
+            .unwrap_or_default(),
+    }
+}
+
+fn subtitle_track_summary(
+    tracks: &[SubtitleTrack],
+    primary: &str,
+    secondary: &str,
+) -> TrackSummary {
+    let primary = display_language_code(primary);
+    let secondary = display_language_code(secondary);
+    let mut codes = Vec::new();
+    for track in tracks {
+        let code = if track.bilingual || track.pending_bilingual || track.generating {
+            if primary == "??" || secondary == "??" {
+                "BIL".to_owned()
+            } else {
+                format!("{secondary}+{primary}")
+            }
+        } else {
+            display_language_code(track.language.as_deref().unwrap_or("und"))
+        };
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    codes.sort_by_key(|code| {
+        if code == &primary {
+            0
+        } else if code == &secondary {
+            1
+        } else if code.contains('+') {
+            2
+        } else {
+            3
+        }
+    });
+    let full = codes.join(",");
+    let display = if codes.len() > 4 {
+        format!("{},...", codes[..4].join(","))
+    } else {
+        full.clone()
+    };
+    TrackSummary {
+        display,
+        full,
+        detail: String::new(),
+    }
+}
+
+fn genres_from_metadata(metadata: Option<&serde_json::Value>) -> std::collections::HashSet<String> {
+    metadata_text(metadata, &["genres", "Genre"])
+        .map(|value| {
+            value
+                .split(',')
+                .map(|genre| genre.trim().to_ascii_lowercase())
+                .filter(|genre| !genre.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tv_next_episode_title(media: &Media, metadata: Option<&serde_json::Value>) -> String {
+    metadata
+        .and_then(|metadata| metadata.get("mplex_episode_metadata"))
+        .and_then(|metadata| metadata.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(meaningful_episode_title)
+        .or_else(|| {
+            metadata_text(metadata, &["mplex_episode_title"])
+                .and_then(|title| meaningful_episode_title(&title))
+        })
+        .or_else(|| {
+            metadata_text(metadata, &["title", "name"])
+                .and_then(|title| meaningful_episode_title(&title))
+        })
+        .or_else(|| {
+            let display = tv_episode_display_name(&media.title);
+            meaningful_episode_title(&display).or_else(|| meaningful_episode_title(&media.title))
+        })
+        .unwrap_or_else(|| media.title.clone())
+}
+
+fn up_next_item(media: &Media, href: &str, title: &str, sub: &str) -> String {
+    format!(
+        r#"<a id="up-next-item-{}" class="up-next-item" role="listitem" data-spa-link href="{}"><span class="up-next-thumb"><img src="{}" alt="" loading="lazy"></span><span class="up-next-info"><span id="up-next-title-{}" class="up-next-title">{}</span><span id="up-next-sub-{}" class="up-next-sub tabular-nums">{}</span></span></a>"#,
+        html(&media.id),
+        html(href),
+        html(&media_cover_url(&media.id)),
+        html(&media.id),
+        html(title),
+        html(&media.id),
+        html(sub)
+    )
+}
+
+fn meaningful_episode_title(title: &str) -> Option<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let tokens = title
+        .to_ascii_lowercase()
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    const PLACEHOLDERS: [&str; 24] = [
+        "1080p", "720p", "2160p", "480p", "4k", "x264", "x265", "h264", "h265", "hevc", "avc",
+        "web", "webrip", "webdl", "bluray", "brrip", "hdtv", "remux", "aac", "ac3", "eac3", "dts",
+        "proper", "repack",
+    ];
+    if tokens.is_empty()
+        || tokens.iter().all(|token| {
+            PLACEHOLDERS.contains(&token.as_str())
+                || token.chars().all(|character| character.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    Some(title.to_owned())
+}
+
+fn watch_detail(
+    kind: &str,
+    root: &std::path::PathBuf,
+    media: &Media,
+    metadata: Option<&serde_json::Value>,
+    info: Option<&serde_json::Value>,
+    audio: &TrackSummary,
+    subtitles: &TrackSummary,
+) -> WatchDetail {
+    let (title, episode) = if kind == "tv" {
+        let show = tv_show_title(root, &media.path);
+        let episode = tv_episode_info(root, &media.path);
+        let episode_title = metadata
+            .and_then(|metadata| metadata.get("mplex_episode_metadata"))
+            .and_then(|metadata| metadata.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(meaningful_episode_title)
+            .or_else(|| {
+                metadata_text(metadata, &["mplex_episode_title"])
+                    .and_then(|title| meaningful_episode_title(&title))
+            })
+            .or_else(|| {
+                episode
+                    .as_ref()
+                    .and_then(|episode| episode.episode_title.as_deref())
+                    .and_then(meaningful_episode_title)
+            });
+        let label = episode.as_ref().map(|episode| {
+            match episode.episode_end.filter(|end| *end > episode.episode) {
+                Some(end) => format!(
+                    "EP: S{:02}E{:02}-E{:02}",
+                    episode.season, episode.episode, end
+                ),
+                None => format!("EP: S{:02}E{:02}", episode.season, episode.episode),
+            }
+        });
+        let title = match (episode_title, episode.as_ref()) {
+            (Some(title), _) => title,
+            (None, Some(episode)) => {
+                format!("{show} S{:02}E{:02}", episode.season, episode.episode)
+            }
+            (None, None) => show,
+        };
+        (title, label)
+    } else {
+        (
+            metadata_text(metadata, &["title", "name"]).unwrap_or_else(|| media.title.clone()),
+            None,
+        )
+    };
+    let year = metadata_year(metadata)
+        .or_else(|| title_year(&title))
+        .or_else(|| title_year(&media.title))
+        .map(|year| year.to_string())
+        .unwrap_or_else(|| "—".to_owned());
+    let audio_detail = audio.detail.clone();
+    let audio = if audio.display.is_empty() {
+        metadata_text(metadata, &["audio", "Audio", "audio_codec"])
+            .unwrap_or_else(|| "—".to_owned())
+    } else {
+        audio.display.clone()
+    };
+    let video_codec = detail_codec(metadata, info);
+    let codec = match (video_codec.as_str(), audio_detail.as_str()) {
+        ("—", "") => "—".to_owned(),
+        ("—", audio) => audio.to_owned(),
+        (video, "") => video.to_owned(),
+        (video, audio) => format!("{video} • {audio}"),
+    };
+    let subtitles_display = if subtitles.display.is_empty() {
+        metadata_text(metadata, &["subtitles", "Subtitles"]).unwrap_or_else(|| "—".to_owned())
+    } else {
+        subtitles.display.clone()
+    };
+    let subtitles_full = if subtitles.full.is_empty() {
+        subtitles_display.clone()
+    } else {
+        subtitles.full.clone()
+    };
+    WatchDetail {
+        title,
+        year,
+        runtime: detail_runtime(metadata, info),
+        resolution: detail_resolution(metadata, info),
+        codec,
+        genres: metadata_text(metadata, &["genres", "Genre"])
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "—".to_owned()),
+        audio,
+        subtitles: subtitles_display,
+        subtitles_full,
+        episode,
+        rating: metadata_rating(metadata),
+    }
+}
+
+fn watch_rail_markup(
+    media_index: &[Media],
+    section_metadata: &HashMap<String, serde_json::Value>,
+    library_config: Option<&ConfigLibrary>,
+    selected: Option<&Media>,
+    artwork: Option<&str>,
+    detail: &WatchDetail,
+) -> String {
+    let Some(library) = library_config else {
+        return String::new();
+    };
+    let poster = if let Some(url) = artwork {
+        format!(
+            r#"<img src="{}" alt="{} poster" loading="lazy">"#,
+            html(url),
+            html(&detail.title)
+        )
+    } else {
+        format!(
+            r#"<div class="poster-thumb-placeholder" aria-hidden="true">{}</div>"#,
+            html(&detail.title.chars().next().unwrap_or('H').to_string())
+        )
+    };
+    let selected_root = selected.and_then(|media| {
+        library
+            .folders
+            .iter()
+            .find(|root| media.path.starts_with(*root))
+    });
+    let selected_show = selected_root
+        .and_then(|root| selected.and_then(|media| media.path.strip_prefix(root).ok()))
+        .and_then(|relative| relative.components().next())
+        .and_then(|component| component.as_os_str().to_str())
+        .map(str::to_owned);
+    let mut up_next = String::new();
+    let mut count = 0usize;
+    if library.kind == "tv" {
+        let current_end = selected_root
+            .zip(selected)
+            .and_then(|(root, media)| tv_episode_info(root, &media.path))
+            .map(|episode| {
+                (
+                    episode.season,
+                    episode.episode_end.unwrap_or(episode.episode),
+                )
+            });
+        let mut seen_episodes = std::collections::HashSet::new();
+        let mut candidates = Vec::new();
+        for media in media_index {
+            if !media_in_library(media, library) {
+                continue;
+            }
+            if selected.is_some_and(|selected| selected.id == media.id) {
+                continue;
+            }
+            let Some(root) = library
+                .folders
+                .iter()
+                .find(|root| media.path.starts_with(*root))
+            else {
+                continue;
+            };
+            if selected_root.is_some_and(|selected_root| selected_root != root) {
+                continue;
+            }
+            let Ok(relative) = media.path.strip_prefix(root) else {
+                continue;
+            };
+            let media_show = relative
+                .components()
+                .next()
+                .and_then(|component| component.as_os_str().to_str());
+            if let Some(show) = selected_show.as_deref() {
+                if media_show != Some(show) {
+                    continue;
+                }
+            }
+            let Some(info) = tv_episode_info(root, &media.path) else {
+                continue;
+            };
+            if !seen_episodes.insert((info.season, info.episode)) {
+                continue;
+            }
+            candidates.push((media, info));
+        }
+        candidates.sort_by_key(|(_, info)| (info.season, info.episode));
+        for (media, info) in candidates {
+            if let Some((season, episode)) = current_end {
+                if (info.season, info.episode) <= (season, episode) {
+                    continue;
+                }
+            }
+            let item_metadata = section_metadata.get(&media.id);
+            let title = tv_next_episode_title(media, item_metadata);
+            let sub = match info.episode_end.filter(|end| *end > info.episode) {
+                Some(end) => format!("S{:02}E{:02}-E{:02}", info.season, info.episode, end),
+                None => format!("S{:02}E{:02}", info.season, info.episode),
+            };
+            let href = format!(
+                "/?id={}",
+                url_encode(&crate::media_store::short_id(&media.id))
+            );
+            up_next.push_str(&up_next_item(media, &href, &title, &sub));
+            count += 1;
+            if count == 4 {
+                break;
+            }
+        }
+    } else {
+        let selected_genres =
+            genres_from_metadata(selected.and_then(|media| section_metadata.get(&media.id)));
+        let mut candidates = Vec::new();
+        let mut seen_titles = std::collections::HashSet::new();
+        for media in media_index {
+            if !media_in_library(media, library) {
+                continue;
+            }
+            if selected.is_some_and(|selected| selected.id == media.id) {
+                continue;
+            }
+            let item_metadata = section_metadata.get(&media.id);
+            let title = metadata_text(item_metadata, &["title", "name"])
+                .unwrap_or_else(|| media.title.clone());
+            let score = genres_from_metadata(item_metadata)
+                .intersection(&selected_genres)
+                .count();
+            let year = metadata_year(item_metadata)
+                .or_else(|| title_year(&title))
+                .or_else(|| title_year(&media.title));
+            let title_key = format!("{}:{}", title.to_lowercase(), year.unwrap_or_default());
+            if !seen_titles.insert(title_key) {
+                continue;
+            }
+            candidates.push((score, title.to_lowercase(), media, title, year));
+        }
+        candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        for (_, _, media, title, year) in candidates {
+            let href = format!(
+                "/?id={}",
+                url_encode(&crate::media_store::short_id(&media.id))
+            );
+            let sub = year
+                .map(|year| year.to_string())
+                .unwrap_or_else(|| "Movie".to_owned());
+            up_next.push_str(&up_next_item(media, &href, &title, &sub));
+            count += 1;
+            if count == 4 {
+                break;
+            }
+        }
+    }
+    if up_next.is_empty() {
+        up_next.push_str(if library.kind == "tv" {
+            r#"<p class="note">No later episodes in this show yet.</p>"#
+        } else {
+            r#"<p class="note">No other movies in this library yet.</p>"#
+        });
+    }
+    let rail_title = if library.kind == "tv" {
+        "Up Next"
+    } else {
+        "Related Movies"
+    };
+    format!(
+        r#"<aside id="secondary-rail" class="secondary-rail" aria-label="Poster summary and related library items"><section id="rail-poster-summary" class="rail-card"><div class="poster-summary-box"><div class="poster-thumb-wrap">{poster}</div><div class="poster-meta-list"><div id="poster-meta-title-display" class="poster-meta-title">{title}</div><div class="poster-meta-row"><span class="poster-meta-key">Year:</span><span id="poster-meta-year" class="poster-meta-val tabular-nums">{year}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Genres:</span><span id="poster-meta-genres" class="poster-meta-val">{genres}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Audio:</span><span id="poster-meta-audio" class="poster-meta-val" title="{audio_full}">{audio}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Subs:</span><span id="poster-meta-subs" class="poster-meta-val" title="{subs_full}">{subs}</span></div></div></div></section><section id="rail-up-next" class="rail-card"><h2 id="rail-up-next-title" class="rail-section-title"><span>{rail_title}</span><span id="up-next-count" class="tabular-nums" style="font-size:11px;color:var(--hb-text-muted);">{count} items</span></h2><div id="up-next-list" class="up-next-list" role="list">{items}</div></section></aside>"#,
+        poster = poster,
+        title = html(&detail.title),
+        year = html(&detail.year),
+        genres = html(&detail.genres),
+        audio = html(&detail.audio),
+        audio_full = html(&detail.audio),
+        subs = html(&detail.subtitles),
+        subs_full = html(&detail.subtitles_full),
+        rail_title = rail_title,
+        count = count,
+        items = up_next
+    )
 }
 
 pub(crate) fn folder_card(
@@ -9736,6 +11274,7 @@ fn media_card_render(
         show_remove_from_continue,
         !is_audiobook_library(&library_config.kind),
         &related,
+        false,
     )
 }
 
@@ -9780,7 +11319,10 @@ pub(crate) fn tv_episode_card_labels(
         });
     let episode_number =
         episode.map(|episode| format!("S{} · E{}", episode.season, episode.episode));
-    (episode_title, episode_number)
+    (
+        episode_title.and_then(|title| meaningful_episode_title(&title)),
+        episode_number,
+    )
 }
 
 pub(crate) fn release_year(date: &str) -> Option<u32> {
@@ -9861,16 +11403,19 @@ pub(crate) fn book_cover_dialog_markup() -> &'static str {
 
 pub(crate) fn media_card_action_script() -> &'static str {
     r##"<style>
-#media-info-dialog{position:fixed;inset:0;width:min(720px,calc(100vw - 2rem));max-height:calc(100vh - 2rem);margin:auto;padding:1.25rem;overflow:auto;color:#f9fafb;border:1px solid #4b5563;border-radius:.75rem;background:#111827}
+#media-info-dialog{position:fixed;inset:0;width:min(720px,calc(100vw - 2rem));max-height:calc(100vh - 2rem);margin:auto;padding:1.5rem;overflow:auto;color:#f9fafb;border:1px solid #4b5563;border-radius:.75rem;background:#111827}
 #media-info-dialog::backdrop{background:rgba(0,0,0,.72)}
-#media-info-dialog form{position:absolute;top:.65rem;right:.65rem;margin:0}
+#media-info-dialog form{position:absolute;top:.75rem;right:.75rem;margin:0}
 #media-info-dialog form button{display:grid;place-items:center;width:2.3rem;height:2.3rem;border:1px solid #4b5563;border-radius:.4rem;color:#e5e7eb;background:#1f2937;font:inherit;font-size:1.1rem;cursor:pointer}
-#media-info-dialog h2{margin:0 2.5rem .9rem 0}
-#media-info-content{display:grid;gap:.35rem}
-#media-info-content .info-row{display:grid;grid-template-columns:minmax(8rem,14rem) minmax(0,1fr);gap:.6rem;padding:.35rem 0;border-top:1px solid #263244}
+#media-info-dialog h2{margin:0 2.5rem 1rem 0}
+#media-info-content{display:grid;gap:.2rem;padding:.15rem .1rem .35rem}
+#media-info-content .info-row{display:grid;grid-template-columns:minmax(8rem,14rem) minmax(0,1fr);gap:.75rem;padding:.42rem .15rem;border-top:1px solid #263244}
 #media-info-content .info-key{color:#9ca3af;font-size:.78rem;text-transform:capitalize}
 #media-info-content .info-value{min-width:0;overflow-wrap:anywhere;font-size:.82rem}
 #media-info-content .info-path-relative{color:#93c5fd}
+#media-info-content .info-chapters{margin-top:.8rem;padding-top:.55rem;border-top:1px solid #334155}
+#media-info-content .info-chapters summary{cursor:pointer;color:#e5e7eb;font-size:.8rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+#media-info-content .info-chapters .info-row{grid-template-columns:5.5rem minmax(0,1fr)}
 </style><dialog id="media-info-dialog" aria-labelledby="media-info-heading"><form method="dialog"><button type="submit" aria-label="Close media information" title="Close">×</button></form><h2 id="media-info-heading">Media information</h2><div id="media-info-content">Loading…</div></dialog><script>
 window.__mplexCardActionsCleanup?.();
 const cardActionListeners = [];
@@ -10589,7 +12134,18 @@ async function navigateMplex(url, addHistory, restoreScroll) {
   window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
   const sequence = ++navigationSequence;
   const response = await fetch(url, { headers: { "X-Mplex-Web-Navigation": "1" }, cache: "no-store" });
-  if (!response.ok) { window.location.assign(url); return; }
+  if (!response.ok) {
+    if (response.status === 404) {
+      const main = document.querySelector("main");
+      if (main) {
+        main.innerHTML = `<section class="library" id="mplex-not-found"><h1 id="mplex-not-found-title">Not found</h1><p class="note" id="mplex-not-found-message">That media is no longer available. It may have been moved or deleted.</p><p><a class="ctrl-btn" id="mplex-not-found-home" data-spa-link href="/">Back to home</a></p></section>`;
+      }
+      if (addHistory) history.pushState({ scrollY: 0 }, "", url);
+      return;
+    }
+    window.location.assign(url);
+    return;
+  }
   const parsed = new DOMParser().parseFromString(await response.text(), "text/html");
   if (sequence !== navigationSequence) return;
   if (!parsed.querySelector(".library") && window.__mplexLibraryRefreshTimer) {
@@ -10601,6 +12157,7 @@ async function navigateMplex(url, addHistory, restoreScroll) {
   document.title = parsed.title;
   document.head.innerHTML = parsed.head.innerHTML;
   document.body.innerHTML = parsed.body.innerHTML;
+  window.__mplexShellInit?.();
   if (addHistory) history.pushState({ scrollY: 0 }, "", url);
   const targetState = history.state || {};
   if (restoreScroll && targetState.contentHtml && targetState.contentSelector) {
@@ -10907,6 +12464,7 @@ fn audiobook_media_card(
         false,
         None,
         related,
+        false,
     )
 }
 

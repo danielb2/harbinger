@@ -13,8 +13,8 @@ mod subtitles;
 
 pub(crate) use api::{
     app_shell_script, app_shell_style, artwork_url_with_version, audiobook_description_html,
-    book_cover_dialog_markup, clean_relative_path, fix_match_dialog_markup, image_response,
-    is_hidden_path, library_page_bounds, media_card_action_script, media_cover_url,
+    book_cover_dialog_markup, clean_relative_path, fix_match_dialog_markup, global_topbar_markup,
+    image_response, is_hidden_path, library_page_bounds, media_card_action_script, media_cover_url,
     media_progress_markup, settings_error, sidebar_nav_for, spa_navigation_script, stream_for_id,
     web_auth_gate, web_title_sort_key,
 };
@@ -599,15 +599,25 @@ pub(crate) fn load_cached_media(
                         .map(|relative| configured.join(relative))
                 })
                 .unwrap_or(canonical_path);
+            let belongs_to_library = folders.iter().any(|(configured, canonical)| {
+                path.starts_with(configured) || path.starts_with(canonical)
+            });
+            if !belongs_to_library {
+                continue;
+            }
             let Some((container, mime)) = media_type(&path) else {
                 continue;
             };
+            let Ok(file_metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !file_metadata.is_file() {
+                continue;
+            }
             result.push(Media {
                 id: media_key,
                 title,
-                size: std::fs::metadata(&path)
-                    .map(|metadata| metadata.len())
-                    .unwrap_or_default(),
+                size: file_metadata.len(),
                 path,
                 container: container.to_owned(),
                 mime: mime.to_owned(),
@@ -2883,10 +2893,18 @@ fn library_kind_emoji(kind: &str) -> &'static str {
 
 fn library_kind_glyph(kind: &str) -> &'static str {
     match kind {
-        "tv" => "▣",
-        "audiobooks" => "♪",
-        "books" => "▥",
-        _ => "▤",
+        "tv" => {
+            r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="15" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/></svg>"#
+        }
+        "audiobooks" => {
+            r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>"#
+        }
+        "books" => {
+            r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>"#
+        }
+        _ => {
+            r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/></svg>"#
+        }
     }
 }
 
@@ -5228,9 +5246,14 @@ fn tv_match_target(
         let media = media_snapshot(state)
             .iter()
             .filter(|media| {
-                metadata_group_path(&root, &media.path, "movie")
+                let group_matches = metadata_group_path(&root, &media.path, "movie")
                     .strip_prefix(&root)
-                    .is_ok_and(|path| path == relative)
+                    .is_ok_and(|path| path == relative);
+                let file_matches = media
+                    .path
+                    .strip_prefix(&root)
+                    .is_ok_and(|path| path == relative);
+                group_matches || file_matches
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -6034,11 +6057,12 @@ pub(crate) async fn inspect_media(path: &std::path::Path) -> Option<serde_json::
     let started = Instant::now();
     let inspect_path = path.to_owned();
     let result = tokio::task::spawn_blocking(move || {
-        vuio_media_info::inspect(&inspect_path)
-            .ok()?
-            .to_json()
-            .ok()
-            .and_then(|json| serde_json::from_str(&json).ok())
+        let report = vuio_media_info::inspect(&inspect_path).ok()?;
+        let mut json: serde_json::Value = serde_json::from_str(&report.to_json().ok()?).ok()?;
+        if !report.menus.is_empty() {
+            json["menus"] = serde_json::to_value(&report.menus).ok()?;
+        }
+        Some(json)
     })
     .await
     .ok()
@@ -6150,7 +6174,7 @@ pub(crate) fn technical_track_id(track: &serde_json::Value) -> u64 {
         .unwrap_or_default()
 }
 
-fn technical_duration_ms(info: &serde_json::Value) -> Option<i64> {
+pub(crate) fn technical_duration_ms(info: &serde_json::Value) -> Option<i64> {
     technical_tracks(info)
         .iter()
         .find(|track| technical_text(track, "@type") == Some("General"))
@@ -6158,6 +6182,84 @@ fn technical_duration_ms(info: &serde_json::Value) -> Option<i64> {
         .and_then(|seconds| seconds.parse::<f64>().ok())
         .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
         .map(|seconds| (seconds * 1000.0).round() as i64)
+}
+
+fn insert_technical_text(
+    summary: &mut serde_json::Map<String, serde_json::Value>,
+    track: &serde_json::Value,
+    source: &str,
+    label: &str,
+) {
+    if let Some(value) = technical_text(track, source).filter(|value| !value.is_empty()) {
+        summary.insert(label.to_owned(), serde_json::json!(value));
+    }
+}
+
+fn insert_technical_bitrate(
+    summary: &mut serde_json::Map<String, serde_json::Value>,
+    track: &serde_json::Value,
+    label: &str,
+) {
+    if let Some(bitrate) = technical_bitrate_kbps(track) {
+        summary.insert(
+            label.to_owned(),
+            serde_json::json!(format!("{bitrate} kbps")),
+        );
+    }
+}
+
+fn technical_track_json(track: &serde_json::Value) -> serde_json::Value {
+    let mut item = serde_json::Map::new();
+    let (language_code, language_name) = plex_track_language(track);
+    if language_code != "und" {
+        item.insert(
+            "Language".to_owned(),
+            serde_json::json!(format!("{language_name} ({language_code})")),
+        );
+    }
+    for (source, label) in [
+        ("Format", "Format"),
+        ("Format_Profile", "Profile"),
+        ("Format_Level", "Level"),
+        ("CodecID", "Codec ID"),
+        ("BitDepth", "Bit depth"),
+        ("ColorSpace", "Color space"),
+        ("ChromaSubsampling", "Chroma subsampling"),
+        ("ScanType", "Scan type"),
+        ("HDR_Format", "HDR format"),
+        ("DisplayAspectRatio", "Aspect ratio"),
+        ("FrameRate", "Frame rate"),
+        ("ChannelLayout", "Channel layout"),
+        ("Channels", "Channels"),
+        ("Title", "Title"),
+        ("Default", "Default"),
+        ("Forced", "Forced"),
+    ] {
+        insert_technical_text(&mut item, track, source, label);
+    }
+    let width = technical_text(track, "Width")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_default();
+    let height = technical_text(track, "Height")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_default();
+    if width > 0 && height > 0 {
+        item.insert(
+            "Resolution".to_owned(),
+            serde_json::json!(format!("{width}×{height}")),
+        );
+    }
+    if let Some(rate) = technical_text(track, "SamplingRate")
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|rate| *rate > 0.0)
+    {
+        item.insert(
+            "Sample rate".to_owned(),
+            serde_json::json!(format!("{:.1} kHz", rate / 1000.0)),
+        );
+    }
+    insert_technical_bitrate(&mut item, track, "Bit rate");
+    serde_json::Value::Object(item)
 }
 
 pub(crate) fn technical_summary(info: &serde_json::Value) -> serde_json::Value {
@@ -6186,6 +6288,15 @@ pub(crate) fn technical_summary(info: &serde_json::Value) -> serde_json::Value {
                 serde_json::json!(format_file_size_short(size)),
             );
         }
+        insert_technical_bitrate(&mut summary, general, "Overall bitrate");
+        insert_technical_text(&mut summary, general, "Title", "Title");
+        insert_technical_text(&mut summary, general, "Encoded_Date", "Encoded date");
+        insert_technical_text(
+            &mut summary,
+            general,
+            "Encoded_Application",
+            "Writing application",
+        );
     }
     if let Some(video) = tracks
         .iter()
@@ -6208,15 +6319,21 @@ pub(crate) fn technical_summary(info: &serde_json::Value) -> serde_json::Value {
                 serde_json::json!(format!("{width}×{height}")),
             );
         }
-        if let Some(rate) = technical_text(video, "FrameRate") {
-            summary.insert("Frame rate".to_owned(), serde_json::json!(rate));
-        }
-        if let Some(bitrate) = technical_bitrate_kbps(video) {
-            summary.insert(
-                "Video bitrate".to_owned(),
-                serde_json::json!(format!("{bitrate} kbps")),
-            );
-        }
+        insert_technical_text(&mut summary, video, "FrameRate", "Frame rate");
+        insert_technical_text(&mut summary, video, "Format_Profile", "Video profile");
+        insert_technical_text(&mut summary, video, "Format_Level", "Video level");
+        insert_technical_text(&mut summary, video, "DisplayAspectRatio", "Aspect ratio");
+        insert_technical_text(&mut summary, video, "BitDepth", "Bit depth");
+        insert_technical_text(&mut summary, video, "ColorSpace", "Color space");
+        insert_technical_text(
+            &mut summary,
+            video,
+            "ChromaSubsampling",
+            "Chroma subsampling",
+        );
+        insert_technical_text(&mut summary, video, "HDR_Format", "HDR format");
+        insert_technical_text(&mut summary, video, "ScanType", "Scan type");
+        insert_technical_bitrate(&mut summary, video, "Video bitrate");
     }
     if let Some(audio) = tracks
         .iter()
@@ -6227,12 +6344,7 @@ pub(crate) fn technical_summary(info: &serde_json::Value) -> serde_json::Value {
         {
             summary.insert("Audio codec".to_owned(), serde_json::json!(codec));
         }
-        if let Some(bitrate) = technical_bitrate_kbps(audio) {
-            summary.insert(
-                "Audio bitrate".to_owned(),
-                serde_json::json!(format!("{bitrate} kbps")),
-            );
-        }
+        insert_technical_bitrate(&mut summary, audio, "Audio bitrate");
         if let Some(rate) = technical_text(audio, "SamplingRate")
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|rate| *rate > 0.0)
@@ -6247,6 +6359,65 @@ pub(crate) fn technical_summary(info: &serde_json::Value) -> serde_json::Value {
         {
             summary.insert("Channels".to_owned(), serde_json::json!(channels));
         }
+        let (language_code, language_name) = plex_track_language(audio);
+        if language_code != "und" {
+            summary.insert(
+                "Audio language".to_owned(),
+                serde_json::json!(format!("{language_name} ({language_code})")),
+            );
+        }
+        insert_technical_text(&mut summary, audio, "ChannelLayout", "Channel layout");
+        insert_technical_text(&mut summary, audio, "Title", "Audio title");
+        insert_technical_text(&mut summary, audio, "Default", "Audio default");
+        insert_technical_text(&mut summary, audio, "Forced", "Audio forced");
+    }
+    let video_tracks = tracks
+        .iter()
+        .filter(|track| technical_text(track, "@type") == Some("Video"))
+        .map(technical_track_json)
+        .collect::<Vec<_>>();
+    let audio_tracks = tracks
+        .iter()
+        .filter(|track| technical_text(track, "@type") == Some("Audio"))
+        .map(technical_track_json)
+        .collect::<Vec<_>>();
+    let subtitle_tracks = tracks
+        .iter()
+        .filter(|track| technical_text(track, "@type") == Some("Text"))
+        .map(technical_track_json)
+        .collect::<Vec<_>>();
+    for (label, tracks) in [
+        ("Video tracks", video_tracks),
+        ("Audio tracks", audio_tracks),
+        ("Subtitle tracks", subtitle_tracks),
+    ] {
+        if !tracks.is_empty() {
+            summary.insert(label.to_owned(), serde_json::Value::Array(tracks));
+        }
+    }
+    let chapters = info
+        .get("menus")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|menu| menu.get("chapters").and_then(serde_json::Value::as_array))
+        .flatten()
+        .filter_map(|chapter| {
+            let timestamp = chapter
+                .get("timestamp_ms")
+                .and_then(serde_json::Value::as_f64)?;
+            let title = chapter
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Chapter");
+            Some(serde_json::json!({
+                "Start": format_clock_ms(timestamp.max(0.0) as i64),
+                "Title": title,
+            }))
+        })
+        .collect::<Vec<_>>();
+    if !chapters.is_empty() {
+        summary.insert("Chapters".to_owned(), serde_json::Value::Array(chapters));
     }
     serde_json::Value::Object(summary)
 }
@@ -7457,7 +7628,7 @@ async fn ensure_tv_season_metadata(
     Ok(())
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 pub(crate) struct WebPath {
     pub(crate) search: Option<String>,
     pub(crate) id: Option<String>,
@@ -7500,7 +7671,7 @@ pub(crate) fn next_tv_episode_paths(
     let mut next_paths = Vec::new();
     for library in libraries
         .iter()
-        .filter(|library| library.kind == "tv" && library.show_continue_watching)
+        .filter(|library| library.enabled && library.kind == "tv" && library.show_continue_watching)
     {
         for root in &library.folders {
             let mut shows =
@@ -8760,6 +8931,7 @@ fn media_cover_card(
     watch_scope: &str,
     show_remove_from_continue: bool,
     allow_cover_upload: bool,
+    episode_card: bool,
 ) -> String {
     media_card_with_options(
         media_id,
@@ -8780,6 +8952,7 @@ fn media_cover_card(
         allow_cover_upload,
         None,
         "",
+        episode_card,
     )
 }
 
@@ -8799,6 +8972,7 @@ pub(crate) fn media_cover_card_with_related(
     show_remove_from_continue: bool,
     allow_cover_upload: bool,
     related: &str,
+    episode_card: bool,
 ) -> String {
     media_card_with_options(
         media_id,
@@ -8819,6 +8993,7 @@ pub(crate) fn media_cover_card_with_related(
         allow_cover_upload,
         None,
         related,
+        episode_card,
     )
 }
 
@@ -8841,6 +9016,7 @@ pub(crate) fn media_card_with_options(
     allow_cover_upload: bool,
     item_id: Option<&str>,
     related: &str,
+    episode_card: bool,
 ) -> String {
     let subtitle = subtitle
         .map(|value| format!("<span class=\"media-card-subtitle\">{}</span>", html(value)))
@@ -8854,7 +9030,6 @@ pub(crate) fn media_card_with_options(
             )
         })
         .unwrap_or_default();
-    let episode_card = href.contains("&episode=");
     let cover = if let Some(url) = cover_url {
         format!(
             r#"<img src="{}" alt="Cover for {}" loading="lazy">"#,

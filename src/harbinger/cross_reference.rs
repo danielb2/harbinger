@@ -281,6 +281,13 @@ fn build_index(
                 per_library.entry(edition.library_index).or_insert(edition);
             }
             for (library_index, book) in per_library {
+                if !config
+                    .libraries
+                    .get(library_index)
+                    .is_some_and(|library| library.enabled)
+                {
+                    continue;
+                }
                 entries.push(Entry {
                     kind: RelatedKind::Book,
                     title: book.title.clone(),
@@ -302,6 +309,13 @@ fn build_index(
     }
     if let Some(audiobooks) = audiobooks {
         for library in &audiobooks.libraries {
+            if !config
+                .libraries
+                .get(library.source_index)
+                .is_some_and(|library| library.enabled)
+            {
+                continue;
+            }
             for item in &library.items {
                 let (folder_index, relative) = audiobook_location(library, item);
                 let cover = item.cover_path.as_ref().map(|_| {
@@ -339,7 +353,7 @@ fn build_index(
         }
     }
     for (library_index, library) in config.libraries.iter().enumerate() {
-        if library.kind != "movie" {
+        if !library.enabled || library.kind != "movie" {
             continue;
         }
         for item in media.iter().filter(|item| media_in_library(item, library)) {
@@ -373,7 +387,7 @@ fn build_index(
         }
     }
     for (library_index, library) in config.libraries.iter().enumerate() {
-        if library.kind != "tv" {
+        if !library.enabled || library.kind != "tv" {
             continue;
         }
         let shows = plex_tv_show_groups(
