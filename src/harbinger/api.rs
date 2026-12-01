@@ -120,7 +120,7 @@ body { margin: 0; min-height: 100vh; background: var(--hb-bg-canvas); color: var
 .sidebar-nav { display: grid; gap: 2px; padding: 0; }
 .sidebar-link { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 1px solid transparent; border-radius: var(--hb-radius-sm); color: var(--hb-text-secondary); background: transparent; font: inherit; font-size: 13px; font-weight: 500; text-align: left; text-decoration: none; cursor: pointer; }
 .sidebar-link:hover { color: var(--hb-text); background: var(--hb-bg-hover); }
-.sidebar-link.active, .sidebar-sublink.active { color: #fff; background: var(--hb-accent-active); font-weight: 600; }
+.sidebar-link.active, .sidebar-sublink.active { color: var(--hb-accent-hover); background: var(--hb-accent-soft); border: 1px solid var(--hb-accent-ring); font-weight: 600; }
 .sidebar-library { overflow-wrap: anywhere; }
 .sidebar-icon { display: inline-flex; align-items: center; justify-content: center; width: 17px; height: 17px; flex-shrink: 0; font-size: 1.1rem; text-align: center; }
 .sidebar-icon svg { display: block; width: 1rem; height: 1rem; }
@@ -7110,17 +7110,45 @@ pub(crate) async fn web_client(
             )
         })
         .unwrap_or_default();
+    let movie_info_strip_markup = if watch_page {
+        let title = watch_media.map(|m| m.title.as_str()).unwrap_or("");
+        let mut chips = Vec::new();
+        if let Some(year) = metadata_text(rail_metadata, &["year", "Year"]) {
+            chips.push(format!(r#"<span id="meta-year" class="meta-chip tabular-nums">{}</span>"#, html(&year)));
+        }
+        if let Some(duration) = metadata_text(rail_metadata, &["duration", "Duration", "runtime", "Runtime"]) {
+            chips.push(format!(r#"<span id="meta-runtime" class="meta-chip tabular-nums">{}</span>"#, html(&duration)));
+        }
+        if let Some(res) = metadata_text(rail_metadata, &["resolution", "Resolution", "video_resolution"]) {
+            chips.push(format!(r#"<span id="meta-res" class="meta-chip accent tabular-nums">{}</span>"#, html(&res)));
+        }
+        if let Some(vcodec) = metadata_text(rail_metadata, &["video_codec", "VideoCodec", "codec"]) {
+            chips.push(format!(r#"<span id="meta-vcodec" class="meta-chip">{}</span>"#, html(&vcodec)));
+        }
+        if let Some(acodec) = metadata_text(rail_metadata, &["audio_codec", "AudioCodec", "audio", "Audio"]) {
+            chips.push(format!(r#"<span id="meta-acodec" class="meta-chip">{}</span>"#, html(&acodec)));
+        }
+        format!(
+            r#"<section class="movie-info-strip" aria-label="Media details"><h1 id="movie-title" class="movie-title">{title}</h1><div class="meta-badges-row">{chips}</div></section>"#,
+            title = html(title),
+            chips = chips.join("")
+        )
+    } else {
+        String::new()
+    };
     let content_markup = if watch_page {
         format!(
             r#"<div class="watch-grid">
   <div class="primary-column">
     {player}
+    {movie_info_strip}
     <div class="below-theater-row">{info}{heading}{sort}</div>
     <section class="library">{items}</section>
   </div>
   {rail}
 </div>"#,
             player = player_article,
+            movie_info_strip = movie_info_strip_markup,
             info = info_panel,
             heading = page_heading,
             sort = sort_toolbar,
