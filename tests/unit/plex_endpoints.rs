@@ -229,6 +229,50 @@ fn cached_media_is_loaded_from_database_without_scanning() {
     assert_eq!(cached[0].title, media.title);
 }
 
+#[test]
+fn cached_media_skips_records_whose_files_are_missing() {
+    let fixture = fixture();
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let media_dir = media.path.parent().unwrap().to_path_buf();
+    let canonical_dir = std::fs::canonicalize(&media_dir).unwrap();
+    {
+        let db = fixture.db.lock().unwrap();
+        let mut items = vec![media.clone()];
+        super::assign_media_ids(&db, 1, &canonical_dir, &media_dir, &mut items).unwrap();
+        persist_media_records(&db, &media_dir, &items).unwrap();
+    }
+    std::fs::remove_file(&media.path).unwrap();
+    let config = fixture.config.lock().unwrap().clone();
+    let cached = load_cached_media(&fixture.db.lock().unwrap(), &config).unwrap();
+    assert!(cached.is_empty());
+}
+
+#[test]
+fn cached_media_ignores_entries_outside_library_folders() {
+    let fixture = fixture();
+    let stray = fixture.root.join("outside/Stray.mkv");
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::fs::write(&stray, b"0123456789abcdef").unwrap();
+    let canonical = std::fs::canonicalize(&stray).unwrap();
+    let canonical = canonical.to_string_lossy().into_owned();
+    {
+        let db = fixture.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO media_identity (library_section, canonical_path, media_key) VALUES (?1, ?2, ?3)",
+            (1_i64, canonical.as_str(), "1-999"),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO media (media_key, path, title) VALUES (?1, ?2, ?3)",
+            ("1-999", canonical.as_str(), "Stray"),
+        )
+        .unwrap();
+    }
+    let config = fixture.config.lock().unwrap().clone();
+    let cached = load_cached_media(&fixture.db.lock().unwrap(), &config).unwrap();
+    assert!(!cached.iter().any(|media| media.path == stray));
+}
+
 #[tokio::test]
 async fn media_info_for_uses_sidecar_without_inspection() {
     let fixture = fixture();
@@ -308,7 +352,15 @@ async fn web_info_includes_detailed_video_audio_and_subtitle_tracks() {
                         {"@type": "Text", "Format": "UTF-8", "CodecID": "S_TEXT/UTF8", "Language": "en", "Title": "English", "Default": "Yes"},
                         {"@type": "Text", "Format": "UTF-8", "CodecID": "S_TEXT/UTF8", "Language": "es", "Title": "Spanish", "Forced": "No"}
                     ]
-                }
+                },
+                "menus": [{
+                    "stream_id": 1,
+                    "duration_ms": 3661000.0,
+                    "chapters": [
+                        {"timestamp_ms": 0.0, "title": "Opening", "language": null},
+                        {"timestamp_ms": 60000.0, "title": "Part 1", "language": null}
+                    ]
+                }]
             }
         })
         .to_string(),
@@ -358,6 +410,9 @@ async fn web_info_includes_detailed_video_audio_and_subtitle_tracks() {
         info["Technical"]["Subtitle tracks"][1]["Language"],
         "Spanish (es)"
     );
+    assert_eq!(info["Technical"]["Chapters"][0]["Start"], "0:00");
+    assert_eq!(info["Technical"]["Chapters"][0]["Title"], "Opening");
+    assert_eq!(info["Technical"]["Chapters"][1]["Start"], "1:00");
 }
 
 #[tokio::test]
@@ -7309,7 +7364,8 @@ async fn web_tv_library_lists_and_navigates_shows_from_all_folders() {
     )
     .unwrap();
     assert!(body.contains("Season 01"));
-    assert!(body.contains("path=Another%20Show&amp;folder=1&amp;season=1"));
+    assert!(body.contains("view=season&amp;season=1"));
+    assert!(!body.contains("path=Another%20Show&amp;folder=1&amp;season=1"));
 }
 
 #[tokio::test]
@@ -7362,9 +7418,10 @@ async fn tv_season_navigation_renders_episode_cover_cards() {
     assert!(body.contains(
         "data-watch-scope=\"item\" data-watch-key=\"Example Show/Season 01/Example.Show.S01E01.Pilot.mkv\""
     ));
-    assert!(body.contains(
-        "href=\"/?library=0&amp;path=Example%20Show%2FSeason%2001&amp;episode=Example%20Show%2FSeason%2001%2FExample.Show.S01E01.Pilot.mkv\""
-    ));
+    assert!(body.contains(&format!(
+        "href=\"/?id={}\"",
+        crate::media_store::short_id("tv-0")
+    )));
     assert!(body.contains(
         "class=\"media-cover-placeholder\" role=\"img\" aria-label=\"Cover unavailable for New\">No cover available"
     ));
@@ -7562,7 +7619,8 @@ async fn flat_tv_files_still_navigate_as_show_season_and_episode() {
     )
     .unwrap();
     assert!(show_body.contains("Season 01"));
-    assert!(show_body.contains("path=Example%20Show&amp;season=1"));
+    assert!(show_body.contains("view=season&amp;season=1"));
+    assert!(!show_body.contains("path=Example%20Show&amp;season=1"));
 
     let season_response = send(
         &fixture.app,
@@ -13949,6 +14007,8 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     assert!(body.contains("id=\"tv-fix-match-dialog\""));
     assert!(!body.contains("id=\"match-drawer\""));
     assert!(!body.contains("Applying match…"));
+    assert!(body.contains("media-info-chapters"));
+    assert!(body.contains("mplex-not-found"));
     assert!(body.contains("class=\"media-info-dialog\""));
     assert!(body.contains("aria-label=\"Close dialog\""));
     assert!(body.contains("title=\"Close\""));
@@ -13956,6 +14016,184 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     assert!(body.contains("window.__mplexToggleTheater"));
     assert!(body.contains("if (isTyping(event.target) || event.metaKey"));
     assert!(body.contains(".app-shell.theater-mode .secondary-rail { order: 4; }"));
+}
+
+#[tokio::test]
+async fn tv_watch_page_populates_detail_chips_from_episode_technical_info() {
+    let fixture = tv_fixture();
+    let technical_path = fixture
+        .root
+        .join("media/Example Show/Season 01/.hbgr/episodes/s01e01.json");
+    std::fs::create_dir_all(technical_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &technical_path,
+        serde_json::json!({
+            "name": "Pilot",
+            "technical": {
+                "media": {
+                    "track": [
+                        {"@type": "General", "Duration": "2520"},
+                        {"@type": "Video", "Format": "HEVC", "Width": "1920", "Height": "1080"},
+                        {"@type": "Audio", "Format": "AAC", "CodecID": "A_AAC", "Channels": "2", "Language": "en"}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show%2FSeason%2001&episode=Example%20Show%2FSeason%2001%2FExample.Show.S01E01.Pilot.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains(r#"<span id="meta-runtime" class="meta-chip tabular-nums">42m</span>"#));
+    assert!(
+        body.contains(r#"<span id="meta-res" class="meta-chip accent tabular-nums">1080p</span>"#)
+    );
+    assert!(body.contains(r#"<span id="meta-codec" class="meta-chip">H.265 • AAC Stereo</span>"#));
+}
+
+#[tokio::test]
+async fn tv_season_view_does_not_list_subfolders() {
+    let fixture = tv_fixture();
+    std::fs::create_dir_all(fixture.root.join("media/Example Show/Season 01/Subs")).unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show%2FSeason%2001",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!body.contains("class=\"folder-card\""));
+    assert!(!body.contains("Subs"));
+}
+
+#[tokio::test]
+async fn season_id_link_opens_the_season_view() {
+    let fixture = tv_fixture();
+    let id = crate::media_store::short_id("tv-0");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={id}&view=season&season=1"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("Season 01"));
+    assert!(body.contains("Pilot"));
+    assert!(body.contains("Next"));
+}
+
+#[tokio::test]
+async fn season_view_renders_only_one_breadcrumb_trail() {
+    let fixture = tv_fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show&season=1",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(body.matches("class=\"breadcrumb\"").count(), 1);
+}
+
+#[tokio::test]
+async fn home_hides_disabled_libraries() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        let mut disabled = config.libraries[0].clone();
+        disabled.name = "Hidden Library".to_owned();
+        disabled.enabled = false;
+        config.libraries.push(disabled);
+    }
+    let response = send(&fixture.app, Method::GET, "/", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("Movies"));
+    assert!(!body.contains("Hidden Library"));
+}
+
+#[tokio::test]
+async fn missing_media_id_renders_an_in_page_not_found() {
+    let fixture = fixture();
+    let response = send(&fixture.app, Method::GET, "/?id=ZZZZZZZ", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("id=\"mplex-not-found\""));
+    assert!(body.contains("That media is no longer available"));
+}
+
+#[tokio::test]
+async fn movie_id_link_opens_the_watch_page() {
+    let fixture = fixture();
+    let id = crate::media_store::short_id("1-1");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<div class=\"watch-grid\">"));
+    assert!(body.contains("id=\"movie-title\""));
+    assert!(body.contains("Demo"));
 }
 
 #[tokio::test]
@@ -14081,8 +14319,12 @@ async fn movie_watch_page_lists_related_movies() {
 
     assert!(body.contains("id=\"up-next-item-1-2\""));
     assert!(body.contains("Other Movie"));
-    assert!(body.contains("href=\"/?library=0&amp;play=Other.mkv\""));
-    assert!(!body.contains("href=\"/?library=0&amp;path=Other.mkv\""));
+    assert!(body.contains(&format!(
+        "href=\"/?id={}\"",
+        crate::media_store::short_id("1-2")
+    )));
+    assert!(!body.contains("path=Other.mkv"));
+    assert!(!body.contains("play=Other.mkv"));
     assert!(body.contains("1 items"));
 }
 

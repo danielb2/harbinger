@@ -599,15 +599,25 @@ pub(crate) fn load_cached_media(
                         .map(|relative| configured.join(relative))
                 })
                 .unwrap_or(canonical_path);
+            let belongs_to_library = folders.iter().any(|(configured, canonical)| {
+                path.starts_with(configured) || path.starts_with(canonical)
+            });
+            if !belongs_to_library {
+                continue;
+            }
             let Some((container, mime)) = media_type(&path) else {
                 continue;
             };
+            let Ok(file_metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !file_metadata.is_file() {
+                continue;
+            }
             result.push(Media {
                 id: media_key,
                 title,
-                size: std::fs::metadata(&path)
-                    .map(|metadata| metadata.len())
-                    .unwrap_or_default(),
+                size: file_metadata.len(),
                 path,
                 container: container.to_owned(),
                 mime: mime.to_owned(),
@@ -6047,11 +6057,12 @@ pub(crate) async fn inspect_media(path: &std::path::Path) -> Option<serde_json::
     let started = Instant::now();
     let inspect_path = path.to_owned();
     let result = tokio::task::spawn_blocking(move || {
-        vuio_media_info::inspect(&inspect_path)
-            .ok()?
-            .to_json()
-            .ok()
-            .and_then(|json| serde_json::from_str(&json).ok())
+        let report = vuio_media_info::inspect(&inspect_path).ok()?;
+        let mut json: serde_json::Value = serde_json::from_str(&report.to_json().ok()?).ok()?;
+        if !report.menus.is_empty() {
+            json["menus"] = serde_json::to_value(&report.menus).ok()?;
+        }
+        Some(json)
     })
     .await
     .ok()
@@ -6383,6 +6394,30 @@ pub(crate) fn technical_summary(info: &serde_json::Value) -> serde_json::Value {
         if !tracks.is_empty() {
             summary.insert(label.to_owned(), serde_json::Value::Array(tracks));
         }
+    }
+    let chapters = info
+        .get("menus")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|menu| menu.get("chapters").and_then(serde_json::Value::as_array))
+        .flatten()
+        .filter_map(|chapter| {
+            let timestamp = chapter
+                .get("timestamp_ms")
+                .and_then(serde_json::Value::as_f64)?;
+            let title = chapter
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Chapter");
+            Some(serde_json::json!({
+                "Start": format_clock_ms(timestamp.max(0.0) as i64),
+                "Title": title,
+            }))
+        })
+        .collect::<Vec<_>>();
+    if !chapters.is_empty() {
+        summary.insert("Chapters".to_owned(), serde_json::Value::Array(chapters));
     }
     serde_json::Value::Object(summary)
 }
@@ -7593,7 +7628,7 @@ async fn ensure_tv_season_metadata(
     Ok(())
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 pub(crate) struct WebPath {
     pub(crate) search: Option<String>,
     pub(crate) id: Option<String>,
@@ -7636,7 +7671,7 @@ pub(crate) fn next_tv_episode_paths(
     let mut next_paths = Vec::new();
     for library in libraries
         .iter()
-        .filter(|library| library.kind == "tv" && library.show_continue_watching)
+        .filter(|library| library.enabled && library.kind == "tv" && library.show_continue_watching)
     {
         for root in &library.folders {
             let mut shows =
@@ -8896,6 +8931,7 @@ fn media_cover_card(
     watch_scope: &str,
     show_remove_from_continue: bool,
     allow_cover_upload: bool,
+    episode_card: bool,
 ) -> String {
     media_card_with_options(
         media_id,
@@ -8916,6 +8952,7 @@ fn media_cover_card(
         allow_cover_upload,
         None,
         "",
+        episode_card,
     )
 }
 
@@ -8935,6 +8972,7 @@ pub(crate) fn media_cover_card_with_related(
     show_remove_from_continue: bool,
     allow_cover_upload: bool,
     related: &str,
+    episode_card: bool,
 ) -> String {
     media_card_with_options(
         media_id,
@@ -8955,6 +8993,7 @@ pub(crate) fn media_cover_card_with_related(
         allow_cover_upload,
         None,
         related,
+        episode_card,
     )
 }
 
@@ -8977,6 +9016,7 @@ pub(crate) fn media_card_with_options(
     allow_cover_upload: bool,
     item_id: Option<&str>,
     related: &str,
+    episode_card: bool,
 ) -> String {
     let subtitle = subtitle
         .map(|value| format!("<span class=\"media-card-subtitle\">{}</span>", html(value)))
@@ -8990,7 +9030,6 @@ pub(crate) fn media_card_with_options(
             )
         })
         .unwrap_or_default();
-    let episode_card = href.contains("&episode=");
     let cover = if let Some(url) = cover_url {
         format!(
             r#"<img src="{}" alt="Cover for {}" loading="lazy">"#,

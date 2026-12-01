@@ -818,6 +818,7 @@ fn book_card(
         false,
         Some(&book.id),
         &related,
+        false,
     )
 }
 

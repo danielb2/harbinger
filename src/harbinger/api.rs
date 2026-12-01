@@ -5165,6 +5165,9 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
         .collect::<Vec<_>>();
     let mut libraries = String::new();
     for (index, library) in config.libraries.iter().enumerate() {
+        if !library.enabled {
+            continue;
+        }
         let artwork = library_artwork(&state, library, index).await;
         let artwork_markup = artwork
             .map(|(cover, banner)| {
@@ -5240,7 +5243,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
     for library in config
         .libraries
         .iter()
-        .filter(|library| library.kind == "tv")
+        .filter(|library| library.enabled && library.kind == "tv")
     {
         for root in &library.folders {
             for media in media_index.iter() {
@@ -5274,7 +5277,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
                 .iter()
                 .enumerate()
                 .find_map(|(index, library)| {
-                    if !library.show_continue_watching {
+                    if !library.enabled || !library.show_continue_watching {
                         return None;
                     }
                     library.folders.iter().find_map(|root| {
@@ -5334,7 +5337,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
                 .iter()
                 .enumerate()
                 .find_map(|(index, library)| {
-                    if !library.show_recently_added {
+                    if !library.enabled || !library.show_recently_added {
                         return None;
                     }
                     library
@@ -5778,7 +5781,8 @@ fn media_for_item_id(state: &AppState, id: &str) -> Option<(usize, usize, PathBu
     let media_index = media_snapshot(state);
     for (library_index, library) in config.libraries.iter().enumerate() {
         let Some(media) = media_index.iter().find(|media| {
-            crate::media_store::short_id(&media.id) == id && media_in_library(media, library)
+            (crate::media_store::short_id(&media.id) == id || media.id == id)
+                && media_in_library(media, library)
         }) else {
             continue;
         };
@@ -5827,6 +5831,7 @@ pub(crate) async fn web_client(
             default_skip_mode().as_str().to_owned(),
             default_skip_mode().as_str().to_owned(),
         ));
+    let mut missing_media_id = false;
     if let Some(id) = query.id.clone() {
         if let Some((library_index, folder_index, root, media)) = media_for_item_id(&s, &id) {
             let Ok(relative) = media.path.strip_prefix(&root) else {
@@ -5839,9 +5844,10 @@ pub(crate) async fn web_client(
                     .is_some_and(|library| library.kind == "tv")
             });
             let show_view = is_tv && query.view.as_deref() == Some("show");
+            let season_view = is_tv && query.season.is_some();
             query.library = Some(library_index);
             query.folder = (folder_index > 0).then_some(folder_index);
-            if show_view {
+            if show_view || season_view {
                 let show = relative
                     .components()
                     .next()
@@ -5850,7 +5856,9 @@ pub(crate) async fn web_client(
                 query.path = Some(show);
                 query.play = None;
                 query.episode = None;
-                query.season = None;
+                if show_view {
+                    query.season = None;
+                }
             } else {
                 let play = relative.to_string_lossy().replace('\\', "/");
                 let parent = relative
@@ -5865,7 +5873,16 @@ pub(crate) async fn web_client(
             query.view = None;
         } else {
             let user_id = crate::books::progress::web_user_id(&s, &headers);
-            return crate::books::api::books_web_client(s, query, user_id).await;
+            let response =
+                crate::books::api::books_web_client(s.clone(), query.clone(), user_id).await;
+            if response.status() != StatusCode::NOT_FOUND {
+                return response;
+            }
+            missing_media_id = true;
+            query = WebPath {
+                library: query.library,
+                ..WebPath::default()
+            };
         }
     }
     if query.library.is_none() {
@@ -5983,6 +6000,7 @@ pub(crate) async fn web_client(
     let mut player_article = String::new();
     let mut watch_audio_summary = TrackSummary::default();
     let mut watch_subtitle_summary = TrackSummary::default();
+    let mut watch_marker_json = "[]".to_owned();
     let episode_banner_directory = selected_relative.as_deref().and_then(|selected| {
         let selected_path = library_root.join(selected);
         tv_episode_show_directory(&library_root, &selected_path)
@@ -6328,10 +6346,6 @@ pub(crate) async fn web_client(
         .map(|index| plex_section_metadata(&s, index + 1))
         .unwrap_or_default();
     let mut virtual_seasons = BTreeMap::<u32, Vec<&Media>>::new();
-    let folder_query = query
-        .folder
-        .map(|folder| format!("&folder={folder}"))
-        .unwrap_or_default();
     if virtual_tv_view {
         let mut seen_episodes = std::collections::HashSet::new();
         for media in media_index.iter() {
@@ -6361,16 +6375,13 @@ pub(crate) async fn web_client(
         }
     }
     if tv_show_view {
-        let show_path = relative.to_string_lossy();
         for (season, episodes) in &virtual_seasons {
             let Some(representative) = episodes.first() else {
                 continue;
             };
             let href = format!(
-                "/?library={}&path={}{}&season={season}",
-                query.library.unwrap_or_default(),
-                url_encode(&show_path),
-                folder_query
+                "/?id={}&view=season&season={season}",
+                url_encode(&crate::media_store::short_id(&representative.id))
             );
             let representative_path = representative
                 .path
@@ -6391,6 +6402,7 @@ pub(crate) async fn web_client(
                 "item",
                 false,
                 true,
+                false,
             ));
         }
         has_content = !folder_cards.is_empty();
@@ -6409,12 +6421,8 @@ pub(crate) async fn web_client(
                 tv_episode_card_labels(&library_root, &episode.path, item_metadata);
             let title = episode_title.unwrap_or_else(|| episode.title.clone());
             let href = format!(
-                "/?library={}&path={}{}&season={}&episode={}",
-                query.library.unwrap_or_default(),
-                url_encode(&relative.to_string_lossy()),
-                folder_query,
-                query.season.unwrap_or_default(),
-                url_encode(&episode_path.to_string_lossy())
+                "/?id={}",
+                url_encode(&crate::media_store::short_id(&episode.id))
             );
             items.push_str(&media_cover_card(
                 Some(&episode.id),
@@ -6430,6 +6438,7 @@ pub(crate) async fn web_client(
                 true,
                 "item",
                 false,
+                true,
                 true,
             ));
         }
@@ -6778,6 +6787,7 @@ pub(crate) async fn web_client(
                         false,
                         true,
                         &related,
+                        false,
                     ));
                 }
             } else {
@@ -6813,6 +6823,9 @@ pub(crate) async fn web_client(
         }
     }
     for (name, child_relative) in directories {
+        if library_kind.as_deref() == Some("tv") {
+            continue;
+        }
         has_content = true;
         let directory = directory.join(&name);
         if library_kind.as_deref() == Some("tv") && parse_tv_season_directory(&name).is_some() {
@@ -6865,6 +6878,7 @@ pub(crate) async fn web_client(
                             "item",
                             false,
                             true,
+                            false,
                         )
                     })
                     .unwrap_or_default();
@@ -6918,11 +6932,21 @@ pub(crate) async fn web_client(
                     .map(|component| component.as_os_str().to_string_lossy().into_owned());
                 let folder = child_relative.parent().unwrap_or(std::path::Path::new(""));
                 let library = query.library.unwrap_or_default();
-                let href = format!(
-                    "/?library={library}&path={}&episode={}",
-                    url_encode(&folder.to_string_lossy()),
-                    url_encode(&child_relative.to_string_lossy())
-                );
+                let href = matched_media
+                    .as_ref()
+                    .map(|media| {
+                        format!(
+                            "/?id={}",
+                            url_encode(&crate::media_store::short_id(&media.id))
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        format!(
+                            "/?library={library}&path={}&episode={}",
+                            url_encode(&folder.to_string_lossy()),
+                            url_encode(&child_relative.to_string_lossy())
+                        )
+                    });
                 let progress = item_metadata.map(media_card_progress).unwrap_or_default();
                 items.push_str(&media_cover_card(
                     matched_media.as_ref().map(|media| media.id.as_str()),
@@ -6938,6 +6962,7 @@ pub(crate) async fn web_client(
                     true,
                     "item",
                     false,
+                    true,
                     true,
                 ));
                 continue;
@@ -7028,6 +7053,7 @@ pub(crate) async fn web_client(
             );
             if watch_page {
                 player_article = player_markup;
+                watch_marker_json = marker_json;
                 watch_audio_summary = audio_track_summary(
                     &audio_tracks,
                     &audio_language_primary,
@@ -7156,7 +7182,6 @@ pub(crate) async fn web_client(
                 media_index.as_slice(),
                 &section_metadata,
                 library_config.as_ref(),
-                query.library,
                 Some(media),
                 Some(&artwork),
                 detail,
@@ -7176,10 +7201,30 @@ pub(crate) async fn web_client(
             .map(|detail| detail.resolution.as_str())
             .unwrap_or("—");
         let codec_label = detail.map(|detail| detail.codec.as_str()).unwrap_or("—");
-        let synopsis = metadata_text(
-            watch_media.and_then(|media| section_metadata.get(&media.id)),
-            &["summary", "Summary", "overview", "description"],
-        )
+        let watch_metadata = watch_media.and_then(|media| section_metadata.get(&media.id));
+        let episode_overview = if library_kind.as_deref() == Some("tv") {
+            match selected_relative.as_deref() {
+                Some(relative) => tv_episode_overview(&s, &library_root, relative).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let synopsis = if library_kind.as_deref() == Some("tv") {
+            episode_overview
+                .or_else(|| {
+                    metadata_text(
+                        watch_metadata.and_then(|metadata| metadata.get("mplex_episode_metadata")),
+                        &["overview", "description", "summary"],
+                    )
+                })
+                .or_else(|| metadata_text(watch_metadata, &["overview", "description", "summary"]))
+        } else {
+            metadata_text(
+                watch_metadata,
+                &["summary", "Summary", "overview", "description"],
+            )
+        }
         .unwrap_or_else(|| "No synopsis available yet.".to_owned());
         let rel_str = selected_relative
             .as_deref()
@@ -7221,7 +7266,7 @@ pub(crate) async fn web_client(
         <span id="label-favorite">Favorite</span>
       </button>
       <button type="button" id="btn-fix-match" class="action-chip-btn" data-fix-match data-library="{lib_str}" data-folder="{folder_str}" data-path="{rel_escaped}"><span>Match Metadata</span></button>
-      <button type="button" id="btn-open-info" class="action-chip-btn info-button" data-info-url="{info_url}"><span>Stream Info</span></button>
+      <button type="button" id="btn-open-info" class="action-chip-btn info-button" data-info-url="{info_url}" data-skip-markers="{marker_json}"><span>Stream Info</span></button>
     </div>
   </div>
   <p id="movie-synopsis" class="compact-synopsis">{synopsis}</p>
@@ -7233,6 +7278,7 @@ pub(crate) async fn web_client(
             codec_label = html(&codec_label),
             media_id = html(media_id),
             info_url = html(&info_url),
+            marker_json = html(&watch_marker_json),
             synopsis = html(&synopsis),
             rel_escaped = html(rel_str),
             lib_str = html(&lib_str),
@@ -7244,10 +7290,13 @@ pub(crate) async fn web_client(
     } else {
         String::new()
     };
-    let content_markup = if watch_page {
+    let content_markup = if missing_media_id {
+        r#"<div class="standard-layout"><section class="library" id="mplex-not-found"><h1 id="mplex-not-found-title">Not found</h1><p class="note" id="mplex-not-found-message">That media is no longer available. It may have been moved or deleted.</p><p><a class="ctrl-btn" id="mplex-not-found-home" data-spa-link href="/">Back to home</a></p></section></div>"#.to_owned()
+    } else if watch_page {
         format!(
             r#"<div class="watch-grid">
   <div class="primary-column">
+    {breadcrumb}
     {player}
     {movie_info_strip}
     <div class="below-theater-row">{info}{heading}{sort}</div>
@@ -7255,6 +7304,7 @@ pub(crate) async fn web_client(
   </div>
   {rail}
 </div>"#,
+            breadcrumb = breadcrumb_markup,
             player = player_article,
             movie_info_strip = movie_info_strip_markup,
             info = info_panel,
@@ -7267,12 +7317,11 @@ pub(crate) async fn web_client(
         format!(
             r#"<div class="standard-layout">
   {heading}{info}{sort}
-  <section class="library">{breadcrumb}{items}</section>
+  <section class="library">{items}</section>
 </div>"#,
             heading = page_heading,
             info = info_panel,
             sort = sort_toolbar,
-            breadcrumb = breadcrumb_markup,
             items = items
         )
     };
@@ -7571,7 +7620,33 @@ pub(crate) async fn web_client(
     }}
     function renderTechnicalInfo(value, append = false) {{
       if (!append) infoContent.replaceChildren();
-      addInfoRow(infoContent, "", value);
+      if (value && typeof value === "object" && Array.isArray(value.Chapters)) {{
+        const {{ Chapters, ...rest }} = value;
+        addInfoRow(infoContent, "", rest);
+        const details = document.createElement("details");
+        details.className = "info-chapters";
+        details.id = "media-info-chapters";
+        const summary = document.createElement("summary");
+        summary.id = "media-info-chapters-summary";
+        summary.textContent = `Chapters (${{Chapters.length}})`;
+        details.append(summary);
+        Chapters.forEach((chapter, index) => {{
+          const row = document.createElement("div");
+          row.className = "info-row";
+          row.id = `media-info-chapter-${{index}}`;
+          const label = document.createElement("span");
+          label.className = "info-key";
+          label.textContent = chapter.Start || "";
+          const content = document.createElement("span");
+          content.className = "info-value";
+          content.textContent = chapter.Title || `Chapter ${{index + 1}}`;
+          row.append(label, content);
+          details.append(row);
+        }});
+        infoContent.append(details);
+      }} else {{
+        addInfoRow(infoContent, "", value);
+      }}
     }}
     function formatMarkerTime(value) {{
       const seconds = Math.max(0, Math.round(Number(value) / 1000));
@@ -8970,6 +9045,73 @@ pub(crate) fn render_season_description_panel(
         html(description),
         details
     )
+}
+
+async fn tv_episode_overview(
+    state: &AppState,
+    root: &std::path::Path,
+    relative: &std::path::Path,
+) -> Option<String> {
+    let path = root.join(relative);
+    let episode = tv_episode_info(&root.to_path_buf(), &path)?;
+    let media_index = media_snapshot(state);
+    let show_directory = relative
+        .components()
+        .next()
+        .map(|component| root.join(component.as_os_str()));
+    let sidecar_mode = state
+        .config
+        .lock()
+        .is_ok_and(|config| config.metadata_storage == "media");
+    let selected_metadata = media_index
+        .iter()
+        .find(|media| media.path == path)
+        .and_then(|media| {
+            let (library_id, library) = media_library(state, media)?;
+            let root = library
+                .folders
+                .iter()
+                .find(|folder| media.path.starts_with(folder))?;
+            let media_key = database_media_key(library_id, &media.id);
+            let group_path = metadata_group_path(root, &media.path, &library.kind);
+            read_metadata_sidecar(state, &media_key, &group_path)
+        });
+    let season_directory = show_directory
+        .as_deref()
+        .map(|directory| tv_season_directory(directory, episode.season, &path))
+        .unwrap_or_else(|| path.parent().unwrap_or(root).to_path_buf());
+    let season_metadata = if sidecar_mode {
+        read_sidecar_info(&season_directory)
+            .await
+            .and_then(|info| info.get("metadata_json").cloned())
+    } else {
+        None
+    };
+    let metadata = season_metadata.as_ref().or(selected_metadata.as_ref());
+    let details = metadata
+        .and_then(|metadata| metadata.get("mplex_episode_metadata"))
+        .or_else(|| {
+            metadata
+                .and_then(|metadata| metadata.get("episodes"))
+                .and_then(serde_json::Value::as_array)
+                .and_then(|episodes| {
+                    episodes.iter().find(|item| {
+                        item.get("episode_number")
+                            .and_then(serde_json::Value::as_u64)
+                            == Some(episode.episode as u64)
+                    })
+                })
+        });
+    details
+        .and_then(|details| {
+            details
+                .get("overview")
+                .or_else(|| details.get("description"))
+                .or_else(|| details.get("summary"))
+        })
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 pub(crate) async fn episode_info_panel(
@@ -10570,7 +10712,6 @@ fn watch_rail_markup(
     media_index: &[Media],
     section_metadata: &HashMap<String, serde_json::Value>,
     library_config: Option<&ConfigLibrary>,
-    library_index: Option<usize>,
     selected: Option<&Media>,
     artwork: Option<&str>,
     detail: &WatchDetail,
@@ -10590,7 +10731,6 @@ fn watch_rail_markup(
             html(&detail.title.chars().next().unwrap_or('H').to_string())
         )
     };
-    let library_index = library_index.unwrap_or_default();
     let selected_root = selected.and_then(|media| {
         library
             .folders
@@ -10651,10 +10791,10 @@ fn watch_rail_markup(
             if !seen_episodes.insert((info.season, info.episode)) {
                 continue;
             }
-            candidates.push((media, info, relative.to_path_buf()));
+            candidates.push((media, info));
         }
-        candidates.sort_by_key(|(_, info, _)| (info.season, info.episode));
-        for (media, info, relative) in candidates {
+        candidates.sort_by_key(|(_, info)| (info.season, info.episode));
+        for (media, info) in candidates {
             if let Some((season, episode)) = current_end {
                 if (info.season, info.episode) <= (season, episode) {
                     continue;
@@ -10666,14 +10806,9 @@ fn watch_rail_markup(
                 Some(end) => format!("S{:02}E{:02}-E{:02}", info.season, info.episode, end),
                 None => format!("S{:02}E{:02}", info.season, info.episode),
             };
-            let folder = relative
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(""));
             let href = format!(
-                "/?library={}&path={}&episode={}",
-                library_index,
-                url_encode(&folder.to_string_lossy()),
-                url_encode(&relative.to_string_lossy())
+                "/?id={}",
+                url_encode(&crate::media_store::short_id(&media.id))
             );
             up_next.push_str(&up_next_item(media, &href, &title, &sub));
             count += 1;
@@ -10685,6 +10820,7 @@ fn watch_rail_markup(
         let selected_genres =
             genres_from_metadata(selected.and_then(|media| section_metadata.get(&media.id)));
         let mut candidates = Vec::new();
+        let mut seen_titles = std::collections::HashSet::new();
         for media in media_index {
             if !media_in_library(media, library) {
                 continue;
@@ -10692,16 +10828,6 @@ fn watch_rail_markup(
             if selected.is_some_and(|selected| selected.id == media.id) {
                 continue;
             }
-            let Some(root) = library
-                .folders
-                .iter()
-                .find(|root| media.path.starts_with(*root))
-            else {
-                continue;
-            };
-            let Ok(relative) = media.path.strip_prefix(root) else {
-                continue;
-            };
             let item_metadata = section_metadata.get(&media.id);
             let title = metadata_text(item_metadata, &["title", "name"])
                 .unwrap_or_else(|| media.title.clone());
@@ -10711,34 +10837,18 @@ fn watch_rail_markup(
             let year = metadata_year(item_metadata)
                 .or_else(|| title_year(&title))
                 .or_else(|| title_year(&media.title));
-            candidates.push((
-                score,
-                title.to_lowercase(),
-                media,
-                relative.to_path_buf(),
-                title,
-                year,
-            ));
+            let title_key = format!("{}:{}", title.to_lowercase(), year.unwrap_or_default());
+            if !seen_titles.insert(title_key) {
+                continue;
+            }
+            candidates.push((score, title.to_lowercase(), media, title, year));
         }
         candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-        for (_, _, media, relative, title, year) in candidates {
-            let folder = relative
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(""));
-            let href = if folder.as_os_str().is_empty() {
-                format!(
-                    "/?library={}&play={}",
-                    library_index,
-                    url_encode(&relative.to_string_lossy())
-                )
-            } else {
-                format!(
-                    "/?library={}&path={}&play={}",
-                    library_index,
-                    url_encode(&folder.to_string_lossy()),
-                    url_encode(&relative.to_string_lossy())
-                )
-            };
+        for (_, _, media, title, year) in candidates {
+            let href = format!(
+                "/?id={}",
+                url_encode(&crate::media_store::short_id(&media.id))
+            );
             let sub = year
                 .map(|year| year.to_string())
                 .unwrap_or_else(|| "Movie".to_owned());
@@ -10983,6 +11093,7 @@ fn media_card_render(
         show_remove_from_continue,
         !is_audiobook_library(&library_config.kind),
         &related,
+        false,
     )
 }
 
@@ -11108,16 +11219,19 @@ pub(crate) fn book_cover_dialog_markup() -> &'static str {
 
 pub(crate) fn media_card_action_script() -> &'static str {
     r##"<style>
-#media-info-dialog{position:fixed;inset:0;width:min(720px,calc(100vw - 2rem));max-height:calc(100vh - 2rem);margin:auto;padding:1.25rem;overflow:auto;color:#f9fafb;border:1px solid #4b5563;border-radius:.75rem;background:#111827}
+#media-info-dialog{position:fixed;inset:0;width:min(720px,calc(100vw - 2rem));max-height:calc(100vh - 2rem);margin:auto;padding:1.5rem;overflow:auto;color:#f9fafb;border:1px solid #4b5563;border-radius:.75rem;background:#111827}
 #media-info-dialog::backdrop{background:rgba(0,0,0,.72)}
-#media-info-dialog form{position:absolute;top:.65rem;right:.65rem;margin:0}
+#media-info-dialog form{position:absolute;top:.75rem;right:.75rem;margin:0}
 #media-info-dialog form button{display:grid;place-items:center;width:2.3rem;height:2.3rem;border:1px solid #4b5563;border-radius:.4rem;color:#e5e7eb;background:#1f2937;font:inherit;font-size:1.1rem;cursor:pointer}
-#media-info-dialog h2{margin:0 2.5rem .9rem 0}
-#media-info-content{display:grid;gap:.35rem}
-#media-info-content .info-row{display:grid;grid-template-columns:minmax(8rem,14rem) minmax(0,1fr);gap:.6rem;padding:.35rem 0;border-top:1px solid #263244}
+#media-info-dialog h2{margin:0 2.5rem 1rem 0}
+#media-info-content{display:grid;gap:.2rem;padding:.15rem .1rem .35rem}
+#media-info-content .info-row{display:grid;grid-template-columns:minmax(8rem,14rem) minmax(0,1fr);gap:.75rem;padding:.42rem .15rem;border-top:1px solid #263244}
 #media-info-content .info-key{color:#9ca3af;font-size:.78rem;text-transform:capitalize}
 #media-info-content .info-value{min-width:0;overflow-wrap:anywhere;font-size:.82rem}
 #media-info-content .info-path-relative{color:#93c5fd}
+#media-info-content .info-chapters{margin-top:.8rem;padding-top:.55rem;border-top:1px solid #334155}
+#media-info-content .info-chapters summary{cursor:pointer;color:#e5e7eb;font-size:.8rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+#media-info-content .info-chapters .info-row{grid-template-columns:5.5rem minmax(0,1fr)}
 </style><dialog id="media-info-dialog" aria-labelledby="media-info-heading"><form method="dialog"><button type="submit" aria-label="Close media information" title="Close">×</button></form><h2 id="media-info-heading">Media information</h2><div id="media-info-content">Loading…</div></dialog><script>
 window.__mplexCardActionsCleanup?.();
 const cardActionListeners = [];
@@ -11836,7 +11950,18 @@ async function navigateMplex(url, addHistory, restoreScroll) {
   window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
   const sequence = ++navigationSequence;
   const response = await fetch(url, { headers: { "X-Mplex-Web-Navigation": "1" }, cache: "no-store" });
-  if (!response.ok) { window.location.assign(url); return; }
+  if (!response.ok) {
+    if (response.status === 404) {
+      const main = document.querySelector("main");
+      if (main) {
+        main.innerHTML = `<section class="library" id="mplex-not-found"><h1 id="mplex-not-found-title">Not found</h1><p class="note" id="mplex-not-found-message">That media is no longer available. It may have been moved or deleted.</p><p><a class="ctrl-btn" id="mplex-not-found-home" data-spa-link href="/">Back to home</a></p></section>`;
+      }
+      if (addHistory) history.pushState({ scrollY: 0 }, "", url);
+      return;
+    }
+    window.location.assign(url);
+    return;
+  }
   const parsed = new DOMParser().parseFromString(await response.text(), "text/html");
   if (sequence !== navigationSequence) return;
   if (!parsed.querySelector(".library") && window.__mplexLibraryRefreshTimer) {
@@ -12155,6 +12280,7 @@ fn audiobook_media_card(
         false,
         None,
         related,
+        false,
     )
 }
 
