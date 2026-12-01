@@ -1,5 +1,0 @@
-1. the codec metadata should shuold be in the form H.264 • AAC 5.1, for example. video first then sound
-2. stream info shuold ocntain much more of the fine-grained data
-3. match metadata fails now. there's no option to choose metadata anywhere
-4. related movie links are all broken
-5. http://localhost:4826/?library=0&path=Maquia%20When%20the%20Promised%20Flower%20Blooms%20%282018%29 what kind of link is this now?

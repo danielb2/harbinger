@@ -5921,12 +5921,28 @@ pub(crate) async fn web_client(
         Ok(path) => path,
         Err(status) => return status.into_response(),
     };
+    let requested_relative = relative.clone();
+    let direct_media_selection = query.play.is_none()
+        && query.episode.is_none()
+        && library_kind
+            .as_deref()
+            .is_some_and(|kind| kind == "movie" || kind == "tv")
+        && requested_path.is_file()
+        && web_media_type(&requested_path).is_some();
+    let relative = if direct_media_selection {
+        relative
+            .parent()
+            .unwrap_or(std::path::Path::new(""))
+            .to_path_buf()
+    } else {
+        relative
+    };
     let audiobook_request = query.play.is_none()
         && query.episode.is_none()
         && library_kind.as_deref().is_some_and(is_audiobook_library);
     let directory = if requested_path.is_dir() {
         requested_path.clone()
-    } else if requested_path.is_file() && audiobook_request {
+    } else if requested_path.is_file() && (audiobook_request || direct_media_selection) {
         requested_path
             .parent()
             .map(std::path::Path::to_path_buf)
@@ -5951,7 +5967,8 @@ pub(crate) async fn web_client(
         .episode
         .as_deref()
         .or(query.play.as_deref())
-        .and_then(clean_relative_path);
+        .and_then(clean_relative_path)
+        .or_else(|| direct_media_selection.then_some(requested_relative));
     if let Some(selected_relative) = selected_relative.as_deref() {
         match web_path(&s, &library_root, selected_relative).await {
             Ok(path) if path.is_file() && web_media_type(&path).is_some() => {}
@@ -7170,10 +7187,14 @@ pub(crate) async fn web_client(
             .unwrap_or("");
         let lib_str = query.library.map(|i| i.to_string()).unwrap_or_default();
         let info_url = format!(
-            "/web/info?{}path={}",
+            "/web/info?{}{}path={}",
             query
                 .library
                 .map(|i| format!("library={i}&"))
+                .unwrap_or_default(),
+            query
+                .folder
+                .map(|i| format!("folder={i}&"))
                 .unwrap_or_default(),
             url_encode(rel_str)
         );
@@ -7199,17 +7220,11 @@ pub(crate) async fn web_client(
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path></svg>
         <span id="label-favorite">Favorite</span>
       </button>
-      <button type="button" id="btn-toggle-match" class="action-chip-btn" data-toggle-match="#match-drawer" aria-expanded="false" aria-controls="match-drawer"><span>Match Metadata</span></button>
+      <button type="button" id="btn-fix-match" class="action-chip-btn" data-fix-match data-library="{lib_str}" data-folder="{folder_str}" data-path="{rel_escaped}"><span>Match Metadata</span></button>
       <button type="button" id="btn-open-info" class="action-chip-btn info-button" data-info-url="{info_url}"><span>Stream Info</span></button>
     </div>
   </div>
   <p id="movie-synopsis" class="compact-synopsis">{synopsis}</p>
-  <form id="match-drawer" class="match-form collapsible-drawer" method="post" action="/settings/media/scan" aria-label="Metadata match form">
-    <input type="hidden" name="path" value="{rel_escaped}"><input type="hidden" name="library" value="{lib_str}">
-    <div class="drawer-field"><label for="match-query-input">Identify Title or External ID</label><input id="match-query-input" type="text" class="compact-input" name="title" value="{title}" placeholder="e.g., The Quiet Horizon (2024) or tt9841204"></div>
-    <button type="submit" class="ctrl-btn primary" style="height:30px;">Apply Match</button>
-    <div id="match-status" class="status-note" role="status" aria-live="polite" style="width:100%;"></div>
-  </form>
 </section>"##,
             title = html(title),
             year = html(&year),
@@ -7221,6 +7236,10 @@ pub(crate) async fn web_client(
             synopsis = html(&synopsis),
             rel_escaped = html(rel_str),
             lib_str = html(&lib_str),
+            folder_str = query
+                .folder
+                .map(|folder| folder.to_string())
+                .unwrap_or_default(),
         )
     } else {
         String::new()
@@ -7539,6 +7558,7 @@ pub(crate) async fn web_client(
       }}
       const row = document.createElement("div");
       row.className = "info-row";
+      row.id = `media-info-row-${{parent.children.length}}`;
       const label = document.createElement("span");
       label.className = "info-key";
       label.textContent = key.replaceAll("_", " ");
@@ -9346,7 +9366,26 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
             }
         }
     } else if path.is_file() {
-        info["Files"] = serde_json::json!([{ "Path": path.to_string_lossy() }]);
+        let media = media_snapshot(&s)
+            .iter()
+            .find(|media| {
+                media.path == path
+                    || media
+                        .path
+                        .strip_prefix(&root)
+                        .is_ok_and(|media_relative| media_relative == relative)
+            })
+            .cloned();
+        info["Files"] = serde_json::json!([{
+            "Path": path.to_string_lossy(),
+            "Size": media.as_ref().map(|media| media.size),
+            "Container": media.as_ref().map(|media| media.container.clone()),
+        }]);
+        if let Some(media) = media.as_ref() {
+            if let Some(technical) = media_info_for(&s, media).await {
+                info["Technical"] = technical_summary(&technical);
+            }
+        }
     } else {
         info["Directory"] = serde_json::json!(path.to_string_lossy());
     }
@@ -9357,9 +9396,11 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf()
     };
-    if let Some(sidecar) = read_sidecar_info(&directory).await {
-        if let Some(technical) = sidecar.get("technical") {
-            info["Technical"] = technical_summary(technical);
+    if info.get("Technical").is_none() {
+        if let Some(sidecar) = read_sidecar_info(&directory).await {
+            if let Some(technical) = sidecar.get("technical") {
+                info["Technical"] = technical_summary(technical);
+            }
         }
     }
     Json(info).into_response()
@@ -9827,11 +9868,6 @@ if (!window.__mplexShellBound) {
       }
     }
   });
-  window.document.addEventListener("submit", event => {
-    if (!(event.target instanceof HTMLFormElement) || event.target.id !== "match-drawer") return;
-    const status = event.target.querySelector("#match-status");
-    if (status) status.textContent = "Applying match…";
-  });
   window.document.addEventListener("keydown", event => {
     if (event.key === "Escape") {
       setDrawer(false);
@@ -10011,8 +10047,7 @@ pub(crate) fn global_topbar_for(show_theater: bool) -> String {
   </form>
   <div class="topbar-right">{theater_button}</div>
 </header><div id="mobile-drawer-backdrop" class="mobile-drawer-backdrop" aria-hidden="true"></div>"##
-    )
-    + r##"<script>
+    ) + r##"<script>
 if (!window.__mplexGlobalSearchBound) {
   window.__mplexGlobalSearchBound = true;
   let searchTimer;
@@ -10182,6 +10217,7 @@ fn metadata_text(metadata: Option<&serde_json::Value>, keys: &[&str]) -> Option<
 struct TrackSummary {
     display: String,
     full: String,
+    detail: String,
 }
 
 struct WatchDetail {
@@ -10381,6 +10417,10 @@ fn audio_track_summary(
     TrackSummary {
         full: display.clone(),
         display,
+        detail: groups
+            .first()
+            .map(|(detail, _)| detail.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -10423,7 +10463,11 @@ fn subtitle_track_summary(
     } else {
         full.clone()
     };
-    TrackSummary { display, full }
+    TrackSummary {
+        display,
+        full,
+        detail: String::new(),
+    }
 }
 
 fn genres_from_metadata(metadata: Option<&serde_json::Value>) -> std::collections::HashSet<String> {
@@ -10483,11 +10527,19 @@ fn watch_detail(
         .or_else(|| title_year(&media.title))
         .map(|year| year.to_string())
         .unwrap_or_else(|| "—".to_owned());
+    let audio_detail = audio.detail.clone();
     let audio = if audio.display.is_empty() {
         metadata_text(metadata, &["audio", "Audio", "audio_codec"])
             .unwrap_or_else(|| "—".to_owned())
     } else {
         audio.display.clone()
+    };
+    let video_codec = detail_codec(metadata, info);
+    let codec = match (video_codec.as_str(), audio_detail.as_str()) {
+        ("—", "") => "—".to_owned(),
+        ("—", audio) => audio.to_owned(),
+        (video, "") => video.to_owned(),
+        (video, audio) => format!("{video} • {audio}"),
     };
     let subtitles_display = if subtitles.display.is_empty() {
         metadata_text(metadata, &["subtitles", "Subtitles"]).unwrap_or_else(|| "—".to_owned())
@@ -10504,7 +10556,7 @@ fn watch_detail(
         year,
         runtime: detail_runtime(metadata, info),
         resolution: detail_resolution(metadata, info),
-        codec: detail_codec(metadata, info),
+        codec,
         genres: metadata_text(metadata, &["genres", "Genre"])
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "—".to_owned()),
@@ -10670,11 +10722,23 @@ fn watch_rail_markup(
         }
         candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
         for (_, _, media, relative, title, year) in candidates {
-            let href = format!(
-                "/?library={}&path={}",
-                library_index,
-                url_encode(&relative.to_string_lossy())
-            );
+            let folder = relative
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(""));
+            let href = if folder.as_os_str().is_empty() {
+                format!(
+                    "/?library={}&play={}",
+                    library_index,
+                    url_encode(&relative.to_string_lossy())
+                )
+            } else {
+                format!(
+                    "/?library={}&path={}&play={}",
+                    library_index,
+                    url_encode(&folder.to_string_lossy()),
+                    url_encode(&relative.to_string_lossy())
+                )
+            };
             let sub = year
                 .map(|year| year.to_string())
                 .unwrap_or_else(|| "Movie".to_owned());

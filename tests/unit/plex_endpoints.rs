@@ -293,6 +293,74 @@ async fn web_info_summarizes_technical_codec_and_bitrate() {
 }
 
 #[tokio::test]
+async fn web_info_includes_detailed_video_audio_and_subtitle_tracks() {
+    let fixture = fixture();
+    std::fs::write(
+        fixture.root.join("media/.hbgr/data.json"),
+        serde_json::json!({
+            "technical": {
+                "media": {
+                    "track": [
+                        {"@type": "General", "Format": "Matroska", "Duration": "3661", "FileSize": "123456789", "BitRate": "5000000", "Title": "Demo"},
+                        {"@type": "Video", "Format": "AVC", "Format_Profile": "High@L4.1", "Format_Level": "4.1", "Width": "1920", "Height": "1080", "FrameRate": "23.976", "BitRate": "4500000", "BitDepth": "10", "ColorSpace": "YUV", "ChromaSubsampling": "4:2:0", "HDR_Format": "HDR10", "ScanType": "Progressive", "DisplayAspectRatio": "1.778"},
+                        {"@type": "Audio", "Format": "AAC", "CodecID": "A_AAC", "Channels": "6", "ChannelLayout": "5.1", "SamplingRate": "48000", "BitRate": "384000", "Language": "en", "Title": "Surround", "Default": "Yes"},
+                        {"@type": "Audio", "Format": "E-AC-3", "CodecID": "A_EAC3", "Channels": "8", "ChannelLayout": "7.1", "SamplingRate": "48000", "BitRate": "640000", "Language": "ja", "Default": "No"},
+                        {"@type": "Text", "Format": "UTF-8", "CodecID": "S_TEXT/UTF8", "Language": "en", "Title": "English", "Default": "Yes"},
+                        {"@type": "Text", "Format": "UTF-8", "CodecID": "S_TEXT/UTF8", "Language": "es", "Title": "Spanish", "Forced": "No"}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/info?library=0&path=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(info["Files"][0]["Size"], 16);
+    assert_eq!(info["Files"][0]["Container"], "mkv");
+    assert_eq!(info["Technical"]["Overall bitrate"], "5000 kbps");
+    assert_eq!(info["Technical"]["Video profile"], "High@L4.1");
+    assert_eq!(info["Technical"]["Bit depth"], "10");
+    assert_eq!(info["Technical"]["HDR format"], "HDR10");
+    assert_eq!(info["Technical"]["Resolution"], "1920×1080");
+    assert_eq!(info["Technical"]["Audio language"], "English (en)");
+    assert_eq!(
+        info["Technical"]["Audio tracks"][0]["Language"],
+        "English (en)"
+    );
+    assert_eq!(info["Technical"]["Audio tracks"][0]["Channels"], "6");
+    assert_eq!(
+        info["Technical"]["Audio tracks"][0]["Channel layout"],
+        "5.1"
+    );
+    assert_eq!(
+        info["Technical"]["Audio tracks"][1]["Language"],
+        "Japanese (ja)"
+    );
+    assert_eq!(
+        info["Technical"]["Subtitle tracks"][0]["Codec ID"],
+        "S_TEXT/UTF8"
+    );
+    assert_eq!(
+        info["Technical"]["Subtitle tracks"][0]["Language"],
+        "English (en)"
+    );
+    assert_eq!(
+        info["Technical"]["Subtitle tracks"][1]["Language"],
+        "Spanish (es)"
+    );
+}
+
+#[tokio::test]
 async fn config_metadata_writes_preserve_technical_info() {
     let fixture = fixture();
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
@@ -7970,6 +8038,39 @@ async fn movie_fix_match_accepts_movie_paths_without_calling_tmdb() {
 }
 
 #[tokio::test]
+async fn movie_fix_match_accepts_movie_file_paths_inside_folders() {
+    let fixture = fixture();
+    let nested = fixture.root.join("media/Films/Nested.mkv");
+    std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    std::fs::write(&nested, b"0123456789abcdef").unwrap();
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut items = media.as_ref().clone();
+        items.push(Media {
+            id: "1-3".to_owned(),
+            title: "Nested".to_owned(),
+            path: nested,
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+        });
+        *media = Arc::new(items);
+    }
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/tv-match/search?library=0&path=Films%2FNested.mkv&query=Nested",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("Add a TMDB bearer token"));
+}
+
+#[tokio::test]
 async fn refresh_metadata_requires_and_preserves_existing_match() {
     let fixture = fixture();
     super::scan_library_inventory(&fixture.state, 0, true, false, false)
@@ -13840,9 +13941,14 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     assert!(body.contains("data-player-control=\"play-pause\""));
     assert!(body.contains("id=\"btn-player-theater\""));
     assert!(body.contains("id=\"btn-fullscreen\""));
-    assert!(body.contains("id=\"match-drawer\""));
-    assert!(body.contains("id=\"match-status\""));
-    assert!(body.contains("Applying match…"));
+    assert!(body.contains("id=\"btn-fix-match\""));
+    assert!(body.contains("data-fix-match"));
+    assert!(
+        body.contains("data-fix-match data-library=\"0\" data-folder=\"\" data-path=\"Demo.mkv\"")
+    );
+    assert!(body.contains("id=\"tv-fix-match-dialog\""));
+    assert!(!body.contains("id=\"match-drawer\""));
+    assert!(!body.contains("Applying match…"));
     assert!(body.contains("class=\"media-info-dialog\""));
     assert!(body.contains("aria-label=\"Close dialog\""));
     assert!(body.contains("title=\"Close\""));
@@ -13850,6 +13956,29 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     assert!(body.contains("window.__mplexToggleTheater"));
     assert!(body.contains("if (isTyping(event.target) || event.metaKey"));
     assert!(body.contains(".app-shell.theater-mode .secondary-rail { order: 4; }"));
+}
+
+#[tokio::test]
+async fn movie_file_path_without_play_opens_the_watch_page() {
+    let fixture = fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<div class=\"watch-grid\">"));
+    assert!(body.contains("id=\"player-card\""));
+    assert!(body.contains("id=\"movie-title\""));
 }
 
 #[tokio::test]
@@ -13902,7 +14031,7 @@ async fn watch_page_populates_detail_chips_and_track_lists() {
     assert!(
         body.contains(r#"<span id="meta-res" class="meta-chip accent tabular-nums">1080p</span>"#)
     );
-    assert!(body.contains(r#"<span id="meta-codec" class="meta-chip">H.264</span>"#));
+    assert!(body.contains(r#"<span id="meta-codec" class="meta-chip">H.264 • AAC 5.1</span>"#));
     assert!(body.contains(
         r#"<span id="poster-meta-audio" class="poster-meta-val" title="EN/JP AAC 5.1">EN/JP AAC 5.1</span>"#
     ));
@@ -13952,6 +14081,8 @@ async fn movie_watch_page_lists_related_movies() {
 
     assert!(body.contains("id=\"up-next-item-1-2\""));
     assert!(body.contains("Other Movie"));
+    assert!(body.contains("href=\"/?library=0&amp;play=Other.mkv\""));
+    assert!(!body.contains("href=\"/?library=0&amp;path=Other.mkv\""));
     assert!(body.contains("1 items"));
 }
 
