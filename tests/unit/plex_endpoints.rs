@@ -7483,7 +7483,8 @@ async fn hbweb_episode_uses_tmdb_details_still_and_show_banner() {
             .to_vec(),
     )
     .unwrap();
-    assert!(episode_body.contains("TMDB Episode Title"));
+    assert!(episode_body
+        .contains(r#"<h1 id="movie-title" class="movie-title">TMDB Episode Title</h1>"#));
     assert!(episode_body.contains("TMDB episode summary"));
     assert!(episode_body.contains("kind=banner"));
     assert!(episode_body.contains("<main style=\"background-size:cover"));
@@ -7562,7 +7563,8 @@ async fn hbweb_episode_metadata_and_still_use_config_storage() {
             .to_vec(),
     )
     .unwrap();
-    assert!(episode_body.contains("Config Episode Title"));
+    assert!(episode_body
+        .contains(r#"<h1 id="movie-title" class="movie-title">Config Episode Title</h1>"#));
     assert!(episode_body.contains("Config episode summary"));
 
     let still_response = send(
@@ -8067,9 +8069,8 @@ async fn tv_episode_view_uses_episode_description_in_the_shared_card_location() 
             .to_vec(),
     )
     .unwrap();
-    let panel = body.find("class=\"metadata-panel\"").unwrap();
-    let items = body.find("class=\"library\"").unwrap();
-    assert!(panel < items);
+    assert!(!body.contains("class=\"metadata-panel\""));
+    assert!(body.contains(r#"<h1 id="movie-title" class="movie-title">Pilot</h1>"#));
     assert!(body.contains("An episode description"));
     assert!(!body.contains("A season description"));
     assert!(!body.contains("A show description"));
@@ -8258,12 +8259,10 @@ async fn config_sidecar_metadata_renders_in_the_selected_movie_view() {
             .to_vec(),
     )
     .unwrap();
-    assert!(body.contains("<h2>Config Film</h2>"));
+    assert!(body.contains(r#"<h1 id="movie-title" class="movie-title">Config Film</h1>"#));
     assert!(body.contains("Stored film description"));
-    assert!(body.contains("2024-03-14"));
-    let cover = body.find("class=\"metadata-panel-cover\"").unwrap();
-    let title = body.find("<h2>Config Film</h2>").unwrap();
-    assert!(cover < title);
+    assert!(body.contains(r#"<span id="meta-year" class="meta-chip tabular-nums">2024</span>"#));
+    assert!(!body.contains("class=\"metadata-panel\""));
 }
 
 #[tokio::test]
@@ -14063,6 +14062,126 @@ async fn tv_watch_page_populates_detail_chips_from_episode_technical_info() {
         body.contains(r#"<span id="meta-res" class="meta-chip accent tabular-nums">1080p</span>"#)
     );
     assert!(body.contains(r#"<span id="meta-codec" class="meta-chip">H.265 • AAC Stereo</span>"#));
+    assert!(body.contains(r#"<h1 id="movie-title" class="movie-title">Pilot</h1>"#));
+    assert!(body
+        .contains(r#"<span id="meta-episode" class="meta-chip tabular-nums">EP: S01E01</span>"#));
+    assert!(!body.contains("class=\"below-theater-row\""));
+}
+
+#[tokio::test]
+async fn tv_episode_title_falls_back_to_series_and_episode() {
+    let fixture = tv_fixture();
+    let relative = "Example Show/Season 01/Example.Show.S01E02.1080p.mkv";
+    let path = fixture.root.join("media").join(relative);
+    std::fs::write(&path, b"0123456789abcdef").unwrap();
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut items = media.as_ref().clone();
+        items.push(Media {
+            id: "tv-9".to_owned(),
+            title: "1080p".to_owned(),
+            path,
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+        });
+        *media = Arc::new(items);
+    }
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/?library=0&path=Example%20Show%2FSeason%2001&episode={}",
+            super::url_encode(relative)
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains(r#"<h1 id="movie-title" class="movie-title">Example Show S01E02</h1>"#));
+}
+
+#[tokio::test]
+async fn book_overview_renders_from_the_id_link() {
+    let fixture = fixture();
+    let books_dir = fixture.root.join("books");
+    let book_path = books_dir.join("Author/Overview.epub");
+    std::fs::create_dir_all(book_path.parent().unwrap()).unwrap();
+    write_test_epub_named(&book_path, "Overview Title", "Test Author");
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.title == "Overview Title")
+        .expect("book catalog entry");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}&view=overview", book.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("overview-page"));
+    assert!(body.contains("Overview Title"));
+}
+
+#[tokio::test]
+async fn library_cards_keep_the_cover_menu_above_the_sidebar() {
+    let fixture = fixture();
+    let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("z-index: 80"));
+    assert!(body.contains("z-index: 81"));
+    assert!(body.contains("position: relative; z-index: 1"));
+}
+
+#[tokio::test]
+async fn tv_season_view_uses_show_cover_when_season_cover_is_missing() {
+    let fixture = tv_fixture();
+    let cover = fixture.root.join("media/Example Show/.hbgr/cover.jpg");
+    std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
+    std::fs::write(&cover, b"cover").unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show&season=1",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("metadata-panel-cover"));
+    assert!(body.contains("path=Example%20Show&amp;kind=cover"));
 }
 
 #[tokio::test]
@@ -14228,6 +14347,7 @@ async fn watch_page_populates_detail_chips_and_track_lists() {
             "metadata_json": {
                 "title": "Demo Movie",
                 "release_date": "2024-05-01",
+                "vote_average": 8.2,
                 "genres": [{"name": "Action"}, {"name": "Adventure"}]
             },
             "technical": {
@@ -14265,6 +14385,9 @@ async fn watch_page_populates_detail_chips_and_track_lists() {
 
     assert!(body.contains(r#"<h1 id="movie-title" class="movie-title">Demo Movie</h1>"#));
     assert!(body.contains(r#"<span id="meta-year" class="meta-chip tabular-nums">2024</span>"#));
+    assert!(body.contains(
+        r#"<span id="meta-rating" class="meta-chip tabular-nums" title="Rating">★ 8.2</span>"#
+    ));
     assert!(body.contains(r#"<span id="meta-runtime" class="meta-chip tabular-nums">1h 1m</span>"#));
     assert!(
         body.contains(r#"<span id="meta-res" class="meta-chip accent tabular-nums">1080p</span>"#)

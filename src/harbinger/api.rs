@@ -6104,28 +6104,51 @@ pub(crate) async fn web_client(
             .flatten();
         let selected_metadata = tv_show_view.then_some(show_metadata.as_ref()).flatten();
         let cover_url = if tv_show_view {
-            let config_cover = media_index
-                .iter()
-                .find(|media| media.path.starts_with(&show_metadata_directory))
-                .and_then(|media| {
-                    let (library_id, _) = media_library(&s, media)?;
-                    let media_key = database_media_key(library_id, &media.id);
-                    config_metadata_sidecar_path(&s, &media_key)
-                        .parent()
-                        .map(|directory| directory.join("cover.jpg"))
-                });
-            let media_cover_exists =
-                tokio::fs::metadata(show_metadata_directory.join(".hbgr/cover.jpg"))
-                    .await
-                    .is_ok();
-            let config_cover_exists = if let Some(path) = config_cover {
-                tokio::fs::metadata(path).await.is_ok()
-            } else {
-                false
-            };
-            (media_cover_exists || config_cover_exists)
+            group_cover_exists(&s, &media_index, &show_metadata_directory)
+                .await
                 .then(|| artwork_url(&relative, query.library, "cover"))
-        } else if !tv_season_view {
+        } else if tv_season_view {
+            let season = query
+                .season
+                .or_else(|| {
+                    relative
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(parse_tv_season_directory)
+                })
+                .unwrap_or(1);
+            let directory_is_season = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(parse_tv_season_directory)
+                .is_some();
+            let season_directory = if directory_is_season {
+                directory.clone()
+            } else {
+                tv_season_directory(&directory, season, &directory)
+            };
+            let season_relative = season_directory
+                .strip_prefix(&library_root)
+                .unwrap_or(&relative)
+                .to_path_buf();
+            let season_cover_exists = tokio::fs::metadata(season_directory.join(".hbgr/cover.jpg"))
+                .await
+                .is_ok();
+            let show_relative = relative
+                .components()
+                .next()
+                .map(|component| PathBuf::from(component.as_os_str()))
+                .unwrap_or_default();
+            let show_cover_exists =
+                group_cover_exists(&s, &media_index, &library_root.join(&show_relative)).await;
+            if season_cover_exists {
+                Some(artwork_url(&season_relative, query.library, "cover"))
+            } else if show_cover_exists {
+                Some(artwork_url(&show_relative, query.library, "cover"))
+            } else {
+                None
+            }
+        } else {
             media_index
                 .iter()
                 .filter(|media| {
@@ -6149,8 +6172,6 @@ pub(crate) async fn web_client(
                             .is_ok_and(|canonical| canonical == directory)
                 })
                 .map(|media| media_cover_url(&media.id))
-        } else {
-            None
         };
         let panel_directory = query
             .season
@@ -6234,11 +6255,16 @@ pub(crate) async fn web_client(
                         })
                 }
                 .unwrap_or_else(|| serde_json::json!({"name": format!("Season {season}")}));
-                panel = render_season_description_panel(
+                let season_panel = render_season_description_panel(
                     &season_metadata,
                     season,
                     show_metadata.as_ref(),
                 );
+                panel = if season_panel.is_empty() {
+                    metadata_cover_only(cover_url.as_deref())
+                } else {
+                    metadata_panel_with_cover(season_panel, cover_url.as_deref())
+                };
             }
         }
         panel
@@ -7211,14 +7237,12 @@ pub(crate) async fn web_client(
             None
         };
         let synopsis = if library_kind.as_deref() == Some("tv") {
-            episode_overview
-                .or_else(|| {
-                    metadata_text(
-                        watch_metadata.and_then(|metadata| metadata.get("mplex_episode_metadata")),
-                        &["overview", "description", "summary"],
-                    )
-                })
-                .or_else(|| metadata_text(watch_metadata, &["overview", "description", "summary"]))
+            episode_overview.or_else(|| {
+                metadata_text(
+                    watch_metadata.and_then(|metadata| metadata.get("mplex_episode_metadata")),
+                    &["overview", "description", "summary"],
+                )
+            })
         } else {
             metadata_text(
                 watch_metadata,
@@ -7243,6 +7267,24 @@ pub(crate) async fn web_client(
                 .unwrap_or_default(),
             url_encode(rel_str)
         );
+        let episode_chip = detail
+            .and_then(|detail| detail.episode.as_deref())
+            .map(|episode| {
+                format!(
+                    r#"<span id="meta-episode" class="meta-chip tabular-nums">{}</span>"#,
+                    html(episode)
+                )
+            })
+            .unwrap_or_default();
+        let rating_chip = detail
+            .and_then(|detail| detail.rating.as_deref())
+            .map(|rating| {
+                format!(
+                    r#"<span id="meta-rating" class="meta-chip tabular-nums" title="Rating">★ {}</span>"#,
+                    html(rating)
+                )
+            })
+            .unwrap_or_default();
         format!(
             r##"<section class="movie-info-strip" aria-label="Movie details and actions">
   <div class="info-header-row">
@@ -7250,9 +7292,11 @@ pub(crate) async fn web_client(
       <h1 id="movie-title" class="movie-title">{title}</h1>
       <div class="meta-badges-row">
         <span id="meta-year" class="meta-chip tabular-nums">{year}</span>
+        {rating_chip}
         <span id="meta-runtime" class="meta-chip tabular-nums">{duration}</span>
         <span id="meta-res" class="meta-chip accent tabular-nums">{resolution}</span>
         <span id="meta-codec" class="meta-chip">{codec_label}</span>
+        {episode_chip}
         <span id="meta-id" class="meta-chip tabular-nums">ID: {media_id}</span>
       </div>
     </div>
@@ -7276,6 +7320,8 @@ pub(crate) async fn web_client(
             duration = html(&duration),
             resolution = html(&resolution),
             codec_label = html(&codec_label),
+            episode_chip = episode_chip,
+            rating_chip = rating_chip,
             media_id = html(media_id),
             info_url = html(&info_url),
             marker_json = html(&watch_marker_json),
@@ -7299,7 +7345,6 @@ pub(crate) async fn web_client(
     {breadcrumb}
     {player}
     {movie_info_strip}
-    <div class="below-theater-row">{info}{heading}{sort}</div>
     <section class="library">{items}</section>
   </div>
   {rail}
@@ -7307,9 +7352,6 @@ pub(crate) async fn web_client(
             breadcrumb = breadcrumb_markup,
             player = player_article,
             movie_info_strip = movie_info_strip_markup,
-            info = info_panel,
-            heading = page_heading,
-            sort = sort_toolbar,
             items = items,
             rail = secondary_rail_markup
         )
@@ -7368,7 +7410,7 @@ pub(crate) async fn web_client(
     .sidebar-settings-group > summary::marker {{ content: ""; }}
     .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }}
     .sidebar-collapsed .sidebar-chevron {{ display: none; }}
-    main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; margin: 0 auto; padding: 2rem 1rem; }}
+    main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; margin: 0 auto; padding: 2rem 1rem; position: relative; z-index: 1; }}
     h1 {{ margin-top: 0; overflow-wrap: anywhere; }}
     .brand {{ color: inherit; text-decoration: none; }}
     .library {{ display: grid; grid-template-columns: repeat(auto-fill, minmax({}px, 1fr)); align-items: start; gap: 1rem; }}
@@ -7387,10 +7429,10 @@ pub(crate) async fn web_client(
     .media-card-progress {{ flex: 1 1 auto; min-width: 0; height: .3rem; border-radius: 999px; background: #374151; overflow: hidden; }}
     .media-card-progress span {{ display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2563eb, #22c55e); }}
     .media-card-percent {{ flex: 0 0 auto; color: #93c5fd; font-size: .68rem; line-height: 1; }}
-    .media-card-menu {{ position: absolute; right: 0; bottom: 0; z-index: 4; }}
+    .media-card-menu {{ position: absolute; right: 0; bottom: 0; z-index: 80; }}
     .media-card-menu summary {{ display: grid; min-width: 1.5rem; padding: .2rem .4rem; place-items: center; border: 0; border-radius: .35rem 0 0 0; color: #fff; background: rgba(17,24,39,.8); font-size: .85rem; font-weight: 700; line-height: 1; list-style: none; cursor: pointer; }}
     .media-card-menu summary::-webkit-details-marker {{ display: none; }}
-    .media-card-menu-items {{ position: absolute; right: 0; bottom: calc(100% + .35rem); display: grid; min-width: 12.5rem; gap: .2rem; padding: .35rem; border: 1px solid #374151; border-radius: .5rem; background: #111827; box-shadow: 0 8px 24px #0008; }}
+    .media-card-menu-items {{ position: absolute; right: 0; bottom: calc(100% + .35rem); z-index: 81; display: grid; min-width: 12.5rem; gap: .2rem; padding: .35rem; border: 1px solid #374151; border-radius: .5rem; background: #111827; box-shadow: 0 8px 24px #0008; }}
     .media-card-menu-items button {{ padding: .55rem .65rem; border: 0; border-radius: .3rem; color: #e5e7eb; background: transparent; font: inherit; font-size: .78rem; text-align: left; cursor: pointer; }}
     .media-card-menu-items button:hover {{ background: #263244; }}
     .tv-season {{ min-width: 0; }}
@@ -8838,7 +8880,7 @@ pub(crate) async fn media_info_panel(
         }
         return metadata_panel_with_cover(
             format!(
-                r#"<section class="metadata-panel"><h2>{}</h2>{}<div class="metadata-details">{}</div></section>"#,
+                r#"<section id="metadata-panel-info" class="metadata-panel"><h2>{}</h2>{}<div class="metadata-details">{}</div></section>"#,
                 html(title),
                 description,
                 details
@@ -8858,10 +8900,21 @@ pub(crate) fn metadata_panel_with_cover(panel: String, cover_artwork: Option<&st
         return panel;
     };
     format!(
-        r#"<div class="metadata-panel-layout"><img class="metadata-panel-cover" src="{}" alt="Cover artwork" onerror="this.parentElement.classList.add('metadata-panel-layout-no-cover');this.remove()">{}</div>"#,
+        r#"<div id="metadata-panel-layout" class="metadata-panel-layout"><img id="metadata-panel-cover" class="metadata-panel-cover" src="{}" alt="Cover artwork" onerror="this.parentElement.classList.add('metadata-panel-layout-no-cover');this.remove()">{}</div>"#,
         html(cover_artwork),
         panel
     )
+}
+
+pub(crate) fn metadata_cover_only(cover_artwork: Option<&str>) -> String {
+    cover_artwork
+        .map(|cover_artwork| {
+            format!(
+                r#"<div id="metadata-panel-layout" class="metadata-panel-layout"><img id="metadata-panel-cover" class="metadata-panel-cover" src="{}" alt="Cover artwork" onerror="this.parentElement.classList.add('metadata-panel-layout-no-cover');this.remove()"></div>"#,
+                html(cover_artwork)
+            )
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn render_tv_show_metadata_details(metadata: &serde_json::Value) -> String {
@@ -9007,7 +9060,7 @@ pub(crate) fn render_metadata_info_panel(
         })
         .collect::<String>();
     format!(
-        r#"<section class="metadata-panel"><h2>{}</h2>{}<div class="metadata-details">{}</div></section>"#,
+        r#"<section id="metadata-panel-details" class="metadata-panel"><h2>{}</h2>{}<div class="metadata-details">{}</div></section>"#,
         html(title),
         description,
         details
@@ -9040,11 +9093,38 @@ pub(crate) fn render_season_description_panel(
         r#"<div class="metadata-detail"><strong>season</strong><span>{season}</span></div>"#
     );
     format!(
-        r#"<section class="metadata-panel"><h2>{}</h2><p class="metadata-description">{}</p><div class="metadata-details">{}</div></section>"#,
+        r#"<section id="metadata-panel-season" class="metadata-panel"><h2>{}</h2><p class="metadata-description">{}</p><div class="metadata-details">{}</div></section>"#,
         html(&title),
         html(description),
         details
     )
+}
+
+async fn group_cover_exists(
+    state: &AppState,
+    media_index: &[Media],
+    directory: &std::path::Path,
+) -> bool {
+    if tokio::fs::metadata(directory.join(".hbgr/cover.jpg"))
+        .await
+        .is_ok()
+    {
+        return true;
+    }
+    let config_cover = media_index
+        .iter()
+        .find(|media| media.path.starts_with(directory))
+        .and_then(|media| {
+            let (library_id, _) = media_library(state, media)?;
+            let media_key = database_media_key(library_id, &media.id);
+            config_metadata_sidecar_path(state, &media_key)
+                .parent()
+                .map(|directory| directory.join("cover.jpg"))
+        });
+    match config_cover {
+        Some(path) => tokio::fs::metadata(path).await.is_ok(),
+        None => false,
+    }
 }
 
 async fn tv_episode_overview(
@@ -10372,6 +10452,8 @@ struct WatchDetail {
     audio: String,
     subtitles: String,
     subtitles_full: String,
+    episode: Option<String>,
+    rating: Option<String>,
 }
 
 fn metadata_year(metadata: Option<&serde_json::Value>) -> Option<u32> {
@@ -10384,6 +10466,29 @@ fn metadata_year(metadata: Option<&serde_json::Value>) -> Option<u32> {
         }
         if let Some(year) = value.as_u64().and_then(|year| u32::try_from(year).ok()) {
             return Some(year);
+        }
+    }
+    None
+}
+
+fn metadata_rating(metadata: Option<&serde_json::Value>) -> Option<String> {
+    for key in [
+        "vote_average",
+        "rating",
+        "audienceRating",
+        "audience_rating",
+    ] {
+        let Some(value) = metadata.and_then(|metadata| metadata.get(key)) else {
+            continue;
+        };
+        let Some(rating) = value
+            .as_f64()
+            .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
+        else {
+            continue;
+        };
+        if rating.is_finite() && rating > 0.0 {
+            return Some(format!("{rating:.1}"));
         }
     }
     None
@@ -10625,16 +10730,24 @@ fn genres_from_metadata(metadata: Option<&serde_json::Value>) -> std::collection
 }
 
 fn tv_next_episode_title(media: &Media, metadata: Option<&serde_json::Value>) -> String {
-    metadata_text(metadata, &["mplex_episode_title"])
+    metadata
+        .and_then(|metadata| metadata.get("mplex_episode_metadata"))
+        .and_then(|metadata| metadata.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(meaningful_episode_title)
         .or_else(|| {
-            metadata
-                .and_then(|metadata| metadata.get("mplex_episode_metadata"))
-                .and_then(|metadata| metadata.get("name"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
+            metadata_text(metadata, &["mplex_episode_title"])
+                .and_then(|title| meaningful_episode_title(&title))
         })
-        .or_else(|| metadata_text(metadata, &["title", "name"]))
-        .unwrap_or_else(|| tv_episode_display_name(&media.title))
+        .or_else(|| {
+            metadata_text(metadata, &["title", "name"])
+                .and_then(|title| meaningful_episode_title(&title))
+        })
+        .or_else(|| {
+            let display = tv_episode_display_name(&media.title);
+            meaningful_episode_title(&display).or_else(|| meaningful_episode_title(&media.title))
+        })
+        .unwrap_or_else(|| media.title.clone())
 }
 
 fn up_next_item(media: &Media, href: &str, title: &str, sub: &str) -> String {
@@ -10650,6 +10763,33 @@ fn up_next_item(media: &Media, href: &str, title: &str, sub: &str) -> String {
     )
 }
 
+fn meaningful_episode_title(title: &str) -> Option<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let tokens = title
+        .to_ascii_lowercase()
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    const PLACEHOLDERS: [&str; 24] = [
+        "1080p", "720p", "2160p", "480p", "4k", "x264", "x265", "h264", "h265", "hevc", "avc",
+        "web", "webrip", "webdl", "bluray", "brrip", "hdtv", "remux", "aac", "ac3", "eac3", "dts",
+        "proper", "repack",
+    ];
+    if tokens.is_empty()
+        || tokens.iter().all(|token| {
+            PLACEHOLDERS.contains(&token.as_str())
+                || token.chars().all(|character| character.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    Some(title.to_owned())
+}
+
 fn watch_detail(
     kind: &str,
     root: &std::path::PathBuf,
@@ -10659,10 +10799,46 @@ fn watch_detail(
     audio: &TrackSummary,
     subtitles: &TrackSummary,
 ) -> WatchDetail {
-    let title = if kind == "tv" {
-        tv_show_title(root, &media.path)
+    let (title, episode) = if kind == "tv" {
+        let show = tv_show_title(root, &media.path);
+        let episode = tv_episode_info(root, &media.path);
+        let episode_title = metadata
+            .and_then(|metadata| metadata.get("mplex_episode_metadata"))
+            .and_then(|metadata| metadata.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(meaningful_episode_title)
+            .or_else(|| {
+                metadata_text(metadata, &["mplex_episode_title"])
+                    .and_then(|title| meaningful_episode_title(&title))
+            })
+            .or_else(|| {
+                episode
+                    .as_ref()
+                    .and_then(|episode| episode.episode_title.as_deref())
+                    .and_then(meaningful_episode_title)
+            });
+        let label = episode.as_ref().map(|episode| {
+            match episode.episode_end.filter(|end| *end > episode.episode) {
+                Some(end) => format!(
+                    "EP: S{:02}E{:02}-E{:02}",
+                    episode.season, episode.episode, end
+                ),
+                None => format!("EP: S{:02}E{:02}", episode.season, episode.episode),
+            }
+        });
+        let title = match (episode_title, episode.as_ref()) {
+            (Some(title), _) => title,
+            (None, Some(episode)) => {
+                format!("{show} S{:02}E{:02}", episode.season, episode.episode)
+            }
+            (None, None) => show,
+        };
+        (title, label)
     } else {
-        metadata_text(metadata, &["title", "name"]).unwrap_or_else(|| media.title.clone())
+        (
+            metadata_text(metadata, &["title", "name"]).unwrap_or_else(|| media.title.clone()),
+            None,
+        )
     };
     let year = metadata_year(metadata)
         .or_else(|| title_year(&title))
@@ -10705,6 +10881,8 @@ fn watch_detail(
         audio,
         subtitles: subtitles_display,
         subtitles_full,
+        episode,
+        rating: metadata_rating(metadata),
     }
 }
 
@@ -11138,7 +11316,10 @@ pub(crate) fn tv_episode_card_labels(
         });
     let episode_number =
         episode.map(|episode| format!("S{} · E{}", episode.season, episode.episode));
-    (episode_title, episode_number)
+    (
+        episode_title.and_then(|title| meaningful_episode_title(&title)),
+        episode_number,
+    )
 }
 
 pub(crate) fn release_year(date: &str) -> Option<u32> {
