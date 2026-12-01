@@ -190,9 +190,10 @@ fn library_response(
         cards = r#"<p class="note empty-state" role="status">No books found in this library yet. Add EPUB, PDF, MOBI/AZW/AZW3, CBZ, or FB2 files to its folders and scan.</p>"#.to_owned();
     }
     let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page"><header class="books-header"><a data-spa-link href="/">← Home</a><h1>{name}</h1><p>{count} book{plural}</p></header><div class="books-grid">{cards}</div></main></div>{shell}{actions}{spa}</body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{global_topbar}{sidebar}<main class="books-page"><header class="books-header"><a data-spa-link href="/">← Home</a><h1>{name}</h1><p>{count} book{plural}</p></header><div class="books-grid">{cards}</div></main></div>{shell}{actions}{spa}</body></html>"#,
         name = html(library_name),
         style = format!("{}{}", crate::harbinger::app_shell_style(), books_style()),
+        global_topbar = crate::harbinger::global_topbar_markup(),
         sidebar = crate::harbinger::sidebar_nav_for(state, Path::new(""), Some(library_index)),
         shell = crate::harbinger::app_shell_script(),
         count = count,
@@ -463,7 +464,7 @@ async fn overview_response(
         crate::harbinger::media_card_action_script()
     );
     let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{sidebar}<main class="books-page overview-page" data-item-id="{item_id}" data-library="{library}" data-path="{path}" data-author="{author_name}"><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">by {author}</p>{series}{rating}{matched}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-media-info data-item-id="{item_id}" data-library="{library}" data-path="{path}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button><button type="button" class="button-secondary" data-set-cover>Set cover</button><button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style></head><body><div class="app-shell">{global_topbar}{sidebar}<main class="books-page overview-page" data-item-id="{item_id}" data-library="{library}" data-path="{path}" data-author="{author_name}"><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">by {author}</p>{series}{rating}{matched}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-media-info data-item-id="{item_id}" data-library="{library}" data-path="{path}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button><button type="button" class="button-secondary" data-set-cover>Set cover</button><button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
         title = html(&book.title),
         name = html(library_name),
         style = format!(
@@ -472,6 +473,7 @@ async fn overview_response(
             books_style(),
             overview_style()
         ),
+        global_topbar = crate::harbinger::global_topbar_markup(),
         sidebar = crate::harbinger::sidebar_nav_for(state, Path::new(""), Some(library_index)),
         shell = crate::harbinger::app_shell_script(),
         library = library_index,

@@ -5258,7 +5258,7 @@ async fn web_and_plex_clients_share_subtitle_selection() {
     )));
     assert!(!web_player.contains("Translate while playing"));
     assert!(web_player.contains("Generate bilingual subtitle"));
-    assert!(web_player.contains("class=\"translation-progress\""));
+    assert!(web_player.contains("class=\"translation-progress sr-only\""));
     assert!(web_player.contains("new WebSocket(subtitleSocketUrl)"));
     assert!(!web_player.contains("setInterval(syncSubtitleSelection, 3000)"));
     assert!(web_player.contains(
@@ -7653,18 +7653,22 @@ async fn home_page_search_returns_matching_media_and_empty_state() {
     assert!(body.contains("input, select, textarea { font-size: 16px; }"));
     assert!(body.contains("@media(max-width:700px){.harbinger-build-info{display:none}}"));
     assert!(
-        body.find("<aside class=\"sidebar\">").unwrap()
-            < body.find("class=\"global-topbar\"").unwrap()
+        body.find("class=\"global-topbar\"").unwrap()
+            < body.find("<aside class=\"sidebar\">").unwrap()
     );
-    assert!(body.find("<main").unwrap() < body.find("class=\"global-topbar\"").unwrap());
+    assert!(body.find("<aside class=\"sidebar\">").unwrap() < body.find("<main").unwrap());
     assert!(
-        body.contains("position:sticky;top:0;z-index:30;width:100%;min-height:0;margin:0 0 .65rem")
+        body.contains(".global-topbar { position: fixed; top: 0; left: 0; right: 0; z-index: 60;")
     );
-    assert!(body.contains(".global-topbar-form{position:relative;width:100%}"));
-    assert!(body.contains("min-height:2.15rem"));
-    assert!(body.contains("background:transparent;border-bottom:0"));
-    assert!(body.contains("background:rgba(17,24,39,.8)"));
-    assert!(body.contains(".with-global-topbar{padding-top:0!important}"));
+    assert!(body.contains(
+        ".global-topbar-form { position: relative; flex: 1 1 auto; width: 100%; max-width: 520px; }"
+    ));
+    assert!(body
+        .contains("#global-media-search { box-sizing: border-box; width: 100%; min-height: 36px;"));
+    assert!(body.contains("background: var(--hb-bg-glass); backdrop-filter: blur(14px);"));
+    assert!(body.contains("id=\"mobile-menu-btn\""));
+    assert!(!body.contains("id=\"btn-topbar-theater\""));
+    assert!(body.contains("class=\"brand-link\""));
     assert!(body.contains("/web/search?query="));
     assert!(!body.contains("id=\"media-search\""));
     assert!(body.contains("<h2>Search results</h2>"));
@@ -13798,4 +13802,52 @@ async fn saved_bilingual_sidecar_is_listed_once_and_its_stream_loads() {
     .unwrap();
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert!(body.contains("Xin chào"));
+}
+
+#[tokio::test]
+async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
+    let fixture = fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&play=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(body.contains("class=\"global-topbar\""));
+    assert!(body.contains("id=\"mobile-menu-btn\""));
+    assert!(body.contains("class=\"brand-link\""));
+    assert!(body.contains("id=\"global-media-search\""));
+    assert!(!body.contains("id=\"btn-topbar-theater\""));
+    assert!(body.contains("class=\"sidebar-version-compact\""));
+
+    assert!(body.contains("<div class=\"watch-grid\">"));
+    assert!(body.contains("class=\"primary-column\""));
+    assert!(body.contains("class=\"secondary-rail\""));
+    assert!(body.contains("id=\"player-card\""));
+    assert!(body.contains("id=\"stage-mode-badge\""));
+    assert!(body.contains("id=\"seek-bar\""));
+    assert!(body.contains("id=\"time-readout\""));
+    assert!(body.contains("data-player-control=\"play-pause\""));
+    assert!(body.contains("id=\"btn-player-theater\""));
+    assert!(body.contains("id=\"btn-fullscreen\""));
+    assert!(body.contains("id=\"match-drawer\""));
+    assert!(body.contains("id=\"match-status\""));
+    assert!(body.contains("Applying match…"));
+    assert!(body.contains("class=\"media-info-dialog\""));
+    assert!(body.contains("aria-label=\"Close dialog\""));
+    assert!(body.contains("title=\"Close\""));
+
+    assert!(body.contains("window.__mplexToggleTheater"));
+    assert!(body.contains("if (isTyping(event.target) || event.metaKey"));
+    assert!(body.contains(".app-shell.theater-mode .secondary-rail { order: 4; }"));
 }
