@@ -238,6 +238,8 @@ dialog.media-info-dialog > form button { width: 28px; height: 28px; min-height: 
 .dialog-cell { padding: 8px 10px; border: 1px solid var(--hb-border); border-radius: 6px; background: rgba(15, 20, 31, .85); }
 .dialog-cell span { display: block; color: var(--hb-text-muted); font-size: 10.5px; text-transform: uppercase; }
 .dialog-cell strong { color: var(--hb-text); font-size: 12.5px; }
+.media-card:hover, .media-card:focus-within { z-index: 70; transform: none; }
+dialog, #book-cover-dialog, #tv-fix-match-dialog { z-index: 200; }
 .dialog-footer { display: flex; justify-content: flex-end; padding: 0 16px 14px; }
 
 @media (max-width: 1024px) {
@@ -9961,7 +9963,7 @@ fn voice_language_options(selected: Option<&str>) -> String {
 
 pub(crate) fn app_shell_style() -> String {
     let mut style = format!(
-        r#":root {{ color-scheme: dark; }}
+        r#"<style>:root {{ color-scheme: dark; }}
 html {{ -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }}
 body {{ margin: 0; background: #111827; color: #f9fafb; }}
 a, button, summary, select {{ touch-action: manipulation; }}
@@ -9997,8 +9999,9 @@ main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; ma
 "#,
         SIDEBAR_MOBILE_CSS
     );
-    style.push_str(&universal_ui_style());
     style.push_str(crate::harbinger::cross_reference::style());
+    style.push_str("</style>");
+    style.push_str(&universal_ui_style());
     style
 }
 

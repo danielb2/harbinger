@@ -810,7 +810,7 @@ pub(crate) fn plex_server_registration_xml(
     let mut directories = String::new();
     let mut listed = 0usize;
     for (index, library) in libraries.iter().enumerate() {
-        if crate::harbinger::is_book_library(&library.kind) {
+        if matches!(library.kind.as_str(), "books" | "audiobooks") {
             continue;
         }
         listed += 1;
@@ -3468,6 +3468,7 @@ pub(crate) async fn plex_media_providers(State(state): State<AppState>) -> Respo
                 .libraries
                 .iter()
                 .enumerate()
+                .filter(|(_, library)| !matches!(library.kind.as_str(), "books" | "audiobooks"))
                 .map(|(index, library)| {
                     let section = index + 1;
                     let (_, scanned_at, library_updated_at) =
@@ -4311,7 +4312,7 @@ pub(crate) fn plex_section_metadata(
     let Some(library) = config.libraries.get(section.saturating_sub(1)).cloned() else {
         return metadata;
     };
-    if crate::harbinger::is_book_library(&library.kind) {
+    if matches!(library.kind.as_str(), "books" | "audiobooks") {
         return metadata;
     }
     let media_index = media_snapshot(state);
@@ -5216,7 +5217,7 @@ pub(crate) async fn plex_section(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if crate::harbinger::is_book_library(&library.kind) {
+    if matches!(library.kind.as_str(), "books" | "audiobooks") {
         return StatusCode::NOT_FOUND.into_response();
     }
     let uuid = plex_library_uuid(&state, &library.name, section);
@@ -6228,7 +6229,7 @@ pub(crate) async fn plex_library_all(
     let mut items = Vec::new();
     let media_index = media_snapshot(&state);
     for (index, library) in config.libraries.iter().enumerate() {
-        if crate::harbinger::is_book_library(&library.kind) {
+        if matches!(library.kind.as_str(), "books" | "audiobooks") {
             continue;
         }
         let section = index + 1;
@@ -9203,7 +9204,7 @@ pub(crate) fn plex_section_directories(state: &AppState) -> (usize, Vec<serde_js
         .iter()
         .enumerate()
         .filter(|(_, library)| {
-            library.enabled && !crate::harbinger::is_book_library(&library.kind)
+            library.enabled && !matches!(library.kind.as_str(), "books" | "audiobooks")
         })
         .map(|(index, library)| {
             let section = index + 1;
