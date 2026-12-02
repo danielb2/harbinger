@@ -1,0 +1,667 @@
+//! Shared `images` library support: file-type detection, background indexing
+//! (dimensions, EXIF taken-date, SHA-1 checksum), maintenance of the sync
+//! asset tables used by the Immich listener, and JPEG thumbnail generation.
+//!
+//! Originals are always served directly from the library folder; derived
+//! thumbnails are cached in the central data tree and never written into the
+//! media directory (`@rules.immich.immich_no_second_copy`,
+//! `@rules.harbinger.config_storage_read_only`).
+
+use crate::harbinger::{media_modified_at, media_snapshot, ConfigLibrary, Media, AppState};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chrono::Utc;
+use rusqlite::{params, Connection};
+use sha2::Digest;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tracing::warn;
+use uuid::Uuid;
+
+/// Fixed namespace for the stable UUIDs this server hands out to Immich
+/// clients. Asset and user identities are derived from Harbinger identifiers
+/// so they survive restarts without an extra mapping table.
+const IMMICH_NAMESPACE: Uuid = Uuid::from_u128(0x68617262_696e6765_722d696d_6d696368);
+
+pub(crate) fn is_image_library(kind: &str) -> bool {
+    kind == "images"
+}
+
+/// Image files that an `images` library turns into media items.
+pub(crate) fn image_media_type(path: &Path) -> Option<(&'static str, &'static str)> {
+    match path
+        .extension()
+        .and_then(|x| x.to_str())
+        .map(|x| x.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => Some(("jpeg", "image/jpeg")),
+        Some("png") => Some(("png", "image/png")),
+        Some("webp") => Some(("webp", "image/webp")),
+        Some("gif") => Some(("gif", "image/gif")),
+        Some("bmp") => Some(("bmp", "image/bmp")),
+        Some("tif") | Some("tiff") => Some(("tiff", "image/tiff")),
+        Some("heic") | Some("heif") | Some("hif") => Some(("heic", "image/heif")),
+        Some("avif") => Some(("avif", "image/avif")),
+        _ => None,
+    }
+}
+
+/// The configured library kind decides which files on disk are media: video
+/// containers for the video kinds, images for `images` libraries.
+pub(crate) fn library_item_type(kind: &str, path: &Path) -> Option<(&'static str, &'static str)> {
+    if is_image_library(kind) {
+        image_media_type(path)
+    } else {
+        crate::harbinger::media_type(path)
+    }
+}
+
+/// Stable UUID for the single Harbinger user as seen by Immich clients.
+pub(crate) fn immich_user_id() -> Uuid {
+    Uuid::new_v5(&IMMICH_NAMESPACE, "harbinger:user:admin".as_bytes())
+}
+
+/// Stable UUID for one media item as seen by Immich clients.
+pub(crate) fn immich_asset_id(media_key: &str) -> Uuid {
+    Uuid::new_v5(&IMMICH_NAMESPACE, format!("harbinger:asset:admin:{media_key}").as_bytes())
+}
+
+/// A fresh time-ordered UUIDv7 — the monotonically increasing sync "now" id.
+pub(crate) fn immich_now_id() -> Uuid {
+    Uuid::now_v7()
+}
+
+#[derive(Clone)]
+pub(crate) struct ImageInfo {
+    pub(crate) width: i64,
+    pub(crate) height: i64,
+    pub(crate) taken_at: i64,
+    pub(crate) checksum: String,
+}
+
+/// Read the cached index for a file when it is still valid (same size and
+/// modification time as when it was indexed).
+pub(crate) fn image_info_read(connection: &Connection, media: &Media) -> Option<ImageInfo> {
+    let row = connection
+        .query_row(
+            "SELECT width, height, taken_at, checksum, file_size, modified FROM image_info WHERE media_key = ?1",
+            [media.id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            },
+        )
+        .ok()?;
+    let (width, height, taken_at, checksum, file_size, stored_modified) = row;
+    if width <= 0 || checksum.is_empty() {
+        return None;
+    }
+    if file_size as u64 != media.size || stored_modified != media_modified_at(media) as i64 {
+        return None;
+    }
+    Some(ImageInfo {
+        width,
+        height,
+        taken_at,
+        checksum,
+    })
+}
+
+fn exif_ascii(value: &exif::Value) -> Option<String> {
+    match value {
+        exif::Value::Ascii(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                text.push_str(&String::from_utf8_lossy(part));
+            }
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+/// Best-effort EXIF taken date (EXIF DateTimeOriginal, falling back to the
+/// TIFF DateTime), then to the file modification time. Never fails: photos
+/// without readable EXIF still need a timeline date.
+fn image_taken_at(path: &Path, fallback: i64) -> i64 {
+    let Ok(file) = std::fs::File::open(path) else {
+        return fallback;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
+        return fallback;
+    };
+    let mut original = None;
+    let mut plain = None;
+    for field in exif.fields() {
+        match field.tag {
+            exif::Tag::DateTimeOriginal if original.is_none() => {
+                original = exif_ascii(&field.value);
+            }
+            exif::Tag::DateTime if plain.is_none() => {
+                plain = exif_ascii(&field.value);
+            }
+            _ => {}
+        }
+    }
+    let Some(text) = original.or(plain) else {
+        return fallback;
+    };
+    let text = text.trim();
+    // EXIF stores "YYYY:MM:DD HH:MM:SS" in the camera timezone (no offset).
+    if let Ok(parsed) = chrono::NaiveDateTime::parse_from_str(text, "%Y:%m:%d %H:%M:%S") {
+        let seconds = parsed.and_utc().timestamp();
+        return seconds;
+    }
+    fallback
+}
+
+fn file_sha1_base64(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = sha1::Sha1::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(BASE64.encode(hasher.finalize()))
+}
+
+fn image_dimensions(path: &Path) -> Option<(i64, i64)> {
+    let size = imagesize::size(path).ok()?;
+    let width = size.width as i64;
+    let height = size.height as i64;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn image_info_store(connection: &Connection, media: &Media, info: &ImageInfo) {
+    let modified = media_modified_at(media) as i64;
+    let _ = connection.execute(
+        "INSERT INTO image_info (media_key, width, height, taken_at, checksum, indexed_at, file_size, modified)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(media_key) DO UPDATE SET width = excluded.width, height = excluded.height, taken_at = excluded.taken_at, checksum = excluded.checksum, indexed_at = excluded.indexed_at, file_size = excluded.file_size, modified = excluded.modified",
+        params![
+            media.id,
+            info.width,
+            info.height,
+            info.taken_at,
+            info.checksum,
+            Utc::now().timestamp(),
+            media.size as i64,
+            modified
+        ],
+    );
+}
+
+/// Background index for a set of image files: dimensions, EXIF taken date,
+/// and SHA-1 checksum for every file that is not fully indexed yet. Bounded
+/// concurrency keeps a large first scan from fanning out unbounded file
+/// work (`@rules.harbinger.interactive_priority`).
+pub(crate) fn spawn_image_indexing(state: AppState, items: Vec<Media>) {
+    if items.is_empty() {
+        return;
+    }
+    let limit = Arc::new(Semaphore::new(4));
+    tokio::spawn(async move {
+        let mut handles = Vec::new();
+        for item in items {
+            let state = state.clone();
+            let limit = limit.clone();
+            let path = item.path.clone();
+            let id = item.id.clone();
+            let size = item.size;
+            handles.push(tokio::spawn(async move {
+                if limit.acquire_owned().await.is_err() {
+                    return;
+                }
+                let blocking_path = path.clone();
+                let Ok(result) = tokio::task::spawn_blocking(move || {
+                    let modified = std::fs::metadata(&blocking_path)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_secs() as i64)
+                        .unwrap_or_default();
+                    let checksum = file_sha1_base64(&blocking_path)?;
+                    let (width, height) = image_dimensions(&blocking_path)?;
+                    let taken_at = image_taken_at(&blocking_path, modified);
+                    Some((checksum, width, height, taken_at, modified))
+                })
+                .await
+                else {
+                    return;
+                };
+                let Some((checksum, width, height, taken_at, modified)) = result else {
+                    return;
+                };
+                let info = ImageInfo {
+                    width,
+                    height,
+                    taken_at,
+                    checksum,
+                };
+                let media = Media {
+                    id,
+                    title: String::new(),
+                    path,
+                    size,
+                    container: String::new(),
+                    mime: String::new(),
+                    metadata_revision: 0,
+                };
+                if let Ok(connection) = state.db.lock() {
+                    image_info_store(&connection, &media, &info);
+                    // Refresh the sync row so clients see the new index data.
+                    let _ = connection.execute(
+                        "UPDATE sync_asset SET update_id = ?1, checksum = ?2, width = ?3, height = ?4, file_created_at = ?5, modified = ?6 WHERE media_key = ?7",
+                        params![
+                            Uuid::now_v7().to_string(),
+                            info.checksum,
+                            info.width,
+                            info.height,
+                            info.taken_at,
+                            modified,
+                            media.id
+                        ],
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+        let _ = reconcile_sync_assets(&state);
+    });
+}
+
+static IMAGE_THUMBNAIL_LIMIT: Semaphore = Semaphore::const_new(2);
+static IMAGE_THUMBNAIL_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+fn image_thumb_cache_path(state: &AppState, media: &Media, max_dimension: u32) -> PathBuf {
+    let config_dir = state
+        .config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("config"));
+    let cache_key = format!(
+        "{:x}",
+        sha2::Sha256::digest(format!(
+            "photo:v1:{}:{}:{}:{}",
+            media.id,
+            media.size,
+            media_modified_at(media),
+            max_dimension
+        ))
+    );
+    crate::media_store::object_dir(config_dir, "config", Path::new(""), &media.id)
+        .join("derived")
+        .join(format!("{cache_key}.jpg"))
+}
+
+/// Generate or read a cached JPEG thumbnail (scaled into `max_dimension`)
+/// for an image. Returns `None` when the source cannot be processed (for
+/// example HEIC without FFmpeg support); callers then serve the original.
+pub(crate) async fn image_thumb_jpeg(
+    state: &AppState,
+    media: &Media,
+    max_dimension: u32,
+) -> Option<Vec<u8>> {
+    let cache_path = image_thumb_cache_path(state, media, max_dimension);
+    if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+        return Some(bytes);
+    }
+    let lock = {
+        let locks = IMAGE_THUMBNAIL_LOCKS.get_or_init(Default::default);
+        let mut locks = locks.lock().ok()?;
+        locks
+            .entry(cache_path.as_path().to_path_buf())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let guard = lock.lock().await;
+    if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+        drop(guard);
+        release_image_thumb_lock(cache_path.as_path(), &lock);
+        return Some(bytes);
+    }
+    let result = async {
+        let _permit = IMAGE_THUMBNAIL_LIMIT.acquire().await.ok()?;
+        let ffmpeg = std::env::var("HARBINGER_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
+        let temporary = cache_path
+            .with_extension(format!("jpg.{}", std::process::id()));
+        let mut command = tokio::process::Command::new(&ffmpeg);
+        command
+            .arg("-nostdin")
+            .arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-threads")
+            .arg("1")
+            .arg("-i")
+            .arg(&media.path)
+            .arg("-vf")
+            .arg(format!(
+                "scale='min({max_dimension},iw)':'min({max_dimension},ih)':force_original_aspect_ratio=decrease"
+            ))
+            .arg("-q:v")
+            .arg("4")
+            .arg("-frames:v")
+            .arg("1")
+            .arg(&temporary);
+        let output = command.output().await.ok()?;
+        if !output.status.success() {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            warn!(
+                ffmpeg = %ffmpeg,
+                path = %media.path.display(),
+                "thumbnail generation failed"
+            );
+            return None;
+        }
+        let bytes = tokio::fs::read(&temporary).await.ok()?;
+        if tokio::fs::rename(&temporary, &cache_path).await.is_err() {
+            let _ = tokio::fs::remove_file(&temporary).await;
+        }
+        Some(bytes)
+    }
+    .await;
+    drop(guard);
+    release_image_thumb_lock(cache_path.as_path(), &lock);
+    result
+}
+
+fn release_image_thumb_lock(cache_path: &Path, lock: &Arc<tokio::sync::Mutex<()>>) {
+    if Arc::strong_count(lock) != 2 {
+        return;
+    }
+    if let Ok(mut locks) = IMAGE_THUMBNAIL_LOCKS.get_or_init(Default::default).lock() {
+        locks.remove(cache_path);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SyncAssetRow {
+    pub(crate) asset_id: String,
+    pub(crate) update_id: String,
+    pub(crate) checksum: String,
+    pub(crate) original_filename: String,
+    pub(crate) width: i64,
+    pub(crate) height: i64,
+    pub(crate) file_created_at: i64,
+    pub(crate) file_modified_at: i64,
+    pub(crate) created_at: i64,
+    pub(crate) file_size: i64,
+}
+
+pub(crate) struct SyncAssetDelete {
+    pub(crate) create_id: String,
+    pub(crate) asset_id: String,
+}
+
+/// Keep the sync asset tables in line with the current inventory: insert
+/// assets that are not present yet, move gone or now-hidden assets to the
+/// delete audit, and refresh change markers when a file changed on disk.
+/// Set-based SQL keeps this cheap even for large libraries
+/// (`@rules.harbinger.no_request_storms`).
+pub(crate) fn reconcile_sync_assets(state: &AppState) -> Result<(), String> {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return Err("Configuration is unavailable".to_owned());
+    };
+    let Ok(connection) = state.db.lock() else {
+        return Err("Media database is unavailable".to_owned());
+    };
+    let media_index = media_snapshot(state);
+    let desired: Vec<Media> = config
+        .libraries
+        .iter()
+        .filter(|library| library.enabled && is_image_library(&library.kind))
+        .flat_map(|library| media_index.iter().filter(|media| media_in_library(media, library)))
+        .cloned()
+        .collect();
+    let desired_keys: HashSet<String> = desired.iter().map(|media| media.id.clone()).collect();
+    let mut statement = connection
+        .prepare("SELECT media_key, asset_id, modified, file_size FROM sync_asset")
+        .map_err(|error| format!("Could not read sync assets: {error}"))?;
+    let existing: HashMap<String, (String, i64, i64)> = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|error| format!("Could not read sync assets: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|(key, asset_id, modified, file_size)| (key, (asset_id, modified, file_size)))
+        .collect();
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| format!("Could not start sync transaction: {error}"))?;
+    for media in &desired {
+        let modified = media_modified_at(media) as i64;
+        match existing.get(&media.id) {
+            Some((_asset_id, stored_modified, stored_size)) => {
+                if *stored_modified != modified || *stored_size as u64 != media.size {
+                    let _ = transaction.execute(
+                        "UPDATE sync_asset SET update_id = ?1, modified = ?2, file_size = ?3 WHERE media_key = ?4",
+                        params![Uuid::now_v7().to_string(), modified, media.size as i64, media.id],
+                    );
+                }
+            }
+            None => {
+                let info = image_info_read(&transaction, media);
+                let (width, height, taken_at, checksum) = match info {
+                    Some(info) => (info.width, info.height, info.taken_at, info.checksum),
+                    None => (0, 0, modified, String::new()),
+                };
+                let filename = media
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| media.title.clone());
+                let _ = transaction.execute(
+                    "INSERT INTO sync_asset (asset_id, update_id, create_id, media_key, owner_id, checksum, original_filename, width, height, file_created_at, file_modified_at, created_at, modified, file_size)
+                     VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9, ?10, ?11)",
+                    params![
+                        immich_asset_id(&media.id).to_string(),
+                        Uuid::now_v7().to_string(),
+                        media.id,
+                        immich_user_id().to_string(),
+                        checksum,
+                        filename,
+                        width,
+                        height,
+                        taken_at,
+                        modified,
+                        media.size as i64
+                    ],
+                );
+            }
+        }
+    }
+    for (media_key, (asset_id, _, _)) in existing.iter() {
+        if desired_keys.contains(media_key) {
+            continue;
+        }
+        let _ = transaction.execute(
+            "INSERT INTO sync_asset_audit (create_id, asset_id, media_key) VALUES (?1, ?2, ?3)
+             ON CONFLICT(asset_id) DO UPDATE SET create_id = excluded.create_id, media_key = excluded.media_key",
+            params![Uuid::now_v7().to_string(), asset_id, media_key],
+        );
+        let _ = transaction.execute(
+            "DELETE FROM sync_asset WHERE media_key = ?1",
+            [media_key],
+        );
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("Could not commit sync assets: {error}"))?;
+    Ok(())
+}
+
+/// Whether a media item belongs to the given library.
+pub(crate) fn media_in_library(media: &Media, library: &ConfigLibrary) -> bool {
+    crate::harbinger::media_in_library(media, library)
+}
+
+/// Snapshot the sync asset tables for one stream: current assets ordered by
+/// `update_id`, and the delete audit.
+pub(crate) fn sync_asset_view(
+    state: &AppState,
+) -> Result<(Vec<SyncAssetRow>, Vec<SyncAssetDelete>), String> {
+    let Ok(connection) = state.db.lock() else {
+        return Err("Media database is unavailable".to_owned());
+    };
+    let mut statement = connection
+        .prepare(
+            "SELECT asset_id, update_id, checksum, original_filename, width, height, file_created_at, file_modified_at, created_at, file_size
+             FROM sync_asset ORDER BY update_id",
+        )
+        .map_err(|error| format!("Could not read sync assets: {error}"))?;
+    let assets = statement
+        .query_map([], |row| {
+            Ok(SyncAssetRow {
+                asset_id: row.get(0)?,
+                update_id: row.get(1)?,
+                checksum: row.get(2)?,
+                original_filename: row.get(3)?,
+                width: row.get(4)?,
+                height: row.get(5)?,
+                file_created_at: row.get(6)?,
+                file_modified_at: row.get(7)?,
+                created_at: row.get(8)?,
+                file_size: row.get(9)?,
+            })
+        })
+        .map_err(|error| format!("Could not read sync assets: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let mut delete_statement = connection
+        .prepare("SELECT create_id, asset_id FROM sync_asset_audit ORDER BY create_id")
+        .map_err(|error| format!("Could not read sync deletes: {error}"))?;
+    let deletes = delete_statement
+        .query_map([], |row| {
+            Ok(SyncAssetDelete {
+                create_id: row.get(0)?,
+                asset_id: row.get(1)?,
+            })
+        })
+        .map_err(|error| format!("Could not read sync deletes: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    Ok((assets, deletes))
+}
+
+pub(crate) fn sync_checkpoint_store(
+    state: &AppState,
+    session_id: &str,
+    entity_type: &str,
+    ack: &str,
+) {
+    if let Ok(connection) = state.db.lock() {
+        let _ = connection.execute(
+            "INSERT INTO sync_checkpoint (session_id, entity_type, ack) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id, entity_type) DO UPDATE SET ack = excluded.ack",
+            params![session_id, entity_type, ack],
+        );
+    }
+}
+
+pub(crate) fn sync_checkpoint_get(state: &AppState, session_id: &str) -> HashMap<String, String> {
+    let Ok(connection) = state.db.lock() else {
+        return HashMap::new();
+    };
+    let mut result = HashMap::new();
+    if let Ok(mut statement) = connection.prepare(
+        "SELECT entity_type, ack FROM sync_checkpoint WHERE session_id = ?1",
+    ) {
+        if let Ok(rows) = statement.query_map([session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for row in rows {
+                let Ok((entity_type, ack)) = row else { continue };
+                result.insert(entity_type, ack);
+            }
+        }
+    }
+    result
+}
+
+pub(crate) fn sync_checkpoint_delete(state: &AppState, session_id: &str, types: &[&str]) {
+    if let Ok(connection) = state.db.lock() {
+        for entity_type in types {
+            let _ = connection.execute(
+                "DELETE FROM sync_checkpoint WHERE session_id = ?1 AND entity_type = ?2",
+                params![session_id, entity_type],
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_type_detection_covers_common_formats() {
+        assert_eq!(
+            image_media_type(Path::new("a/b/photo.JPG")),
+            Some(("jpeg", "image/jpeg"))
+        );
+        assert_eq!(
+            image_media_type(Path::new("a/b/photo.png")),
+            Some(("png", "image/png"))
+        );
+        assert_eq!(
+            image_media_type(Path::new("a/b/photo.heic")),
+            Some(("heic", "image/heif"))
+        );
+        assert_eq!(
+            image_media_type(Path::new("a/b/photo.hif")),
+            Some(("heic", "image/heif"))
+        );
+        assert_eq!(image_media_type(Path::new("a/b/video.mp4")), None);
+        assert_eq!(image_media_type(Path::new("a/b/notes.txt")), None);
+    }
+
+    #[test]
+    fn library_item_type_is_kind_aware() {
+        assert_eq!(
+            library_item_type("images", Path::new("a/photo.jpg")),
+            Some(("jpeg", "image/jpeg"))
+        );
+        // A photo file inside a movie library must not become media.
+        assert_eq!(library_item_type("movie", Path::new("a/poster.jpg")), None);
+        assert_eq!(
+            library_item_type("movie", Path::new("a/movie.mp4")),
+            Some(("mp4", "video/mp4"))
+        );
+        assert_eq!(library_item_type("images", Path::new("a/movie.mp4")), None);
+    }
+
+    #[test]
+    fn immich_ids_are_stable_and_well_formed() {
+        let first = immich_asset_id("3-7");
+        let second = immich_asset_id("3-7");
+        assert_eq!(first, second);
+        assert_ne!(first, immich_asset_id("3-8"));
+        assert!(!first.is_nil());
+        assert_eq!(immich_user_id().to_string().len(), 36);
+    }
+}

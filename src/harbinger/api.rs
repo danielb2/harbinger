@@ -3311,10 +3311,15 @@ pub(crate) async fn scan_media_metadata(
         return settings_error("Library has no folders");
     };
     let path = match web_path(&state, root, &relative).await {
-        Ok(path) if path.is_file() && media_type(&path).is_some() => path,
+        Ok(path)
+            if path.is_file()
+                && crate::harbinger::images::library_item_type(&library.kind, &path).is_some() =>
+        {
+            path
+        }
         _ => return settings_error("Media file does not exist"),
     };
-    let Ok(files) = scan_media(root).await else {
+    let Ok(files) = scan_media(root, &library.kind).await else {
         return settings_error("Library could not be scanned");
     };
     let Some(media) = files.into_iter().find(|media| media.path == path) else {
@@ -3527,7 +3532,7 @@ pub(crate) async fn create_library(
         }
     }
     let kind = match kind.as_str() {
-        "movie" | "tv" | "audiobooks" | "books" | "other" => kind,
+        "movie" | "tv" | "images" | "audiobooks" | "books" | "other" => kind,
         _ => return library_form_response(&headers, "Invalid library type"),
     };
     let name = name.trim();
@@ -11988,6 +11993,28 @@ pub(crate) fn users_exist(state: &AppState) -> bool {
         .unwrap_or(false)
 }
 
+/// Verify a password against the Harbinger administrator hash. Shared by the
+/// web login and the Immich-compatible login (which asks for an email plus
+/// the account password).
+pub(crate) fn admin_password_valid(state: &AppState, password: &str) -> bool {
+    let Some(hash) = state.db.lock().ok().and_then(|db| {
+        db.query_row(
+            "SELECT password_hash FROM web_admin WHERE id = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    }) else {
+        return false;
+    };
+    let Ok(parsed) = PasswordHash::new(&hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
 pub(crate) fn web_session_valid(state: &AppState, headers: &HeaderMap) -> bool {
     let token = headers
         .get(header::COOKIE)
@@ -13535,6 +13562,7 @@ pub(crate) async fn api_web_settings(State(state): State<AppState>) -> Response 
             "libraryKinds": [
                 serde_json::json!({ "value": "movie", "label": "Movies", "emoji": "🎬" }),
                 serde_json::json!({ "value": "tv", "label": "TV Shows", "emoji": "📺" }),
+                serde_json::json!({ "value": "images", "label": "Images", "emoji": "🖼️" }),
                 serde_json::json!({ "value": "audiobooks", "label": "Audiobooks", "emoji": "🎧" }),
                 serde_json::json!({ "value": "books", "label": "Books", "emoji": "📚" }),
                 serde_json::json!({ "value": "other", "label": "Other", "emoji": "📁" })

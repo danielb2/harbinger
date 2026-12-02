@@ -6,6 +6,8 @@ mod audiobookshelf;
 mod books;
 #[path = "harbinger/main.rs"]
 mod harbinger;
+#[path = "immich/main.rs"]
+mod immich;
 #[path = "media_store.rs"]
 pub(crate) mod media_store;
 #[path = "plex/main.rs"]

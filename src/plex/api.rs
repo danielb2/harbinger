@@ -4312,7 +4312,10 @@ pub(crate) fn plex_section_metadata(
     let Some(library) = config.libraries.get(section.saturating_sub(1)).cloned() else {
         return metadata;
     };
-    if matches!(library.kind.as_str(), "books" | "audiobooks") {
+    if matches!(
+        library.kind.as_str(),
+        "books" | "audiobooks" | "images"
+    ) {
         return metadata;
     }
     let media_index = media_snapshot(state);
@@ -6404,6 +6407,9 @@ pub(crate) async fn plex_all(
     if library.kind == "tv" {
         return plex_tv_all(&s, section, library, &headers, &query, &uri).await;
     }
+    if library.kind == "images" {
+        return plex_photo_all(&s, section, library, &headers, &query, &uri).await;
+    }
     let media_index = media_snapshot(&s);
     let mut media = media_index
         .iter()
@@ -6478,6 +6484,88 @@ pub(crate) async fn plex_all(
     let mut container =
         plex_library_media_container(&library, section, &uuid, count, offset, total);
     container["Metadata"] = serde_json::json!(metadata);
+    let mut response = plex_json(serde_json::json!({"MediaContainer": container}));
+    response.headers_mut().insert(
+        "X-Plex-Container-Start",
+        HeaderValue::from_str(&offset.to_string()).expect("numeric header value"),
+    );
+    response.headers_mut().insert(
+        "X-Plex-Container-Total-Size",
+        HeaderValue::from_str(&total.to_string()).expect("numeric header value"),
+    );
+    response
+}
+
+/// Contents of a photos section: listed directly from the filesystem,
+/// newest first like Plex's own pictures libraries. No video inspection
+/// runs on this render path (`@rules.harbinger.no_request_storms`).
+pub(crate) async fn plex_photo_all(
+    state: &AppState,
+    section: usize,
+    library: ConfigLibrary,
+    headers: &HeaderMap,
+    query: &BTreeMap<String, String>,
+    uri: &Uri,
+) -> Response {
+    let media_index = media_snapshot(state);
+    let mut media = media_index
+        .iter()
+        .filter(|media| media_in_library(media, &library))
+        .collect::<Vec<_>>();
+    let requested_sort = query.get("sort").map(String::as_str).unwrap_or_default();
+    let sort_key = requested_sort
+        .split(',')
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default();
+    let explicit = requested_sort.split(',').next();
+    let descending = if requested_sort.is_empty() {
+        // Photos default to newest-first (like Plex's pictures library).
+        true
+    } else {
+        explicit.is_some_and(|sort| sort.ends_with(":desc"))
+    };
+    if requested_sort.is_empty() || sort_key == "addedAt" {
+        media.sort_by(|left, right| {
+            let ordering = media_modified_at(left).cmp(&media_modified_at(right));
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        });
+    } else {
+        media.sort_by(|left, right| {
+            let ordering = left
+                .title
+                .to_lowercase()
+                .cmp(&right.title.to_lowercase());
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        });
+    }
+    let total = media.len();
+    let uuid = plex_library_uuid(state, &library.name, section);
+    let (offset, end) = plex_container_page(headers, uri)
+        .map(|(requested_offset, requested_size)| {
+            let offset = requested_offset.min(total);
+            (offset, offset.saturating_add(requested_size).min(total))
+        })
+        .unwrap_or((0, total));
+    let items = media
+        .iter()
+        .skip(offset)
+        .take(end.saturating_sub(offset))
+        .map(|item| plex_photo_json(item, section, &library))
+        .collect::<Vec<_>>();
+    let mut container =
+        plex_library_media_container(&library, section, &uuid, items.len(), offset, total);
+    container["Metadata"] = serde_json::json!(items);
     let mut response = plex_json(serde_json::json!({"MediaContainer": container}));
     response.headers_mut().insert(
         "X-Plex-Container-Start",
@@ -7074,6 +7162,13 @@ pub(crate) async fn plex_item(
     let Some((section, library)) = media_library(&s, &media) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if library.kind == "images" {
+        let uuid = plex_library_uuid(&s, &library.name, section);
+        let mut container =
+            plex_library_media_container(&library, section, &uuid, 1, 0, 1);
+        container["Metadata"] = serde_json::json!([plex_photo_json(&media, section, &library)]);
+        return plex_json(serde_json::json!({"MediaContainer": container}));
+    }
     let metadata_by_id = plex_section_metadata(&s, section);
     let mut video = if let Some(video) = plex_tv_episode_json_for_media(
         &s,
@@ -8910,6 +9005,9 @@ pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> 
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if crate::harbinger::images::is_image_library(&library.kind) {
+        return plex_photo_artwork(&state, &media, filename).await;
+    }
     let config_mode = state
         .config
         .lock()
@@ -8998,6 +9096,40 @@ pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> 
         "Plex artwork unavailable"
     );
     StatusCode::NOT_FOUND.into_response()
+}
+
+/// Artwork for a photo item: the `thumb` URL serves a generated JPEG
+/// thumbnail (original as fallback when the source cannot be processed),
+/// the `art` URL serves the original file straight from the media folder —
+/// no second copy of the image is ever created
+/// (`@rules.plex.photos_library`).
+pub(crate) async fn plex_photo_artwork(state: &AppState, media: &Media, filename: &str) -> Response {
+    if filename == "cover.jpg" {
+        if let Some(bytes) = crate::harbinger::images::image_thumb_jpeg(state, media, 640).await {
+            return image_response("image/jpeg", bytes, 300);
+        }
+    }
+    match tokio::fs::read(&media.path).await {
+        Ok(bytes) => {
+            let mut headers = HeaderMap::new();
+            if let Ok(value) = HeaderValue::from_str(&media.mime) {
+                headers.insert(header::CONTENT_TYPE, value);
+            }
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=300"),
+            );
+            (headers, bytes).into_response()
+        }
+        Err(error) => {
+            info!(
+                media_id = %media.id,
+                %error,
+                "Plex photo original unreadable"
+            );
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }
 }
 
 pub(crate) async fn plex_section_composite(
@@ -9237,8 +9369,16 @@ pub(crate) fn plex_section_directories(state: &AppState) -> (usize, Vec<serde_js
                 "key": section.to_string(),
                 "type": plex_kind(&library.kind),
                 "title": library.name,
-                "agent": library.plex_agent.as_deref().unwrap_or(if library.kind == "tv" { "tv.plex.agents.series" } else { "tv.plex.agents.movie" }),
-                "scanner": library.plex_scanner.as_deref().unwrap_or(if library.kind == "tv" { "Plex TV Series" } else { "Plex Movie" }),
+                "agent": library.plex_agent.as_deref().unwrap_or(match library.kind.as_str() {
+                    "tv" => "tv.plex.agents.series",
+                    "images" => "tv.plex.agents.photo",
+                    _ => "tv.plex.agents.movie",
+                }),
+                "scanner": library.plex_scanner.as_deref().unwrap_or(match library.kind.as_str() {
+                    "tv" => "Plex TV Series",
+                    "images" => "Plex Photo Scanner",
+                    _ => "Plex Movie",
+                }),
                 "language": library.plex_language.as_deref().unwrap_or("en-US"),
                 "metadataAgentProviderGroupId": library.metadata_agent_provider_group_id.unwrap_or(if library.kind == "tv" { 2 } else { 1 }),
                 "uuid": plex_library_uuid(state, &library.name, section),
@@ -9262,8 +9402,42 @@ pub(crate) fn plex_kind(kind: &str) -> &'static str {
     match kind {
         "tv" => "show",
         "movie" => "movie",
+        "images" => "photo",
         _ => "movie",
     }
+}
+
+/// Plex photo item (`@rules.plex.photos_library`). PMS documents the `photo`
+/// section/metadata type but not the full photo item XML; this shape
+/// (`Title`/`Year` plus the photo's own `thumb`/`art` URLs and no `Media`
+/// part) is inferred from PLS client behavior and marked as such.
+pub(crate) fn plex_photo_json(
+    media: &Media,
+    section: usize,
+    library: &ConfigLibrary,
+) -> serde_json::Value {
+    let rating_key = plex_rating_key(media).to_string();
+    let modified_at = media_modified_at(media);
+    let year = chrono::DateTime::from_timestamp(modified_at as i64, 0)
+        .map(|time| time.format("%Y").to_string())
+        .unwrap_or_default();
+    serde_json::json!({
+        "ratingKey": rating_key,
+        "key": format!("/library/metadata/{rating_key}"),
+        "type": "photo",
+        "guid": plex_metadata_guid("photo", &rating_key),
+        "title": media.title,
+        "titleSort": media.title.to_lowercase(),
+        "originalTitle": media.title,
+        "year": year,
+        "addedAt": modified_at,
+        "updatedAt": modified_at,
+        "librarySectionID": section,
+        "librarySectionKey": format!("/library/sections/{section}"),
+        "librarySectionTitle": library.name,
+        "thumb": format!("/library/metadata/{rating_key}/thumb"),
+        "art": format!("/library/metadata/{rating_key}/art"),
+    })
 }
 
 pub(crate) fn plex_video_json(

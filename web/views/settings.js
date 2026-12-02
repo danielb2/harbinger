@@ -99,13 +99,19 @@ async function refreshTab() {
 }
 
 function run(action) {
-  action.then((result) => {
-    if (!result.ok) {
-      actionStatus(result.message, true);
-      return;
-    }
-    actionStatus(null);
-  }).catch(() => window.__mplexShowConnectionLost?.("Could not reach the server."));
+  // Return the chain so callers (e.g. withBusy, or actions composed as
+  // run(postAsync(...).then(() => refresh()))) receive a real promise and the
+  // {ok, message} result, not `undefined`.
+  return action
+    .then((result) => {
+      if (!result.ok) {
+        actionStatus(result.message, true);
+      } else {
+        actionStatus(null);
+      }
+      return result;
+    })
+    .catch(() => window.__mplexShowConnectionLost?.("Could not reach the server."));
 }
 
 /** Busy-state helper for action buttons. */
@@ -342,11 +348,11 @@ function addLibraryDialog(json, initialFolder) {
             <p class="settings-field-help" id="add-library-folders-help">Add every folder that holds this library's media. Browse opens a folder picker.</p>
             <div class="path-list" id="new-library-paths"><div class="path-row" id="new-path-row-0"><label class="sr-only" id="new-path-label-0" for="new-path-0">Folder path</label><input id="new-path-0" name="path[]" type="text" placeholder="/path/to/folder" value="${esc(initialFolder || "")}" required><a class="button-link button-secondary" id="new-path-0-browse" href="/settings/browse">Browse</a><button type="button" class="button-quiet remove-path" id="new-path-0-remove" aria-label="Remove folder path 1" title="Remove folder path 1" disabled>−</button></div></div>
           </div>
-          <div class="settings-modal-footer" id="add-library-footer">
-            <button type="button" class="settings-action-button" id="add-library-cancel" data-close-add-library>Cancel</button>
-            <button type="submit" class="settings-primary-button" id="create-library">Create Library</button>
-          </div>
         </form>
+        <div class="settings-modal-footer" id="add-library-footer">
+          <button type="button" class="settings-action-button" id="add-library-cancel" data-close-add-library>Cancel</button>
+          <button type="submit" form="add-library-form" class="settings-primary-button" id="create-library">Create Library</button>
+        </div>
       </div>
     </dialog>`;
 }

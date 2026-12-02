@@ -2500,7 +2500,7 @@ async fn manual_scan_updates_web_and_plex_inventory_without_changing_existing_id
         StatusCode::OK
     );
     let canonical_root = tokio::fs::canonicalize(&media_dir).await.unwrap();
-    let mut restarted_media = super::scan_media(&canonical_root).await.unwrap();
+    let mut restarted_media = super::scan_media(&canonical_root, "movie").await.unwrap();
     {
         let connection = fixture.db.lock().unwrap();
         super::assign_media_ids(

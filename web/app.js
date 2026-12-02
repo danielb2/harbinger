@@ -233,6 +233,7 @@ const activeLibrary = (url) => {
 const SORT_OPTIONS = {
   movie: ["title", "added", "published", "status", "size"],
   tv: ["title", "added", "published", "status", "size"],
+  images: ["title", "added", "published", "status", "size"],
   books: ["title", "author", "added", "published", "status", "size"],
   audiobooks: ["title", "author", "added", "published", "status", "size"],
 };

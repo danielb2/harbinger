@@ -683,18 +683,18 @@ a { color: #93c5fd; }
 .settings-page .library-empty-state p + p { margin-top: .3rem; font-size: .8rem; color: #7f8ea3; }
 
 /* Add-library dialog */
-.settings-page .settings-modal { position: fixed; inset: 0; width: min(40rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); margin: auto; padding: 0; overflow: hidden; border: 1px solid #263449; border-radius: 1rem; color: #e5eaf4; background: #11192c; box-shadow: 0 30px 80px rgba(0, 0, 0, .6); }
+.settings-page .settings-modal { position: fixed; inset: 0; width: min(46rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); margin: auto; padding: 0; overflow: hidden; border: 1px solid #263449; border-radius: 1rem; color: #e5eaf4; background: #11192c; box-shadow: 0 30px 80px rgba(0, 0, 0, .6); }
 .settings-page .settings-modal::backdrop { background: rgba(4, 8, 16, .78); backdrop-filter: blur(3px); }
 .settings-page .settings-modal[open] { display: flex; flex-direction: column; }
 .settings-page .settings-modal-card { display: flex; max-height: calc(100vh - 2rem); flex-direction: column; overflow: hidden; }
-.settings-page .settings-modal-header { position: relative; display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; padding: 1rem 1.2rem; border-bottom: 1px solid #263449; }
+.settings-page .settings-modal-header { position: relative; display: flex; flex: 0 0 auto; align-items: flex-start; justify-content: space-between; gap: 1rem; padding: 1rem 1.2rem; border-bottom: 1px solid #263449; }
 .settings-page .settings-modal-heading { padding-right: 2.5rem; }
 .settings-page .settings-modal-heading h3 { margin: 0; color: #f1f5fb; font-size: 1rem; }
 .settings-page .settings-modal-heading p { margin: .25rem 0 0; color: #94a3b8; font-size: .78rem; line-height: 1.5; }
 .settings-page .settings-modal-close { position: absolute; top: .7rem; right: .85rem; display: inline-flex; width: 2rem; height: 2rem; align-items: center; justify-content: center; border: 1px solid #263449; border-radius: .5rem; color: #cbd5e1; background: #131c31; font-size: 1.1rem; line-height: 1; cursor: pointer; }
 .settings-page .settings-modal-close:hover { color: #fff; background: #1e293b; }
-.settings-page .settings-modal-form { display: grid; gap: .95rem; overflow-y: auto; padding: 1rem 1.2rem; }
-.settings-page .settings-modal-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .55rem; padding-top: .9rem; border-top: 1px solid #263449; }
+.settings-page .settings-modal-form { display: grid; flex: 1 1 auto; min-height: 0; gap: .95rem; overflow-y: auto; padding: 1rem 1.2rem; }
+.settings-page .settings-modal-footer { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .55rem; padding: .9rem 1.2rem; border-top: 1px solid #263449; }
 .settings-page .library-create-step { min-width: 0; margin: 0; padding: 0; border: 0; }
 .settings-page .library-step-label { display: block; margin-bottom: .45rem; padding: 0; color: #94a3b8; font-size: .7rem; font-weight: 750; letter-spacing: .09em; text-transform: uppercase; }
 .settings-page .library-step-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
