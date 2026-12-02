@@ -180,9 +180,11 @@ body { margin: 0; min-height: 100vh; background: var(--hb-bg-canvas); color: var
 .sidebar-signout { width: 100%; border: 0; background: transparent; text-align: left; cursor: pointer; }
 .sidebar-version { padding: .1rem .7rem 0; overflow: hidden; color: #64748b; font: 500 .68rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-version-commit { color: #94a3b8; }
+.sidebar-version-name { margin-right: .4rem; }
 .sidebar-version-compact { display: none; }
 .app-shell.sidebar-collapsed .sidebar-version { display: block; padding: .1rem 0 0; font-size: 0; text-align: center; }
 .app-shell.sidebar-collapsed .sidebar-version-compact { display: inline; font-size: .68rem; }
+.app-shell.sidebar-collapsed .sidebar-version-name { margin-right: 0; }
 .harbinger-build-info { display: none !important; }
 
 .watch-grid { display: grid; grid-template-columns: minmax(0, 2.25fr) minmax(300px, 1fr); gap: 20px; max-width: 1440px; margin: 0 auto; align-items: start; }
@@ -341,6 +343,14 @@ a { color: #93c5fd; }
 .shelf-nav:hover:not(:disabled) { border-color: var(--hb-border-strong); background: var(--hb-bg-hover); }
 .shelf-nav:disabled { opacity: .35; cursor: default; }
 .shelf-nav[hidden] { display: none; }
+/* A shelf is one horizontal row that slides its overflow in and out. The
+   overflow is clipped to the shelf (screen) width horizontally, while vertical
+   overflow stays visible so a card menu dropdown is never clipped
+   (@rules.harbinger.home_shelf_limits). */
+.section.shelf { overflow-x: clip; }
+.shelf-track { --shelf-card: 168px; display: flex; flex-wrap: nowrap; gap: 1rem; transition: transform .45s cubic-bezier(.22, .61, .36, 1); will-change: transform; }
+.shelf-track > .media-card, .shelf-track > .folder-card { flex: 0 0 var(--shelf-card); min-width: 0; }
+@media (max-width: 640px) { .shelf-track { --shelf-card: 132px; gap: .7rem; } }
 .library-sort-bar { display: flex; align-items: center; gap: .5rem; margin: 0 0 .9rem; color: #9ca3af; }
 .library-sort-bar select { padding: .45rem .65rem; border: 1px solid #374151; border-radius: .4rem; color: #f9fafb; background: #111827; font: inherit; }
 .library-sort-bar label { font-size: .8rem; }
@@ -354,17 +364,18 @@ a { color: #93c5fd; }
 .media-card-book .media-card-cover img, .media-card-ebook .media-card-cover img { aspect-ratio: 2 / 3; }
 .media-cover-placeholder { display: grid; place-items: center; width: 100%; aspect-ratio: 2 / 3; padding: .5rem; border-radius: .35rem; color: #bfdbfe; font-size: .8rem; line-height: 1.25; text-align: center; background: linear-gradient(135deg, #1e3a8a, #312e81); }
 .media-card-unwatched { position: absolute; right: 0; top: 0; z-index: 2; min-width: 1.5rem; padding: .2rem .4rem; border-radius: 0 0 0 .35rem; color: #fff; background: rgba(17, 24, 39, .8); font-size: .85rem; font-weight: 700; line-height: 1; text-align: center; }
-.media-card-menu { position: absolute; right: .45rem; bottom: .45rem; z-index: 4; }
-.media-card-menu summary { display: grid; width: 1.65rem; height: 1.65rem; place-items: center; border: 1px solid rgba(255, 255, 255, .25); border-radius: 50%; color: #f9fafb; background: rgba(17, 24, 39, .58); backdrop-filter: blur(3px); font-size: 1rem; font-weight: 800; line-height: 1; list-style: none; cursor: pointer; }
+.media-card-menu { position: absolute; right: 0; bottom: 0; z-index: 4; }
+.media-card-menu summary { display: grid; min-width: 1.5rem; padding: .2rem .4rem; border-radius: .35rem 0 0 0; color: #fff; background: rgba(17, 24, 39, .8); font-size: .85rem; font-weight: 700; line-height: 1; text-align: center; list-style: none; cursor: pointer; }
 .media-card-menu summary::-webkit-details-marker { display: none; }
 .media-card-menu-items { position: absolute; right: 0; bottom: calc(100% + .35rem); z-index: 5; display: grid; min-width: 12.5rem; gap: .2rem; padding: .35rem; border: 1px solid #374151; border-radius: .5rem; background: #111827; box-shadow: 0 8px 24px rgba(0, 0, 0, .5); }
-.media-card-menu-items button { padding: .55rem .65rem; border: 0; border-radius: .3rem; color: #e5e7eb; background: transparent; font: inherit; font-size: .78rem; text-align: left; cursor: pointer; }
+.media-card-menu-items button { display: flex; align-items: center; gap: .5rem; padding: .55rem .65rem; border: 0; border-radius: .3rem; color: #e5e7eb; background: transparent; font: inherit; font-size: .78rem; text-align: left; cursor: pointer; }
+.media-card-menu-items button svg { flex: 0 0 auto; }
 .media-card-menu-items button:hover { background: #263449; }
-.media-card-info { display: grid; gap: .12rem; padding: .55rem 0 .55rem; color: inherit; text-align: center; text-decoration: none; }
-.media-card-title { display: block; margin: .25rem 0 .15rem; font-size: .8rem; font-weight: 500; line-height: 1.2; overflow-wrap: anywhere; }
+.media-card-info { display: grid; min-width: 0; gap: .12rem; padding: .55rem 0 .55rem; overflow: hidden; color: inherit; text-align: center; text-decoration: none; }
+.media-card-title { display: block; margin: .25rem 0 .15rem; font-size: .8rem; font-weight: 500; line-height: 1.2; overflow: hidden; overflow-wrap: anywhere; }
 .media-card-tv .media-card-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .media-card-subtitle, .media-card-details { overflow: hidden; color: #9ca3af; font-size: .75rem; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
-.media-card-progress-row { display: flex; align-items: center; gap: .45rem; margin: .3rem 0 .2rem; }
+.media-card-progress-row { display: flex; align-items: center; gap: .45rem; min-width: 0; max-width: 100%; margin: .3rem 0 .2rem; }
 .media-card-progress { flex: 1 1 auto; min-width: 0; height: 5px; border-radius: 999px; background: #374151; overflow: hidden; }
 .media-card-progress span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2563eb, #22c55e); }
 .media-card-percent { flex: 0 0 auto; color: #93c5fd; font-size: .68rem; line-height: 1; }

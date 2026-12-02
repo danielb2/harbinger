@@ -42,9 +42,12 @@ function libraryCard(library) {
   return card;
 }
 
-// @rules.harbinger.home_shelf_limits — a paged carousel: one window of
-// `pageSize` items per page, with < > buttons to page through overflow.
-function shelf(title, sectionId, gridClass, items, emptyMessage, pageSize) {
+// @rules.harbinger.home_shelf_limits — a horizontal sliding carousel: one row
+// of cards (as many as fit the shelf width, no wrapping). When items overflow
+// that width, the < > buttons slide the row one visible window at a time with a
+// smooth animation. The visible window is measured, so it adapts to the screen
+// width instead of a fixed item count.
+function shelf(title, sectionId, items, emptyMessage) {
   const section = document.createElement("section");
   section.className = "section shelf";
   section.id = sectionId;
@@ -70,26 +73,25 @@ function shelf(title, sectionId, gridClass, items, emptyMessage, pageSize) {
   next.textContent = "›";
   headingRow.append(heading, prev, next);
   section.append(headingRow);
-  const grid = document.createElement("div");
-  grid.className = gridClass;
-  grid.id = `${sectionId}-grid`;
-  section.append(grid);
-  const state = { page: 0 };
-  const pageCount = () => Math.max(1, Math.ceil(items.length / pageSize));
-  const render = () => {
-    grid.replaceChildren();
-    const start = state.page * pageSize;
-    const pageItems = items.slice(start, start + pageSize);
-    if (pageItems.length) {
-      renderItems(grid, pageItems);
-    } else {
-      const empty = document.createElement("p");
-      empty.className = "note empty-state";
-      empty.textContent = emptyMessage;
-      grid.append(empty);
-    }
-    syncArrows();
-  };
+
+  if (!items.length) {
+    const empty = document.createElement("p");
+    empty.className = "note empty-state";
+    empty.id = `${sectionId}-empty`;
+    empty.textContent = emptyMessage;
+    section.append(empty);
+    return section;
+  }
+
+  const track = document.createElement("div");
+  track.className = "shelf-track";
+  track.id = `${sectionId}-grid`;
+  renderItems(track, items);
+  section.append(track);
+
+  const state = { page: 0, visible: 1, step: 0 };
+  const pageCount = () => Math.max(1, Math.ceil(items.length / state.visible));
+  const maxOffset = () => Math.max(0, (items.length - state.visible) * state.step);
   const syncArrows = () => {
     const pages = pageCount();
     prev.hidden = next.hidden = pages <= 1;
@@ -98,19 +100,43 @@ function shelf(title, sectionId, gridClass, items, emptyMessage, pageSize) {
       next.disabled = state.page >= pages - 1;
     }
   };
+  const apply = (animate) => {
+    if (!state.step) return;
+    if (!animate) track.style.transition = "none";
+    const offset = Math.min(state.page * state.visible * state.step, maxOffset());
+    track.style.transform = `translateX(${-offset}px)`;
+    if (!animate) {
+      void track.offsetWidth; // flush so the next user-driven move transitions
+      track.style.transition = "";
+    }
+    syncArrows();
+  };
+  const measure = () => {
+    const first = track.firstElementChild;
+    const second = first ? first.nextElementSibling : null;
+    state.step = second ? second.offsetLeft - first.offsetLeft : first ? first.offsetWidth : 0;
+    if (!state.step) return;
+    const gap = state.step - first.offsetWidth;
+    state.visible = Math.max(1, Math.floor((section.clientWidth + gap) / state.step));
+    state.page = Math.min(state.page, pageCount() - 1);
+    apply(false);
+  };
   prev.addEventListener("click", () => {
     if (state.page > 0) {
       state.page -= 1;
-      render();
+      apply(true);
     }
   });
   next.addEventListener("click", () => {
     if (state.page < pageCount() - 1) {
       state.page += 1;
-      render();
+      apply(true);
     }
   });
-  render();
+  // The section is appended to the document after this returns, so measure on
+  // the next frame once layout is available; re-measure on resize.
+  requestAnimationFrame(measure);
+  window.addEventListener("resize", () => measure());
   return section;
 }
 
@@ -170,10 +196,10 @@ window.__harbingerRegisterView(
     }
 
     main.append(
-      shelf("Continue watching", "home-continue-section", "continue-grid", json.continueWatching || [],
-        "Nothing to resume yet. Start watching something and it will appear here.", 8),
-      shelf("Recently added", "home-recent-section", "recent-grid", json.recentlyAdded || [],
-        "No recently added media yet.", 10),
+      shelf("Continue watching", "home-continue-section", json.continueWatching || [],
+        "Nothing to resume yet. Start watching something and it will appear here."),
+      shelf("Recently added", "home-recent-section", json.recentlyAdded || [],
+        "No recently added media yet."),
     );
     const librariesSection = document.createElement("section");
     librariesSection.className = "section";

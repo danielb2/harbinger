@@ -14305,7 +14305,7 @@ async fn library_cards_keep_the_cover_menu_above_the_sidebar() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
     assert!(body.contains(
-        ".media-card-menu { position: absolute; right: .45rem; bottom: .45rem; z-index: 4; }"
+        ".media-card-menu { position: absolute; right: 0; bottom: 0; z-index: 4; }"
     ));
     assert!(body.contains(
         ".media-card-menu-items { position: absolute; right: 0; bottom: calc(100% + .35rem); z-index: 5;"
@@ -15432,8 +15432,8 @@ async fn home_shelves_cap_continue_watching_and_recently_added() {
     let response = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let home: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
-    // The client carousels 8/10 items per page, so the server returns the
-    // whole bounded shelf (cap 40), not a truncated one.
+    // The client slides a responsive visible window through the items, so the
+    // server returns the whole bounded shelf (cap 40), not a truncated one.
     let continue_shelf = home["continueWatching"].as_array().unwrap();
     let recent_shelf = home["recentlyAdded"].as_array().unwrap();
     assert_eq!(

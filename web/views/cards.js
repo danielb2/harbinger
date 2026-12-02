@@ -11,6 +11,40 @@ export const esc = (value) => {
   return div.innerHTML;
 };
 
+// Keep a card menu dropdown inside the viewport: right-align it to the
+// trigger, flip it below when there is no room above (so it never tucks under
+// the top bar), and clamp it to the screen edges. It stays positioned relative
+// to its own card, so it tracks the card through carousel animation and scroll.
+function positionCardMenu(menu) {
+  const items = menu.querySelector(".media-card-menu-items");
+  if (!items || !menu.hasAttribute("open")) return;
+  const menuRect = menu.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const gap = 8;
+  // Clip horizontally to the enclosing shelf (it has overflow-x: clip), else to
+  // the viewport, so the dropdown is never cut off at the screen edge.
+  const section = menu.closest(".section.shelf");
+  const sec = section ? section.getBoundingClientRect() : null;
+  const boundsLeft = sec ? Math.max(gap, sec.left) : gap;
+  const boundsRight = sec ? Math.min(vw - gap, sec.right) : vw - gap;
+  items.style.left = "";
+  items.style.right = "";
+  items.style.top = "";
+  items.style.bottom = "";
+  const width = items.offsetWidth;
+  const height = items.offsetHeight;
+  let left = menuRect.right - width; // right-align the dropdown to the trigger
+  left = Math.max(boundsLeft, Math.min(left, boundsRight - width));
+  let top = menuRect.top - height - gap; // prefer opening above the trigger
+  if (top < gap) top = menuRect.bottom + gap; // no room above: open below
+  top = Math.max(gap, Math.min(top, vh - gap - height));
+  items.style.left = `${left - menuRect.left}px`;
+  items.style.top = `${top - menuRect.top}px`;
+  items.style.right = "auto";
+  items.style.bottom = "auto";
+}
+
 // ---------------------------------------------------------------------------
 // Shared dialogs (Fix Match, book cover, media info) — injected once.
 // ---------------------------------------------------------------------------
@@ -156,7 +190,7 @@ function cardElement(card) {
   const unwatchedLabel = isBook ? "Mark as unread" : "Mark as unwatched";
   const menuItems = [];
   menuItems.push(
-    `<button type="button" data-media-info data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-folder="${card.folder ?? 0}"${card.itemId ? ` data-item-id="${esc(card.itemId)}"` : ""} id="media-card-info-${card.key}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button>`,
+    `<button type="button" data-media-info data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-folder="${card.folder ?? 0}"${card.itemId ? ` data-item-id="${esc(card.itemId)}"` : ""} id="media-card-info-${card.key}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg><span aria-hidden="true">Info</span></button>`,
   );
   if (actions.watched) {
     menuItems.push(
@@ -194,7 +228,7 @@ function cardElement(card) {
   info.className = "media-card-info";
   info.setAttribute("data-spa-link", "");
   info.href = card.href || "#";
-  info.style.cssText = "box-sizing:border-box;height:4rem;padding-top:0;gap:0;grid-template-rows:1rem 1rem 1rem 1rem";
+  info.style.cssText = "box-sizing:border-box;height:4rem;padding:0;gap:0;grid-template-rows:1rem 1rem 1rem 1rem";
   let infoHtml = `<span class="media-card-title" title="${esc(card.title)}" style="height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis" id="media-card-title-${card.key}">${esc(card.title)}</span>`;
   if (card.subtitle) infoHtml += `<span class="media-card-subtitle">${esc(card.subtitle)}</span>`;
   if (card.details) infoHtml += `<span class="media-card-details" title="${esc(card.details)}">${esc(card.details)}</span>`;
@@ -259,6 +293,16 @@ export function bindCardActions() {
   ensureSharedDialogs();
   if (actionsBound) return;
   actionsBound = true;
+
+  // Position each card menu dropdown the moment it opens, and reposition any
+  // open ones when the viewport changes so they never escape the screen.
+  document.addEventListener("toggle", (event) => {
+    const menu = event.target;
+    if (menu && menu.classList && menu.classList.contains("media-card-menu")) positionCardMenu(menu);
+  });
+  window.addEventListener("resize", () => {
+    document.querySelectorAll(".media-card-menu[open]").forEach((openMenu) => positionCardMenu(openMenu));
+  });
 
   const cardActionListeners = [];
   const bindCardAction = (element, type, handler, options) => {
