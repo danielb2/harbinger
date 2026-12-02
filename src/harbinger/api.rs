@@ -2,6 +2,14 @@ use super::*;
 use axum::routing::{any, get, post};
 
 const FAVICON: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/favicon.ico"));
+const APP_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+const VIEWS_CARDS_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+const VIEWS_HOME_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/home.js"));
+const VIEWS_LIBRARY_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/library.js"));
+const VIEWS_BOOKS_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/books.js"));
+const VIEWS_SETTINGS_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/settings.js"));
+const SHELL_HTML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/index.html"));
+const SHELL_CSS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
 const SIDEBAR_MOBILE_CSS: &str = r#"
 .sidebar-mobile-toggle { display: none; }
 .sidebar { display: flex; flex-direction: column; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -266,6 +274,90 @@ pub(crate) fn universal_ui_style() -> String {
     format!("<style>{UNIVERSAL_UI_CSS}</style>")
 }
 
+const SPA_UI_CSS: &str = r#"
+#spa-status { position: fixed; left: 50%; bottom: 1.25rem; z-index: 120; display: flex; align-items: center; gap: .75rem; max-width: min(34rem, calc(100vw - 2rem)); padding: .6rem .9rem; border: 1px solid rgba(248, 113, 113, .45); border-radius: 999px; color: #fee2e2; background: rgba(69, 10, 10, .94); box-shadow: 0 12px 30px rgba(0, 0, 0, .55); font-size: .82rem; transform: translateX(-50%); }
+#spa-status[hidden] { display: none; }
+#spa-status .spa-status-text { min-width: 0; overflow-wrap: anywhere; }
+#spa-status #spa-status-retry { flex: 0 0 auto; height: 26px; padding: 0 10px; color: #fff; background: rgba(248, 113, 113, .22); border-color: rgba(248, 113, 113, .55); }
+html.spa-loading { cursor: progress; }
+body:not(.has-player) #btn-topbar-theater { display: none; }
+body.reader-mode .global-topbar,
+body.reader-mode .sidebar,
+body.reader-mode #mobile-drawer-backdrop { display: none !important; }
+body.reader-mode .app-shell { display: block; padding-top: 0; }
+body.reader-mode .app-shell > main { height: 100vh; padding: 0; max-width: none; }
+.spa-view { min-height: 60vh; }
+"#;
+
+async fn web_app_js() -> Response {
+    js_module_response(APP_JS).await
+}
+
+async fn web_views_cards_js() -> Response {
+    js_module_response(VIEWS_CARDS_JS).await
+}
+
+async fn web_views_home_js() -> Response {
+    js_module_response(VIEWS_HOME_JS).await
+}
+
+async fn web_views_library_js() -> Response {
+    js_module_response(VIEWS_LIBRARY_JS).await
+}
+
+async fn web_views_books_js() -> Response {
+    js_module_response(VIEWS_BOOKS_JS).await
+}
+
+async fn web_views_settings_js() -> Response {
+    js_module_response(VIEWS_SETTINGS_JS).await
+}
+
+async fn js_module_response(source: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        source,
+    )
+        .into_response()
+}
+
+fn spa_view_request(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-harbinger-view")
+}
+
+fn spa_shell_available(headers: &HeaderMap) -> bool {
+    !spa_view_request(headers)
+        && headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_none_or(|value| value.contains("text/html") || value.contains("*/*"))
+}
+
+/// The one static document every UI route serves. The client app (web/app.js)
+/// fills in the shell chrome from /api/web/shell and renders views into
+/// <main id="app">, so no per-request HTML is built for the shell itself.
+fn spa_shell_response() -> Response {
+    let mut response = Html(SHELL_HTML).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn web_styles_css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        SHELL_CSS,
+    )
+        .into_response()
+}
+
 const SIDEBAR_MOBILE_SCRIPT: &str = r#"<script>
 (() => {
   const root = document.documentElement;
@@ -449,6 +541,17 @@ pub(crate) fn web_routes() -> Router<AppState> {
     Router::new()
         .route("/", get(root_handler))
         .route("/favicon.ico", get(favicon_handler))
+        .route("/web/app.js", get(web_app_js))
+        .route("/web/styles.css", get(web_styles_css))
+        .route("/web/views/cards.js", get(web_views_cards_js))
+        .route("/web/views/home.js", get(web_views_home_js))
+        .route("/web/views/library.js", get(web_views_library_js))
+        .route("/web/views/books.js", get(web_views_books_js))
+        .route("/web/views/settings.js", get(web_views_settings_js))
+        .route("/api/web/home", get(api_web_home))
+        .route("/api/web/library", get(api_web_library))
+        .route("/api/web/books/:library/:item", get(api_web_book))
+        .route("/api/web/settings", get(api_web_settings))
         .route("/auth", get(auth_page))
         .route("/auth/setup", post(auth_setup))
         .route("/auth/login", post(auth_login))
@@ -691,6 +794,18 @@ fn users_redirect(status: Option<&str>, error: Option<&str>) -> Response {
     Redirect::to(&url).into_response()
 }
 
+/// Async-aware variant of `users_redirect`: SPA form posts get 204 or a plain
+/// error body instead of a redirect.
+fn users_response(headers: &HeaderMap, status: Option<&str>, error: Option<&str>) -> Response {
+    if is_async_settings_action(headers) {
+        if let Some(error) = error {
+            return (StatusCode::BAD_REQUEST, error.to_owned()).into_response();
+        }
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    users_redirect(status, error)
+}
+
 fn normalize_user_type(value: &str) -> Option<&'static str> {
     match value {
         "admin" => Some("admin"),
@@ -701,24 +816,25 @@ fn normalize_user_type(value: &str) -> Option<&'static str> {
 
 pub(crate) async fn create_user(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<UserCreateForm>,
 ) -> Response {
     let username = form.username.trim();
     if username.is_empty() || username.chars().count() > 64 {
-        return users_redirect(None, Some("Enter a username between 1 and 64 characters."));
+        return users_response(&headers, None, Some("Enter a username between 1 and 64 characters."));
     }
     if form.password.len() < 8 {
-        return users_redirect(None, Some("Password must be at least 8 characters."));
+        return users_response(&headers, None, Some("Password must be at least 8 characters."));
     }
     let Some(user_type) = normalize_user_type(&form.user_type) else {
-        return users_redirect(None, Some("Choose a valid role."));
+        return users_response(&headers, None, Some("Choose a valid role."));
     };
     let salt = SaltString::generate(&mut OsRng);
     let Ok(hash) = Argon2::default().hash_password(form.password.as_bytes(), &salt) else {
-        return users_redirect(None, Some("Could not create the user. Try again."));
+        return users_response(&headers, None, Some("Could not create the user. Try again."));
     };
     let Ok(db) = state.db.lock() else {
-        return users_redirect(None, Some("Could not access the user database. Try again."));
+        return users_response(&headers, None, Some("Could not access the user database. Try again."));
     };
     let exists = db
         .query_row(
@@ -728,7 +844,7 @@ pub(crate) async fn create_user(
         )
         .unwrap_or(false);
     if exists {
-        return users_redirect(None, Some("That username is already taken."));
+        return users_response(&headers, None, Some("That username is already taken."));
     }
     if db
         .execute(
@@ -737,25 +853,26 @@ pub(crate) async fn create_user(
         )
         .is_err()
     {
-        return users_redirect(None, Some("Could not create the user. Try again."));
+        return users_response(&headers, None, Some("Could not create the user. Try again."));
     }
-    users_redirect(Some("User created."), None)
+    users_response(&headers, Some("User created."), None)
 }
 
 pub(crate) async fn update_user(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<UserUpdateForm>,
 ) -> Response {
     let username = form.username.trim();
     if username.is_empty() || username.chars().count() > 64 {
-        return users_redirect(None, Some("Enter a username between 1 and 64 characters."));
+        return users_response(&headers, None, Some("Enter a username between 1 and 64 characters."));
     }
     let Some(user_type) = normalize_user_type(&form.user_type) else {
-        return users_redirect(None, Some("Choose a valid role."));
+        return users_response(&headers, None, Some("Choose a valid role."));
     };
     let Ok(db) = state.db.lock() else {
-        return users_redirect(None, Some("Could not access the user database. Try again."));
+        return users_response(&headers, None, Some("Could not access the user database. Try again."));
     };
     let current = db.query_row(
         "SELECT user_type, is_active FROM users WHERE id = ?1",
@@ -763,7 +880,7 @@ pub(crate) async fn update_user(
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
     );
     let Ok((current_type, current_active)) = current else {
-        return users_redirect(None, Some("That user no longer exists."));
+        return users_response(&headers, None, Some("That user no longer exists."));
     };
     let taken = db
         .query_row(
@@ -773,7 +890,7 @@ pub(crate) async fn update_user(
         )
         .unwrap_or(false);
     if taken {
-        return users_redirect(None, Some("That username is already taken."));
+        return users_response(&headers, None, Some("That username is already taken."));
     }
     let remains_admin = current_type == "admin" && current_active != 0;
     if remains_admin && (user_type != "admin" || !form.is_active) {
@@ -785,7 +902,8 @@ pub(crate) async fn update_user(
             )
             .unwrap_or(0);
         if other_admins == 0 {
-            return users_redirect(
+            return users_response(
+                &headers,
                 None,
                 Some("Keep at least one active administrator before changing this account."),
             );
@@ -798,36 +916,37 @@ pub(crate) async fn update_user(
         )
         .is_err()
     {
-        return users_redirect(None, Some("Could not save the user. Try again."));
+        return users_response(&headers, None, Some("Could not save the user. Try again."));
     }
-    users_redirect(Some("User updated."), None)
+    users_response(&headers, Some("User updated."), None)
 }
 
 pub(crate) async fn update_user_password(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<UserPasswordForm>,
 ) -> Response {
     if form.password.len() < 8 {
-        return users_redirect(None, Some("Password must be at least 8 characters."));
+        return users_response(&headers, None, Some("Password must be at least 8 characters."));
     }
     if form.password != form.confirm_password {
-        return users_redirect(None, Some("The new passwords do not match."));
+        return users_response(&headers, None, Some("The new passwords do not match."));
     }
     let salt = SaltString::generate(&mut OsRng);
     let Ok(hash) = Argon2::default().hash_password(form.password.as_bytes(), &salt) else {
-        return users_redirect(None, Some("Could not update the password. Try again."));
+        return users_response(&headers, None, Some("Could not update the password. Try again."));
     };
     let Ok(db) = state.db.lock() else {
-        return users_redirect(None, Some("Could not access the user database. Try again."));
+        return users_response(&headers, None, Some("Could not access the user database. Try again."));
     };
     match db.execute(
         "UPDATE users SET password_hash = ?1 WHERE id = ?2",
         params![hash.to_string(), id],
     ) {
-        Ok(0) => return users_redirect(None, Some("That user no longer exists.")),
+        Ok(0) => return users_response(&headers, None, Some("That user no longer exists.")),
         Ok(_) => {}
-        Err(_) => return users_redirect(None, Some("Could not update the password. Try again.")),
+        Err(_) => return users_response(&headers, None, Some("Could not update the password. Try again.")),
     }
     if id == "admin"
         && db
@@ -838,12 +957,13 @@ pub(crate) async fn update_user_password(
             )
             .is_err()
     {
-        return users_redirect(
+        return users_response(
+            &headers,
             Some("User password updated, but the web sign-in password could not be synchronized."),
             None,
         );
     }
-    users_redirect(Some("Password updated."), None)
+    users_response(&headers, Some("Password updated."), None)
 }
 
 #[derive(serde::Deserialize)]
@@ -917,22 +1037,19 @@ pub(crate) struct LogLevelForm {
 
 pub(crate) async fn update_log_level(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<LogLevelForm>,
 ) -> Response {
     if let Err(error) = set_log_level(&form.level) {
-        return settings_error(&error);
+        return settings_action_error(&headers, StatusCode::BAD_REQUEST, &error);
     }
     store_explicit_setting(&state, "log_level", current_log_level());
-    let mut response = Redirect::to("/settings?tab=logs").into_response();
-    response.extensions_mut().insert(SuppressHttpResponseLog);
-    response
+    settings_action_response(&headers, "/settings?tab=logs")
 }
 
-pub(crate) async fn clear_logs() -> Response {
+pub(crate) async fn clear_logs(headers: HeaderMap) -> Response {
     clear_log_lines();
-    let mut response = Redirect::to("/settings?tab=logs").into_response();
-    response.extensions_mut().insert(SuppressHttpResponseLog);
-    response
+    settings_action_response(&headers, "/settings?tab=logs")
 }
 
 pub(crate) async fn settings_logs_socket(upgrade: WebSocketUpgrade) -> Response {
@@ -2570,7 +2687,10 @@ pub(crate) async fn start_plex_auth(State(state): State<AppState>, headers: Head
     response
 }
 
-pub(crate) async fn disconnect_plex(State(state): State<AppState>) -> Response {
+pub(crate) async fn disconnect_plex(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
     let credentials = state.db.lock().ok().and_then(|connection| {
         connection
             .query_row(
@@ -2583,7 +2703,11 @@ pub(crate) async fn disconnect_plex(State(state): State<AppState>) -> Response {
             .map(|token| (token, state.machine_identifier.to_string()))
     });
     let Some((token, machine_identifier)) = credentials else {
-        return settings_error("harbinger is not connected to Plex.tv");
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "harbinger is not connected to Plex.tv",
+        );
     };
     let client = reqwest::Client::new();
     let devices = match client
@@ -2615,7 +2739,11 @@ pub(crate) async fn disconnect_plex(State(state): State<AppState>) -> Response {
                 result.and_then(|response| response.error_for_status()),
                 Ok(_)
             ) {
-                return settings_error("Plex.tv refused to revoke harbinger");
+                return settings_action_error(
+                    &headers,
+                    StatusCode::BAD_REQUEST,
+                    "Plex.tv refused to revoke harbinger",
+                );
             }
         }
     }
@@ -2631,8 +2759,10 @@ pub(crate) async fn disconnect_plex(State(state): State<AppState>) -> Response {
     {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to("/settings?metadata_status=Disconnected%20and%20revoked%20from%20Plex.tv")
-        .into_response()
+    settings_action_response(
+        &headers,
+        "/settings?metadata_status=Disconnected%20and%20revoked%20from%20Plex.tv",
+    )
 }
 
 pub(crate) async fn translation_settings_page() -> Response {
@@ -2641,6 +2771,7 @@ pub(crate) async fn translation_settings_page() -> Response {
 
 pub(crate) async fn save_translation_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<TranslationSettingsForm>,
 ) -> Response {
     let Ok(mut config) = state.config.lock() else {
@@ -2704,11 +2835,12 @@ pub(crate) async fn save_translation_settings(
     if !config.bilingual_subtitles_enabled {
         cancel_all_translation_jobs();
     }
-    Redirect::to("/settings#language-settings").into_response()
+    settings_action_response(&headers, "/settings#language-settings")
 }
 
 pub(crate) async fn save_skip_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<SkipSettingsForm>,
 ) -> Response {
     let (Some(skip_intro_mode), Some(skip_credits_mode)) = (
@@ -2730,13 +2862,19 @@ pub(crate) async fn save_skip_settings(
     if save_config(&state.config_path, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to("/settings#skip-settings").into_response()
+    settings_action_response(&headers, "/settings#skip-settings")
 }
 
 pub(crate) async fn settings_page(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    surface: Option<axum::Extension<ListenerSurface>>,
     Query(query): Query<SettingsQuery>,
 ) -> Response {
+    if matches!(surface, Some(axum::Extension(ListenerSurface::Web))) && spa_shell_available(&headers)
+    {
+        return spa_shell_response();
+    }
     let (
         libraries,
         tmdb_token_saved,
@@ -3160,7 +3298,7 @@ if (!window.__mplexSettingsDeleteBound) {
           .filter(id => Number.isInteger(id) && id !== deletedId)
           .map(id => id > deletedId ? id - 1 : id)
       );
-      const page = await fetch("/settings", { cache: "no-store" });
+      const page = await fetch("/settings", { cache: "no-store", headers: { "X-Harbinger-View": "1" } });
       if (!page.ok) throw new Error("Library deleted. Reload Settings to refresh the library list.");
       const parsed = new DOMParser().parseFromString(await page.text(), "text/html");
       const currentList = document.querySelector(".library-list");
@@ -3717,6 +3855,7 @@ if (logOutput && logSearch && logReverse && logCount && logEmpty && logFollowBut
 
 pub(crate) async fn update_preferences(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<PreferencesForm>,
 ) -> Response {
     let requested_token = form
@@ -3732,10 +3871,18 @@ pub(crate) async fn update_preferences(
             .send()
             .await
         else {
-            return settings_error("TMDB could not be reached; token was not saved");
+            return settings_action_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "TMDB could not be reached; token was not saved",
+            );
         };
         if !response.status().is_success() {
-            return settings_error("TMDB rejected this bearer token; token was not saved");
+            return settings_action_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "TMDB rejected this bearer token; token was not saved",
+            );
         }
     }
     let Ok(mut config) = state.config.lock() else {
@@ -3763,7 +3910,9 @@ pub(crate) async fn update_preferences(
             Ok(count) => Some(count),
             Err(error) => {
                 warn!(%error, "metadata storage copy failed");
-                return settings_error(
+                return settings_action_error(
+                    &headers,
+                    StatusCode::CONFLICT,
                     "Storage changed, but some existing metadata could not be copied",
                 );
             }
@@ -3779,16 +3928,19 @@ pub(crate) async fn update_preferences(
         None if token_saved => "/settings?metadata_status=TMDB%20token%20accepted".to_owned(),
         _ => "/settings?metadata_status=TMDB%20token%20cleared".to_owned(),
     };
-    Redirect::to(&location).into_response()
+    settings_action_response(&headers, &location)
 }
 
 pub(crate) async fn update_server_name(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<ServerNameForm>,
 ) -> Response {
     let name = form.server_name.trim();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-        return settings_error(
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
             "Server name must be 1–64 characters and contain no control characters",
         );
     }
@@ -3807,7 +3959,7 @@ pub(crate) async fn update_server_name(
     if let Ok(mut current_name) = state.server_name.write() {
         *current_name = name.to_owned();
     }
-    Redirect::to("/settings?server_name_saved=true").into_response()
+    settings_action_response(&headers, "/settings?server_name_saved=true")
 }
 
 #[derive(Deserialize)]
@@ -4531,6 +4683,14 @@ pub(crate) fn library_form_error(message: &str) -> Response {
     .into_response()
 }
 
+pub(crate) fn library_form_response(headers: &HeaderMap, message: &str) -> Response {
+    if is_async_settings_action(headers) {
+        (StatusCode::BAD_REQUEST, message.to_owned()).into_response()
+    } else {
+        library_form_error(message)
+    }
+}
+
 pub(crate) async fn settings_browse(Query(query): Query<BrowseQuery>) -> Response {
     let at_root = query.path.is_none();
     let directory = query
@@ -4611,11 +4771,12 @@ pub(crate) async fn settings_browse(Query(query): Query<BrowseQuery>) -> Respons
 
 pub(crate) async fn create_library(
     State(state): State<AppState>,
+    headers: HeaderMap,
     RawForm(raw): RawForm,
 ) -> Response {
     let fields = match serde_urlencoded::from_bytes::<Vec<(String, String)>>(&raw) {
         Ok(fields) => fields,
-        Err(_) => return library_form_error("Invalid library form"),
+        Err(_) => return library_form_response(&headers, "Invalid library form"),
     };
     let mut name = String::new();
     let mut kind = String::new();
@@ -4630,14 +4791,14 @@ pub(crate) async fn create_library(
     }
     let kind = match kind.as_str() {
         "movie" | "tv" | "audiobooks" | "books" | "other" => kind,
-        _ => return library_form_error("Invalid library type"),
+        _ => return library_form_response(&headers, "Invalid library type"),
     };
     let name = name.trim();
     if name.is_empty() {
-        return library_form_error("Library name is required");
+        return library_form_response(&headers, "Library name is required");
     }
     if paths.is_empty() {
-        return library_form_error("At least one folder is required");
+        return library_form_response(&headers, "At least one folder is required");
     }
     let mut canonical_paths = Vec::with_capacity(paths.len());
     for value in paths
@@ -4646,26 +4807,32 @@ pub(crate) async fn create_library(
         .filter(|value| !value.is_empty())
     {
         let Ok(path_metadata) = tokio::fs::metadata(value).await else {
-            return library_form_error(&format!("Directory does not exist: {}", value));
+            return library_form_response(
+                &headers,
+                &format!("Directory does not exist: {}", value),
+            );
         };
         if !path_metadata.is_dir() {
-            return library_form_error(&format!("Not a directory: {}", value));
+            return library_form_response(&headers, &format!("Not a directory: {}", value));
         }
         let Ok(path) = tokio::fs::canonicalize(value).await else {
-            return library_form_error(&format!("Directory could not be resolved: {}", value));
+            return library_form_response(
+                &headers,
+                &format!("Directory could not be resolved: {}", value),
+            );
         };
         if !canonical_paths.contains(&path) {
             canonical_paths.push(path);
         }
     }
     if canonical_paths.is_empty() {
-        return library_form_error("At least one folder is required");
+        return library_form_response(&headers, "At least one folder is required");
     }
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if config.libraries.iter().any(|library| library.name == name) {
-        return library_form_error("A library with that name already exists");
+        return library_form_response(&headers, "A library with that name already exists");
     }
     config.libraries.push(ConfigLibrary {
         name: name.to_owned(),
@@ -4692,36 +4859,45 @@ pub(crate) async fn create_library(
     if sync_config_libraries(&connection, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to(&format!(
-        "/settings?library_created=true&add_library=true&library_open={}",
-        config.libraries.len() - 1
-    ))
-    .into_response()
+    settings_action_response(
+        &headers,
+        &format!(
+            "/settings?library_created=true&add_library=true&library_open={}",
+            config.libraries.len() - 1
+        ),
+    )
 }
 
 pub(crate) async fn add_library_folder(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<LibraryFolderForm>,
 ) -> Response {
     let requested = PathBuf::from(form.path.trim());
     let Ok(metadata) = tokio::fs::metadata(&requested).await else {
-        return settings_error("Directory does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Directory does not exist");
     };
     if !metadata.is_dir() {
-        return settings_error("Path is not a directory");
+        return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Path is not a directory");
     }
     let Ok(path) = tokio::fs::canonicalize(requested).await else {
-        return settings_error("Directory could not be resolved");
+        return settings_action_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            "Directory could not be resolved",
+        );
     };
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let Some(library) = config.libraries.get_mut(form.library_id as usize) else {
-        return settings_error("Library does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
     };
     if library.folders.iter().any(|folder| folder == &path) {
-        return Redirect::to(&format!("/settings?library_open={}", form.library_id))
-            .into_response();
+        return settings_action_response(
+            &headers,
+            &format!("/settings?library_open={}", form.library_id),
+        );
     }
     library.folders.push(path);
     if save_config(&state.config_path, &config).is_err() {
@@ -4733,7 +4909,10 @@ pub(crate) async fn add_library_folder(
     if sync_config_libraries(&connection, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to(&format!("/settings?library_open={}", form.library_id)).into_response()
+    settings_action_response(
+        &headers,
+        &format!("/settings?library_open={}", form.library_id),
+    )
 }
 
 pub(crate) async fn remove_library_folder(
@@ -4897,25 +5076,30 @@ pub(crate) async fn edit_library_folder(
 
 pub(crate) async fn rename_library(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(library_id): Path<usize>,
     RawForm(raw): RawForm,
 ) -> Response {
     let form = match serde_urlencoded::from_bytes::<RenameLibraryForm>(&raw) {
         Ok(form) => form,
-        Err(_) => return settings_error("Invalid library name form"),
+        Err(_) => return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Invalid library name form"),
     };
     let name = form.name.trim();
     if name.is_empty() {
-        return settings_error("Library name is required");
+        return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Library name is required");
     }
     if name.chars().count() > 64 {
-        return settings_error("Library names must be 64 characters or fewer");
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Library names must be 64 characters or fewer",
+        );
     }
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if library_id >= config.libraries.len() {
-        return settings_error("Library does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
     }
     let old_name = config.libraries[library_id].name.clone();
     if config
@@ -4924,7 +5108,11 @@ pub(crate) async fn rename_library(
         .enumerate()
         .any(|(index, library)| index != library_id && library.name.eq_ignore_ascii_case(name))
     {
-        return settings_error("A library with that name already exists");
+        return settings_action_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "A library with that name already exists",
+        );
     }
     config.libraries[library_id].name = name.to_owned();
     if save_config(&state.config_path, &config).is_err() {
@@ -4940,20 +5128,25 @@ pub(crate) async fn rename_library(
     if updated.is_err() || update_library_catalog_timestamp(&connection).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to("/settings?library_renamed=true").into_response()
+    settings_action_response(&headers, "/settings?library_renamed=true")
 }
 
 pub(crate) async fn save_library_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(library_id): Path<usize>,
     Form(form): Form<LibrarySettingsForm>,
 ) -> Response {
     let name = form.name.trim();
     if name.is_empty() {
-        return settings_error("Library name is required");
+        return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Library name is required");
     }
     if name.chars().count() > 64 {
-        return settings_error("Library names must be 64 characters or fewer");
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Library names must be 64 characters or fewer",
+        );
     }
     if form.scan_interval_value == 0
         || !matches!(
@@ -4961,13 +5154,17 @@ pub(crate) async fn save_library_settings(
             "seconds" | "minutes" | "hours"
         )
     {
-        return settings_error("Scan intervals need a positive integer and a valid time unit");
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Scan intervals need a positive integer and a valid time unit",
+        );
     }
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if library_id >= config.libraries.len() {
-        return settings_error("Library does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
     }
     let old_name = config.libraries[library_id].name.clone();
     if config
@@ -4976,7 +5173,11 @@ pub(crate) async fn save_library_settings(
         .enumerate()
         .any(|(index, library)| index != library_id && library.name.eq_ignore_ascii_case(name))
     {
-        return settings_error("A library with that name already exists");
+        return settings_action_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "A library with that name already exists",
+        );
     }
     let library = &mut config.libraries[library_id];
     library.name = name.to_owned();
@@ -5001,32 +5202,31 @@ pub(crate) async fn save_library_settings(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
-    Redirect::to(&format!(
-        "/settings?library_saved=true&library_open={library_id}"
-    ))
-    .into_response()
+    settings_action_response(&headers, &format!("/settings?library_saved=true&library_open={library_id}"))
 }
 
 pub(crate) async fn update_library_display(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<LibraryDisplayForm>,
 ) -> Response {
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let Some(library) = config.libraries.get_mut(form.library_id) else {
-        return settings_error("Library does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
     };
     library.show_recently_added = form.show_recently_added.is_some();
     library.show_continue_watching = form.show_continue_watching.is_some();
     if save_config(&state.config_path, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to("/settings").into_response()
+    settings_action_response(&headers, "/settings")
 }
 
 pub(crate) async fn update_library_scan_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<LibraryScanSettingsForm>,
 ) -> Response {
     if form.scan_interval_value == 0
@@ -5035,13 +5235,17 @@ pub(crate) async fn update_library_scan_settings(
             "seconds" | "minutes" | "hours"
         )
     {
-        return settings_error("Scan intervals need a positive integer and a valid time unit");
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Scan intervals need a positive integer and a valid time unit",
+        );
     }
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let Some(library) = config.libraries.get_mut(form.library_id) else {
-        return settings_error("Library does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
     };
     library.scan_enabled = form.scan_enabled.is_some();
     library.scan_interval_value = form.scan_interval_value;
@@ -5049,11 +5253,12 @@ pub(crate) async fn update_library_scan_settings(
     if save_config(&state.config_path, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to("/settings").into_response()
+    settings_action_response(&headers, "/settings")
 }
 
 pub(crate) async fn scan_all_libraries(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
     let force = query_bool(&query, "force");
@@ -5072,23 +5277,39 @@ pub(crate) async fn scan_all_libraries(
             }
         }
     }
-    Redirect::to(&format!(
-        "/settings?inventory_scan={media_count}&inventory_error={failed}&force={force}"
-    ))
-    .into_response()
+    if failed {
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "One or more libraries could not be scanned. Check the server log for details.",
+        );
+    }
+    settings_action_response(
+        &headers,
+        &format!(
+            "/settings?inventory_scan={media_count}&inventory_error={failed}&force={force}"
+        ),
+    )
 }
 
 pub(crate) async fn scan_library_inventory_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(library_id): Path<usize>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
     let force = query_bool(&query, "force");
     match scan_library_inventory(&state, library_id, true, force, true).await {
-        Ok(count) => Redirect::to(&format!("/settings?inventory_scan={count}")).into_response(),
+        Ok(count) => {
+            settings_action_response(&headers, &format!("/settings?inventory_scan={count}"))
+        }
         Err(error) => {
             warn!(library_id, %error, "manual library scan failed");
-            Redirect::to("/settings?inventory_error=true").into_response()
+            settings_action_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "The library could not be scanned. Check the server log for details.",
+            )
         }
     }
 }
@@ -5154,50 +5375,26 @@ pub(crate) fn selected_library_folder_root(
         .unwrap_or_else(|| state.root.as_ref().clone())
 }
 
-pub(crate) async fn home_client(State(state): State<AppState>, search: Option<String>) -> Response {
-    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let media_index = media_snapshot(&state);
-    let metadata_by_library = config
-        .libraries
-        .iter()
-        .enumerate()
-        .map(|(index, _)| plex_section_metadata(&state, index + 1))
-        .collect::<Vec<_>>();
-    let mut libraries = String::new();
-    for (index, library) in config.libraries.iter().enumerate() {
-        if !library.enabled {
-            continue;
-        }
-        let artwork = library_artwork(&state, library, index).await;
-        let artwork_markup = artwork
-            .map(|(cover, banner)| {
-                format!(
-                    r#"<span class="library-art" style="display:grid;place-items:center;min-height:120px;background-size:cover;background-position:center;background-image:linear-gradient(90deg,rgba(17,24,39,.2),rgba(17,24,39,.8)),url('{}')">{}</span>"#,
-                    banner,
-                    cover_artwork_markup(&cover, &library.name)
-                )
-            })
-            .unwrap_or_else(|| {
-                format!(
-                    r#"<span class="library-art library-art-fallback" style="display:grid;place-items:center;min-height:120px;font-size:2.5rem;background:linear-gradient(135deg,#1e3a8a,#312e81)">{}</span>"#,
-                    library_kind_emoji(&library.kind)
-                )
-            });
-        libraries.push_str(&format!(
-            "<a class=\"library-card\" data-spa-link style=\"overflow:hidden;padding:0\" href=\"/?library={}\">{}<span class=\"library-card-info\" style=\"display:flex;flex-direction:column;gap:.25rem;padding:.85rem 1rem 1rem\"><strong>{}</strong><span class=\"note\">{}</span></span></a>",
-            index,
-            artwork_markup,
-            html(&library.name),
-            format!(
-                "{} · {} folders",
-                library_kind_label(&library.kind),
-                library.folders.len()
-            )
-        ));
-    }
-    let (continue_watching, watched_paths, hidden_paths, last_activity) = state
+/// One entry on a home shelf (continue watching / recently added).
+pub(crate) struct HomeShelfItem {
+    pub(crate) media: Media,
+    pub(crate) library_index: usize,
+    pub(crate) root: std::path::PathBuf,
+}
+
+/// Shared computation for the home page shelves, used by both the legacy HTML
+/// path and the /api/web/home JSON endpoint so the two can never disagree.
+async fn home_shelves_data(
+    state: &AppState,
+    config: &Config,
+    media_index: &[Media],
+) -> (Vec<HomeShelfItem>, Vec<HomeShelfItem>) {
+    let (
+        continue_watching,
+        watched_paths,
+        hidden_paths,
+        last_activity,
+    ) = state
         .db
         .lock()
         .ok()
@@ -5260,7 +5457,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
     }
     let mut continue_candidates = next_tv_episode_paths(
         &config.libraries,
-        media_index.as_ref(),
+        media_index,
         &watched_paths,
         &hidden_paths,
         &last_activity,
@@ -5271,54 +5468,136 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
         }
     }
     let continue_paths = ordered_continue_paths(continue_candidates);
-    let mut continue_cards = String::new();
+    let mut continue_items = Vec::new();
     for path in continue_paths {
-        let Some((library_index, root, media)) =
-            config
-                .libraries
-                .iter()
-                .enumerate()
-                .find_map(|(index, library)| {
-                    if !library.enabled || !library.show_continue_watching {
-                        return None;
-                    }
-                    library.folders.iter().find_map(|root| {
-                        media_index
-                            .iter()
-                            .find(|media| {
-                                media
-                                    .path
-                                    .strip_prefix(root)
-                                    .ok()
-                                    .is_some_and(|relative| relative.to_string_lossy() == path)
-                            })
-                            .map(|media| (index, root, media))
-                    })
+        let Some((library_index, root, media)) = config
+            .libraries
+            .iter()
+            .enumerate()
+            .find_map(|(index, library)| {
+                if !library.enabled || !library.show_continue_watching {
+                    return None;
+                }
+                library.folders.iter().find_map(|root| {
+                    media_index
+                        .iter()
+                        .find(|media| {
+                            media
+                                .path
+                                .strip_prefix(root)
+                                .ok()
+                                .is_some_and(|relative| relative.to_string_lossy() == path)
+                        })
+                        .map(|media| (index, root.clone(), media.clone()))
                 })
+            })
         else {
             continue;
         };
-        let Some(folder) = media.path.parent() else {
+        continue_items.push(HomeShelfItem {
+            media,
+            library_index,
+            root,
+        });
+    }
+    let mut recent_items = Vec::new();
+    for media in media_index.iter() {
+        if recent_items.len() >= 12 {
+            break;
+        }
+        let Some((library_index, root)) = config
+            .libraries
+            .iter()
+            .enumerate()
+            .find_map(|(index, library)| {
+                if !library.enabled || !library.show_recently_added {
+                    return None;
+                }
+                library
+                    .folders
+                    .iter()
+                    .find(|folder| media.path.starts_with(folder))
+                    .map(|folder| (index, folder.clone()))
+            })
+        else {
             continue;
         };
-        let Ok(relative_folder) = folder.strip_prefix(root) else {
+        recent_items.push(HomeShelfItem {
+            media: media.clone(),
+            library_index,
+            root,
+        });
+    }
+    (continue_items, recent_items)
+}
+
+pub(crate) async fn home_client(State(state): State<AppState>, search: Option<String>) -> Response {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let media_index = media_snapshot(&state);
+    let metadata_by_library = config
+        .libraries
+        .iter()
+        .enumerate()
+        .map(|(index, _)| plex_section_metadata(&state, index + 1))
+        .collect::<Vec<_>>();
+    let mut libraries = String::new();
+    for (index, library) in config.libraries.iter().enumerate() {
+        if !library.enabled {
+            continue;
+        }
+        let artwork = library_artwork(&state, library, index).await;
+        let artwork_markup = artwork
+            .map(|(cover, banner)| {
+                format!(
+                    r#"<span class="library-art" style="display:grid;place-items:center;min-height:120px;background-size:cover;background-position:center;background-image:linear-gradient(90deg,rgba(17,24,39,.2),rgba(17,24,39,.8)),url('{}')">{}</span>"#,
+                    banner,
+                    cover_artwork_markup(&cover, &library.name)
+                )
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    r#"<span class="library-art library-art-fallback" style="display:grid;place-items:center;min-height:120px;font-size:2.5rem;background:linear-gradient(135deg,#1e3a8a,#312e81)">{}</span>"#,
+                    library_kind_emoji(&library.kind)
+                )
+            });
+        libraries.push_str(&format!(
+            "<a class=\"library-card\" data-spa-link style=\"overflow:hidden;padding:0\" href=\"/?library={}\">{}<span class=\"library-card-info\" style=\"display:flex;flex-direction:column;gap:.25rem;padding:.85rem 1rem 1rem\"><strong>{}</strong><span class=\"note\">{}</span></span></a>",
+            index,
+            artwork_markup,
+            html(&library.name),
+            format!(
+                "{} · {} folders",
+                library_kind_label(&library.kind),
+                library.folders.len()
+            )
+        ));
+    }
+    let (continue_items, recent_items) =
+        home_shelves_data(&state, &config, &media_index[..]).await;
+    let mut continue_cards = String::new();
+    for item in &continue_items {
+        let Some(folder) = item.media.path.parent() else {
             continue;
         };
-        let Ok(relative_media) = media.path.strip_prefix(root) else {
+        let Ok(relative_folder) = folder.strip_prefix(&item.root) else {
             continue;
         };
-        let metadata = metadata_by_library
-            .get(library_index)
-            .and_then(|items| items.get(&media.id));
+        let Ok(relative_media) = item.media.path.strip_prefix(&item.root) else {
+            continue;
+        };
         continue_cards.push_str(&media_card_with_state(
             &state,
-            media,
-            &config.libraries[library_index],
-            metadata,
-            root,
+            &item.media,
+            &config.libraries[item.library_index],
+            metadata_by_library
+                .get(item.library_index)
+                .and_then(|items| items.get(&item.media.id)),
+            &item.root,
             relative_folder,
             relative_media,
-            library_index,
+            item.library_index,
             true,
         ));
     }
@@ -5328,58 +5607,35 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
         continue_cards
     };
     let mut recent = String::new();
-    let mut recent_count = 0;
-    for media in media_index.iter() {
-        if recent_count >= 12 {
-            break;
-        }
-        let Some((library_index, root)) =
-            config
-                .libraries
-                .iter()
-                .enumerate()
-                .find_map(|(index, library)| {
-                    if !library.enabled || !library.show_recently_added {
-                        return None;
-                    }
-                    library
-                        .folders
-                        .iter()
-                        .find(|folder| media.path.starts_with(folder))
-                        .map(|folder| (index, folder))
-                })
-        else {
+    for item in &recent_items {
+        let Some(folder) = item.media.path.parent() else {
             continue;
         };
-        let Some(folder) = media.path.parent() else {
+        let Ok(relative_folder) = folder.strip_prefix(&item.root) else {
             continue;
         };
-        let Ok(relative_folder) = folder.strip_prefix(root) else {
-            continue;
-        };
-        let Ok(relative_media) = media.path.strip_prefix(root) else {
+        let Ok(relative_media) = item.media.path.strip_prefix(&item.root) else {
             continue;
         };
         recent.push_str(&media_card_with_state(
             &state,
-            media,
-            &config.libraries[library_index],
+            &item.media,
+            &config.libraries[item.library_index],
             metadata_by_library
-                .get(library_index)
-                .and_then(|items| items.get(&media.id)),
-            root,
+                .get(item.library_index)
+                .and_then(|items| items.get(&item.media.id)),
+            &item.root,
             relative_folder,
             relative_media,
-            library_index,
+            item.library_index,
             false,
         ));
-        recent_count += 1;
     }
-    if recent_count < 12 {
+    if recent_items.len() < 12 {
         recent.push_str(&crate::books::api::recent_cards(
             &state,
             USER_ID,
-            (12 - recent_count) as usize,
+            12 - recent_items.len(),
         ));
     }
     if recent.is_empty() {
@@ -8672,7 +8928,7 @@ pub(crate) async fn web_client(
       if (window.document.visibilityState !== "visible") return;
       refreshing = true;
       try {{
-        const response = await fetch(window.location.href, {{ cache: "no-store" }});
+        const response = await fetch(window.location.href, {{ cache: "no-store", headers: {{ "X-Harbinger-View": "1" }} }});
         if (!response.ok) {{
           window.__mplexShowConnected?.();
           if (response.status === 404) {{
@@ -8724,7 +8980,7 @@ pub(crate) async fn web_client(
         try {{
           const url = new URL(window.location.href);
           url.searchParams.set("offset", nextOffset);
-          const response = await fetch(url, {{ cache: "no-store" }});
+          const response = await fetch(url, {{ cache: "no-store", headers: {{ "X-Harbinger-View": "1" }} }});
           if (!response.ok) {{
             window.__mplexShowConnectionLost?.("Could not load more items.");
             return;
@@ -9390,7 +9646,17 @@ pub(crate) async fn web_artwork(
         let Some(item) = item else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let cover = match item.cover_path.clone().filter(|path| path.is_file()) {
+        // Covers extracted in the background (`ensure_embedded_cover`) are
+        // written to the item sidecar after this catalog is cached, so the
+        // cached `cover_path` can stay `None` while a stored cover already
+        // exists on disk. Check the sidecar before 404ing.
+        let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&s, library_index, item);
+        let cover = item
+            .cover_path
+            .clone()
+            .filter(|path| path.is_file())
+            .or_else(|| crate::audiobookshelf::scanner::stored_cover(&sidecar));
+        let cover = match cover {
             Some(cover) => Some(cover),
             None => {
                 crate::audiobookshelf::catalog::spawn_embedded_cover_extraction(
@@ -9902,37 +10168,41 @@ pub(crate) fn web_client_item(
     )
 }
 
+/// The fixed 639-1 language table shared by the HTML option builders and the
+/// settings JSON data layer.
+pub(crate) const TRANSLATION_LANGUAGES: &[(&str, &str)] = &[
+    ("ar", "Arabic"),
+    ("zh", "Chinese"),
+    ("cs", "Czech"),
+    ("da", "Danish"),
+    ("nl", "Dutch"),
+    ("en", "English"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("he", "Hebrew"),
+    ("hi", "Hindi"),
+    ("hu", "Hungarian"),
+    ("id", "Indonesian"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("no", "Norwegian"),
+    ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("ro", "Romanian"),
+    ("ru", "Russian"),
+    ("es", "Spanish"),
+    ("sv", "Swedish"),
+    ("th", "Thai"),
+    ("tr", "Turkish"),
+    ("uk", "Ukrainian"),
+    ("vi", "Vietnamese"),
+];
+
 pub(crate) fn translation_language_options(selected: &str) -> String {
-    [
-        ("ar", "Arabic"),
-        ("zh", "Chinese"),
-        ("cs", "Czech"),
-        ("da", "Danish"),
-        ("nl", "Dutch"),
-        ("en", "English"),
-        ("fi", "Finnish"),
-        ("fr", "French"),
-        ("de", "German"),
-        ("el", "Greek"),
-        ("he", "Hebrew"),
-        ("hi", "Hindi"),
-        ("hu", "Hungarian"),
-        ("id", "Indonesian"),
-        ("it", "Italian"),
-        ("ja", "Japanese"),
-        ("ko", "Korean"),
-        ("no", "Norwegian"),
-        ("pl", "Polish"),
-        ("pt", "Portuguese"),
-        ("ro", "Romanian"),
-        ("ru", "Russian"),
-        ("es", "Spanish"),
-        ("sv", "Swedish"),
-        ("th", "Thai"),
-        ("tr", "Turkish"),
-        ("uk", "Ukrainian"),
-        ("vi", "Vietnamese"),
-    ]
+    TRANSLATION_LANGUAGES
     .iter()
     .map(|(code, name)| {
         format!(
@@ -10002,6 +10272,7 @@ main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; ma
     style.push_str(crate::harbinger::cross_reference::style());
     style.push_str("</style>");
     style.push_str(&universal_ui_style());
+    style.push_str(&format!("<style>{SPA_UI_CSS}</style>"));
     style
 }
 
@@ -11656,7 +11927,6 @@ bindCardAction(fixMatchResults, "click", async event => {
     if (!response.ok) throw new Error(payload.error || "Could not save this match.");
     fixMatchDialog.close();
     if (window.__mplexRefresh) window.__mplexRefresh();
-    else window.location.reload();
   } catch (error) {
     select.disabled = false;
     if (error instanceof TypeError) {
@@ -11673,7 +11943,6 @@ bindCardAction(fixMatchDialog, "click", event => {
 });
 const refreshPage = () => {
   if (window.__mplexRefresh) window.__mplexRefresh();
-  else window.location.reload();
 };
 const chooseBookCover = async (source, file) => {
   const response = await fetch("/web/audiobook-cover/select", {
@@ -11856,7 +12125,6 @@ bindCardAction(document, "click", async event => {
       const error = resultUrl.searchParams.get("error");
       if (!response.ok || error) throw new Error(error || "Could not refresh metadata.");
       if (window.__mplexRefresh) window.__mplexRefresh();
-      else window.location.reload();
     } catch (error) {
       refreshMetadataButton.disabled = false;
       refreshMetadataButton.textContent = originalLabel;
@@ -12005,7 +12273,7 @@ bindCardAction(document, "click", async event => {
     if (continueGrid && !continueGrid.querySelector(".media-card")) {
       continueGrid.innerHTML = '<p class="note empty-state">Nothing to resume yet. Start watching something and it will appear here.</p>';
     }
-    if (action === "watched" && continueGrid) window.location.reload();
+    if (action === "watched" && continueGrid && window.__mplexRefresh) window.__mplexRefresh();
   } catch (_) {
     button.disabled = false;
     showFailure();
@@ -13401,6 +13669,9 @@ pub(crate) async fn root_handler(
         return plex_root(&s).await;
     }
     if matches!(surface, Some(axum::Extension(ListenerSurface::Web))) {
+        if spa_shell_available(&headers) {
+            return spa_shell_response();
+        }
         return if query.library.is_some()
             || query.id.is_some()
             || query.path.is_some()
@@ -13679,4 +13950,1118 @@ pub(crate) async fn stream_for_id(
         return StatusCode::NOT_FOUND.into_response();
     };
     stream_file(&media, method, headers, false).await
+}
+
+// ============================================================================
+// /api/web/* — JSON data layer for the client-side SPA
+//
+// The static shell (web/index.html) + web/app.js fetch these endpoints and
+// render the views client-side. The data is computed with the same catalog,
+// config, and cross-reference helpers as the legacy HTML paths so the two can
+// never disagree. The playback watch page is intentionally absent: it stays
+// on the in-page HTML path, and endpoints below answer 404 for it so the
+// client router falls back.
+// ============================================================================
+
+/// Card JSON for a media item (movie/TV/episode) — the client-side counterpart
+/// of `media_card_render`.
+fn media_card_json(
+    state: &AppState,
+    media: &Media,
+    library: &ConfigLibrary,
+    metadata: Option<&serde_json::Value>,
+    root: &std::path::Path,
+    library_index: usize,
+    show_remove_from_continue: bool,
+) -> serde_json::Value {
+    let folder_index = library
+        .folders
+        .iter()
+        .position(|folder| folder == root)
+        .unwrap_or_default();
+    let folder_query = (folder_index > 0)
+        .then(|| format!("folder={folder_index}&"))
+        .unwrap_or_default();
+    let tv = library.kind == "tv";
+    let href = if tv {
+        format!(
+            "/?{folder_query}id={}&view=show",
+            url_encode(&crate::media_store::short_id(&media.id))
+        )
+    } else {
+        format!(
+            "/?{folder_query}id={}",
+            url_encode(&crate::media_store::short_id(&media.id))
+        )
+    };
+    let title = if tv {
+        metadata
+            .and_then(|item| item.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                media
+                    .path
+                    .strip_prefix(root)
+                    .ok()?
+                    .components()
+                    .next()
+                    .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| media.title.clone())
+    } else {
+        metadata
+            .and_then(|item| item.get("title"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&media.title)
+            .to_owned()
+    };
+    let year = metadata
+        .and_then(|item| item.get("year"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(release_year)
+        .or_else(|| {
+            metadata
+                .and_then(|item| item.get("release_date"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(release_year)
+        })
+        .or_else(|| title_year(&title))
+        .or_else(|| title_year(&media.title));
+    let (subtitle, details) = if tv {
+        tv_episode_card_labels(root, &media.path, metadata)
+    } else {
+        year.map(|year| year.to_string())
+            .map(|year| (Some(year), None))
+            .unwrap_or_default()
+    };
+    let related = {
+        let identity = if tv {
+            let show_path = media
+                .path
+                .components()
+                .next()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            crate::harbinger::cross_reference::tv_identity(library_index, &show_path, &title, year)
+        } else {
+            crate::harbinger::cross_reference::movie_identity(
+                library_index,
+                &media.path.to_string_lossy(),
+                &title,
+                year,
+            )
+        };
+        crate::harbinger::cross_reference::links_for(state, &identity)
+    };
+    let progress = metadata.map(media_card_progress).unwrap_or_default();
+    let watched = progress >= 0.999;
+    let card_path = media
+        .path
+        .strip_prefix(root)
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| media.title.clone());
+    let watch_key = if tv {
+        media
+            .path
+            .components()
+            .next()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_else(|| card_path.clone())
+    } else {
+        card_path.clone()
+    };
+    let allow_metadata_actions = is_metadata_library(&library.kind);
+    let allow_cover_upload = !is_audiobook_library(&library.kind);
+    let metadata_action_path = if allow_metadata_actions {
+        let action_path = if tv {
+            media
+                .path
+                .components()
+                .next()
+                .map(|component| std::path::PathBuf::from(component.as_os_str()))
+                .unwrap_or_default()
+        } else {
+            media
+                .path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| media.path.clone())
+        };
+        serde_json::json!({
+            "library": library_index,
+            "path": action_path.to_string_lossy(),
+        })
+    } else {
+        serde_json::Value::Null
+    };
+    serde_json::json!({
+        "key": dom_id(&media.id),
+        "kind": if tv { "tv" } else { "media" },
+        "mediaId": media.id,
+        "href": href,
+        "title": title,
+        "subtitle": subtitle,
+        "details": details,
+        "cover": media_cover_url(&media.id),
+        "progress": progress,
+        "watched": watched,
+        "unwatched": null,
+        "library": library_index,
+        "folder": folder_index,
+        "path": card_path,
+        "watchScope": "item",
+        "watchKey": watch_key,
+        "actions": {
+            "info": true,
+            "watched": true,
+            "removeFromContinue": show_remove_from_continue,
+            "setCover": allow_cover_upload,
+            "match": null,
+            "metadata": metadata_action_path,
+        },
+        "related": crate::harbinger::cross_reference::links_json(&related),
+    })
+}
+
+/// Card JSON for a TV show (top-level TV grid) — mirrors the show card in
+/// `web_client`.
+fn show_card_json(
+    state: &AppState,
+    show: &crate::harbinger::PlexTvShowGroup,
+    library: &ConfigLibrary,
+    section_metadata: &HashMap<String, serde_json::Value>,
+    library_index: usize,
+) -> Option<serde_json::Value> {
+    let representative = show.episodes.iter().max_by_key(|episode| {
+        section_metadata
+            .get(&episode.id)
+            .and_then(|metadata| metadata.get("mplex_last_viewed_at"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_default()
+    })?;
+    let source_root = library
+        .folders
+        .iter()
+        .find(|root| representative.path.starts_with(root))?;
+    let show_path = representative.path.strip_prefix(source_root).ok()?.components().next()?;
+    let show_path_buf = std::path::PathBuf::from(show_path.as_os_str());
+    let folder_index = library
+        .folders
+        .iter()
+        .position(|root| representative.path.starts_with(root))
+        .unwrap_or_default();
+    let folder_query = (folder_index > 0)
+        .then(|| format!("folder={folder_index}&"))
+        .unwrap_or_default();
+    let href = format!(
+        "/?{folder_query}id={}&view=show",
+        url_encode(&crate::media_store::short_id(&representative.id))
+    );
+    let progress = average_media_progress(&show.episodes, section_metadata);
+    let unwatched = unwatched_episode_count(
+        &show.episodes,
+        &library.folders,
+        section_metadata,
+    );
+    let season_count = show
+        .episodes
+        .iter()
+        .filter_map(|episode| {
+            library
+                .folders
+                .iter()
+                .find(|root| episode.path.starts_with(root))
+                .and_then(|root| tv_season_number(root, &episode.path))
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let season_label = format!(
+        "{season_count} season{}",
+        if season_count == 1 { "" } else { "s" }
+    );
+    let show_path_lossy = show_path_buf.to_string_lossy();
+    let show_year = section_metadata
+        .get(&representative.id)
+        .and_then(|metadata| {
+            metadata
+                .get("year")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    metadata
+                        .get("release_date")
+                        .and_then(serde_json::Value::as_str)
+                })
+        })
+        .and_then(release_year)
+        .or_else(|| title_year(&show.title));
+    let related = crate::harbinger::cross_reference::links_for(
+        state,
+        &crate::harbinger::cross_reference::tv_identity(
+            library_index,
+            &show_path_lossy,
+            &show.title,
+            show_year,
+        ),
+    );
+    Some(serde_json::json!({
+        "key": dom_id(&representative.id),
+        "kind": "show",
+        "mediaId": representative.id,
+        "href": href,
+        "title": show.title,
+        "subtitle": season_label,
+        "details": null,
+        "cover": media_cover_url(&representative.id),
+        "progress": progress,
+        "watched": unwatched == 0 && !show.episodes.is_empty(),
+        "unwatched": unwatched,
+        "library": library_index,
+        "folder": folder_index,
+        "path": show_path_buf.to_string_lossy().into_owned(),
+        "watchScope": "show",
+        "watchKey": show_path_lossy.into_owned(),
+        "actions": {
+            "info": true,
+            "watched": false,
+            "removeFromContinue": false,
+            "setCover": true,
+            "match": null,
+            "metadata": { "library": library_index, "path": show_path_buf.to_string_lossy() },
+        },
+        "related": crate::harbinger::cross_reference::links_json(&related),
+    }))
+}
+
+/// Folder card JSON — mirrors `folder_card`.
+async fn folder_card_json(
+    name: &str,
+    relative: &std::path::Path,
+    library: Option<usize>,
+    folder: Option<usize>,
+    preview: Option<&std::path::Path>,
+    cover: bool,
+    banner: bool,
+    media_count: usize,
+) -> serde_json::Value {
+    let location_query = format!(
+        "{}{}",
+        library
+            .map(|index| format!("library={index}&"))
+            .unwrap_or_default(),
+        folder
+            .map(|index| format!("folder={index}&"))
+            .unwrap_or_default()
+    );
+    serde_json::json!({
+        "kind": "folder",
+        "name": name,
+        "href": format!("/?{}path={}", location_query, url_encode(&relative.to_string_lossy())),
+        "mediaCount": media_count,
+        "preview": preview.map(|path| {
+            format!(
+                "/web/stream?{}path={}",
+                location_query,
+                url_encode(&path.to_string_lossy())
+            )
+        }),
+        "cover": cover.then(|| artwork_url_with_folder(relative, library, folder, "cover")),
+        "banner": banner.then(|| artwork_url_with_folder(relative, library, folder, "banner")),
+    })
+}
+
+/// Card JSON for an audiobook catalog item — mirrors `audiobook_media_card`.
+fn audiobook_card_json(
+    state: &AppState,
+    item: &crate::audiobookshelf::catalog::Item,
+    relative: &std::path::Path,
+    library_index: usize,
+    folder: Option<usize>,
+    saved_progress: (i64, Option<i64>, bool),
+) -> serde_json::Value {
+    let folder_query = folder
+        .map(|index| format!("folder={index}&"))
+        .unwrap_or_default();
+    let href = format!(
+        "/?library={library_index}&{folder_query}path={}",
+        url_encode(&relative.to_string_lossy())
+    );
+    let mut details_parts = Vec::new();
+    if !item.metadata.series.is_empty() {
+        details_parts.push(
+            item.metadata
+                .series
+                .iter()
+                .map(|series| series_display_label(series))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    if !item.metadata.narrators.is_empty() {
+        details_parts.push(format!(
+            "Narrated by {}",
+            item.metadata.narrators.join(", ")
+        ));
+    }
+    let details = details_parts.join(" · ");
+    let cover = artwork_url_with_version(
+        relative,
+        Some(library_index),
+        folder,
+        "cover",
+        item.cover_version,
+    );
+    let (position, duration, watched) = saved_progress;
+    let progress = if watched {
+        1.0
+    } else {
+        match duration {
+            Some(duration) if duration > 0 => (position as f64 / duration as f64).clamp(0.0, 1.0),
+            _ => 0.0,
+        }
+    };
+    let related = crate::harbinger::cross_reference::links_for(
+        state,
+        &crate::harbinger::cross_reference::audiobook_identity(library_index, item),
+    );
+    serde_json::json!({
+        "key": dom_id(&item.id),
+        "kind": "audiobook",
+        "itemId": item.id,
+        "href": href,
+        "title": item.title,
+        "subtitle": item.author,
+        "details": (!details.is_empty()).then_some(details),
+        "cover": cover,
+        "progress": progress,
+        "watched": watched,
+        "unwatched": watched.then_some(0usize),
+        "library": library_index,
+        "folder": folder,
+        "path": relative.to_string_lossy().into_owned(),
+        "watchScope": "audiobook",
+        "watchKey": relative.to_string_lossy().into_owned(),
+        "actions": {
+            "info": true,
+            "watched": true,
+            "removeFromContinue": false,
+            "setCover": true,
+            "match": "audiobook",
+            "metadata": null,
+        },
+        "related": crate::harbinger::cross_reference::links_json(&related),
+    })
+}
+
+/// Live search results as JSON (video + books + audiobooks) — the
+/// client-side counterpart of `web_search_results_markup`.
+async fn web_api_search_results(
+    state: &AppState,
+    config: &Config,
+    media_index: &[Media],
+    metadata_by_library: &[HashMap<String, serde_json::Value>],
+    user_id: &str,
+    query: &str,
+) -> Vec<serde_json::Value> {
+    let needle = query.to_lowercase();
+    let mut results = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut seen_episodes = std::collections::HashSet::new();
+    let mut searchable_media = media_index.iter().collect::<Vec<_>>();
+    searchable_media.sort_by_key(|media| web_title_sort_key(&media.title));
+    for media in searchable_media {
+        let Some((library_index, library, root)) =
+            config.libraries.iter().enumerate().find_map(|(index, library)| {
+                let root = library
+                    .folders
+                    .iter()
+                    .find(|root| media.path.starts_with(*root))?;
+                media_in_library(media, library).then_some((index, library, root))
+            })
+        else {
+            continue;
+        };
+        let canonical_path =
+            std::fs::canonicalize(&media.path).unwrap_or_else(|_| media.path.clone());
+        if !seen_paths.insert(canonical_path) {
+            continue;
+        }
+        let metadata = metadata_by_library
+            .get(library_index)
+            .and_then(|items| items.get(&media.id));
+        let title = metadata
+            .and_then(|item| item.get("title").or_else(|| item.get("name")))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&media.title);
+        let original_title_matches = metadata
+            .and_then(|item| item.get("originalTitle"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|title| title.to_lowercase().contains(&needle));
+        if !title.to_lowercase().contains(&needle) && !original_title_matches {
+            continue;
+        }
+        if library.kind == "tv" {
+            if let Some(episode) = tv_episode_info(root, &media.path) {
+                let show = media
+                    .path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|path| path.components().next())
+                    .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if !seen_episodes
+                    .insert((library_index, show, episode.season, episode.episode))
+                {
+                    continue;
+                }
+            }
+        }
+        results.push(media_card_json(
+            state,
+            media,
+            library,
+            metadata,
+            root,
+            library_index,
+            false,
+        ));
+    }
+    let book_catalog = crate::books::catalog::Catalog::load_async(state).await;
+    results.extend(crate::books::api::search_works_json(
+        state,
+        user_id,
+        query,
+        &book_catalog,
+    ));
+    let audiobook_catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
+    let progress_map = audiobook_progress_map(state);
+    for library in &audiobook_catalog.libraries {
+        for item in &library.items {
+            if !audiobook_item_matches(item, &needle) {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
+            if !seen_paths.insert(canonical) {
+                continue;
+            }
+            let (folder_index, relative) = library
+                .folders
+                .iter()
+                .enumerate()
+                .find_map(|(index, folder)| {
+                    item.path
+                        .strip_prefix(std::path::Path::new(&folder.full_path))
+                        .ok()
+                        .map(|path| (index, path.to_path_buf()))
+                })
+                .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
+            let saved_progress = progress_map.get(&item.id).copied().unwrap_or((0, None, false));
+            results.push(audiobook_card_json(
+                state,
+                item,
+                &relative,
+                library.source_index,
+                (folder_index > 0).then_some(folder_index),
+                saved_progress,
+            ));
+        }
+    }
+    results
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WebApiHomeQuery {
+    pub(crate) search: Option<String>,
+}
+
+/// `GET /api/web/home` — home page data: libraries, continue watching,
+/// recently added, and live search results.
+pub(crate) async fn api_web_home(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<WebApiHomeQuery>,
+) -> Response {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let media_index = media_snapshot(&state);
+    let metadata_by_library: Vec<HashMap<String, serde_json::Value>> = config
+        .libraries
+        .iter()
+        .enumerate()
+        .map(|(index, _)| plex_section_metadata(&state, index + 1))
+        .collect();
+
+    let mut libraries = Vec::new();
+    for (index, library) in config.libraries.iter().enumerate() {
+        if !library.enabled {
+            continue;
+        }
+        let artwork = library_artwork(&state, library, index)
+            .await
+            .map(|(cover, banner)| serde_json::json!({ "cover": cover, "banner": banner }))
+            .unwrap_or(serde_json::Value::Null);
+        libraries.push(serde_json::json!({
+            "id": index,
+            "name": library.name,
+            "kind": library.kind,
+            "label": library_kind_label(&library.kind),
+            "emoji": library_kind_emoji(&library.kind),
+            "href": format!("/?library={index}"),
+            "folders": library.folders.len(),
+            "artwork": artwork,
+        }));
+    }
+
+    let (continue_items, recent_items) =
+        home_shelves_data(&state, &config, &media_index[..]).await;
+    let continue_cards: Vec<serde_json::Value> = continue_items
+        .iter()
+        .map(|item| {
+            media_card_json(
+                &state,
+                &item.media,
+                &config.libraries[item.library_index],
+                metadata_by_library
+                    .get(item.library_index)
+                    .and_then(|items| items.get(&item.media.id)),
+                &item.root,
+                item.library_index,
+                true,
+            )
+        })
+        .collect();
+    let mut recent_cards: Vec<serde_json::Value> = recent_items
+        .iter()
+        .map(|item| {
+            media_card_json(
+                &state,
+                &item.media,
+                &config.libraries[item.library_index],
+                metadata_by_library
+                    .get(item.library_index)
+                    .and_then(|items| items.get(&item.media.id)),
+                &item.root,
+                item.library_index,
+                false,
+            )
+        })
+        .collect();
+    let user_id = crate::books::progress::web_user_id(&state, &headers);
+    if recent_cards.len() < 12 {
+        recent_cards.extend(crate::books::api::recent_works_json(
+            &state,
+            &user_id,
+            12 - recent_cards.len(),
+        ));
+    }
+
+    let search = match query.search.as_deref().unwrap_or_default().trim() {
+        query if query.is_empty() => serde_json::Value::Null,
+        query => serde_json::json!({
+            "query": query,
+            "results": web_api_search_results(
+                &state,
+                &config,
+                &media_index[..],
+                &metadata_by_library,
+                &user_id,
+                query,
+            )
+            .await,
+        }),
+    };
+
+    Json(serde_json::json!({
+        "libraries": libraries,
+        "continueWatching": continue_cards,
+        "recentlyAdded": recent_cards,
+        "search": search,
+    }))
+    .into_response()
+}
+
+/// `GET /api/web/library` — plain library grid data. Only movie top-level and
+/// folder browsing, and TV top-level (show grid), are served as JSON; watch
+/// pages, readers, overviews, audiobook details, and TV show/season views all
+/// answer 404 so the client router falls back to the in-page HTML path.
+pub(crate) async fn api_web_library(
+    State(s): State<AppState>,
+    Query(mut query): Query<WebPath>,
+) -> Response {
+    if query.play.is_some()
+        || query.episode.is_some()
+        || query.chapter.is_some()
+        || query.at.is_some()
+        || query.char_offset.is_some()
+        || query.last.is_some()
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if query.view.is_some() || query.season.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(id) = query.id.clone() {
+        // Media ids are watch pages, book ids belong to /api/web/books.
+        let _ = media_for_item_id(&s, &id);
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if query.library.is_none() {
+        query.library = s
+            .config
+            .lock()
+            .ok()
+            .and_then(|config| (!config.libraries.is_empty()).then_some(0));
+    }
+    let Some(library_index) = query.library else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(library) = s
+        .config
+        .lock()
+        .ok()
+        .and_then(|config| config.libraries.get(library_index).cloned())
+        .filter(|library| library.enabled)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !matches!(library.kind.as_str(), "movie" | "tv") {
+        // Book/audiobook grids stay on the HTML path for now.
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let relative = match clean_relative_path(query.path.as_deref().unwrap_or("")) {
+        Some(path) => path,
+        None => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    if contains_hidden_component(&relative) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let tv = library.kind == "tv";
+    // Any TV path is a show or season view (HTML); only the TV top level is a grid.
+    if tv && !relative.as_os_str().is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let library_root = selected_library_folder_root(&s, Some(library_index), query.folder);
+    let requested_path = match web_path(&s, &library_root, &relative).await {
+        Ok(path) => path,
+        Err(status) => return status.into_response(),
+    };
+    if !requested_path.is_dir() {
+        // A movie file path is the watch page.
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let directory = requested_path;
+    let media_index = media_snapshot(&s);
+    let section_metadata = plex_section_metadata(&s, library_index + 1);
+    let sidecar_mode = s
+        .config
+        .lock()
+        .is_ok_and(|config| config.metadata_storage == "media");
+
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    let mut has_more = false;
+    let sort_mode = crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref());
+    let offset = query.offset.unwrap_or(0);
+
+    let media_sort_key = |item: &Media| {
+        let metadata = section_metadata.get(&item.id);
+        let title = metadata
+            .and_then(|metadata| metadata.get("title").or_else(|| metadata.get("name")))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&item.title);
+        let published = metadata.and_then(|metadata| {
+            metadata
+                .get("year")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    metadata
+                        .get("release_date")
+                        .and_then(serde_json::Value::as_str)
+                })
+        });
+        crate::harbinger::library_sort::LibrarySortKey::new(
+            title,
+            None,
+            item.metadata_revision as i64,
+            published,
+            metadata.map(media_card_progress).unwrap_or_default() >= 0.999,
+        )
+    };
+
+    if tv {
+        let mut media: Vec<&Media> = media_index
+            .iter()
+            .filter(|item| media_in_library(item, &library))
+            .collect();
+        let mut seen_paths = std::collections::HashSet::new();
+        media.retain(|item| seen_paths.insert(item.path.clone()));
+        crate::harbinger::library_sort::sort_items(&mut media, sort_mode, |item| {
+            media_sort_key(*item)
+        });
+        let mut shows = plex_tv_show_groups(
+            library_index + 1,
+            &library.folders,
+            media.iter().copied(),
+        );
+        crate::harbinger::library_sort::sort_items(&mut shows, sort_mode, |show| {
+            let representative = show.episodes.first();
+            let published = representative
+                .and_then(|episode| section_metadata.get(&episode.id))
+                .and_then(|metadata| {
+                    metadata
+                        .get("year")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            metadata
+                                .get("release_date")
+                                .and_then(serde_json::Value::as_str)
+                        })
+                });
+            crate::harbinger::library_sort::LibrarySortKey::new(
+                &show.title,
+                None,
+                show.episodes
+                    .iter()
+                    .map(|episode| episode.metadata_revision as i64)
+                    .max()
+                    .unwrap_or_default(),
+                published,
+                unwatched_episode_count(
+                    &show.episodes,
+                    &library.folders,
+                    &section_metadata,
+                ) == 0,
+            )
+        });
+        let (range, more) = library_page_bounds(shows.len(), offset);
+        has_more = more;
+        for show in &shows[range] {
+            if let Some(card) =
+                show_card_json(&s, show, &library, &section_metadata, library_index)
+            {
+                items.push(card);
+            }
+        }
+    } else if relative.as_os_str().is_empty() {
+        let mut media: Vec<Media> = media_index
+            .iter()
+            .filter(|item| media_in_library(item, &library))
+            .cloned()
+            .collect();
+        let mut seen_paths = std::collections::HashSet::new();
+        media.retain(|item| seen_paths.insert(item.path.clone()));
+        crate::harbinger::library_sort::sort_items(&mut media, sort_mode, &media_sort_key);
+        let (range, more) = library_page_bounds(media.len(), offset);
+        has_more = more;
+        for media_item in &media[range] {
+            let Some(source_root) = library
+                .folders
+                .iter()
+                .find(|root| media_item.path.starts_with(root))
+            else {
+                continue;
+            };
+            items.push(media_card_json(
+                &s,
+                media_item,
+                &library,
+                section_metadata.get(&media_item.id),
+                source_root,
+                library_index,
+                false,
+            ));
+        }
+    } else {
+        // Movie folder browsing: subfolder cards + media cards.
+        let mut directories = Vec::new();
+        let mut files = Vec::new();
+        let mut entries = match tokio::fs::read_dir(&directory).await {
+            Ok(entries) => entries,
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type().await else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let child_relative = relative.join(&name);
+            if file_type.is_dir() {
+                directories.push((name, child_relative));
+            } else if file_type.is_file() && web_media_type(&path).is_some() {
+                files.push((child_relative, path));
+            }
+        }
+        directories.sort_by_key(|(name, _)| name.to_ascii_lowercase());
+        files.sort_by_key(|(relative, _)| relative.to_string_lossy().to_lowercase());
+        for (name, child_relative) in directories {
+            let folder_path = directory.join(&name);
+            let media_count = media_file_count(&folder_path, false).await;
+            if media_count == 0 {
+                continue;
+            }
+            let preview = first_media_file(&folder_path, false)
+                .await
+                .and_then(|path| path.strip_prefix(&library_root).ok().map(PathBuf::from));
+            let cover = sidecar_mode
+                && tokio::fs::metadata(folder_path.join(".hbgr/cover.jpg"))
+                    .await
+                    .is_ok();
+            let banner = sidecar_mode
+                && tokio::fs::metadata(folder_path.join(".hbgr/banner.jpg"))
+                    .await
+                    .is_ok();
+            items.push(
+                folder_card_json(
+                    &name,
+                    &child_relative,
+                    Some(library_index),
+                    query.folder,
+                    preview.as_deref(),
+                    cover,
+                    banner,
+                    media_count,
+                )
+                .await,
+            );
+        }
+        for (child_relative, _path) in files {
+            if let Some(media) =
+                web_media_for_relative(&s, &library_root, &child_relative).await
+            {
+                let source_root = library
+                    .folders
+                    .iter()
+                    .find(|root| media.path.starts_with(root))
+                    .unwrap_or(&library_root);
+                items.push(media_card_json(
+                    &s,
+                    &media,
+                    &library,
+                    section_metadata.get(&media.id),
+                    source_root,
+                    library_index,
+                    false,
+                ));
+            }
+        }
+    }
+
+    let mut breadcrumbs = Vec::new();
+    let prefix = format!("library={library_index}&");
+    let mut current = std::path::PathBuf::new();
+    for component in relative.components() {
+        if let std::path::Component::Normal(name) = component {
+            current.push(name);
+            breadcrumbs.push(serde_json::json!({
+                "label": name.to_string_lossy(),
+                "href": format!("/?{}path={}", prefix, url_encode(&current.to_string_lossy())),
+            }));
+        }
+    }
+
+    Json(serde_json::json!({
+        "view": "grid",
+        "library": { "id": library_index, "name": library.name, "kind": library.kind },
+        "breadcrumbs": breadcrumbs,
+        "items": items,
+        "sort": {
+            "current": sort_mode.value(),
+            "options": ["title", "author", "added", "published", "status"],
+        },
+        "nextOffset": has_more.then(|| offset + crate::harbinger::WEB_LIBRARY_PAGE_SIZE),
+    }))
+    .into_response()
+}
+
+/// `GET /api/web/books/:library/:item` — book overview data. `:library` may
+/// be `auto` (or any non-numeric value), in which case the book id alone
+/// identifies the item.
+pub(crate) async fn api_web_book(
+    State(state): State<AppState>,
+    Path((library, item)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+    let Some(book) = catalog.find_id(&item).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Ok(library) = library.parse::<usize>() {
+        if book.library_index != library {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
+    let user_id = crate::books::progress::web_user_id(&state, &headers);
+    Json(crate::books::api::book_overview_json(&state, &catalog, &user_id, &book))
+        .into_response()
+}
+
+/// `GET /api/web/settings` — everything the tabbed settings views render.
+pub(crate) async fn api_web_settings(State(state): State<AppState>) -> Response {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let (
+        bilingual_enabled,
+        audio_primary,
+        audio_secondary,
+        subtitle_primary,
+        subtitle_secondary,
+    ) = effective_plex_language_settings(&state);
+    let users = state
+        .db
+        .lock()
+        .ok()
+        .map(|db| {
+            db.prepare(
+                "SELECT id, username, user_type, is_active FROM users
+                 ORDER BY user_type = 'admin' DESC, username COLLATE NOCASE",
+            )
+            .ok()
+            .map(|mut stmt| {
+                stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .ok()
+                .map(|rows| {
+                    rows.filter_map(Result::ok)
+                        .map(|(id, username, user_type, is_active)| {
+                            serde_json::json!({
+                                "id": id,
+                                "username": username.unwrap_or(id.clone()),
+                                "role": user_type,
+                                "active": is_active != 0,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+            })
+            .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let plex_pin = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| crate::plex::api::plex_auth_pin_id(&db, None))
+        .is_some();
+    // Same server_identity state the legacy settings page renders from:
+    // signed-in to Plex.tv, claiming/publication complete, last error.
+    let plex_status = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|connection| {
+            connection
+                .query_row(
+                    "SELECT plex_account_token IS NOT NULL, claimed, plex_last_error FROM server_identity WHERE id = 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, bool>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .ok()
+        })
+        .unwrap_or((false, false, None));
+    let tmdb_token_saved = config
+        .tmdb_bearer_token
+        .as_deref()
+        .is_some_and(|token| !token.trim().is_empty());
+    Json(serde_json::json!({
+        "server": {
+            "name": crate::harbinger::server_name(&state),
+            "metadataStorage": config.metadata_storage,
+        },
+        "plex": {
+            "authorized": plex_pin,
+            "signedIn": plex_status.0,
+            "claimed": plex_status.1,
+            "lastError": plex_status.2,
+        },
+        "languages": {
+            "bilingualSubtitles": bilingual_enabled,
+            "audioPrimary": audio_primary,
+            "audioSecondary": audio_secondary,
+            "subtitlePrimary": subtitle_primary,
+            "subtitleSecondary": subtitle_secondary,
+        },
+        "skipping": {
+            "intro": config.skip_intro_mode.as_str(),
+            "credits": config.skip_credits_mode.as_str(),
+            "markerDetection": config.marker_detection_enabled,
+        },
+        "logLevel": current_log_level().to_string(),
+        "tmdbTokenSaved": tmdb_token_saved,
+        "options": {
+            "languages": TRANSLATION_LANGUAGES
+                .iter()
+                .map(|(code, label)| serde_json::json!({ "value": code, "label": label }))
+                .collect::<Vec<_>>(),
+            "skipModes": [
+                serde_json::json!({ "value": "automatic", "label": "Automatic" }),
+                serde_json::json!({ "value": "manual", "label": "Manual" }),
+                serde_json::json!({ "value": "off", "label": "Off" })
+            ],
+            "logLevels": [
+                serde_json::json!({ "value": "error", "label": "Error" }),
+                serde_json::json!({ "value": "warn", "label": "Warning" }),
+                serde_json::json!({ "value": "info", "label": "Info" }),
+                serde_json::json!({ "value": "debug", "label": "Debug" }),
+                serde_json::json!({ "value": "trace", "label": "Trace" })
+            ],
+            "scanUnits": [
+                serde_json::json!({ "value": "seconds", "label": "seconds" }),
+                serde_json::json!({ "value": "minutes", "label": "minutes" }),
+                serde_json::json!({ "value": "hours", "label": "hours" })
+            ],
+            "libraryKinds": [
+                serde_json::json!({ "value": "movie", "label": "Movies", "emoji": "🎬" }),
+                serde_json::json!({ "value": "tv", "label": "TV Shows", "emoji": "📺" }),
+                serde_json::json!({ "value": "audiobooks", "label": "Audiobooks", "emoji": "🎧" }),
+                serde_json::json!({ "value": "books", "label": "Books", "emoji": "📚" }),
+                serde_json::json!({ "value": "other", "label": "Other", "emoji": "📁" })
+            ]
+        },
+        "libraries": config
+            .libraries
+            .iter()
+            .enumerate()
+            .map(|(id, library)| {
+                serde_json::json!({
+                    "id": id,
+                    "name": library.name,
+                    "kind": library.kind,
+                    "enabled": library.enabled,
+                    "folders": library.folders.iter().map(|folder| folder.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+                    "showRecentlyAdded": library.show_recently_added,
+                    "showContinueWatching": library.show_continue_watching,
+                    "scanEnabled": library.scan_enabled,
+                    "scanIntervalValue": library.scan_interval_value,
+                    "scanIntervalUnit": library.scan_interval_unit,
+                    "plexAgent": library.plex_agent,
+                    "plexScanner": library.plex_scanner,
+                    "plexLanguage": library.plex_language,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "users": users,
+    }))
+    .into_response()
 }

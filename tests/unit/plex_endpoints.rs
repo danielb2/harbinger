@@ -1950,6 +1950,7 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
         .oneshot(
             Request::builder()
                 .uri("/?library=0&path=Example%20Show")
+                .header("X-Harbinger-View", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1972,6 +1973,7 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
         .oneshot(
             Request::builder()
                 .uri("/?library=0&path=Example%20Show%2FSeason%2001&episode=Example%20Show%2FSeason%2001%2FExample.Show.S01E01.Pilot.mkv")
+                .header("X-Harbinger-View", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3913,6 +3915,48 @@ async fn web_artwork_serves_local_audiobook_cover() {
     assert_eq!(
         versioned.headers()[header::CACHE_CONTROL],
         "private, max-age=31536000, immutable"
+    );
+}
+
+#[tokio::test]
+async fn web_artwork_serves_stored_sidecar_cover_before_catalog_rebuild() {
+    let fixture = fixture();
+    let root = fixture.root.join("audiobooks-web-sidecar-cover");
+    let book_dir = root.join("Author One").join("Book One");
+    std::fs::create_dir_all(&book_dir).unwrap();
+    std::fs::write(book_dir.join("Chapter 01.m4b"), b"0123456789abcdef").unwrap();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].name = "Audiobooks".to_owned();
+        config.libraries[0].kind = "audiobooks".to_owned();
+        config.libraries[0].folders = vec![root];
+    }
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    assert_eq!(catalog.libraries.len(), 1);
+    // No cover anywhere yet, so the cached item has no cover_path.
+    assert!(catalog.libraries[0].items[0].cover_path.is_none());
+
+    // A background embedded-cover extraction wrote the cover to the item
+    // sidecar after the catalog was cached. The cached catalog is still the
+    // one the artwork endpoint sees, so it must find the stored cover on
+    // disk instead of 404ing until the next catalog rebuild.
+    let sidecar = book_dir.join(".hbgr");
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(sidecar.join("cover.jpg"), b"extracted-cover").unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/artwork?library=0&path=Author%20One%2FBook%20One&kind=cover",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(
+        &to_bytes(response.into_body(), usize::MAX).await.unwrap()[..],
+        b"extracted-cover"
     );
 }
 
@@ -14511,4 +14555,537 @@ async fn tv_watch_page_lists_the_four_next_episodes_in_order() {
     assert!(body.contains(">S01E04<"));
     assert!(body.contains(">S01E05<"));
     assert!(!body.contains(">S01E06<"));
+}
+
+#[tokio::test]
+async fn web_listener_serves_the_spa_shell_for_ui_routes() {
+    let fixture = fixture();
+    let app = build_web_listener_app(fixture.state.clone());
+    for uri in ["/", "/settings", "/settings?tab=logs"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, "harbinger_session=unit-test-session")
+                    .header(header::ACCEPT, "text/html,application/xhtml+xml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains(r#"<main id="app""#), "{uri} did not render the app shell");
+        assert!(body.contains(r#"src="/web/app.js""#), "{uri} did not load the client router");
+        assert!(body.contains(r#"id="sidebar-version""#), "{uri} lost the sidebar");
+        assert!(!body.contains(r#"id="settings-page-header""#), "{uri} embedded the settings view");
+    }
+}
+
+#[tokio::test]
+async fn web_listener_view_requests_return_the_unwrapped_page() {
+    let fixture = fixture();
+    let app = build_web_listener_app(fixture.state.clone());
+    for uri in ["/", "/settings"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, "harbinger_session=unit-test-session")
+                    .header(header::ACCEPT, "text/html")
+                    .header("X-Harbinger-View", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!body.contains(r#"<main id="app""#), "{uri} returned the shell");
+        assert!(!body.contains(r#"src="/web/app.js""#), "{uri} returned the shell router");
+        assert!(body.contains("<main"), "{uri} returned no view content");
+    }
+
+    let settings = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/settings")
+                .header(header::COOKIE, "harbinger_session=unit-test-session")
+                .header(header::ACCEPT, "text/html")
+                .header("X-Harbinger-View", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let settings = String::from_utf8(
+        to_bytes(settings.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(settings.contains(r#"id="settings-page-header""#));
+}
+
+#[tokio::test]
+async fn web_shell_api_reports_libraries_and_build_identity() {
+    let fixture = fixture();
+    let app = build_web_listener_app(fixture.state.clone());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/web/shell")
+                .header(header::COOKIE, "harbinger_session=unit-test-session")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["version"], env!("CARGO_PKG_VERSION"));
+    assert!(payload["commit"].is_string());
+    assert_eq!(payload["libraries"][0]["name"], "Movies");
+    assert_eq!(payload["libraries"][0]["kind"], "movie");
+    assert_eq!(payload["libraries"][0]["href"], "/?library=0");
+    assert_eq!(payload["user"]["id"], "admin");
+}
+
+#[tokio::test]
+async fn web_app_router_is_served_as_javascript() {
+    let fixture = fixture();
+    let app = build_web_listener_app(fixture.state.clone());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/web/app.js")
+                .header(header::COOKIE, "harbinger_session=unit-test-session")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/javascript"));
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("__harbingerSpaBooted"));
+    assert!(body.contains("history.pushState"));
+    assert!(body.contains("popstate"));
+    assert!(!body.contains("window.location.reload"));
+}
+
+// ---------------------------------------------------------------------------
+// /api/web/* JSON data layer (client-side SPA)
+// ---------------------------------------------------------------------------
+
+async fn web_json_response(
+    app: &Router,
+    uri: &str,
+) -> (StatusCode, serde_json::Value) {
+    let response = send(app, Method::GET, uri, Body::empty()).await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    (status, payload)
+}
+
+#[tokio::test]
+async fn web_home_api_reports_libraries_and_shelves() {
+    let fixture = fixture();
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/home").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["libraries"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["libraries"][0]["name"], "Movies");
+    assert_eq!(payload["libraries"][0]["kind"], "movie");
+    assert_eq!(payload["libraries"][0]["href"], "/?library=0");
+    assert!(payload["libraries"][0]["artwork"].is_object());
+    let recent = payload["recentlyAdded"].as_array().unwrap();
+    assert_eq!(recent.len(), 1, "fixture media missing from recently added: {payload}");
+    assert_eq!(recent[0]["title"], "Demo");
+    assert!(recent[0]["href"]
+        .as_str()
+        .unwrap()
+        .starts_with("/?id="));
+    assert!(recent[0]["cover"]
+        .as_str()
+        .unwrap()
+        .contains("/web/artwork/"));
+    assert!(recent[0]["progress"].is_number());
+    assert!(recent[0]["actions"]["info"].is_boolean());
+    assert!(payload["continueWatching"].is_array());
+    assert!(payload["search"].is_null());
+}
+
+#[tokio::test]
+async fn web_home_api_search_returns_matching_media() {
+    let fixture = fixture();
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let (status, payload) =
+        web_json_response(&fixture.app, "/api/web/home?search=Demo").await;
+    assert_eq!(status, StatusCode::OK);
+    let search = &payload["search"];
+    assert_eq!(search["query"], "Demo");
+    let results = search["results"].as_array().unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|result| result["title"] == "Demo" && result["kind"] == "media"),
+        "Demo missing from search results: {payload}"
+    );
+}
+
+#[tokio::test]
+async fn web_library_api_reports_grid_cards() {
+    let fixture = fixture();
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["view"], "grid");
+    assert_eq!(payload["library"]["name"], "Movies");
+    assert_eq!(payload["library"]["kind"], "movie");
+    let items = payload["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "fixture media missing from grid: {payload}");
+    assert_eq!(items[0]["title"], "Demo");
+    assert_eq!(items[0]["kind"], "media");
+    assert!(items[0]["href"].as_str().unwrap().starts_with("/?id="));
+    assert!(payload["nextOffset"].is_null());
+    assert!(payload["breadcrumbs"].is_array());
+}
+
+#[tokio::test]
+async fn web_library_api_watch_and_book_urls_fall_back() {
+    let fixture = fixture();
+    // Watch URLs, id URLs, and non-movie grids answer 404 so the client router
+    // falls back to the in-page HTML path.
+    for uri in [
+        "/api/web/library?library=0&play=Demo.mkv",
+        "/api/web/library?library=0&path=Demo.mkv",
+        "/api/web/library?library=0&id=1-1",
+        "/api/web/library?library=0&season=1",
+    ] {
+        let response = send(&fixture.app, Method::GET, uri, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn web_settings_api_reports_server_libraries_users() {
+    let fixture = fixture();
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/settings").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["server"]["metadataStorage"], "media");
+    assert!(payload["plex"]["authorized"].is_boolean());
+    assert!(payload["languages"]["bilingualSubtitles"].is_boolean());
+    assert_eq!(payload["skipping"]["intro"], "manual");
+    assert!(payload["logLevel"].is_string());
+    let libraries = payload["libraries"].as_array().unwrap();
+    assert_eq!(libraries.len(), 1);
+    assert_eq!(libraries[0]["name"], "Movies");
+    assert!(libraries[0]["folders"].as_array().unwrap().len() == 1);
+    assert!(libraries[0]["showRecentlyAdded"].as_bool().unwrap());
+    assert!(payload["users"].is_array());
+}
+
+#[tokio::test]
+async fn web_settings_api_reports_options_and_statuses() {
+    let fixture = fixture();
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/settings").await;
+    assert_eq!(status, StatusCode::OK);
+    // Plex account state for the "Server & Plex" section.
+    assert!(payload["plex"]["signedIn"].is_boolean());
+    assert!(payload["plex"]["claimed"].is_boolean());
+    assert!(payload["plex"]["lastError"].is_null());
+    assert!(payload["tmdbTokenSaved"].is_boolean());
+    let options = &payload["options"];
+    assert!(options["languages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|language| language["value"] == "en" && language["label"] == "English"));
+    assert_eq!(options["skipModes"].as_array().unwrap().len(), 3);
+    assert_eq!(options["logLevels"].as_array().unwrap().len(), 5);
+    assert_eq!(options["scanUnits"].as_array().unwrap().len(), 3);
+    assert!(options["libraryKinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|kind| kind["value"] == "movie" && kind["emoji"] == "🎬"));
+}
+
+#[tokio::test]
+async fn web_settings_forms_answer_204_for_async_requests() {
+    let fixture = fixture();
+    // Playback languages.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings",
+        "audio_language_primary=en&language_primary=en&language_secondary=vi&bilingual_enabled=true",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Skipping.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/skipping",
+        "skip_intro_mode=automatic&skip_credits_mode=off",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Server name.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/server-name",
+        "server_name=Harbinger%20Test",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Metadata storage (no token change, so no TMDB round trip).
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/preferences",
+        "metadata_storage=media",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Library save.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/libraries/0/save",
+        "name=Movies&scan_interval_value=5&scan_interval_unit=minutes",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Create a user, then update and re-password it.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/users",
+        "username=alice&password=12345678&user_type=guest",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/users/alice/update",
+        "username=alice&user_type=guest&is_active=true",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/users/alice/password",
+        "password=87654321&confirm_password=87654321",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Logs.
+    let response =
+        send_async_form(&fixture.app, Method::POST, "/settings/logs/level", "level=debug").await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response =
+        send_async_form(&fixture.app, Method::POST, "/settings/logs/clear", "").await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Plex disconnect while not connected is a plain async error, not a redirect.
+    let response = send_async_form(&fixture.app, Method::POST, "/settings/plex/disconnect", "").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("not connected to Plex.tv"));
+}
+
+#[tokio::test]
+async fn web_settings_async_errors_return_plain_text_not_redirects() {
+    let fixture = fixture();
+    let response =
+        send_async_form(&fixture.app, Method::POST, "/settings/server-name", "server_name=").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key(header::LOCATION));
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("Server name must be"));
+
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/users",
+        "username=bob&password=short&user_type=guest",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key(header::LOCATION));
+}
+
+#[tokio::test]
+async fn web_book_api_reports_404_for_missing_item() {
+    let fixture = fixture();
+    let response =
+        send(&fixture.app, Method::GET, "/api/web/books/0/does-not-exist", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn web_book_api_reports_overview_json_contract() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/books-contract");
+    write_test_epub(&books_dir.join("Author/Contract Book.epub"));
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    let book = crate::books::catalog::Catalog::load_async(&fixture.state)
+        .await
+        .find(1, "Author/Contract Book.epub")
+        .unwrap()
+        .clone();
+
+    let (status, payload) =
+        web_json_response(&fixture.app, &format!("/api/web/books/auto/{}", book.id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["id"].as_str().unwrap(), book.id.as_str());
+    assert_eq!(payload["library"].as_u64(), Some(1));
+    assert!(!payload["title"].as_str().unwrap().is_empty());
+    // The client overview always renders Read / info / Set cover from `href`.
+    assert!(payload["href"].is_string());
+    assert!(payload["overviewHref"].is_string());
+    assert!(payload["downloadHref"].is_string());
+    assert!(payload["progress"].is_object());
+    let editions = payload["editions"].as_array().unwrap();
+    assert!(!editions.is_empty());
+    for edition in editions {
+        assert!(edition["format"].is_string());
+        assert!(edition["detail"].is_string());
+        assert!(edition["sizeLabel"].is_string());
+        assert!(edition["readable"].is_boolean());
+        assert!(edition["library"].is_number());
+        assert!(edition["href"].is_string());
+        assert!(edition["downloadHref"].is_string());
+    }
+    assert!(payload["related"].is_array());
+    // `matched` is null until a provider match is applied; the client overview
+    // only renders the matched block when it is an object.
+    assert!(payload["matched"].is_null() || payload["matched"].is_object());
+}
+
+#[tokio::test]
+async fn web_view_modules_are_served_as_javascript() {
+    let fixture = fixture();
+    for path in [
+        "/web/views/cards.js",
+        "/web/views/home.js",
+        "/web/views/library.js",
+        "/web/views/books.js",
+        "/web/views/settings.js",
+    ] {
+        let response = send(&fixture.app, Method::GET, path, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript"), "{path}");
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        if path == "/web/views/cards.js" {
+            assert!(body.contains("export function renderItems"), "{path} lost the card API");
+        } else {
+            assert!(body.contains("__harbingerRegisterView"), "{path} did not register a view");
+        }
+    }
+}
+
+#[tokio::test]
+async fn web_styles_css_is_served_as_css() {
+    let fixture = fixture();
+    let response = send(&fixture.app, Method::GET, "/web/styles.css", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/css"));
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains(".media-card"), "styles.css lost the card styles");
+    assert!(body.contains(".global-topbar"), "styles.css lost the topbar styles");
+}
+
+#[tokio::test]
+async fn web_library_api_reports_sort_state() {
+    let fixture = fixture();
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["sort"]["current"], "title");
+    let options = payload["sort"]["options"].as_array().unwrap();
+    assert!(options.iter().any(|option| option == "added"));
+}
+
+#[tokio::test]
+async fn static_shell_serves_the_client_app() {
+    let fixture = fixture();
+    let app = build_web_listener_app(fixture.state.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::COOKIE, "harbinger_session=unit-test-session")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains(r#"href="/web/styles.css""#), "shell lost the stylesheet link");
+    assert!(body.contains(r#"<script type="module" src="/web/app.js">"#), "shell lost the module app");
+    assert!(body.contains(r#"id="sidebar-library-links""#), "shell lost the sidebar library slot");
+    assert!(body.contains(r#"id="global-media-search""#), "shell lost the global search");
 }

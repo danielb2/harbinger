@@ -1,0 +1,964 @@
+// Shared card rendering + card actions for client-side views.
+//
+// Ported from the server-side card builders (media_card_with_options) and the
+// card action script (media_card_action_script) so every client-rendered view
+// (home, library grid, books) shares one implementation of cards, the Fix
+// Match / cover picker / media info dialogs, and their behaviors.
+
+export const esc = (value) => {
+  const div = document.createElement("div");
+  div.textContent = value ?? "";
+  return div.innerHTML;
+};
+
+// ---------------------------------------------------------------------------
+// Shared dialogs (Fix Match, book cover, media info) — injected once.
+// ---------------------------------------------------------------------------
+
+function ensureSharedDialogs() {
+  if (document.getElementById("tv-fix-match-dialog")) return;
+  const fixMatch = document.createElement("dialog");
+  fixMatch.id = "tv-fix-match-dialog";
+  fixMatch.setAttribute("aria-labelledby", "tv-fix-match-heading");
+  fixMatch.innerHTML = `
+    <button class="fix-match-close" type="button" aria-label="Close Fix Match dialog" title="Close">×</button>
+    <h2 id="tv-fix-match-heading">Fix TV Show Match</h2>
+    <p id="tv-fix-match-show" class="note"></p>
+    <div class="fix-match-search-row">
+      <select id="tv-fix-match-provider" class="fix-match-provider" aria-label="Metadata provider" hidden>
+        <option value="audible">Audible</option>
+        <option value="itunes">iTunes</option>
+        <option value="google">Google Books</option>
+        <option value="openlibrary">OpenLibrary</option>
+        <option value="fantlab">FantLab</option>
+      </select>
+      <input id="tv-fix-match-query" type="search" aria-label="Search TV shows" autocomplete="off">
+      <input id="tv-fix-match-author" type="search" aria-label="Author (optional)" placeholder="Author (optional)" autocomplete="off" hidden>
+      <button id="tv-fix-match-search" type="button">Search</button>
+      <label id="tv-fix-match-keep-cover-wrap" class="fix-match-keep-cover" hidden>
+        <input id="tv-fix-match-keep-cover" type="checkbox"> Keep current cover
+      </label>
+    </div>
+    <p id="tv-fix-match-status" class="fix-match-status" role="status" aria-live="polite"></p>
+    <div id="tv-fix-match-results" class="fix-match-results"></div>`;
+  document.body.append(fixMatch);
+
+  const bookCover = document.createElement("dialog");
+  bookCover.id = "book-cover-dialog";
+  bookCover.setAttribute("aria-labelledby", "book-cover-heading");
+  bookCover.innerHTML = `
+    <button class="book-cover-close" type="button" aria-label="Close cover dialog" title="Close">×</button>
+    <h2 id="book-cover-heading">Choose cover</h2>
+    <p id="book-cover-status" class="book-cover-status" role="status" aria-live="polite"></p>
+    <h3>Stored in .hbgr</h3>
+    <div id="book-cover-stored" class="book-cover-grid"></div>
+    <h3>Embedded cover</h3>
+    <div id="book-cover-embedded" class="book-cover-grid"></div>
+    <h3>Images in book folder</h3>
+    <div id="book-cover-folder" class="book-cover-grid"></div>
+    <div class="book-cover-url-row">
+      <input id="book-cover-url" type="url" placeholder="https://example.com/cover.jpg" aria-label="Cover image URL">
+      <button id="book-cover-url-use" type="button">Use URL</button>
+      <button id="book-cover-upload" type="button">Upload image</button>
+    </div>
+    <input id="book-cover-upload-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>`;
+  document.body.append(bookCover);
+
+  const mediaInfo = document.createElement("dialog");
+  mediaInfo.id = "media-info-dialog";
+  mediaInfo.setAttribute("aria-labelledby", "media-info-heading");
+  mediaInfo.innerHTML = `
+    <form method="dialog"><button type="submit" aria-label="Close media information" title="Close">×</button></form>
+    <h2 id="media-info-heading">Media information</h2>
+    <div id="media-info-content">Loading…</div>`;
+  document.body.append(mediaInfo);
+}
+
+// ---------------------------------------------------------------------------
+// Card markup
+// ---------------------------------------------------------------------------
+
+function progressMarkup(progress) {
+  const percent = Math.round((Math.min(1, Math.max(0, Number(progress) || 0)) * 100).toFixed(0));
+  const fill = Math.min(1, Math.max(0, Number(progress) || 0)) * 100;
+  return `
+    <div class="media-card-progress-row" style="display:flex;align-items:center;gap:.45rem;grid-row:4;height:1rem">
+      <div class="media-card-progress" role="progressbar" aria-label="Playback progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" style="flex:1;height:5px;margin:0"><span style="width:${fill.toFixed(2)}%"></span></div>
+      <span class="media-card-percent" style="flex:0 0 auto;color:#9ca3af;font-size:.68rem;line-height:1">${percent}%</span>
+    </div>`;
+}
+
+function cardClass(card) {
+  switch (card.kind) {
+    case "tv":
+      return "media-card media-card-tv";
+    case "episode":
+      return "media-card media-card-tv media-card-episode";
+    case "show":
+      return "media-card media-card-tv";
+    case "season":
+      return "media-card media-card-tv";
+    case "book":
+      return "media-card media-card-book media-card-ebook";
+    case "audiobook":
+      return "media-card media-card-book";
+    default:
+      return "media-card";
+  }
+}
+
+function cardElement(card) {
+  const wrapper = document.createElement("div");
+  wrapper.className = cardClass(card);
+  wrapper.style.cssText = "align-self:start;background:rgba(31,41,55,.3);padding:.7rem";
+  wrapper.id = `media-card-${card.key}`;
+  wrapper.dataset.mediaId = card.mediaId || "";
+  if (card.itemId) wrapper.dataset.itemId = card.itemId;
+  wrapper.dataset.mediaPath = card.path || "";
+  wrapper.dataset.library = String(card.library ?? 0);
+  wrapper.dataset.folder = String(card.folder ?? 0);
+  wrapper.dataset.watchScope = card.watchScope || "item";
+  wrapper.dataset.watchKey = card.watchKey || card.path || "";
+
+  const cover = document.createElement("a");
+  cover.className = "media-card-cover";
+  cover.setAttribute("data-spa-link", "");
+  cover.href = card.href || "#";
+  cover.id = `media-card-cover-${card.key}`;
+  if (card.cover) {
+    cover.innerHTML = `<img src="${esc(card.cover)}" alt="Cover for ${esc(card.title)}" loading="lazy">`;
+  } else {
+    cover.innerHTML = `<div class="media-cover-placeholder" role="img" aria-label="Cover unavailable for ${esc(card.title)}">No cover available</div>`;
+  }
+  if (card.unwatched != null) {
+    const badge = document.createElement("span");
+    badge.className = "media-card-unwatched";
+    badge.id = `media-card-badge-${card.key}`;
+    const label = card.unwatched === 0 ? "✓" : String(card.unwatched);
+    const aria =
+      card.unwatched === 0
+        ? card.kind === "book" || card.kind === "audiobook"
+          ? "Read"
+          : "No unwatched episodes"
+        : `${card.unwatched} unwatched episode${card.unwatched === 1 ? "" : "s"}`;
+    badge.setAttribute("aria-label", aria);
+    badge.textContent = label;
+    cover.append(badge);
+  }
+
+  const artwork = document.createElement("div");
+  artwork.className = "media-card-artwork";
+  artwork.append(cover);
+
+  const actions = card.actions || {};
+  const isBook = card.watchScope === "audiobook" || card.watchScope === "book" || card.watchScope === "ebook";
+  const watchedLabel = isBook ? "Mark as read" : "Mark as watched";
+  const unwatchedLabel = isBook ? "Mark as unread" : "Mark as unwatched";
+  const menuItems = [];
+  menuItems.push(
+    `<button type="button" data-media-info data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-folder="${card.folder ?? 0}"${card.itemId ? ` data-item-id="${esc(card.itemId)}"` : ""} id="media-card-info-${card.key}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button>`,
+  );
+  if (actions.watched) {
+    menuItems.push(
+      `<button type="button" data-watch-action="watched" data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-watch-scope="${esc(card.watchScope || "item")}" data-watch-key="${esc(card.watchKey || "")}">${watchedLabel}</button>`,
+    );
+    menuItems.push(
+      `<button type="button" data-watch-action="unwatched" data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-watch-scope="${esc(card.watchScope || "item")}" data-watch-key="${esc(card.watchKey || "")}">${unwatchedLabel}</button>`,
+    );
+  }
+  if (actions.setCover) menuItems.push(`<button type="button" data-set-cover>Set cover image</button>`);
+  if (actions.match === "audiobook") menuItems.push(`<button type="button" data-book-match>Match audiobook</button>`);
+  if (actions.match === "book") menuItems.push(`<button type="button" data-ebook-match>Match book</button>`);
+  if (actions.removeFromContinue) {
+    menuItems.push(
+      `<button type="button" data-watch-action="remove_from_continue" data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-watch-scope="${esc(card.watchScope || "item")}" data-watch-key="${esc(card.watchKey || "")}">Remove from Continue Watching</button>`,
+    );
+  }
+  if (actions.metadata) {
+    menuItems.push(
+      `<button type="button" data-refresh-metadata data-library="${actions.metadata.library}" data-path="${esc(actions.metadata.path || "")}">Refresh metadata</button>`,
+    );
+    if (card.kind !== "book" && card.kind !== "audiobook") {
+      menuItems.push(
+        `<button type="button" data-fix-match data-library="${card.library ?? 0}" data-folder="${card.folder ?? 0}" data-path="${esc(actions.metadata.path || "")}">Fix Match</button>`,
+      );
+    }
+  }
+  const menu = document.createElement("details");
+  menu.className = "media-card-menu";
+  menu.id = `media-card-menu-${card.key}`;
+  menu.innerHTML = `<summary aria-label="More options" title="More options">⋮</summary><div class="media-card-menu-items">${menuItems.join("")}</div>`;
+  artwork.append(menu);
+
+  const info = document.createElement("a");
+  info.className = "media-card-info";
+  info.setAttribute("data-spa-link", "");
+  info.href = card.href || "#";
+  info.style.cssText = "box-sizing:border-box;height:4rem;padding-top:0;gap:0;grid-template-rows:1rem 1rem 1rem 1rem";
+  let infoHtml = `<span class="media-card-title" title="${esc(card.title)}" style="height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis" id="media-card-title-${card.key}">${esc(card.title)}</span>`;
+  if (card.subtitle) infoHtml += `<span class="media-card-subtitle">${esc(card.subtitle)}</span>`;
+  if (card.details) infoHtml += `<span class="media-card-details" title="${esc(card.details)}">${esc(card.details)}</span>`;
+  infoHtml += progressMarkup(card.progress ?? 0);
+  info.innerHTML = infoHtml;
+
+  wrapper.append(artwork, info);
+
+  if (Array.isArray(card.related) && card.related.length) {
+    const related = document.createElement("div");
+    related.className = "media-card-related";
+    related.id = `media-card-related-${card.key}`;
+    card.related.forEach((link, index) => {
+      const anchor = document.createElement("a");
+      anchor.className = "media-card-related-link";
+      anchor.id = `media-card-related-${card.key}-${index}`;
+      anchor.href = link.href;
+      anchor.setAttribute("data-spa-link", "");
+      anchor.title = `${link.title} · ${link.library}`;
+      anchor.innerHTML = `<span class="related-kind">${esc(link.kind)}:</span> ${esc(link.title)}`;
+      related.append(anchor);
+    });
+    wrapper.append(related);
+  }
+  return wrapper;
+}
+
+function folderElement(folder) {
+  const link = document.createElement("a");
+  link.className = "folder-card";
+  link.setAttribute("data-spa-link", "");
+  link.href = folder.href;
+  let previewHtml = "";
+  if (folder.cover) {
+    previewHtml += `<img class="folder-cover" src="${esc(folder.cover)}" alt="Cover for ${esc(folder.name)}">`;
+  } else if (folder.preview) {
+    previewHtml += `<video class="folder-preview-video" muted playsinline preload="auto" src="${esc(folder.preview)}" aria-label="Preview of ${esc(folder.name)}"></video>`;
+  } else {
+    previewHtml += `<span class="folder-preview-icon" aria-hidden="true">📁</span>`;
+  }
+  link.innerHTML = `
+    <div class="folder-preview" style="position:relative;display:grid;place-items:center;overflow:hidden;aspect-ratio:2/3;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827)">${previewHtml}</div>
+    <div class="folder-info" data-media-count="${folder.mediaCount ?? 0}"><h2>${esc(folder.name)}</h2></div>`;
+  return link;
+}
+
+// Renders a mixed list of cards/folders from the /api/web/* item arrays.
+export function renderItems(container, items) {
+  for (const item of items || []) {
+    if (item.kind === "folder") container.append(folderElement(item));
+    else container.append(cardElement(item));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Card actions — ported from media_card_action_script.
+// ---------------------------------------------------------------------------
+
+let actionsBound = false;
+
+export function bindCardActions() {
+  ensureSharedDialogs();
+  if (actionsBound) return;
+  actionsBound = true;
+
+  const cardActionListeners = [];
+  const bindCardAction = (element, type, handler, options) => {
+    if (!element) return;
+    element.addEventListener(type, handler, options);
+    cardActionListeners.push(() => element.removeEventListener(type, handler, options));
+  };
+  window.__mplexCardActionsCleanup = () => cardActionListeners.splice(0).forEach((remove) => remove());
+  window.__mplexCardActionsCleanup?.();
+
+  const replaceBrokenCoverImage = (image) => {
+    if (!(image instanceof HTMLImageElement) || !image.matches(".media-card-cover img")) return;
+    const placeholder = document.createElement("div");
+    const title = image.alt.replace(/^Cover for /, "");
+    placeholder.className = "media-cover-placeholder";
+    placeholder.setAttribute("role", "img");
+    placeholder.setAttribute("aria-label", `Cover unavailable for ${title}`);
+    placeholder.textContent = "No cover available";
+    image.replaceWith(placeholder);
+  };
+  bindCardAction(document, "error", (event) => replaceBrokenCoverImage(event.target), true);
+  document.querySelectorAll(".media-card-cover img").forEach((image) => {
+    if (image.complete && image.naturalWidth === 0) replaceBrokenCoverImage(image);
+  });
+
+  const fixMatchDialog = document.querySelector("#tv-fix-match-dialog");
+  const fixMatchProvider = document.querySelector("#tv-fix-match-provider");
+  const fixMatchQuery = document.querySelector("#tv-fix-match-query");
+  const fixMatchAuthor = document.querySelector("#tv-fix-match-author");
+  const fixMatchKeepCover = document.querySelector("#tv-fix-match-keep-cover");
+  const fixMatchKeepCoverWrap = document.querySelector("#tv-fix-match-keep-cover-wrap");
+  const keepCoverPreferenceKey = "harbingerKeepCoverOnMatch";
+  if (fixMatchKeepCover) {
+    try {
+      fixMatchKeepCover.checked = localStorage.getItem(keepCoverPreferenceKey) === "true";
+    } catch (_) {}
+    fixMatchKeepCover.addEventListener("change", () => {
+      try {
+        localStorage.setItem(keepCoverPreferenceKey, String(fixMatchKeepCover.checked));
+      } catch (_) {}
+    });
+  }
+  const bookCoverDialog = document.querySelector("#book-cover-dialog");
+  const bookCoverStatus = document.querySelector("#book-cover-status");
+  const bookCoverStored = document.querySelector("#book-cover-stored");
+  const bookCoverEmbedded = document.querySelector("#book-cover-embedded");
+  const bookCoverFolder = document.querySelector("#book-cover-folder");
+  const bookCoverUrl = document.querySelector("#book-cover-url");
+  const bookCoverUrlUse = document.querySelector("#book-cover-url-use");
+  const bookCoverUpload = document.querySelector("#book-cover-upload");
+  const bookCoverUploadInput = document.querySelector("#book-cover-upload-input");
+  const coverSectionGrids = [bookCoverStored, bookCoverEmbedded, bookCoverFolder];
+  const setCoverSectionsVisible = (visible) => {
+    coverSectionGrids.forEach((grid) => {
+      if (grid) grid.hidden = !visible;
+      const heading = grid?.previousElementSibling;
+      if (heading?.tagName === "H3") heading.hidden = !visible;
+    });
+  };
+  const refreshPage = () => {
+    if (window.__mplexRefresh) window.__mplexRefresh();
+  };
+  const finishCoverSave = () => {
+    const scope = bookCoverDialog?.__coverScope;
+    const isBook = bookCoverDialog?.dataset.mode === "book";
+    bookCoverDialog?.close();
+    if (isBook) {
+      refreshPage();
+      return;
+    }
+    const cover = scope?.querySelector(".media-card-cover");
+    if (!cover) return;
+    const image = cover.querySelector("img");
+    if (image) {
+      image.src = `${image.src.split("?")[0]}?v=${Date.now()}`;
+      return;
+    }
+    const mediaId = scope.dataset.mediaId;
+    if (!mediaId) return;
+    const replacement = document.createElement("img");
+    replacement.alt = `Cover for ${scope.querySelector(".media-card-title")?.textContent || "media"}`;
+    replacement.loading = "lazy";
+    replacement.src = `/web/artwork/media/${encodeURIComponent(mediaId)}/cover?v=${Date.now()}`;
+    const placeholder = cover.querySelector(".media-cover-placeholder");
+    if (placeholder) placeholder.replaceWith(replacement);
+    else cover.append(replacement);
+  };
+
+  const fixMatchSearchButton = document.querySelector("#tv-fix-match-search");
+  const fixMatchStatus = document.querySelector("#tv-fix-match-status");
+  const fixMatchResults = document.querySelector("#tv-fix-match-results");
+  let matchSearchPending = false;
+  const searchTvMatches = async () => {
+    if (matchSearchPending) return;
+    fixMatchResults.replaceChildren();
+    const query = fixMatchQuery.value.trim();
+    const isBook = fixMatchDialog.dataset.kind === "book";
+    if (!query) {
+      fixMatchStatus.textContent = isBook ? "Enter a book title to search." : "Enter a show title to search.";
+      return;
+    }
+    matchSearchPending = true;
+    const providerLabels = {
+      audible: "Audible",
+      google: "Google Books",
+      openlibrary: "Open Library",
+      itunes: "iTunes",
+      fantlab: "FantLab",
+    };
+    const selectedProvider = fixMatchProvider?.value || "google";
+    fixMatchStatus.textContent = isBook
+      ? `Searching ${providerLabels[selectedProvider] || "provider"}…`
+      : "Searching TMDB…";
+    fixMatchSearchButton.disabled = true;
+    try {
+      const params = new URLSearchParams({
+        library: fixMatchDialog.dataset.library,
+        folder: fixMatchDialog.dataset.folder || "0",
+        path: fixMatchDialog.dataset.path,
+        query,
+      });
+      if (fixMatchDialog.dataset.itemId) params.set("item_id", fixMatchDialog.dataset.itemId);
+      if (isBook && fixMatchProvider) params.set("provider", fixMatchProvider.value);
+      if (isBook && fixMatchAuthor?.value.trim()) params.set("author", fixMatchAuthor.value.trim());
+      const endpoint = isBook ? "/web/book-match/search" : "/web/tv-match/search";
+      const response = await fetch(`${endpoint}?${params}`, { cache: "no-store" });
+      const payload = await response.json().catch(() => ({}));
+      if (response.status === 404) {
+        throw new Error("The match search endpoint is unavailable (404).");
+      }
+      if (!response.ok) throw new Error(payload.error || `Match search failed (HTTP ${response.status}).`);
+      if (!payload.results.length) {
+        fixMatchStatus.textContent = payload.warning || "No matches found. Try another search.";
+        return;
+      }
+      fixMatchStatus.textContent = `${payload.warning ? payload.warning + " " : ""}${payload.results.length} results. Select the correct match.`;
+      payload.results.forEach((result) => {
+        const item = document.createElement("div");
+        item.className = "fix-match-result";
+        const cover = document.createElement("img");
+        cover.className = "fix-match-cover";
+        cover.alt = "";
+        cover.loading = "lazy";
+        const content = document.createElement("div");
+        content.className = "fix-match-result-content";
+        const heading = document.createElement("h3");
+        const select = document.createElement("button");
+        select.type = "button";
+        select.textContent = "Use this match";
+        if (isBook) {
+          if (result.cover_url) cover.src = result.cover_url;
+          const year = result.published_year ? ` (${result.published_year})` : "";
+          heading.textContent = `${result.title}${year}`;
+          const overview = document.createElement("p");
+          const details = [];
+          if (result.authors?.length) details.push(result.authors.join(", "));
+          if (result.narrators?.length) details.push(`Narrated by ${result.narrators.join(", ")}`);
+          if (result.duration_minutes)
+            details.push(`${Math.round(result.duration_minutes / 60)}h ${result.duration_minutes % 60}m`);
+          if (result.series?.length) details.push(`Series: ${result.series.join(", ")}`);
+          if (result.genres?.length) details.push(`Genres: ${result.genres.join(", ")}`);
+          if (result.tags?.length) details.push(`Tags: ${result.tags.join(", ")}`);
+          overview.textContent = details.join(" · ") || "No details available.";
+          select.dataset.matchBookId = result.provider_id;
+          select.dataset.matchProvider = result.provider || selectedProvider;
+          content.append(heading, overview, select);
+        } else {
+          if (result.poster_path) cover.src = `https://image.tmdb.org/t/p/w185${result.poster_path}`;
+          const year = result.first_air_date ? ` (${result.first_air_date.slice(0, 4)})` : "";
+          heading.textContent = `${result.title}${year}`;
+          const overview = document.createElement("p");
+          overview.textContent = result.overview || "No summary available.";
+          select.dataset.matchId = String(result.id);
+          content.append(heading, overview, select);
+        }
+        item.append(cover, content);
+        fixMatchResults.append(item);
+      });
+    } catch (error) {
+      if (error instanceof TypeError) {
+        window.__mplexShowConnectionLost?.("Lost connection to Harbinger.");
+        fixMatchStatus.textContent = "";
+      } else {
+        fixMatchStatus.textContent = error.message || "Match search failed.";
+      }
+    } finally {
+      matchSearchPending = false;
+      fixMatchSearchButton.disabled = false;
+    }
+  };
+  bindCardAction(fixMatchSearchButton, "click", searchTvMatches);
+  bindCardAction(fixMatchQuery, "keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      searchTvMatches();
+    }
+  });
+  bindCardAction(fixMatchResults, "click", async (event) => {
+    const isBook = fixMatchDialog.dataset.kind === "book";
+    const select = event.target.closest(isBook ? "[data-match-book-id]" : "[data-match-id]");
+    if (!select || select.disabled) return;
+    select.disabled = true;
+    fixMatchStatus.textContent = "Saving match and artwork…";
+    try {
+      const endpoint = isBook ? "/web/book-match/select" : "/web/tv-match/select";
+      const body = isBook
+        ? {
+            library: Number(fixMatchDialog.dataset.library),
+            folder: Number(fixMatchDialog.dataset.folder || 0),
+            item_id: fixMatchDialog.dataset.itemId || undefined,
+            path: fixMatchDialog.dataset.path,
+            provider: select.dataset.matchProvider || fixMatchProvider?.value || "audible",
+            keep_cover: Boolean(fixMatchKeepCover?.checked),
+            id: select.dataset.matchBookId,
+          }
+        : {
+            library: Number(fixMatchDialog.dataset.library),
+            path: fixMatchDialog.dataset.path,
+            tmdb_id: Number(select.dataset.matchId),
+          };
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (response.status === 404) {
+        throw new Error("The match save endpoint is unavailable (404).");
+      }
+      if (!response.ok) throw new Error(payload.error || "Could not save this match.");
+      fixMatchDialog.close();
+      if (window.__mplexRefresh) window.__mplexRefresh();
+    } catch (error) {
+      select.disabled = false;
+      if (error instanceof TypeError) {
+        window.__mplexShowConnectionLost?.("Lost connection to Harbinger.");
+        fixMatchStatus.textContent = "";
+      } else {
+        fixMatchStatus.textContent = error.message || "Could not save this match.";
+      }
+    }
+  });
+  bindCardAction(document.querySelector(".fix-match-close"), "click", () => fixMatchDialog.close());
+  bindCardAction(fixMatchDialog, "click", (event) => {
+    if (event.target === fixMatchDialog) fixMatchDialog.close();
+  });
+  // @rules.harbinger.modal_escape — Escape closes every modal.
+  bindCardAction(fixMatchDialog, "keydown", (event) => {
+    if (event.key === "Escape") fixMatchDialog.close();
+  });
+
+  const chooseBookCover = async (source, file) => {
+    const response = await fetch("/web/audiobook-cover/select", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        library: Number(bookCoverDialog.dataset.library),
+        folder: Number(bookCoverDialog.dataset.folder || 0),
+        path: bookCoverDialog.dataset.path,
+        source,
+        file,
+      }),
+    });
+    if (!response.ok) throw new Error("Could not save that cover.");
+    bookCoverDialog.close();
+    refreshPage();
+  };
+  const addCoverChoices = (container, choices, source) => {
+    choices.forEach((choice) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "book-cover-choice";
+      const image = document.createElement("img");
+      image.alt = "";
+      image.loading = "lazy";
+      image.src = choice.url;
+      const label = document.createElement("span");
+      label.textContent = choice.label || choice.file || "Cover";
+      button.append(image, label);
+      const resolution = choice.resolution || (choice.width && choice.height ? `${choice.width} × ${choice.height}` : "");
+      if (resolution) {
+        const dimensions = document.createElement("span");
+        dimensions.className = "book-cover-resolution";
+        dimensions.textContent = resolution;
+        button.append(dimensions);
+      }
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          await chooseBookCover(source, choice.file);
+        } catch (error) {
+          button.disabled = false;
+          bookCoverStatus.textContent = error.message || "Could not save that cover.";
+        }
+      });
+      container.append(button);
+    });
+  };
+  const openBookCoverDialog = async (trigger) => {
+    if (!bookCoverDialog) return;
+    const scope =
+      trigger.closest(".media-card") ||
+      trigger.closest(".audiobook-detail") ||
+      trigger.closest(".overview-page");
+    const library = scope?.dataset.library || trigger.dataset.library;
+    const path = scope?.dataset.mediaPath || scope?.dataset.path || trigger.dataset.path;
+    if (!library || !path) return;
+    bookCoverDialog.dataset.library = library;
+    bookCoverDialog.dataset.folder = scope?.dataset.folder || "0";
+    bookCoverDialog.dataset.path = path;
+    const isBook = Boolean(
+      trigger.closest(".media-card-book") ||
+        trigger.closest(".audiobook-detail") ||
+        trigger.closest(".overview-page") ||
+        scope?.dataset.watchScope === "audiobook",
+    );
+    bookCoverDialog.dataset.mode = isBook ? "book" : "video";
+    bookCoverDialog.__coverScope = scope;
+    setCoverSectionsVisible(isBook);
+    bookCoverStored.replaceChildren();
+    bookCoverEmbedded.replaceChildren();
+    bookCoverFolder.replaceChildren();
+    bookCoverUrl.value = "";
+    bookCoverStatus.textContent = "Loading cover choices…";
+    bookCoverDialog.showModal();
+    try {
+      const params = new URLSearchParams({ library, folder: bookCoverDialog.dataset.folder, path });
+      const response = await fetch(`/web/audiobook-cover/options?${params}`, { cache: "no-store" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || "Could not load cover choices.");
+      addCoverChoices(bookCoverStored, payload.stored || [], "stored");
+      if (payload.embedded) {
+        addCoverChoices(
+          bookCoverEmbedded,
+          [{ url: payload.embeddedUrl, label: "Embedded cover", resolution: payload.embeddedResolution }],
+          "embedded",
+        );
+      }
+      addCoverChoices(bookCoverFolder, payload.folder || [], "folder");
+      const hasChoices =
+        bookCoverStored.children.length || bookCoverEmbedded.children.length || bookCoverFolder.children.length;
+      bookCoverStatus.textContent = hasChoices
+        ? "Choose a cover source, load a URL, or upload an image."
+        : "No images found. Load a URL or upload an image.";
+    } catch (error) {
+      bookCoverStatus.textContent = error.message || "Could not load cover choices.";
+    }
+  };
+  const saveBookCoverUrl = async () => {
+    const url = bookCoverUrl.value.trim();
+    if (!url) {
+      bookCoverStatus.textContent = "Enter an image URL.";
+      return;
+    }
+    bookCoverUrlUse.disabled = true;
+    bookCoverStatus.textContent = "Downloading cover…";
+    try {
+      const response = await fetch("/web/audiobook-cover/url", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          library: Number(bookCoverDialog.dataset.library),
+          folder: Number(bookCoverDialog.dataset.folder || 0),
+          path: bookCoverDialog.dataset.path,
+          url,
+        }),
+      });
+      if (!response.ok) throw new Error("Could not download that cover.");
+      finishCoverSave();
+    } catch (error) {
+      bookCoverStatus.textContent = error.message || "Could not download that cover.";
+    } finally {
+      bookCoverUrlUse.disabled = false;
+    }
+  };
+  const uploadBookCover = async (file) => {
+    if (!file) return;
+    bookCoverStatus.textContent = "Saving cover…";
+    try {
+      const response = await fetch(
+        `/web/audiobook-cover?library=${encodeURIComponent(bookCoverDialog.dataset.library)}&folder=${encodeURIComponent(bookCoverDialog.dataset.folder || "0")}&path=${encodeURIComponent(bookCoverDialog.dataset.path)}`,
+        {
+          method: "POST",
+          headers: { "content-type": file.type || "application/octet-stream" },
+          body: await file.arrayBuffer(),
+        },
+      );
+      if (!response.ok) throw new Error("Could not save that cover.");
+      finishCoverSave();
+    } catch (error) {
+      bookCoverStatus.textContent = error.message || "Could not save that cover.";
+    }
+  };
+  bindCardAction(bookCoverUrlUse, "click", saveBookCoverUrl);
+  bindCardAction(bookCoverUrl, "keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      saveBookCoverUrl();
+    }
+  });
+  bindCardAction(bookCoverUpload, "click", () => bookCoverUploadInput?.click());
+  bindCardAction(bookCoverUploadInput, "change", () => uploadBookCover(bookCoverUploadInput.files?.[0]));
+  bindCardAction(document.querySelector(".book-cover-close"), "click", () => bookCoverDialog.close());
+  bindCardAction(bookCoverDialog, "click", (event) => {
+    if (event.target === bookCoverDialog) bookCoverDialog.close();
+  });
+  bindCardAction(bookCoverDialog, "keydown", (event) => {
+    if (event.key === "Escape") bookCoverDialog.close();
+  });
+
+  bindCardAction(document, "click", async (event) => {
+    const menu = event.target.closest(".media-card-menu");
+    if (menu && event.target.closest("summary")) {
+      document.querySelectorAll(".media-card-menu[open]").forEach((openMenu) => {
+        if (openMenu !== menu) openMenu.removeAttribute("open");
+      });
+    } else if (!menu) {
+      document.querySelectorAll(".media-card-menu[open]").forEach((openMenu) => openMenu.removeAttribute("open"));
+    }
+    const button = event.target.closest("[data-watch-action]");
+    const setCoverButton = event.target.closest("[data-set-cover]");
+    const bookMatchButton = event.target.closest("[data-book-match]");
+    const ebookMatchButton = event.target.closest("[data-ebook-match]");
+    const fixMatchButton = event.target.closest("[data-fix-match]");
+    const refreshMetadataButton = event.target.closest("[data-refresh-metadata]");
+    if (setCoverButton) {
+      event.preventDefault();
+      document.querySelectorAll(".media-card-menu[open]").forEach((openMenu) => openMenu.removeAttribute("open"));
+      openBookCoverDialog(setCoverButton);
+      return;
+    }
+    if (refreshMetadataButton) {
+      event.preventDefault();
+      const originalLabel = refreshMetadataButton.textContent;
+      refreshMetadataButton.disabled = true;
+      refreshMetadataButton.textContent = "Refreshing…";
+      try {
+        const response = await fetch(
+          `/settings/libraries/${refreshMetadataButton.dataset.library}/scan?path=${encodeURIComponent(refreshMetadataButton.dataset.path)}&refresh=true`,
+          { method: "POST", redirect: "follow" },
+        );
+        const resultUrl = new URL(response.url);
+        const error = resultUrl.searchParams.get("error");
+        if (!response.ok || error) throw new Error(error || "Could not refresh metadata.");
+        if (window.__mplexRefresh) window.__mplexRefresh();
+      } catch (error) {
+        refreshMetadataButton.disabled = false;
+        refreshMetadataButton.textContent = originalLabel;
+        let status = refreshMetadataButton.closest(".media-card-menu-items")?.querySelector(".media-card-menu-status");
+        if (!status) {
+          status = document.createElement("span");
+          status.className = "media-card-menu-status";
+          status.setAttribute("role", "status");
+          status.style.cssText = "padding:.45rem .65rem;color:#fca5a5;font-size:.72rem";
+          refreshMetadataButton.closest(".media-card-menu-items")?.append(status);
+        }
+        status.textContent = error.message || "Could not refresh metadata. Try again.";
+      }
+      return;
+    }
+
+    if (bookMatchButton || ebookMatchButton || fixMatchButton) {
+      event.preventDefault();
+      const fixMatchHeading = document.querySelector("#tv-fix-match-heading");
+      const fixMatchDescription = document.querySelector("#tv-fix-match-show");
+      if (
+        !fixMatchDialog ||
+        !fixMatchQuery ||
+        !fixMatchSearchButton ||
+        !fixMatchStatus ||
+        !fixMatchResults ||
+        !fixMatchHeading ||
+        !fixMatchDescription
+      ) {
+        return;
+      }
+      document.querySelectorAll(".media-card-menu[open]").forEach((openMenu) => openMenu.removeAttribute("open"));
+      const trigger = bookMatchButton || ebookMatchButton || fixMatchButton;
+      if (!trigger) return;
+      const card = trigger.closest(".media-card");
+      const detail = trigger.closest(".audiobook-detail, .overview-page");
+      const scope = card || detail;
+      const title =
+        card?.querySelector(".media-card-title")?.textContent.trim() ||
+        document.querySelector("main h1")?.textContent.trim() ||
+        "Media item";
+      const isAudiobook = Boolean(bookMatchButton);
+      const isEbook = Boolean(ebookMatchButton);
+      const isBook = isAudiobook || isEbook;
+      fixMatchDialog.dataset.kind = isBook ? "book" : "tv";
+      if (fixMatchProvider) {
+        fixMatchProvider.hidden = !isBook;
+        fixMatchProvider.value = isEbook ? "google" : "audible";
+      }
+      if (fixMatchAuthor) {
+        fixMatchAuthor.hidden = !isBook;
+        const cardAuthor = card?.querySelector(".media-card-subtitle")?.textContent.trim() || "";
+        const detailAuthor = detail?.dataset.author?.trim() || "";
+        const overviewAuthor =
+          detail?.querySelector(".overview-author")?.textContent.trim().replace(/^by\s+/i, "") || "";
+        const detectedAuthor =
+          cardAuthor && cardAuthor.toLowerCase() !== "unknown" ? cardAuthor : detailAuthor || overviewAuthor;
+        fixMatchAuthor.value = isBook ? detectedAuthor : "";
+      }
+      if (fixMatchKeepCoverWrap) fixMatchKeepCoverWrap.hidden = !isBook;
+      fixMatchHeading.textContent = isEbook ? "Match Book" : isAudiobook ? "Match Audiobook" : "Fix Match";
+      fixMatchQuery.setAttribute(
+        "aria-label",
+        isEbook ? "Search books" : isAudiobook ? "Search Audible audiobooks" : "Search movies and TV shows",
+      );
+      fixMatchDialog.dataset.library = scope?.dataset.library || trigger.dataset.library || "";
+      fixMatchDialog.dataset.folder = scope?.dataset.folder || "0";
+      fixMatchDialog.dataset.itemId = card?.dataset.itemId || detail?.dataset.itemId || trigger.dataset.itemId || "";
+      fixMatchDialog.dataset.path = isBook
+        ? card?.dataset.mediaPath || detail?.dataset.path || trigger.dataset.path || ""
+        : trigger.dataset.path || detail?.dataset.path || card?.dataset.mediaPath || "";
+      fixMatchDescription.textContent = isEbook
+        ? `Search Google Books for ${title}.`
+        : isAudiobook
+          ? `Search Audible for ${title}.`
+          : `Search for the correct match for ${title}.`;
+      fixMatchQuery.value = title;
+      fixMatchStatus.textContent = "";
+      fixMatchResults.replaceChildren();
+      fixMatchDialog.showModal();
+      fixMatchStatus.textContent = "Review the title, then click Search to look for a match.";
+      return;
+    }
+    if (!button || button.disabled) return;
+    event.preventDefault();
+    button.disabled = true;
+    const card = button.closest(".media-card");
+    const { watchAction: action } = button.dataset;
+    const path = button.dataset.path || card?.dataset.mediaPath;
+    const library = button.dataset.library || card?.dataset.library;
+    const watchScope = button.dataset.watchScope || card?.dataset.watchScope;
+    const watchKey = button.dataset.watchKey || card?.dataset.watchKey;
+    const showFailure = () => {
+      let status = button.closest(".media-card-menu")?.querySelector(".media-card-menu-status");
+      if (!status) {
+        status = document.createElement("span");
+        status.className = "media-card-menu-status";
+        status.setAttribute("role", "status");
+        status.style.cssText = "padding:.45rem .65rem;color:#fca5a5;font-size:.72rem";
+        button.closest(".media-card-menu-items")?.append(status);
+      }
+      status.textContent = "Could not update watch status. Try again.";
+    };
+    try {
+      const response = await fetch("/web/watch-action", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action,
+          path,
+          library: Number(library),
+          folder: Number(card?.dataset.folder || 0),
+          scope: watchScope,
+        }),
+      });
+      if (!response.ok) {
+        button.disabled = false;
+        showFailure();
+        return;
+      }
+      button.closest(".media-card-menu")?.querySelector(".media-card-menu-status")?.remove();
+      button.closest("details")?.removeAttribute("open");
+      const matchesItem = (item) =>
+        item.dataset.library === library &&
+        (watchScope === "show" ? item.dataset.watchKey === watchKey : item.dataset.mediaPath === path);
+      if (action === "unwatched" || action === "watched") {
+        const percentValue = action === "watched" ? "100" : "0";
+        document.querySelectorAll(".media-card").forEach((item) => {
+          if (!matchesItem(item)) return;
+          const progress = item.querySelector('[role="progressbar"]');
+          const fill = progress?.querySelector("span");
+          const percent = item.querySelector(".media-card-percent");
+          progress?.setAttribute("aria-valuenow", percentValue);
+          if (fill) fill.style.width = `${percentValue}%`;
+          if (percent) percent.textContent = `${percentValue}%`;
+          const badge = item.querySelector(".media-card-unwatched");
+          if (item.classList.contains("media-card-book")) {
+            if (action === "watched") {
+              if (badge) {
+                badge.textContent = "✓";
+                badge.setAttribute("aria-label", "Read");
+              } else {
+                const created = document.createElement("span");
+                created.className = "media-card-unwatched";
+                created.setAttribute("aria-label", "Read");
+                created.style.cssText = "position:absolute;right:0;top:0;z-index:2;min-width:1.5rem;padding:.2rem .4rem;border-radius:0 0 0 .35rem;color:#fff;background:rgba(17,24,39,.8);font-size:.85rem;font-weight:700;line-height:1;text-align:center";
+                created.textContent = "✓";
+                item.querySelector(".media-card-artwork")?.append(created);
+              }
+            } else {
+              badge?.remove();
+            }
+          }
+          if (action === "watched" && item.closest(".continue-grid")) item.remove();
+        });
+      } else if (action === "remove_from_continue") {
+        document.querySelectorAll(".continue-grid .media-card").forEach((item) => {
+          if (matchesItem(item)) item.remove();
+        });
+      }
+      const continueGrid = document.querySelector(".continue-grid");
+      if (continueGrid && !continueGrid.querySelector(".media-card")) {
+        continueGrid.innerHTML = '<p class="note empty-state">Nothing to resume yet. Start watching something and it will appear here.</p>';
+      }
+      if (action === "watched" && continueGrid && window.__mplexRefresh) window.__mplexRefresh();
+    } catch (_) {
+      button.disabled = false;
+      showFailure();
+    }
+  });
+
+  const mediaInfoDialog = document.getElementById("media-info-dialog");
+  const mediaInfoContent = document.getElementById("media-info-content");
+  const addMediaInfoRow = (parent, key, item) => {
+    if (item && typeof item === "object" && !Array.isArray(item) && typeof item.Path === "string") {
+      const row = document.createElement("div");
+      row.className = "info-row";
+      const label = document.createElement("span");
+      label.className = "info-key";
+      label.textContent = (key || "Path").replaceAll("_", " ");
+      const value = document.createElement("span");
+      value.className = "info-value";
+      const full = String(item.Path ?? "");
+      const relative = typeof item.Relative === "string" ? item.Relative : "";
+      const offset = relative && full.endsWith(relative) ? full.length - relative.length : -1;
+      if (offset >= 0) {
+        value.append(document.createTextNode(full.slice(0, offset)));
+        const highlighted = document.createElement("span");
+        highlighted.className = "info-path-relative";
+        highlighted.textContent = full.slice(offset);
+        value.append(highlighted);
+      } else {
+        value.textContent = full;
+      }
+      row.append(label, value);
+      parent.append(row);
+      Object.entries(item).forEach(([childKey, childValue]) => {
+        if (childKey !== "Path" && childKey !== "Relative")
+          addMediaInfoRow(parent, key ? `${key} / ${childKey}` : childKey, childValue);
+      });
+      return;
+    }
+    if (item && typeof item === "object") {
+      if (Array.isArray(item)) item.forEach((entry, index) => addMediaInfoRow(parent, `${key} ${index + 1}`, entry));
+      else
+        Object.entries(item).forEach(([childKey, childValue]) =>
+          addMediaInfoRow(parent, key ? `${key} / ${childKey}` : childKey, childValue),
+        );
+      return;
+    }
+    const row = document.createElement("div");
+    row.className = "info-row";
+    const label = document.createElement("span");
+    label.className = "info-key";
+    label.textContent = key.replaceAll("_", " ");
+    const value = document.createElement("span");
+    value.className = "info-value";
+    value.textContent = String(item ?? "");
+    row.append(label, value);
+    parent.append(row);
+  };
+  const openMediaInfo = async (button) => {
+    if (!mediaInfoDialog || !mediaInfoContent) return;
+    mediaInfoContent.replaceChildren();
+    const loading = document.createElement("div");
+    loading.className = "info-row";
+    loading.innerHTML = '<span class="info-key">File information</span><span class="info-value">Loading…</span>';
+    mediaInfoContent.append(loading);
+    mediaInfoDialog.showModal();
+    const params = new URLSearchParams();
+    for (const [key, query] of [
+      ["itemId", "id"],
+      ["library", "library"],
+      ["folder", "folder"],
+      ["path", "path"],
+    ]) {
+      const value = button.dataset[key];
+      if (value) params.set(query, value);
+    }
+    try {
+      const response = await fetch(`/web/info?${params.toString()}`, { cache: "no-store" });
+      if (!response.ok) throw new Error();
+      mediaInfoContent.replaceChildren();
+      addMediaInfoRow(mediaInfoContent, "", await response.json());
+    } catch (_) {
+      loading.querySelector(".info-value").textContent = "File information could not be loaded.";
+    }
+  };
+  bindCardAction(mediaInfoDialog, "keydown", (event) => {
+    if (event.key === "Escape") mediaInfoDialog.close();
+  });
+  bindCardAction(document, "click", (event) => {
+    const button = event.target.closest?.("[data-media-info]");
+    if (!button) return;
+    event.preventDefault();
+    openMediaInfo(button);
+  });
+}

@@ -1,0 +1,866 @@
+// Harbinger true client-side SPA entry.
+//
+// One static shell (index.html + styles.css) plus this module. The shell's
+// chrome (library links, build version) is populated from GET /api/web/shell.
+// In-page navigation fetches /api/web/* JSON for views that have a registered
+// client renderer and draws them into <main id="app">. Views the server still
+// renders as HTML fall back to the X-Harbinger-View swap, so the app stays
+// functional while views migrate one by one. Navigation, forms, and history
+// therefore never trigger a full document load.
+
+if (window.__harbingerSpaBooted) throw new Error("Harbinger app module loaded twice.");
+window.__harbingerSpaBooted = true;
+
+const VIEW_HEADER = "X-Harbinger-View";
+const VIEW_STYLE_ATTR = "data-spa-view-style";
+const isTyping = target =>
+  target instanceof Element && !!target.closest("input, textarea, select, [contenteditable='true']");
+
+let _appRootEl = null;
+// Hold a stable reference to the shell's content node. applyPage renames this
+// element's id to the incoming view's main id (e.g. "book-reader") so page
+// scripts can locate their root via getElementById; that rename would make
+// getElementById("app") return null on the next in-page navigation, so cache
+// the node itself instead of re-querying by a volatile id.
+const appRoot = () => {
+  if (!_appRootEl) _appRootEl = document.getElementById("app");
+  return _appRootEl;
+};
+const shellElement = () => document.querySelector(".app-shell");
+
+let navigationSequence = 0;
+let activeController = null;
+let pendingRetry = null;
+let lastScrollSave = 0;
+let shellData = null;
+
+// JSON view registry. Phase 3 view modules register renderers here:
+//   window.__harbingerRegisterView(matcher, renderer, { fallbackHtml })
+// matcher:  (url: URL) => string | null  — the /api/web/* JSON URL to fetch
+// renderer: async (json, url, root) => void
+// fallbackHtml: when the JSON endpoint 404s (e.g. the URL actually resolves
+// to the watch page or a book reader), fall back to the X-Harbinger-View
+// HTML swap instead of rendering a not-found view.
+const viewRegistry = new Map();
+window.__harbingerRegisterView = (matcher, renderer, options) =>
+  viewRegistry.set(matcher, { renderer, fallbackHtml: options?.fallbackHtml === true });
+const viewFor = url => {
+  for (const [matcher, view] of viewRegistry) {
+    const jsonUrl = matcher(url);
+    if (jsonUrl) return { ...view, jsonUrl };
+  }
+  return null;
+};
+
+const isUiPath = pathname =>
+  pathname === "/" ||
+  pathname === "/settings" ||
+  pathname.startsWith("/books/") ||
+  pathname.startsWith("/library/") ||
+  (pathname.startsWith("/settings/") &&
+    pathname !== "/settings/browse" &&
+    !pathname.startsWith("/settings/browse/"));
+
+const isUiUrl = url => {
+  if (url.origin !== location.origin) return false;
+  const path = url.pathname;
+  if (path === "/auth" || path.startsWith("/auth/")) return false;
+  if (path === "/web" || path.startsWith("/web/")) return false;
+  if (path === "/api" || path.startsWith("/api/")) return false;
+  if (path === "/favicon.ico") return false;
+  return isUiPath(path);
+};
+
+const statusElement = () => {
+  let element = document.getElementById("spa-status");
+  if (!element) {
+    element = document.createElement("div");
+    element.id = "spa-status";
+    element.className = "spa-status";
+    element.setAttribute("role", "status");
+    element.setAttribute("aria-live", "polite");
+    element.hidden = true;
+    document.body.append(element);
+  }
+  return element;
+};
+
+const clearStatus = () => {
+  pendingRetry = null;
+  const element = document.getElementById("spa-status");
+  if (element) {
+    element.hidden = true;
+    element.replaceChildren();
+  }
+};
+
+const showStatus = (message, retry) => {
+  const element = statusElement();
+  element.replaceChildren();
+  const text = document.createElement("span");
+  text.className = "spa-status-text";
+  text.textContent = message;
+  element.append(text);
+  if (typeof retry === "function") {
+    pendingRetry = retry;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.id = "spa-status-retry";
+    button.className = "btn-pill";
+    button.textContent = "Retry";
+    button.addEventListener("click", () => {
+      clearStatus();
+      retry();
+    });
+    element.append(button);
+  }
+  element.hidden = false;
+};
+
+const windowOnlineRetry = () => {
+  const retry = pendingRetry;
+  if (!retry) return;
+  pendingRetry = null;
+  clearStatus();
+  retry();
+};
+window.addEventListener("online", windowOnlineRetry);
+
+const saveScrollState = () => {
+  const state = Object.assign({}, history.state || {}, {
+    scrollY: Math.round(window.scrollY),
+  });
+  try {
+    history.replaceState(state, "", location.href);
+  } catch (_) {}
+};
+
+window.addEventListener(
+  "scroll",
+  () => {
+    const now = Date.now();
+    if (now - lastScrollSave < 150) return;
+    lastScrollSave = now;
+    saveScrollState();
+  },
+  { passive: true },
+);
+
+const collectStyles = (parsed) => {
+  document.querySelectorAll(`[${VIEW_STYLE_ATTR}]`).forEach((node) => node.remove());
+  const seen = new Set(
+    [...document.querySelectorAll("style, link[rel='stylesheet']")].map(
+      (node) => node.textContent || node.getAttribute("href") || "",
+    ),
+  );
+  const nodes = [
+    ...parsed.head.querySelectorAll("style, link[rel='stylesheet']"),
+    ...parsed.body.querySelectorAll("style"),
+  ];
+  for (const node of nodes) {
+    const key = node.tagName === "LINK" ? node.getAttribute("href") : node.textContent;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const clone = node.cloneNode(true);
+    clone.setAttribute(VIEW_STYLE_ATTR, "");
+    document.head.append(clone);
+  }
+};
+
+const collectScripts = (parsed) => {
+  const scripts = [...parsed.body.querySelectorAll("script")];
+  const runnable = [];
+  for (const script of scripts) {
+    const type = (script.getAttribute("type") || "text/javascript").toLowerCase();
+    if (!type.includes("javascript") && type !== "module") continue;
+    const text = script.textContent || "";
+    if (
+      text.includes("__mplexSpaBound") ||
+      text.includes("__mplexShellBound") ||
+      text.includes("__harbingerSpaBooted") ||
+      text.includes("__mplexGlobalSearchBound")
+    ) {
+      continue;
+    }
+    const src = script.getAttribute("src");
+    if (!src && !text.trim()) continue;
+    runnable.push({ src, text });
+  }
+  scripts.forEach((script) => script.remove());
+  return runnable;
+};
+
+const executeInlineScript = (code) => {
+  const script = document.createElement("script");
+  script.textContent = `(function(){\n${code}\n})();`;
+  document.body.append(script);
+  script.remove();
+};
+
+const executeScripts = (scripts) => {
+  for (const item of scripts) {
+    if (item.src) {
+      let url;
+      try {
+        url = new URL(item.src, location.href).href;
+      } catch (_) {
+        continue;
+      }
+      const alreadyLoaded = [...document.querySelectorAll("script[src]")].some(
+        (script) => script.src === url,
+      );
+      if (alreadyLoaded) continue;
+      const element = document.createElement("script");
+      element.src = url;
+      element.async = false;
+      document.body.append(element);
+    } else {
+      executeInlineScript(item.text);
+    }
+  }
+};
+
+const activeLibrary = (url) => {
+  if (url.pathname !== "/") return null;
+  const value = url.searchParams.get("library");
+  if (value === null) return null;
+  const index = Number(value);
+  return Number.isFinite(index) ? index : null;
+};
+
+const updateChrome = (url) => {
+  const library = activeLibrary(url);
+  document.querySelectorAll(".sidebar-library").forEach((link) => {
+    let linkLibrary = null;
+    try {
+      linkLibrary = activeLibrary(new URL(link.getAttribute("href"), location.href));
+    } catch (_) {}
+    link.classList.toggle("active", library !== null && linkLibrary === library);
+  });
+  const homeLink = document.getElementById("sidebar-home-link");
+  if (homeLink) homeLink.classList.toggle("active", url.pathname === "/" && library === null);
+
+  const isSettings = url.pathname === "/settings";
+  const tab = url.searchParams.get("tab") || "general";
+  document.querySelectorAll(".sidebar-sublink").forEach((link) => {
+    let active = false;
+    try {
+      const linkUrl = new URL(link.getAttribute("href"), location.href);
+      active =
+        isSettings &&
+        linkUrl.pathname === "/settings" &&
+        (linkUrl.searchParams.get("tab") || "general") === tab;
+    } catch (_) {}
+    link.classList.toggle("active", active);
+  });
+  document.querySelector(".sidebar-settings")?.classList.toggle("active", isSettings);
+  const settingsGroup = document.querySelector(".sidebar-settings-group");
+  if (settingsGroup && isSettings) settingsGroup.open = true;
+
+  const search = document.getElementById("global-media-search");
+  if (search && document.activeElement !== search) {
+    search.value =
+      url.pathname === "/" ? url.searchParams.get("search") || "" : "";
+  }
+  document.getElementById("global-search-clear")?.classList.toggle(
+    "is-visible",
+    Boolean(search && search.value),
+  );
+
+  const root = appRoot();
+  const hasPlayer = Boolean(root?.querySelector(".player-card, video, audio"));
+  document.body.classList.toggle("has-player", hasPlayer);
+  const readerMode = Boolean(root?.classList.contains("reader-page"));
+  document.body.classList.toggle("reader-mode", readerMode);
+  document.querySelector("#mobile-drawer-backdrop")?.classList.remove("is-open");
+  shellElement()?.classList.remove("mobile-drawer-open");
+  if (!hasPlayer) {
+    shellElement()?.classList.remove("theater-mode");
+    document.body.classList.remove("theatre-mode");
+  }
+  window.__mplexShellInit?.();
+};
+
+const applyPage = (html, responseUrl, options) => {
+  const parsed = new DOMParser().parseFromString(html, "text/html");
+  const incoming = parsed.querySelector("main");
+  if (!incoming) throw new Error("The server returned a page without content.");
+
+  const scripts = collectScripts(parsed);
+  collectStyles(parsed);
+
+  const target = appRoot();
+  if (!target) throw new Error("The app shell is missing.");
+
+  window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
+  window.__harbingerViewCleanup?.();
+  window.__harbingerDashboardCleanup?.();
+
+  [...target.attributes].forEach((attribute) => target.removeAttribute(attribute.name));
+  target.id = incoming.getAttribute("id") || "app";
+  [...incoming.attributes].forEach((attribute) => {
+    if (attribute.name === "id") return;
+    target.setAttribute(attribute.name, attribute.value);
+  });
+  target.innerHTML = incoming.innerHTML;
+  if (!target.querySelector(".library") && window.__mplexLibraryRefreshTimer) {
+    clearInterval(window.__mplexLibraryRefreshTimer);
+    window.__mplexLibraryRefreshTimer = null;
+  }
+
+  const incomingShell = parsed.querySelector(".app-shell");
+  const shell = shellElement();
+  if (shell && incomingShell) {
+    const preserved = ["sidebar-collapsed", "mobile-drawer-open"].filter((name) =>
+      shell.classList.contains(name),
+    );
+    shell.className = incomingShell.className;
+    preserved.forEach((name) => shell.classList.add(name));
+  }
+
+  document.querySelectorAll("[data-spa-view-node]").forEach((node) => node.remove());
+  [...parsed.body.children]
+    .filter(
+      (node) =>
+        node !== incoming &&
+        node.tagName !== "SCRIPT" &&
+        node.tagName !== "STYLE" &&
+        node.tagName !== "LINK" &&
+        !node.classList?.contains("app-shell"),
+    )
+    .forEach((node) => {
+      const clone = node.cloneNode(true);
+      clone.setAttribute("data-spa-view-node", "");
+      document.body.append(clone);
+    });
+
+  document.body.className = parsed.body.className;
+  if (parsed.title) document.title = parsed.title;
+
+  updateChrome(new URL(responseUrl, location.href));
+  executeScripts(scripts);
+
+  if (options.push) {
+    history.pushState({ scrollY: 0 }, "", responseUrl);
+  }
+  const scrollTop = options.restoreScroll
+    ? Number(options.scrollY) || 0
+    : options.keepScroll
+      ? Number(window.scrollY) || 0
+      : 0;
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
+  );
+};
+
+const renderNotFound = (url, push) => {
+  const target = appRoot();
+  if (!target) return;
+  target.className = "spa-view";
+  target.innerHTML =
+    '<section class="library" id="mplex-not-found"><h1 id="mplex-not-found-title">Not found</h1><p class="note" id="mplex-not-found-message">That media is no longer available. It may have been moved or deleted.</p><p><a class="ctrl-btn" id="mplex-not-found-home" data-spa-link href="/">Back to home</a></p></section>';
+  document.title = "Not found · harbinger";
+  if (push) history.pushState({ scrollY: 0 }, "", url);
+  window.scrollTo(0, 0);
+};
+
+// Populates the static shell chrome from /api/web/shell.
+const buildShellChrome = async () => {
+  const response = await fetch("/api/web/shell", { cache: "no-store" });
+  if (!response.ok) throw new Error(`shell ${response.status}`);
+  shellData = await response.json();
+
+  const links = document.getElementById("sidebar-library-links");
+  if (links) {
+    links.replaceChildren();
+    for (const library of shellData.libraries || []) {
+      const link = document.createElement("a");
+      link.className = "sidebar-link sidebar-library";
+      link.setAttribute("data-spa-link", "");
+      link.href = library.href;
+      const icon = document.createElement("span");
+      icon.className = "sidebar-icon";
+      icon.innerHTML = library.icon || "";
+      const label = document.createElement("span");
+      label.id = `sidebar-library-${library.id}`;
+      label.textContent = library.name;
+      link.append(icon, label);
+      links.append(link);
+    }
+  }
+
+  const version = document.getElementById("sidebar-version");
+  if (version) {
+    const name = document.getElementById("sidebar-version-name");
+    const commit = document.getElementById("sidebar-version-commit");
+    const compact = document.getElementById("sidebar-version-compact");
+    const display = shellData.serverName || "Harbinger";
+    if (name) name.textContent = display;
+    if (commit) {
+      commit.textContent = `v${shellData.version}`;
+      commit.title = `${shellData.version} · ${shellData.commit}`;
+    }
+    if (compact) compact.textContent = `v${shellData.version}`;
+    version.title = `${display} v${shellData.version} (${shellData.commit})`;
+  }
+};
+
+const notFoundError = Object.assign(new Error("not found"), { name: "NotFound" });
+
+// silentNotFound: 404 only throws (no not-found view) so the caller can
+// fall back to the HTML path.
+const fetchJson = async (url, signal, silentNotFound = false) => {
+  const response = await fetch(url, {
+    cache: "no-store",
+    credentials: "same-origin",
+    redirect: "follow",
+    signal,
+  });
+  if (response.status === 401) {
+    window.location.assign("/auth");
+    throw new Error("authentication required");
+  }
+  if (response.status === 404) {
+    if (!silentNotFound) renderNotFound(response.url || String(url), false);
+    throw notFoundError;
+  }
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+};
+
+const navigate = async (
+  url,
+  { push = false, restoreScroll = false, scrollY = 0, keepScroll = false, method = "GET", body = null } = {},
+) => {
+  const sequence = ++navigationSequence;
+  activeController?.abort();
+  const controller = new AbortController();
+  activeController = controller;
+  clearStatus();
+  document.documentElement.classList.add("spa-loading");
+  try {
+    const pageUrl = new URL(url, location.href);
+    const view = method === "GET" ? viewFor(pageUrl) : null;
+    let json = null;
+    if (view) {
+      try {
+        json = await fetchJson(view.jsonUrl, controller.signal, view.fallbackHtml);
+      } catch (error) {
+        if (!(error?.name === "NotFound" && view.fallbackHtml)) throw error;
+      }
+      if (json !== null) {
+        if (sequence !== navigationSequence) return;
+        const target = appRoot();
+        if (!target) throw new Error("The app shell is missing.");
+        window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
+        window.__harbingerViewCleanup?.();
+        window.__harbingerDashboardCleanup?.();
+        target.id = "app";
+        target.className = "spa-view";
+        try {
+          await view.renderer(json, pageUrl, target);
+        } catch (error) {
+          console.error(`[harbinger] failed to render view for ${pageUrl}:`, error);
+          throw Object.assign(
+            new Error("This view could not be rendered. Use Retry to try again."),
+            { viewError: true },
+          );
+        }
+        updateChrome(pageUrl);
+        if (push) history.pushState({ scrollY: 0 }, "", pageUrl);
+        const scrollTop = options_scrollTop(restoreScroll, keepScroll, scrollY);
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
+        );
+        return;
+      }
+      // 404 with fallbackHtml: continue below with the HTML view swap.
+    }
+    const response = await fetch(url, {
+      method,
+      body,
+      headers: { [VIEW_HEADER]: "1" },
+      credentials: "same-origin",
+      redirect: "follow",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (sequence !== navigationSequence) return;
+    const responseUrl = response.url || String(url);
+    let target;
+    try {
+      target = new URL(responseUrl);
+    } catch (_) {
+      target = new URL(String(url), location.href);
+    }
+    if (target.pathname === "/auth" || target.pathname.startsWith("/auth/")) {
+      window.location.assign(responseUrl);
+      return;
+    }
+    if (response.status === 404) {
+      renderNotFound(responseUrl, push);
+      return;
+    }
+    if (response.status === 401) {
+      window.location.assign("/auth");
+      return;
+    }
+    if (!response.ok) {
+      showStatus(`Harbinger could not complete that request (${response.status}).`, () =>
+        navigate(url, { push, restoreScroll, scrollY, keepScroll, method, body }),
+      );
+      return;
+    }
+    const contentType = response.headers.get("content-type") || "";
+    if (!contentType.includes("text/html")) {
+      if (method !== "GET") {
+        showStatus("The server did not return a page for that action.");
+      } else {
+        window.location.assign(responseUrl);
+      }
+      return;
+    }
+    const html = await response.text();
+    if (sequence !== navigationSequence) return;
+    try {
+      applyPage(html, responseUrl, { push, restoreScroll, scrollY, keepScroll });
+    } catch (error) {
+      console.error(`[harbinger] failed to load page for ${responseUrl}:`, error);
+      throw Object.assign(
+        new Error("This page could not be loaded. Use Retry to try again."),
+        { viewError: true },
+      );
+    }
+  } catch (error) {
+    if (error?.name === "AbortError" || error?.name === "NotFound") return;
+    const message = error?.viewError
+      ? error.message
+      : "Lost connection to Harbinger. Check that the server is running.";
+    showStatus(message, () =>
+      navigate(url, { push, restoreScroll, scrollY, keepScroll, method, body }),
+    );
+  } finally {
+    if (sequence === navigationSequence) {
+      document.documentElement.classList.remove("spa-loading");
+    }
+  }
+};
+
+const options_scrollTop = (restoreScroll, keepScroll, scrollY) =>
+  restoreScroll ? Number(scrollY) || 0 : keepScroll ? Number(window.scrollY) || 0 : 0;
+
+window.__mplexNavigate = (url) => navigate(url, { push: true });
+window.__mplexRefresh = () => navigate(location.href, { push: false, keepScroll: true });
+window.__mplexShowConnectionLost = (message) =>
+  showStatus(message || "Lost connection to Harbinger.", () =>
+    navigate(location.href, { push: false, keepScroll: true }),
+  );
+window.__mplexShowConnected = () => clearStatus();
+
+window.addEventListener("click", (event) => {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return;
+  }
+  const link = event.target.closest("a[href]");
+  if (!link) return;
+  if (link.target || link.hasAttribute("download") || link.hasAttribute("data-spa-native")) return;
+  let url;
+  try {
+    url = new URL(link.href, location.href);
+  } catch (_) {
+    return;
+  }
+  if (url.hash && url.pathname === location.pathname && url.search === location.search) return;
+  if (!isUiUrl(url)) return;
+  event.preventDefault();
+  navigate(url.href, { push: true });
+});
+
+window.addEventListener("submit", (event) => {
+  if (event.defaultPrevented) return;
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement)) return;
+  if (form.method === "dialog" || form.target || form.hasAttribute("data-spa-native")) return;
+  const submitter = event.submitter;
+  const action = new URL(
+    submitter?.getAttribute("formaction") || form.getAttribute("action") || location.href,
+    location.href,
+  );
+  if (!isUiUrl(action) || action.pathname === "/settings/plex/start") return;
+  event.preventDefault();
+  const method = (submitter?.getAttribute("formmethod") || form.method || "get").toUpperCase();
+  const data = new FormData(form);
+  if (submitter?.name) data.append(submitter.name, submitter.value);
+  if (method === "GET") {
+    const target = new URL(action);
+    target.search = new URLSearchParams(data).toString();
+    navigate(target.href, { push: true });
+    return;
+  }
+  const body = (form.enctype || "").includes("multipart")
+    ? data
+    : new URLSearchParams(data);
+  navigate(action.href, { push: true, method: "POST", body });
+});
+
+window.addEventListener("popstate", (event) => {
+  navigate(location.href, {
+    push: false,
+    restoreScroll: true,
+    scrollY: Number(event.state?.scrollY) || 0,
+  });
+});
+
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && pendingRetry) clearStatus();
+});
+
+// Shell behavior: sidebar collapse, mobile drawer, theater mode, fullscreen,
+// match drawers, and the omnipresent global media search.
+(() => {
+  const shellState = { drawer: false };
+  const shell = () => document.querySelector(".app-shell");
+  const setTheater = (active) => {
+    const root = shell();
+    if (!root || !root.querySelector(".player-card, video, audio")) return;
+    root.classList.toggle("theater-mode", active);
+    document.body.classList.toggle("theatre-mode", active);
+    root.querySelectorAll("article").forEach((article) => {
+      article.classList.toggle("theatre-card", active && !!article.querySelector(".player-card"));
+    });
+    document.querySelectorAll("[data-theater-toggle], .theatre-button").forEach((button) => {
+      button.setAttribute("aria-pressed", String(active));
+      const label = button.querySelector(".theater-label");
+      if (label) label.textContent = active ? "Exit Theater" : button.id === "btn-topbar-theater" ? "Theatrical" : "Theater";
+    });
+    const badge = document.querySelector("#stage-mode-badge");
+    if (badge) badge.textContent = active ? "Theatrical View" : "Standard View";
+  };
+  const setDrawer = (open) => {
+    shellState.drawer = open;
+    shell()?.classList.toggle("mobile-drawer-open", open);
+    document.querySelector("#mobile-drawer-backdrop")?.classList.toggle("is-open", open);
+    document.querySelector("#mobile-menu-btn")?.setAttribute("aria-expanded", String(open));
+  };
+  const setCollapsed = (collapsed) => {
+    const root = shell();
+    if (!root) return;
+    root.classList.toggle("sidebar-collapsed", collapsed);
+    try {
+      localStorage.setItem("mplex-sidebar-collapsed", collapsed ? "true" : "false");
+    } catch (_) {}
+    document.querySelectorAll(".sidebar-toggle, [data-sidebar-collapse]").forEach((button) =>
+      button.setAttribute("aria-expanded", String(!collapsed)),
+    );
+  };
+  const initShell = () => {
+    const root = shell();
+    if (!root) return;
+    let collapsed = false;
+    try {
+      collapsed = localStorage.getItem("mplex-sidebar-collapsed") === "true";
+    } catch (_) {}
+    root.classList.toggle("sidebar-collapsed", collapsed);
+    document.querySelectorAll(".sidebar-toggle, [data-sidebar-collapse]").forEach((button) =>
+      button.setAttribute("aria-expanded", String(!collapsed)),
+    );
+    setDrawer(false);
+    const active = root.classList.contains("theater-mode");
+    document.querySelectorAll("[data-theater-toggle], .theatre-button").forEach((button) =>
+      button.setAttribute("aria-pressed", String(active)),
+    );
+  };
+  window.__mplexShellInit = initShell;
+  window.__mplexSetTheater = setTheater;
+  window.__mplexToggleTheater = () => setTheater(!shell()?.classList.contains("theater-mode"));
+  document.addEventListener("click", (event) => {
+    if (event.target.closest?.(".sidebar-toggle, [data-sidebar-collapse]")) {
+      event.preventDefault();
+      setCollapsed(!shell()?.classList.contains("sidebar-collapsed"));
+      return;
+    }
+    if (event.target.closest?.("#mobile-menu-btn")) {
+      event.preventDefault();
+      setDrawer(!shellState.drawer);
+      return;
+    }
+    if (event.target.closest?.("#mobile-drawer-backdrop")) {
+      setDrawer(false);
+      return;
+    }
+    if (event.target.closest?.("[data-theater-toggle]")) {
+      event.preventDefault();
+      window.__mplexToggleTheater();
+      return;
+    }
+    if (event.target.closest?.("[data-fullscreen]")) {
+      event.preventDefault();
+      const card =
+        event.target.closest("[data-fullscreen]").closest(".player-card") ||
+        document.querySelector(".player-card");
+      if (document.fullscreenElement) document.exitFullscreen?.();
+      else card?.requestFullscreen?.().catch(() => {});
+      return;
+    }
+    if (event.target.closest?.("[data-toggle-match]")) {
+      event.preventDefault();
+      const button = event.target.closest("[data-toggle-match]");
+      const drawer = document.querySelector(button.dataset.toggleMatch);
+      if (drawer) {
+        const open = drawer.classList.toggle("is-open");
+        button.setAttribute("aria-expanded", String(open));
+        if (open) drawer.querySelector("input")?.focus();
+      }
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      setDrawer(false);
+      return;
+    }
+    if (isTyping(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (String(event.key).toLowerCase() === "t") {
+      event.preventDefault();
+      window.__mplexToggleTheater();
+    }
+  });
+
+  // Mobile sidebar drawer (mirrors the legacy SIDEBAR_MOBILE_SCRIPT).
+  const mobileToggle = document.querySelector(".sidebar-mobile-toggle");
+  const panel = document.querySelector(".sidebar-panel");
+  if (mobileToggle && panel) {
+    const root = document.documentElement;
+    root.classList.add("nav-js");
+    const setOpen = (open) => {
+      root.classList.toggle("nav-open", open);
+      mobileToggle.setAttribute("aria-expanded", String(open));
+      mobileToggle.setAttribute("aria-label", open ? "Close navigation" : "Open navigation");
+      mobileToggle.title = open ? "Close navigation" : "Open navigation";
+    };
+    mobileToggle.addEventListener("click", (event) => {
+      event.stopPropagation();
+      setOpen(!root.classList.contains("nav-open"));
+    });
+    const closeOnLink = () => setOpen(false);
+    panel.querySelectorAll("a").forEach((link) => link.addEventListener("click", closeOnLink));
+    const bindPanelLinks = () =>
+      panel.querySelectorAll("a:not([data-hb-bound])").forEach((link) => {
+        link.setAttribute("data-hb-bound", "1");
+        link.addEventListener("click", closeOnLink);
+      });
+    bindPanelLinks();
+    new MutationObserver(bindPanelLinks).observe(panel, { childList: true, subtree: true });
+    document.addEventListener("click", (event) => {
+      if (!root.classList.contains("nav-open")) return;
+      if (panel.contains(event.target) || mobileToggle.contains(event.target)) return;
+      setOpen(false);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") setOpen(false);
+    });
+    window.addEventListener("resize", () => {
+      if (window.matchMedia("(min-width: 701px)").matches) setOpen(false);
+    });
+  }
+
+  // Global media search: results appear as the user types.
+  if (!window.__mplexGlobalSearchBound) {
+    window.__mplexGlobalSearchBound = true;
+    let searchTimer;
+    let searchRequest = 0;
+    const hideResults = () => {
+      const results = document.querySelector("#global-media-search-results");
+      if (!results) return;
+      results.hidden = true;
+      results.replaceChildren();
+      document.querySelector("#global-media-search")?.setAttribute("aria-expanded", "false");
+    };
+    document.addEventListener("input", (event) => {
+      const input = event.target.closest?.("#global-media-search");
+      if (!input) return;
+      const results = document.querySelector("#global-media-search-results");
+      if (!results) return;
+      const query = input.value.trim();
+      document.querySelector("#global-search-clear")?.classList.toggle("is-visible", query.length > 0);
+      clearTimeout(searchTimer);
+      if (!query) {
+        hideResults();
+        return;
+      }
+      searchTimer = setTimeout(async () => {
+        const request = ++searchRequest;
+        results.hidden = false;
+        results.textContent = "Searching…";
+        input.setAttribute("aria-expanded", "true");
+        try {
+          const response = await fetch(`/web/search?query=${encodeURIComponent(query)}`, {
+            cache: "no-store",
+          });
+          if (!response.ok) throw new Error("Search failed.");
+          const markup = await response.text();
+          if (request !== searchRequest) return;
+          results.innerHTML = markup || '<p class="note">No matching media found.</p>';
+        } catch (_) {
+          if (request === searchRequest) results.textContent = "Search failed. Try again.";
+        }
+      }, 180);
+    });
+    document.addEventListener("click", (event) => {
+      if (event.target.closest?.("#global-search-clear")) {
+        const input = document.querySelector("#global-media-search");
+        if (input) {
+          input.value = "";
+          input.focus();
+        }
+        document.querySelector("#global-search-clear")?.classList.remove("is-visible");
+        hideResults();
+        return;
+      }
+      if (!event.target.closest?.("#global-media-search-form")) hideResults();
+    });
+    document.addEventListener("focusout", (event) => {
+      if (event.target.closest?.("#global-media-search-form")) return;
+      hideResults();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") hideResults();
+    });
+  }
+
+  initShell();
+})();
+
+// Views that change the library list (settings add/delete) re-read the shell
+// chrome so the sidebar links stay in sync.
+window.__mplexShellRefresh = buildShellChrome;
+
+const boot = async () => {
+  try {
+    await buildShellChrome();
+  } catch (error) {
+    showStatus("Could not load Harbinger's navigation.", () =>
+      buildShellChrome().then(() => clearStatus()),
+    );
+  }
+  // Client view modules register themselves on import.
+  await Promise.allSettled([
+    import("./views/home.js"),
+    import("./views/library.js"),
+    import("./views/books.js"),
+    import("./views/settings.js"),
+  ]);
+  navigate(location.href);
+};
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", boot, { once: true });
+} else {
+  boot();
+}

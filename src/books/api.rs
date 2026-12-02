@@ -288,6 +288,220 @@ pub(crate) fn recent_cards(state: &AppState, user_id: &str, limit: usize) -> Str
         .collect()
 }
 
+/// JSON card for one book work (shared editions) — the client-side
+/// counterpart of `book_card`, used by the /api/web/* data layer.
+pub(crate) fn work_card_json(
+    state: &AppState,
+    progress: &std::collections::HashMap<String, ReadingProgress>,
+    editions: &[&super::catalog::Book],
+) -> serde_json::Value {
+    let book = display_edition(editions);
+    let reading = work_progress(progress, editions);
+    let related = crate::harbinger::cross_reference::links_for(
+        state,
+        &crate::harbinger::cross_reference::book_identity(book),
+    );
+    let finished = reading.as_ref().is_some_and(|progress| progress.finished);
+    let percent = reading.as_ref().map(|progress| progress.percent).unwrap_or(0.0);
+    let details = if let Some(error) = &book.error {
+        format!("{} · {error}", book.format)
+    } else {
+        let mut parts = Vec::new();
+        if let Some(series) = book
+            .series
+            .as_deref()
+            .filter(|series| !series.trim().is_empty())
+        {
+            parts.push(series_card_label(series));
+        }
+        if editions.len() > 1 {
+            parts.push(format!("{} editions", editions.len()));
+        }
+        parts.join(" · ")
+    };
+    serde_json::json!({
+        "key": book.id,
+        "kind": "book",
+        "itemId": book.id,
+        "library": book.library_index,
+        "path": book.rel_path,
+        "href": book.overview_href(),
+        "title": book.title,
+        "subtitle": book.author,
+        "details": (!details.is_empty()).then_some(details),
+        "cover": book.cover_url(),
+        "progress": percent,
+        "finished": finished,
+        "watchScope": "ebook",
+        "actions": {
+            "info": true,
+            "watched": true,
+            "removeFromContinue": false,
+            "setCover": true,
+            "match": "book",
+            "metadata": null
+        },
+        "related": crate::harbinger::cross_reference::links_json(&related),
+    })
+}
+
+/// JSON equivalent of `recent_cards`: recently added book works, newest first.
+pub(crate) fn recent_works_json(
+    state: &AppState,
+    user_id: &str,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return Vec::new();
+    };
+    let show_flags = config
+        .libraries
+        .iter()
+        .map(|library| library.kind == "books" && library.show_recently_added)
+        .collect::<Vec<_>>();
+    if !show_flags.iter().any(|show| *show) {
+        return Vec::new();
+    }
+    let Some(catalog) = Catalog::cached(state) else {
+        return Vec::new();
+    };
+    let progress = progress::progress_map(state, user_id);
+    let mut works = catalog
+        .works(catalog.books.iter())
+        .into_iter()
+        .filter(|editions| {
+            editions
+                .iter()
+                .any(|book| show_flags.get(book.library_index).copied().unwrap_or(false))
+        })
+        .collect::<Vec<_>>();
+    works.sort_by(|left, right| {
+        let left_newest = left.iter().map(|book| book.modified).max().unwrap_or(0);
+        let right_newest = right.iter().map(|book| book.modified).max().unwrap_or(0);
+        right_newest
+            .cmp(&left_newest)
+            .then_with(|| left[0].title.cmp(&right[0].title))
+    });
+    works
+        .into_iter()
+        .take(limit)
+        .map(|editions| work_card_json(state, &progress, &editions))
+        .collect()
+}
+
+/// JSON equivalent of `search_cards`: book works matching the query text.
+pub(crate) fn search_works_json(
+    state: &AppState,
+    user_id: &str,
+    query: &str,
+    catalog: &Catalog,
+) -> Vec<serde_json::Value> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let progress = progress::progress_map(state, user_id);
+    catalog
+        .works(catalog.books.iter())
+        .into_iter()
+        .filter(|editions| {
+            editions.iter().any(|book| {
+                book.title.to_lowercase().contains(&needle)
+                    || book
+                        .author
+                        .as_deref()
+                        .is_some_and(|author| author.to_lowercase().contains(&needle))
+            })
+        })
+        .map(|editions| work_card_json(state, &progress, &editions))
+        .collect()
+}
+
+/// JSON payload for a book overview page (client-side renderer data).
+pub(crate) fn book_overview_json(
+    state: &AppState,
+    catalog: &Catalog,
+    user_id: &str,
+    book: &super::catalog::Book,
+) -> serde_json::Value {
+    let mut editions = catalog.editions_of(book);
+    editions.sort_by(|left, right| left.format.cmp(&right.format));
+    let progress = progress::progress_map(state, user_id);
+    let editions_ref: Vec<&super::catalog::Book> = editions.to_vec();
+    let reading = work_progress(&progress, &editions_ref);
+    let related = crate::harbinger::cross_reference::links_for(
+        state,
+        &crate::harbinger::cross_reference::book_identity(book),
+    );
+    let percent = reading.as_ref().map(|progress| progress.percent).unwrap_or(0.0);
+    let finished = reading.as_ref().is_some_and(|progress| progress.finished);
+    serde_json::json!({
+        "id": book.id,
+        "library": book.library_index,
+        "libraryName": book.library_name,
+        "relPath": book.rel_path,
+        "title": book.title,
+        "author": book.author,
+        "series": book.series,
+        "publisher": book.publisher,
+        "publishedYear": book.published_year,
+        "genres": book.genres,
+        "tags": book.tags,
+        "description": book.description,
+        "isbn": book.isbn,
+        "rating": book.rating,
+        "ratingsCount": book.ratings_count,
+        "format": book.format,
+        "size": book.size,
+        "error": book.error,
+        "cover": book.cover_url(),
+        "chapters": book.chapters.len(),
+        "progress": {
+            "percent": percent,
+            "finished": finished,
+            "chapter": reading.as_ref().map(|progress| progress.chapter),
+            "offset": reading.as_ref().map(|progress| progress.offset),
+            "charOffset": reading.as_ref().map(|progress| progress.char_offset),
+        },
+        "href": book.href(None),
+        "overviewHref": book.overview_href(),
+        "downloadHref": book.download_href(),
+        "matched": book.provider.clone().map(|provider| {
+            let provider_name = provider_label(&provider);
+            serde_json::json!({
+                "provider": provider,
+                "providerLabel": provider_name,
+                "providerId": book.provider_id.clone(),
+                "title": book.matched_title.clone().unwrap_or_else(|| book.title.clone()),
+                "manual": book.manual_match,
+                "coverKept": book.cover_kept,
+            })
+        }),
+        "editions": editions
+            .iter()
+            .map(|edition| {
+                serde_json::json!({
+                    "format": edition.format,
+                    "detail": format_detail(edition),
+                    "size": edition.size,
+                    "sizeLabel": format_size(edition.size),
+                    "readable": edition.can_read(),
+                    "error": edition.error,
+                    "library": edition.library_index,
+                    "libraryName": edition.library_name,
+                    "relPath": edition.rel_path,
+                    "downloadHref": edition.download_href(),
+                    "href": edition.href(None),
+                })
+            })
+            .collect::<Vec<_>>(),
+        "related": crate::harbinger::cross_reference::links_json(&related),
+    })
+}
+
 async fn overview_response(
     state: &AppState,
     catalog: &Catalog,
@@ -774,8 +988,8 @@ fn book_card(
             &crate::harbinger::cross_reference::book_identity(book),
         ),
     );
-    let finished = reading.is_some_and(|progress| progress.finished);
-    let percent = reading.map(|progress| progress.percent).unwrap_or(0.0);
+    let finished = reading.as_ref().is_some_and(|progress| progress.finished);
+    let percent = reading.as_ref().map(|progress| progress.percent).unwrap_or(0.0);
     let details = if let Some(error) = &book.error {
         format!("{} · {error}", book.format)
     } else {

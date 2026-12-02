@@ -1,6 +1,7 @@
 use crate::harbinger::{media_in_library, media_snapshot, plex_section_metadata, AppState};
 use axum::{
     extract::{Query, State},
+    http::HeaderMap,
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -14,6 +15,7 @@ const RESULT_LIMIT: usize = 50;
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/libraries", get(libraries))
+        .route("/api/web/shell", get(web_shell))
         .route("/api/search", get(search))
         .route("/api/related", get(related))
         .route("/web/related", get(related))
@@ -28,6 +30,38 @@ pub(crate) struct SearchQuery {
 pub(crate) struct RelatedQuery {
     title: Option<String>,
     author: Option<String>,
+}
+
+async fn web_shell(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let user_id = crate::books::progress::web_user_id(&state, &headers);
+    let libraries = config
+        .libraries
+        .iter()
+        .enumerate()
+        .filter(|(_, library)| library.enabled)
+        .map(|(index, library)| {
+            json!({
+                "id": index,
+                "name": library.name,
+                "kind": library.kind,
+                "label": crate::harbinger::library_kind_label(&library.kind),
+                "icon": crate::harbinger::library_kind_glyph(&library.kind),
+                "folders": library.folders.len(),
+                "href": format!("/?library={index}")
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({
+        "user": { "id": user_id },
+        "serverName": crate::harbinger::server_name(&state),
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env!("HARBINGER_GIT_COMMIT"),
+        "libraries": libraries
+    }))
+    .into_response()
 }
 
 async fn libraries(State(state): State<AppState>) -> Response {

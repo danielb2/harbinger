@@ -100,6 +100,7 @@ ARG GIT_COMMIT=unknown
 ENV HARBINGER_GIT_COMMIT=$GIT_COMMIT
 
 COPY assets ./assets
+COPY web ./web
 COPY src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
