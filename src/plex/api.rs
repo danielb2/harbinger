@@ -809,10 +809,7 @@ pub(crate) fn plex_server_registration_xml(
         .clone();
     let mut directories = String::new();
     let mut listed = 0usize;
-    for (index, library) in libraries.iter().enumerate() {
-        if matches!(library.kind.as_str(), "books" | "audiobooks") {
-            continue;
-        }
+    for (index, library) in plex_exposed_libraries(&libraries) {
         listed += 1;
         let section = index + 1;
         directories.push_str(&format!(
@@ -3709,7 +3706,9 @@ pub(crate) async fn plex_continue_watching_hub(
     }
 
     let mut tv_episode_paths = std::collections::HashSet::new();
-    for library in libraries.iter().filter(|library| library.kind == "tv") {
+    for (_, library) in plex_exposed_libraries(&libraries)
+        .filter(|(_, library)| library.kind == "tv")
+    {
         for root in &library.folders {
             for media in media_index.iter() {
                 let Ok(relative) = media.path.strip_prefix(root) else {
@@ -3754,7 +3753,7 @@ pub(crate) async fn plex_continue_watching_hub(
         if !seen.insert(media_key.clone()) {
             continue;
         }
-        let found = libraries.iter().enumerate().find_map(|(index, library)| {
+        let found = plex_exposed_libraries(&libraries).find_map(|(index, library)| {
             if !library.show_continue_watching {
                 return None;
             }
@@ -4061,7 +4060,7 @@ pub(crate) async fn plex_hubs_response(
     let media_index = media_snapshot(state);
 
     let mut hubs = Vec::new();
-    for (index, library) in libraries.iter().enumerate() {
+    for (index, library) in plex_exposed_libraries(&libraries) {
         let section = index + 1;
         if only_section.is_some_and(|requested| requested != section) {
             continue;
@@ -4190,8 +4189,9 @@ pub(crate) async fn plex_hubs_response(
     let mut container = serde_json::json!({"size": hubs.len(), "Hub": hubs});
     container["allowSync"] = serde_json::json!(false);
     container["identifier"] = serde_json::json!("com.plexapp.plugins.library");
-    if let Some(section) = only_section {
-        let library = &libraries[section - 1];
+    if let Some((section, library)) = only_section.and_then(|section| {
+        plex_section_library(&libraries, section).map(|library| (section, library))
+    }) {
         container["librarySectionID"] = serde_json::json!(section);
         container["librarySectionTitle"] = serde_json::json!(library.name);
         container["librarySectionUUID"] =
@@ -4955,7 +4955,7 @@ pub(crate) async fn plex_search_items(
     let media_index = media_snapshot(state);
     let mut results = Vec::<(u8, String, serde_json::Value)>::new();
 
-    for (index, library) in libraries.iter().enumerate() {
+    for (index, library) in plex_exposed_libraries(&libraries) {
         let section = index + 1;
         if section_filter.is_some_and(|requested| requested != section) {
             continue;
@@ -5213,13 +5213,10 @@ pub(crate) async fn plex_section(
         .config
         .lock()
         .ok()
-        .and_then(|config| config.libraries.get(section.saturating_sub(1)).cloned())
+        .and_then(|config| plex_section_library(&config.libraries, section).cloned())
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if matches!(library.kind.as_str(), "books" | "audiobooks") {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let uuid = plex_library_uuid(&state, &library.name, section);
     let (_, scanned_at, updated_at) = library_publication_state(&state, &library.name, section);
     plex_json(serde_json::json!({
@@ -6001,7 +5998,7 @@ pub(crate) async fn plex_section_sorts(
         .config
         .lock()
         .ok()
-        .and_then(|config| config.libraries.get(section.saturating_sub(1)).cloned())
+        .and_then(|config| plex_section_library(&config.libraries, section).cloned())
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -6033,7 +6030,7 @@ pub(crate) async fn plex_section_filters(
         .config
         .lock()
         .ok()
-        .and_then(|config| config.libraries.get(section.saturating_sub(1)).cloned())
+        .and_then(|config| plex_section_library(&config.libraries, section).cloned())
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -6068,7 +6065,7 @@ pub(crate) async fn plex_section_first_characters(
         .config
         .lock()
         .ok()
-        .and_then(|config| config.libraries.get(section.saturating_sub(1)).cloned())
+        .and_then(|config| plex_section_library(&config.libraries, section).cloned())
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -6134,7 +6131,7 @@ pub(crate) async fn plex_section_first_character_items(
         .config
         .lock()
         .ok()
-        .and_then(|config| config.libraries.get(section.saturating_sub(1)).cloned())
+        .and_then(|config| plex_section_library(&config.libraries, section).cloned())
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -6228,10 +6225,7 @@ pub(crate) async fn plex_library_all(
     };
     let mut items = Vec::new();
     let media_index = media_snapshot(&state);
-    for (index, library) in config.libraries.iter().enumerate() {
-        if matches!(library.kind.as_str(), "books" | "audiobooks") {
-            continue;
-        }
+    for (index, library) in plex_exposed_libraries(&config.libraries) {
         let section = index + 1;
         let metadata = plex_section_metadata(&state, section);
         if library.kind == "tv" {
@@ -6403,7 +6397,7 @@ pub(crate) async fn plex_all(
         .config
         .lock()
         .ok()
-        .and_then(|config| config.libraries.get(section.saturating_sub(1)).cloned())
+        .and_then(|config| plex_section_library(&config.libraries, section).cloned())
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -9018,6 +9012,7 @@ pub(crate) async fn plex_section_composite(
     let Some(library) = section
         .checked_sub(1)
         .and_then(|index| libraries.get(index))
+        .filter(|library| library.enabled)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -9191,6 +9186,30 @@ async fn extract_video_frame_jpeg(
         return None;
     }
     Some(output.stdout)
+}
+
+/// Libraries exposed to Plex clients: enabled movie/TV libraries. Books and
+/// audiobooks have their own Harbinger surfaces and are never Plex sections;
+/// a disabled library is not published to Plex at all
+/// (@rules.plex.disabled_library_hidden).
+pub(crate) fn plex_exposed_libraries<'a>(
+    libraries: &'a [crate::harbinger::ConfigLibrary],
+) -> impl Iterator<Item = (usize, &'a crate::harbinger::ConfigLibrary)> {
+    libraries.iter().enumerate().filter(|(_, library)| {
+        library.enabled
+            && !matches!(library.kind.as_str(), "books" | "audiobooks")
+    })
+}
+
+/// Resolve a Plex section to the library it is published from, or `None` when
+/// the section does not exist, is disabled, or belongs to a non-Plex kind.
+pub(crate) fn plex_section_library<'a>(
+    libraries: &'a [crate::harbinger::ConfigLibrary],
+    section: usize,
+) -> Option<&'a crate::harbinger::ConfigLibrary> {
+    plex_exposed_libraries(libraries)
+        .find(|(index, _)| *index + 1 == section)
+        .map(|(_, library)| library)
 }
 
 pub(crate) fn plex_section_directories(state: &AppState) -> (usize, Vec<serde_json::Value>) {

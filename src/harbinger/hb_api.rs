@@ -180,10 +180,10 @@ async fn audiobook_results(state: &AppState, title: &str, author: &str) -> Vec<V
                 "library": library.source_index,
                 "libraryName": library.name,
                 "path": item.rel_path,
+                "itemId": item.id,
                 "href": format!(
-                    "/?library={}&path={}",
-                    library.source_index,
-                    crate::harbinger::url_encode(&item.rel_path)
+                    "/?id={}",
+                    crate::harbinger::url_encode(&crate::media_store::short_id(&item.id))
                 )
             }));
             if results.len() >= RESULT_LIMIT {
@@ -202,7 +202,7 @@ fn movie_results(state: &AppState, title: &str) -> Vec<Value> {
     let mut results = Vec::new();
     let mut seen = HashSet::new();
     for (index, library) in config.libraries.iter().enumerate() {
-        if library.kind != "movie" {
+        if !library.enabled || library.kind != "movie" {
             continue;
         }
         let metadata = plex_section_metadata(state, index + 1);
@@ -225,10 +225,11 @@ fn movie_results(state: &AppState, title: &str) -> Vec<Value> {
             let Ok(relative) = item.path.strip_prefix(root) else {
                 continue;
             };
+            // @rules.harbinger.media_artwork_ids — the item page is
+            // id-addressed (nav id = the stored object id), not `?library=&path=`.
             let href = format!(
-                "/?library={}&path={}",
-                index,
-                crate::harbinger::url_encode(&relative.to_string_lossy())
+                "/?id={}",
+                crate::harbinger::url_encode(&crate::media_store::short_id(&item.id))
             );
             if !seen.insert(href.clone()) {
                 continue;
@@ -239,6 +240,7 @@ fn movie_results(state: &AppState, title: &str) -> Vec<Value> {
                 "subtitle": library.name,
                 "library": index,
                 "libraryName": library.name,
+                "mediaId": item.id,
                 "path": relative.to_string_lossy(),
                 "href": href
             }));
@@ -258,7 +260,7 @@ fn tv_results(state: &AppState, title: &str) -> Vec<Value> {
     let mut results = Vec::new();
     let mut seen = HashSet::new();
     for (index, library) in config.libraries.iter().enumerate() {
-        if library.kind != "tv" {
+        if !library.enabled || library.kind != "tv" {
             continue;
         }
         let shows = crate::harbinger::plex_tv_show_groups(

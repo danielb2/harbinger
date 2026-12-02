@@ -438,7 +438,6 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/web/subtitle", get(web_subtitle))
         .route("/web/translated-subtitle", post(web_translated_subtitle))
         .route("/web/translation-progress", post(web_translation_progress))
-        .route("/web/artwork", get(web_artwork))
         .route("/web/artwork/media/:id/:kind", get(web_media_artwork))
         .route("/web/episode-artwork/:id", get(web_episode_artwork))
         .route("/web/info", get(web_info))
@@ -4240,7 +4239,7 @@ async fn home_shelves_data(
     }
     let mut recent_items = Vec::new();
     for media in media_index.iter() {
-        if recent_items.len() >= 12 {
+        if recent_items.len() >= crate::harbinger::WEB_HOME_SHELF_LIMIT {
             break;
         }
         let Some((library_index, root)) = config
@@ -4288,7 +4287,7 @@ pub(crate) fn ordered_continue_paths(mut candidates: Vec<(String, i64)>) -> Vec<
     candidates
         .into_iter()
         .filter_map(|(path, _)| seen.insert(path.clone()).then_some(path))
-        .take(12)
+        .take(crate::harbinger::WEB_HOME_SHELF_LIMIT)
         .collect()
 }
 
@@ -4379,17 +4378,16 @@ async fn audiobook_search_cards(state: &AppState, query: &str) -> String {
         if !seen.insert(canonical) {
             continue;
         }
-        let (folder_index, relative) = library
+        let relative = library
             .folders
             .iter()
-            .enumerate()
-            .find_map(|(index, folder)| {
+            .find_map(|folder| {
                 item.path
                     .strip_prefix(std::path::Path::new(&folder.full_path))
                     .ok()
-                    .map(|path| (index, path.to_path_buf()))
+                    .map(std::path::PathBuf::from)
             })
-            .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
+            .unwrap_or_else(|| std::path::PathBuf::from(&item.rel_path));
         let saved_progress = progress.get(&item.id).copied().unwrap_or((0, None, false));
         let related = crate::harbinger::cross_reference::card_links(
             &crate::harbinger::cross_reference::links_for(
@@ -4401,7 +4399,6 @@ async fn audiobook_search_cards(state: &AppState, query: &str) -> String {
             item,
             &relative,
             library.source_index,
-            (folder_index > 0).then_some(folder_index),
             saved_progress,
             &related,
         ));
@@ -4429,6 +4426,9 @@ fn web_search_results_markup(
     for media in searchable_media {
         let Some((library_index, library, root)) =
             libraries.iter().enumerate().find_map(|(index, library)| {
+                if !library.enabled {
+                    return None;
+                }
                 let root = library
                     .folders
                     .iter()
@@ -4527,7 +4527,6 @@ pub(crate) async fn library_artwork(
         } else {
             group_path.as_path()
         };
-        let relative = parent.strip_prefix(root).ok()?;
         let key = database_media_key(index + 1, &media.id);
         let config_dir = config_metadata_sidecar_path(state, &key)
             .parent()
@@ -4540,57 +4539,18 @@ pub(crate) async fn library_artwork(
         let Some(cover_path) = paths.iter().find(|path| path.is_file()) else {
             continue;
         };
-        let cover = artwork_url(relative, Some(index), "cover");
+        // The item id resolves the same group sidecar through
+        // /web/artwork/media/:id/:kind (@rules.harbinger.media_artwork_ids).
+        let cover = media_cover_url(&media.id);
         let banner_path = cover_path.parent()?.join("banner.jpg");
         let banner = if banner_path.is_file() {
-            artwork_url(relative, Some(index), "banner")
+            item_artwork_url(&media.id, "banner")
         } else {
             cover.clone()
         };
         return Some((cover, banner));
     }
     None
-}
-
-fn library_sort_markup(kind: &str, current: crate::harbinger::library_sort::LibrarySort) -> String {
-    use crate::harbinger::library_sort::LibrarySort;
-    let mut options = vec![
-        (LibrarySort::Title, "Title A–Z"),
-        (LibrarySort::Added, "Recently added"),
-        (LibrarySort::Published, "Publication date"),
-        (LibrarySort::Status, current.status_label(kind)),
-    ];
-    if kind == "books" || kind == "audiobooks" {
-        options.insert(1, (LibrarySort::Author, "Author A–Z"));
-    }
-    let options = options
-        .into_iter()
-        .map(|(sort, label)| {
-            format!(
-                r#"<option value="{}"{}>{}</option>"#,
-                sort.value(),
-                if sort == current { " selected" } else { "" },
-                html(label)
-            )
-        })
-        .collect::<String>();
-    format!(
-        r#"<div class="library-sort-bar"><label for="library-sort">Sort</label><select id="library-sort" data-library-sort>{options}</select></div><script>
-if (!window.__mplexLibrarySortBound) {{
-  window.__mplexLibrarySortBound = true;
-  document.addEventListener("change", event => {{
-    const select = event.target.closest?.("[data-library-sort]");
-    if (!select) return;
-    const url = new URL(window.location.href);
-    url.searchParams.set("sort", select.value);
-    url.searchParams.delete("offset");
-    const target = url.pathname + url.search + url.hash;
-    if (window.__mplexNavigate) window.__mplexNavigate(target);
-    else window.location.assign(target);
-  }});
-}}
-</script>"#
-    )
 }
 
 pub(crate) fn library_page_bounds(total: usize, offset: usize) -> (std::ops::Range<usize>, bool) {
@@ -4701,11 +4661,45 @@ pub(crate) async fn web_client(
             if response.status() != StatusCode::NOT_FOUND {
                 return response;
             }
-            missing_media_id = true;
-            query = WebPath {
-                library: query.library,
-                ..WebPath::default()
-            };
+            // A book id was not it either: an audiobook item id addresses
+            // its detail page, the same way a book id or media id does
+            // (@rules.harbinger.media_artwork_ids).
+            let audiobook_catalog =
+                crate::audiobookshelf::catalog::Catalog::load_async(&s).await;
+            let resolved = audiobook_catalog
+                .find_item(&id)
+                .and_then(|item| {
+                    audiobook_catalog
+                        .item_library(item)
+                        .map(|library| {
+                            let folder_index = library
+                                .folders
+                                .iter()
+                                .position(|folder| {
+                                    item.path
+                                        .starts_with(std::path::Path::new(&folder.full_path))
+                                })
+                                .unwrap_or(0);
+                            (library.source_index, folder_index, item.rel_path.clone())
+                        })
+                })
+                .map(|(source_index, folder_index, rel_path)| {
+                    WebPath {
+                        library: Some(source_index),
+                        folder: (folder_index > 0).then_some(folder_index),
+                        path: Some(rel_path),
+                        ..WebPath::default()
+                    }
+                });
+            if let Some(resolved) = resolved {
+                query = resolved;
+            } else {
+                missing_media_id = true;
+                query = WebPath {
+                    library: query.library,
+                    ..WebPath::default()
+                };
+            }
         }
     }
     if query.library.is_none() {
@@ -4752,11 +4746,6 @@ pub(crate) async fn web_client(
     });
     let library_top_level =
         relative.as_os_str().is_empty() && query.play.is_none() && query.episode.is_none();
-    let sort_toolbar = if library_top_level && query.library.is_some() {
-        library_sort_markup(library_kind.as_deref().unwrap_or("movie"), sort_mode)
-    } else {
-        String::new()
-    };
     let requested_path = match web_path(&s, &library_root, &relative).await {
         Ok(path) => path,
         Err(status) => return status.into_response(),
@@ -4790,7 +4779,7 @@ pub(crate) async fn web_client(
     } else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let audiobook_detail_item = if audiobook_request {
+    let mut audiobook_detail_item = if audiobook_request {
         let catalog = crate::audiobookshelf::catalog::Catalog::load_async(&s).await;
         catalog
             .find_item_path(
@@ -4803,6 +4792,15 @@ pub(crate) async fn web_client(
     } else {
         None
     };
+    // Opening an item page re-reads its stored metadata.json so edits show
+    // up immediately, without a catalog rebuild or restart.
+    if let Some(item) = audiobook_detail_item.as_mut() {
+        crate::audiobookshelf::catalog::refresh_item_metadata(
+            &s,
+            query.library.unwrap_or_default(),
+            item,
+        );
+    }
     let selected_relative = query
         .episode
         .as_deref()
@@ -4829,10 +4827,24 @@ pub(crate) async fn web_client(
         tv_episode_show_directory(&library_root, &selected_path)
     });
     let banner_directory = episode_banner_directory.unwrap_or_else(|| directory.clone());
-    let banner_relative = banner_directory
-        .strip_prefix(&library_root)
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|_| relative.clone());
+    let banner_group_matches = |media: &Media| {
+        let group_directory = tv_episode_show_directory(&library_root, &media.path)
+            .unwrap_or_else(|| {
+                let group_path = metadata_group_path(
+                    &library_root,
+                    &media.path,
+                    library_kind.as_deref().unwrap_or("movie"),
+                );
+                if group_path.is_file() {
+                    group_path.parent().unwrap_or(&group_path).to_path_buf()
+                } else {
+                    group_path
+                }
+            });
+        group_directory == banner_directory
+            || std::fs::canonicalize(&group_directory)
+                .is_ok_and(|canonical| canonical == banner_directory)
+    };
     let config_banner_exists = query.library.is_some_and(|library_index| {
         media_index
             .iter()
@@ -4841,37 +4853,31 @@ pub(crate) async fn web_client(
                     .as_ref()
                     .is_some_and(|library| media_in_library(media, library))
             })
+            .filter(|media| banner_group_matches(media))
             .any(|media| {
-                let group_directory = tv_episode_show_directory(&library_root, &media.path)
-                    .unwrap_or_else(|| {
-                        let group_path = metadata_group_path(
-                            &library_root,
-                            &media.path,
-                            library_kind.as_deref().unwrap_or("movie"),
-                        );
-                        if group_path.is_file() {
-                            group_path.parent().unwrap_or(&group_path).to_path_buf()
-                        } else {
-                            group_path
-                        }
-                    });
-                let group_matches_banner = group_directory == banner_directory
-                    || std::fs::canonicalize(&group_directory)
-                        .is_ok_and(|canonical| canonical == banner_directory);
-                if !group_matches_banner {
-                    return false;
-                }
                 let key = database_media_key(library_index + 1, &media.id);
                 config_metadata_sidecar_path(&s, &key)
                     .parent()
                     .is_some_and(|path| path.join("banner.jpg").is_file())
             })
     });
-    let pane_banner = if banner_directory.join(".hbgr/banner.jpg").is_file() || config_banner_exists
+    // The banner is addressed by a stable media id in the banner group
+    // (@rules.harbinger.media_artwork_ids).
+    let banner_media_id = media_index
+        .iter()
+        .filter(|media| {
+            library_config
+                .as_ref()
+                .is_some_and(|library| media_in_library(media, library))
+        })
+        .find(|media| banner_group_matches(media))
+        .map(|media| media.id.clone());
+    let pane_banner = if banner_media_id.is_some()
+        && (banner_directory.join(".hbgr/banner.jpg").is_file() || config_banner_exists)
     {
         format!(
             r#" style="background-size:cover;background-position:center;background-attachment:fixed;background-image:linear-gradient(180deg,rgba(17,24,39,.72),rgba(17,24,39,.96)),url('{}')""#,
-            artwork_url(&banner_relative, query.library, "banner")
+            item_artwork_url(&banner_media_id.unwrap(), "banner")
         )
     } else {
         String::new()
@@ -4929,7 +4935,9 @@ pub(crate) async fn web_client(
         let cover_url = if tv_show_view {
             group_cover_exists(&s, &media_index, &show_metadata_directory)
                 .await
-                .then(|| artwork_url(&relative, query.library, "cover"))
+                .then(|| representative_media_id(&media_index, &show_metadata_directory))
+                .flatten()
+                .map(|id| item_artwork_url(&id, "cover"))
         } else if tv_season_view {
             let season = query
                 .season
@@ -4950,10 +4958,6 @@ pub(crate) async fn web_client(
             } else {
                 tv_season_directory(&directory, season, &directory)
             };
-            let season_relative = season_directory
-                .strip_prefix(&library_root)
-                .unwrap_or(&relative)
-                .to_path_buf();
             let season_cover_exists = tokio::fs::metadata(season_directory.join(".hbgr/cover.jpg"))
                 .await
                 .is_ok();
@@ -4962,12 +4966,17 @@ pub(crate) async fn web_client(
                 .next()
                 .map(|component| PathBuf::from(component.as_os_str()))
                 .unwrap_or_default();
+            let show_directory = library_root.join(&show_relative);
             let show_cover_exists =
-                group_cover_exists(&s, &media_index, &library_root.join(&show_relative)).await;
+                group_cover_exists(&s, &media_index, &show_directory).await;
+            // Season/show covers are addressed by a media id in the group
+            // (@rules.harbinger.media_artwork_ids).
             if season_cover_exists {
-                Some(artwork_url(&season_relative, query.library, "cover"))
+                representative_media_id(&media_index, &season_directory)
+                    .map(|id| item_artwork_url(&id, "cover"))
             } else if show_cover_exists {
-                Some(artwork_url(&show_relative, query.library, "cover"))
+                representative_media_id(&media_index, &show_directory)
+                    .map(|id| item_artwork_url(&id, "cover"))
             } else {
                 None
             }
@@ -5454,15 +5463,15 @@ pub(crate) async fn web_client(
                         let (range, more) = library_page_bounds(items.len(), library_offset);
                         library_has_more = more;
                         for item in &items[range] {
-                            let Some((folder_index, item_relative)) =
-                                abs_library.folders.iter().enumerate().find_map(
-                                    |(index, folder)| {
-                                        item.path
-                                            .strip_prefix(std::path::Path::new(&folder.full_path))
-                                            .ok()
-                                            .map(|path| (index, path.to_path_buf()))
-                                    },
-                                )
+                            let Some(item_relative) = abs_library
+                                .folders
+                                .iter()
+                                .find_map(|folder| {
+                                    item.path
+                                        .strip_prefix(std::path::Path::new(&folder.full_path))
+                                        .ok()
+                                        .map(std::path::PathBuf::from)
+                                })
                             else {
                                 continue;
                             };
@@ -5483,7 +5492,6 @@ pub(crate) async fn web_client(
                                 item,
                                 &item_relative,
                                 library_index,
-                                (folder_index > 0).then_some(folder_index),
                                 progress,
                                 &related,
                             ));
@@ -5757,22 +5765,26 @@ pub(crate) async fn web_client(
             let preview = first_media_file(&directory, include_audio)
                 .await
                 .and_then(|path| path.strip_prefix(&library_root).ok().map(PathBuf::from));
-            let cover = sidecar_mode
+            let cover_id = (sidecar_mode
                 && tokio::fs::metadata(directory.join(".hbgr/cover.jpg"))
                     .await
-                    .is_ok();
-            let banner = sidecar_mode
+                    .is_ok())
+            .then(|| representative_media_id(&media_index, &directory))
+            .flatten();
+            let banner_id = (sidecar_mode
                 && tokio::fs::metadata(directory.join(".hbgr/banner.jpg"))
                     .await
-                    .is_ok();
+                    .is_ok())
+            .then(|| representative_media_id(&media_index, &directory))
+            .flatten();
             folder_cards.push_str(&folder_card(
                 &name,
                 &child_relative,
                 query.library,
                 query.folder,
                 preview.as_deref(),
-                cover,
-                banner,
+                cover_id.as_deref(),
+                banner_id.as_deref(),
                 None,
             ));
         }
@@ -5844,9 +5856,12 @@ pub(crate) async fn web_client(
                 .await
                 .is_ok()
             {
-                path.parent()
-                    .and_then(|parent| parent.strip_prefix(&library_root).ok())
-                    .map(|parent| artwork_url(parent, query.library, "cover"))
+                // The folder cover is addressed by a media id inside the folder
+                // (@rules.harbinger.media_artwork_ids).
+                path.parent().and_then(|parent| {
+                    representative_media_id(&media_index, parent)
+                        .map(|id| item_artwork_url(&id, "cover"))
+                })
             } else {
                 None
             };
@@ -6195,12 +6210,11 @@ pub(crate) async fn web_client(
     } else {
         format!(
             r#"<div class="standard-layout">
-  {heading}{info}{sort}
+  {heading}{info}
   <section class="library">{items}</section>
 </div>"#,
             heading = page_heading,
             info = info_panel,
-            sort = sort_toolbar,
             items = items
         )
     };
@@ -7964,6 +7978,19 @@ async fn group_cover_exists(
     }
 }
 
+/// First media id inside a group directory. Show, season, and folder
+/// artwork is addressed through this stable id rather than the directory
+/// path (@rules.harbinger.media_artwork_ids).
+fn representative_media_id(
+    media_index: &[Media],
+    group_directory: &std::path::Path,
+) -> Option<String> {
+    media_index
+        .iter()
+        .find(|media| media.path.starts_with(group_directory))
+        .map(|media| media.id.clone())
+}
+
 async fn tv_episode_overview(
     state: &AppState,
     root: &std::path::Path,
@@ -8188,136 +8215,79 @@ pub(crate) fn render_toml_value(value: &toml::Value) -> String {
     }
 }
 
-pub(crate) async fn web_artwork(
-    State(s): State<AppState>,
-    Query(query): Query<WebPath>,
-) -> Response {
-    let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(kind) = query
-        .kind
-        .as_deref()
-        .filter(|kind| matches!(*kind, "cover" | "banner"))
-    else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let root = selected_library_folder_root(&s, query.library, query.folder);
-    let requested_path = match web_path(&s, &root, &relative).await {
-        Ok(path) => path,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let library_index = query.library.unwrap_or_default();
-    let library = s
-        .config
-        .lock()
-        .ok()
-        .and_then(|config| config.libraries.get(library_index).cloned());
-    let Some(library) = library else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if is_audiobook_library(&library.kind) && kind == "cover" {
-        let catalog = crate::audiobookshelf::catalog::Catalog::load_async(&s).await;
-        let item = catalog.find_item_path(library_index, &relative, &root, &requested_path);
-        let Some(item) = item else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        // Covers extracted in the background (`ensure_embedded_cover`) are
-        // written to the item sidecar after this catalog is cached, so the
-        // cached `cover_path` can stay `None` while a stored cover already
-        // exists on disk. Check the sidecar before 404ing.
-        let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&s, library_index, item);
-        let cover = item
-            .cover_path
-            .clone()
-            .filter(|path| path.is_file())
-            .or_else(|| crate::audiobookshelf::scanner::stored_cover(&sidecar));
-        let cover = match cover {
-            Some(cover) => Some(cover),
-            None => {
-                crate::audiobookshelf::catalog::spawn_embedded_cover_extraction(
-                    s.clone(),
-                    library_index,
-                    item.clone(),
-                );
-                None
-            }
-        };
-        if let Some(cover) = cover {
-            if let Ok(bytes) = tokio::fs::read(&cover).await {
-                let content_type = crate::audiobookshelf::catalog::image_content_type(&cover);
-                let cache_seconds = if query.version.is_some() {
-                    31_536_000
-                } else {
-                    300
-                };
-                return image_response(content_type, bytes, cache_seconds);
-            }
-        }
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let directory = if requested_path.is_dir() {
-        requested_path
-    } else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let media_index = media_snapshot(&s);
-    let group_media = media_index
-        .iter()
-        .filter(|media| media_in_library(media, &library))
-        .filter(|media| {
-            let group_directory =
-                tv_episode_show_directory(&root, &media.path).unwrap_or_else(|| {
-                    let group_path = metadata_group_path(&root, &media.path, &library.kind);
-                    if group_path.is_file() {
-                        group_path.parent().unwrap_or(&group_path).to_path_buf()
-                    } else {
-                        group_path
-                    }
-                });
-            group_directory == directory
-        })
-        .collect::<Vec<_>>();
-    let config_mode = s
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "config");
-    let mut paths = Vec::new();
-    if let Some(media) = group_media.first() {
-        let key = database_media_key(library_index + 1, &media.id);
-        paths.push(
-            config_metadata_sidecar_path(&s, &key)
-                .parent()
-                .unwrap_or(s.subtitle_checkpoints_dir.as_path())
-                .join(format!("{kind}.jpg")),
-        );
-    }
-    paths.push(directory.join(".hbgr").join(format!("{kind}.jpg")));
-    if !config_mode {
-        paths.reverse();
-    }
-    for path in paths {
-        if let Ok(bytes) = tokio::fs::read(&path).await {
-            let content_type = crate::audiobookshelf::catalog::image_content_type(&path);
-            return ([(header::CONTENT_TYPE, content_type)], bytes).into_response();
-        }
-    }
-    StatusCode::NOT_FOUND.into_response()
+#[derive(Deserialize)]
+pub(crate) struct ArtworkQuery {
+    #[serde(alias = "v")]
+    version: Option<i64>,
 }
 
+/// The single artwork route for every media kind (@rules.harbinger.media_artwork_ids).
+/// `:id` is a stable item id: a video media id, a book id, or an audiobook
+/// item id. A `?v=` version marks the URL immutable for long caching.
 pub(crate) async fn web_media_artwork(
     State(state): State<AppState>,
     Path((id, kind)): Path<(String, String)>,
+    Query(query): Query<ArtworkQuery>,
 ) -> Response {
+    let versioned = query.version.is_some();
     let filename = match kind.as_str() {
         "cover" => "cover.jpg",
         "banner" => "banner.jpg",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    plex_artwork(&state, &id, filename).await
+    // Video media ids resolve through the shared Plex artwork source, which
+    // also covers show/season group sidecars.
+    if find_media(&state, &id).is_some() {
+        return plex_artwork(&state, &id, filename).await;
+    }
+    if kind == "cover" {
+        let book_catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        if let Some(book) = book_catalog.find_id(&id).cloned() {
+            return crate::books::api::book_cover_response(&book, versioned).await;
+        }
+        let audiobook_catalog = crate::audiobookshelf::catalog::Catalog::load_async(&state).await;
+        if let Some(item) = audiobook_catalog.find_item(&id) {
+            let source_index = audiobook_catalog
+                .item_library(item)
+                .map(|library| library.source_index)
+                .unwrap_or_default();
+            return audiobook_item_cover(&state, source_index, item, versioned).await;
+        }
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// Stored cover for an audiobook item: sidecar cover first, then a cover
+/// extracted from the embedded audio metadata. Missing covers spawn the
+/// background extraction and 404 so the client falls back to a placeholder.
+async fn audiobook_item_cover(
+    state: &AppState,
+    library_index: usize,
+    item: &crate::audiobookshelf::catalog::Item,
+    versioned: bool,
+) -> Response {
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(state, library_index, item);
+    let cover = item
+        .cover_path
+        .clone()
+        .filter(|path| path.is_file())
+        .or_else(|| crate::audiobookshelf::scanner::stored_cover(&sidecar));
+    let Some(cover) = cover else {
+        crate::audiobookshelf::catalog::spawn_embedded_cover_extraction(
+            state.clone(),
+            library_index,
+            item.clone(),
+        );
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let cache_seconds = if versioned { 31_536_000 } else { 300 };
+    match tokio::fs::read(&cover).await {
+        Ok(bytes) => {
+            let content_type = crate::audiobookshelf::catalog::image_content_type(&cover);
+            image_response(content_type, bytes, cache_seconds)
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 pub(crate) async fn web_episode_artwork(
@@ -8475,49 +8445,24 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
     Json(info).into_response()
 }
 
-pub(crate) fn artwork_url(
-    relative: &std::path::Path,
-    library: Option<usize>,
-    kind: &str,
-) -> String {
-    artwork_url_with_folder(relative, library, None, kind)
+/// Uniform artwork URL for any media item, addressed by its stable id
+/// (@rules.harbinger.media_artwork_ids): video media ids, book ids, and
+/// audiobook item ids all resolve through `/web/artwork/media/:id/:kind`.
+pub(crate) fn item_artwork_url(id: &str, kind: &str) -> String {
+    format!("/web/artwork/media/{}/{}", url_encode(id), kind)
 }
 
-pub(crate) fn artwork_url_with_version(
-    relative: &std::path::Path,
-    library: Option<usize>,
-    folder: Option<usize>,
-    kind: &str,
-    version: Option<i64>,
-) -> String {
-    let mut url = artwork_url_with_folder(relative, library, folder, kind);
-    if let Some(version) = version {
-        url.push_str(&format!("&v={version}"));
+pub(crate) fn item_artwork_url_with_version(id: &str, kind: &str, version: Option<i64>) -> String {
+    match version {
+        Some(version) => {
+            format!(
+                "/web/artwork/media/{}/{}?v={version}",
+                url_encode(id),
+                kind
+            )
+        }
+        None => item_artwork_url(id, kind),
     }
-    url
-}
-
-fn artwork_url_with_folder(
-    relative: &std::path::Path,
-    library: Option<usize>,
-    folder: Option<usize>,
-    kind: &str,
-) -> String {
-    let location_query = format!(
-        "{}{}",
-        library
-            .map(|index| format!("library={index}&"))
-            .unwrap_or_default(),
-        folder
-            .map(|index| format!("folder={index}&"))
-            .unwrap_or_default()
-    );
-    format!(
-        "/web/artwork?{}path={}&kind={}",
-        location_query,
-        url_encode(&relative.to_string_lossy()),
-        kind
-    )
 }
 
 pub(crate) fn web_client_item(
@@ -9897,17 +9842,26 @@ pub(crate) fn folder_card(
     library: Option<usize>,
     folder: Option<usize>,
     preview: Option<&std::path::Path>,
-    cover: bool,
-    banner: bool,
+    cover_id: Option<&str>,
+    banner_id: Option<&str>,
     progress: Option<f64>,
 ) -> String {
     folder_card_with_badge(
-        name, relative, library, folder, preview, cover, banner, progress, None, None,
+        name,
+        relative,
+        library,
+        folder,
+        preview,
+        cover_id,
+        banner_id,
+        progress,
+        None,
+        None,
     )
 }
 
 pub(crate) fn media_cover_url(media_id: &str) -> String {
-    format!("/web/artwork/media/{}/cover", url_encode(media_id))
+    item_artwork_url(media_id, "cover")
 }
 
 /// Serve image bytes with a short private cache. Versioned cover URLs may be
@@ -11055,8 +11009,8 @@ pub(crate) fn folder_card_with_badge(
     library: Option<usize>,
     folder: Option<usize>,
     preview: Option<&std::path::Path>,
-    cover: bool,
-    banner: bool,
+    cover_id: Option<&str>,
+    banner_id: Option<&str>,
     progress: Option<f64>,
     badge: Option<&str>,
     subtitle: Option<&str>,
@@ -11070,7 +11024,7 @@ pub(crate) fn folder_card_with_badge(
             .map(|index| format!("folder={index}&"))
             .unwrap_or_default()
     );
-    let preview_markup = if cover { None } else { preview }
+    let preview_markup = if cover_id.is_some() { None } else { preview }
         .map(|path| {
             format!(
                 r#"<video class="folder-preview-video" muted playsinline preload="auto" src="/web/stream?{}path={}" aria-label="Preview of {}"></video>"#,
@@ -11080,28 +11034,30 @@ pub(crate) fn folder_card_with_badge(
             )
         })
         .unwrap_or_default();
-    let artwork_markup = if cover {
-        format!(
-            r#"<img class="folder-cover" src="{}" alt="Cover for {}">"#,
-            artwork_url_with_folder(relative, library, folder, "cover"),
-            html(name)
-        )
-    } else {
-        String::new()
-    };
-    let fallback_icon = if cover || preview.is_some() {
+    // Folder artwork is addressed by a stable media id in the folder
+    // (@rules.harbinger.media_artwork_ids).
+    let artwork_markup = cover_id
+        .map(|id| {
+            format!(
+                r#"<img class="folder-cover" src="{}" alt="Cover for {}">"#,
+                item_artwork_url(id, "cover"),
+                html(name)
+            )
+        })
+        .unwrap_or_default();
+    let fallback_icon = if cover_id.is_some() || preview.is_some() {
         String::new()
     } else {
         r#"<span class="folder-preview-icon" aria-hidden="true">📁</span>"#.to_owned()
     };
-    let banner_style = if banner {
-        format!(
-            r#" style="background-image: linear-gradient(90deg, rgba(17,24,39,.45), rgba(17,24,39,.8)), url('{}')""#,
-            artwork_url_with_folder(relative, library, folder, "banner")
-        )
-    } else {
-        String::new()
-    };
+    let banner_style = banner_id
+        .map(|id| {
+            format!(
+                r#" style="background-image: linear-gradient(90deg, rgba(17,24,39,.45), rgba(17,24,39,.8)), url('{}')""#,
+                item_artwork_url(id, "banner")
+            )
+        })
+        .unwrap_or_default();
     let progress_markup = progress.map(media_progress_markup).unwrap_or_default();
     let badge_markup = badge
         .filter(|value| !value.is_empty())
@@ -11220,16 +11176,15 @@ fn audiobook_media_card(
     item: &crate::audiobookshelf::catalog::Item,
     relative: &std::path::Path,
     library: usize,
-    folder: Option<usize>,
     saved_progress: (i64, Option<i64>, bool),
     related: &str,
 ) -> String {
-    let folder_query = folder
-        .map(|index| format!("folder={index}&"))
-        .unwrap_or_default();
+    // The navigation id addresses the page (the same id that names the
+    // stored object directory); the stable id addresses the cover
+    // (@rules.harbinger.media_artwork_ids).
     let href = format!(
-        "/?library={library}&{folder_query}path={}",
-        url_encode(&relative.to_string_lossy())
+        "/?id={}",
+        url_encode(&crate::media_store::short_id(&item.id))
     );
     let mut details_parts = Vec::new();
     if !item.metadata.series.is_empty() {
@@ -11249,10 +11204,8 @@ fn audiobook_media_card(
         ));
     }
     let details = details_parts.join(" · ");
-    let cover_url = Some(artwork_url_with_version(
-        relative,
-        Some(library),
-        folder,
+    let cover_url = Some(item_artwork_url_with_version(
+        &item.id,
         "cover",
         item.cover_version,
     ));
@@ -11288,7 +11241,9 @@ fn audiobook_media_card(
     )
 }
 
-pub(crate) fn audiobook_description_html(value: &str) -> String {
+/// Sanitize a provider-supplied description so it can be rendered as HTML in
+/// the UI. Shared by audiobook detail pages and book overviews.
+pub(crate) fn description_html(value: &str) -> String {
     let mut sanitizer = ammonia::Builder::new();
     sanitizer
         .tags(std::collections::HashSet::from([
@@ -11337,10 +11292,10 @@ fn audiobook_detail(
 ) -> String {
     let book = &item.metadata;
     let folder_index = folder.unwrap_or_default();
-    let cover_url = Some(artwork_url_with_version(
-        relative,
-        Some(library),
-        folder,
+    // The item id addresses the cover through the uniform artwork route
+    // (@rules.harbinger.media_artwork_ids).
+    let cover_url = Some(item_artwork_url_with_version(
+        &item.id,
         "cover",
         item.cover_version,
     ));
@@ -11577,7 +11532,7 @@ fn audiobook_detail(
     } else {
         &item.description
     };
-    let description = audiobook_description_html(description_source);
+    let description = description_html(description_source);
     let first_track = tracks
         .first()
         .and_then(|track| track["url"].as_str())
@@ -12535,14 +12490,14 @@ fn show_card_json(
 }
 
 /// Folder card JSON — mirrors `folder_card`.
-async fn folder_card_json(
+fn folder_card_json(
     name: &str,
     relative: &std::path::Path,
     library: Option<usize>,
     folder: Option<usize>,
     preview: Option<&std::path::Path>,
-    cover: bool,
-    banner: bool,
+    cover_id: Option<&str>,
+    banner_id: Option<&str>,
     media_count: usize,
 ) -> serde_json::Value {
     let location_query = format!(
@@ -12566,8 +12521,10 @@ async fn folder_card_json(
                 url_encode(&path.to_string_lossy())
             )
         }),
-        "cover": cover.then(|| artwork_url_with_folder(relative, library, folder, "cover")),
-        "banner": banner.then(|| artwork_url_with_folder(relative, library, folder, "banner")),
+        // Folder artwork is addressed by a media id in the folder
+        // (@rules.harbinger.media_artwork_ids).
+        "cover": cover_id.map(|id| item_artwork_url(id, "cover")),
+        "banner": banner_id.map(|id| item_artwork_url(id, "banner")),
     })
 }
 
@@ -12580,12 +12537,12 @@ fn audiobook_card_json(
     folder: Option<usize>,
     saved_progress: (i64, Option<i64>, bool),
 ) -> serde_json::Value {
-    let folder_query = folder
-        .map(|index| format!("folder={index}&"))
-        .unwrap_or_default();
+    // The navigation id addresses the page (the same id that names the
+    // stored object directory); the stable id addresses the cover
+    // (@rules.harbinger.media_artwork_ids).
     let href = format!(
-        "/?library={library_index}&{folder_query}path={}",
-        url_encode(&relative.to_string_lossy())
+        "/?id={}",
+        url_encode(&crate::media_store::short_id(&item.id))
     );
     let mut details_parts = Vec::new();
     if !item.metadata.series.is_empty() {
@@ -12605,13 +12562,7 @@ fn audiobook_card_json(
         ));
     }
     let details = details_parts.join(" · ");
-    let cover = artwork_url_with_version(
-        relative,
-        Some(library_index),
-        folder,
-        "cover",
-        item.cover_version,
-    );
+    let cover = item_artwork_url_with_version(&item.id, "cover", item.cover_version);
     let (position, duration, watched) = saved_progress;
     let progress = if watched {
         1.0
@@ -12673,6 +12624,9 @@ async fn web_api_search_results(
     for media in searchable_media {
         let Some((library_index, library, root)) =
             config.libraries.iter().enumerate().find_map(|(index, library)| {
+                if !library.enabled {
+                    return None;
+                }
                 let root = library
                     .folders
                     .iter()
@@ -12849,11 +12803,11 @@ pub(crate) async fn api_web_home(
         })
         .collect();
     let user_id = crate::books::progress::web_user_id(&state, &headers);
-    if recent_cards.len() < 12 {
+    if recent_cards.len() < crate::harbinger::WEB_HOME_SHELF_LIMIT {
         recent_cards.extend(crate::books::api::recent_works_json(
             &state,
             &user_id,
-            12 - recent_cards.len(),
+            crate::harbinger::WEB_HOME_SHELF_LIMIT - recent_cards.len(),
         ));
     }
 
@@ -12882,12 +12836,14 @@ pub(crate) async fn api_web_home(
     .into_response()
 }
 
-/// `GET /api/web/library` — plain library grid data. Only movie top-level and
-/// folder browsing, and TV top-level (show grid), are served as JSON; watch
-/// pages, readers, overviews, audiobook details, and TV show/season views all
-/// answer 404 so the client router falls back to the in-page HTML path.
+/// `GET /api/web/library` — library grid data for every media kind: movie
+/// top-level and folder browsing, TV show grid, book work grid, and audiobook
+/// item grid. Watch pages, readers, overviews, audiobook details, and TV
+/// show/season views answer 404 so the client router falls back to the
+/// in-page HTML path.
 pub(crate) async fn api_web_library(
     State(s): State<AppState>,
+    headers: HeaderMap,
     Query(mut query): Query<WebPath>,
 ) -> Response {
     if query.play.is_some()
@@ -12926,16 +12882,41 @@ pub(crate) async fn api_web_library(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !matches!(library.kind.as_str(), "movie" | "tv") {
-        // Book/audiobook grids stay on the HTML path for now.
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let relative = match clean_relative_path(query.path.as_deref().unwrap_or("")) {
         Some(path) => path,
         None => return StatusCode::BAD_REQUEST.into_response(),
     };
     if contains_hidden_component(&relative) {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let sort_mode = crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref());
+    let offset = query.offset.unwrap_or(0);
+    match library.kind.as_str() {
+        "books" => {
+            return api_web_book_grid(
+                &s,
+                &headers,
+                &query,
+                &library,
+                library_index,
+                &relative,
+                sort_mode,
+                offset,
+            )
+            .await;
+        }
+        "audiobooks" => {
+            return api_web_audiobook_grid(
+                &s,
+                &query,
+                &library,
+                library_index,
+                sort_mode,
+                offset,
+            )
+            .await;
+        }
+        _ => {}
     }
     let tv = library.kind == "tv";
     // Any TV path is a show or season view (HTML); only the TV top level is a grid.
@@ -12961,8 +12942,6 @@ pub(crate) async fn api_web_library(
 
     let mut items: Vec<serde_json::Value> = Vec::new();
     let mut has_more = false;
-    let sort_mode = crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref());
-    let offset = query.offset.unwrap_or(0);
 
     let media_sort_key = |item: &Media| {
         let metadata = section_metadata.get(&item.id);
@@ -12987,6 +12966,7 @@ pub(crate) async fn api_web_library(
             published,
             metadata.map(media_card_progress).unwrap_or_default() >= 0.999,
         )
+        .with_size(item.size)
     };
 
     if tv {
@@ -13033,6 +13013,7 @@ pub(crate) async fn api_web_library(
                     &section_metadata,
                 ) == 0,
             )
+            .with_size(show.episodes.iter().map(|episode| episode.size).sum())
         });
         let (range, more) = library_page_bounds(shows.len(), offset);
         has_more = more;
@@ -13107,27 +13088,28 @@ pub(crate) async fn api_web_library(
             let preview = first_media_file(&folder_path, false)
                 .await
                 .and_then(|path| path.strip_prefix(&library_root).ok().map(PathBuf::from));
-            let cover = sidecar_mode
+            let cover_id = (sidecar_mode
                 && tokio::fs::metadata(folder_path.join(".hbgr/cover.jpg"))
                     .await
-                    .is_ok();
-            let banner = sidecar_mode
+                    .is_ok())
+            .then(|| representative_media_id(&media_index, &folder_path))
+            .flatten();
+            let banner_id = (sidecar_mode
                 && tokio::fs::metadata(folder_path.join(".hbgr/banner.jpg"))
                     .await
-                    .is_ok();
-            items.push(
-                folder_card_json(
-                    &name,
-                    &child_relative,
-                    Some(library_index),
-                    query.folder,
-                    preview.as_deref(),
-                    cover,
-                    banner,
-                    media_count,
-                )
-                .await,
-            );
+                    .is_ok())
+            .then(|| representative_media_id(&media_index, &folder_path))
+            .flatten();
+            items.push(folder_card_json(
+                &name,
+                &child_relative,
+                Some(library_index),
+                query.folder,
+                preview.as_deref(),
+                cover_id.as_deref(),
+                banner_id.as_deref(),
+                media_count,
+            ));
         }
         for (child_relative, _path) in files {
             if let Some(media) =
@@ -13164,6 +13146,23 @@ pub(crate) async fn api_web_library(
         }
     }
 
+    library_grid_response(&library, library_index, breadcrumbs, items, sort_mode, has_more, offset)
+}
+
+/// Shared JSON shape for every kind of /api/web/library grid answer.
+fn library_grid_response(
+    library: &ConfigLibrary,
+    library_index: usize,
+    breadcrumbs: Vec<serde_json::Value>,
+    items: Vec<serde_json::Value>,
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
+    has_more: bool,
+    offset: usize,
+) -> Response {
+    let options = crate::harbinger::library_sort::LibrarySort::options(&library.kind)
+        .iter()
+        .map(|option| option.value())
+        .collect::<Vec<_>>();
     Json(serde_json::json!({
         "view": "grid",
         "library": { "id": library_index, "name": library.name, "kind": library.kind },
@@ -13171,11 +13170,216 @@ pub(crate) async fn api_web_library(
         "items": items,
         "sort": {
             "current": sort_mode.value(),
-            "options": ["title", "author", "added", "published", "status"],
+            "options": options,
         },
         "nextOffset": has_more.then(|| offset + crate::harbinger::WEB_LIBRARY_PAGE_SIZE),
     }))
     .into_response()
+}
+
+/// Book work grid: one card per work (shared editions), filterable by
+/// `?path=` prefix, author, series, and genre — the client-side counterpart
+/// of the retired HTML book grid.
+async fn api_web_book_grid(
+    s: &AppState,
+    headers: &HeaderMap,
+    query: &WebPath,
+    library: &ConfigLibrary,
+    library_index: usize,
+    relative: &std::path::Path,
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
+    offset: usize,
+) -> Response {
+    let catalog = crate::books::catalog::Catalog::load_async(s).await;
+    let user_id = crate::books::progress::web_user_id(s, headers);
+    let progress = crate::books::progress::progress_map(s, &user_id);
+    let prefix = relative.to_string_lossy().replace('\\', "/");
+    let author = query.author.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let series = query.series.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let genre = query.genre.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let mut works: Vec<Vec<&crate::books::catalog::Book>> = catalog
+        .works_for_library(library_index)
+        .into_iter()
+        .filter(|editions| {
+            let book = crate::books::api::display_edition(editions);
+            if !prefix.is_empty()
+                && !editions
+                    .iter()
+                    .any(|edition| edition.rel_path.starts_with(&prefix))
+            {
+                return false;
+            }
+            if let Some(author) = author {
+                if !crate::books::catalog::authors_compatible(
+                    book.author.as_deref(),
+                    Some(author),
+                ) {
+                    return false;
+                }
+            }
+            if let Some(series) = series {
+                let Some(book_series) = book.series.as_deref() else {
+                    return false;
+                };
+                let needle = crate::books::api::series_base(series).to_lowercase();
+                if !crate::books::api::series_base(book_series)
+                    .to_lowercase()
+                    .contains(&needle)
+                {
+                    return false;
+                }
+            }
+            if let Some(genre) = genre {
+                let needle = genre.to_lowercase();
+                if !book
+                    .genres
+                    .iter()
+                    .any(|value| value.to_lowercase().contains(&needle))
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    crate::harbinger::library_sort::sort_items(&mut works, sort_mode, |editions| {
+        let book = crate::books::api::display_edition(editions);
+        let reading = crate::books::api::work_progress(&progress, editions);
+        crate::harbinger::library_sort::LibrarySortKey::new(
+            &book.title,
+            book.author.as_deref(),
+            book.modified as i64,
+            book.published_year.as_deref(),
+            reading.is_some_and(|progress| progress.finished),
+        )
+        .with_size(book.size)
+    });
+    let (range, more) = library_page_bounds(works.len(), offset);
+    let items = works[range]
+        .iter()
+        .map(|editions| crate::books::api::work_card_json(s, &progress, editions))
+        .collect::<Vec<_>>();
+    library_grid_response(
+        library,
+        library_index,
+        Vec::new(),
+        items,
+        sort_mode,
+        more,
+        offset,
+    )
+}
+
+/// Audiobook item grid. `?path=` selects an item detail page and therefore
+/// 404s here so the client router falls back to the in-page HTML detail.
+async fn api_web_audiobook_grid(
+    s: &AppState,
+    query: &WebPath,
+    library: &ConfigLibrary,
+    library_index: usize,
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
+    offset: usize,
+) -> Response {
+    if query.path.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(s).await;
+    let Some(abs_library) = catalog
+        .libraries
+        .iter()
+        .find(|entry| entry.source_index == library_index)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let progress = audiobook_progress_map(s);
+    let author = query.author.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let series = query.series.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let genre = query.genre.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let mut items: Vec<&crate::audiobookshelf::catalog::Item> = abs_library
+        .items
+        .iter()
+        .filter(|item| {
+            let author_ok = author.is_none_or(|author| {
+                crate::books::catalog::authors_compatible(Some(&item.author), Some(author))
+            });
+            let series_ok = series.is_none_or(|series| {
+                item.metadata.series.iter().any(|value| {
+                    crate::books::api::series_base(value)
+                        .to_lowercase()
+                        .contains(&crate::books::api::series_base(series).to_lowercase())
+                })
+            });
+            let genre_ok = genre.is_none_or(|genre| {
+                let needle = genre.to_lowercase();
+                item.metadata.genres.iter().any(|value| {
+                    value.to_lowercase().contains(&needle)
+                }) || item.metadata.tags.iter().any(|value| value.to_lowercase().contains(&needle))
+            });
+            author_ok && series_ok && genre_ok
+        })
+        .collect();
+    crate::harbinger::library_sort::sort_items(&mut items, sort_mode, |item| {
+        let title = item
+            .metadata
+            .title
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&item.title);
+        let published = {
+            let year = item.metadata.published_year.trim();
+            let date = item.metadata.published_date.trim();
+            if !year.is_empty() {
+                Some(year)
+            } else if !date.is_empty() {
+                Some(date)
+            } else {
+                None
+            }
+        };
+        let watched = progress
+            .get(&item.id)
+            .is_some_and(|(_, _, watched)| *watched);
+        crate::harbinger::library_sort::LibrarySortKey::new(
+            title,
+            Some(&item.author),
+            item.added_ms,
+            published,
+            watched,
+        )
+        .with_size(item.size)
+    });
+    let (range, more) = library_page_bounds(items.len(), offset);
+    let cards = items[range].iter().map(|item| {
+        let (folder_index, relative) = abs_library
+            .folders
+            .iter()
+            .enumerate()
+            .find_map(|(index, folder)| {
+                item.path
+                    .strip_prefix(std::path::Path::new(&folder.full_path))
+                    .ok()
+                    .map(|path| (index, path.to_path_buf()))
+            })
+            .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
+        let saved = progress.get(&item.id).copied().unwrap_or((0, None, false));
+        audiobook_card_json(
+            s,
+            item,
+            &relative,
+            library_index,
+            (folder_index > 0).then_some(folder_index),
+            saved,
+        )
+    });
+    library_grid_response(
+        library,
+        library_index,
+        Vec::new(),
+        cards.collect(),
+        sort_mode,
+        more,
+        offset,
+    )
 }
 
 /// `GET /api/web/books/:library/:item` — book overview data. `:library` may

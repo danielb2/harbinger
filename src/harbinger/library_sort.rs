@@ -8,6 +8,7 @@ pub(crate) enum LibrarySort {
     Added,
     Published,
     Status,
+    Size,
 }
 
 impl LibrarySort {
@@ -17,6 +18,7 @@ impl LibrarySort {
             "author" => Self::Author,
             "published" => Self::Published,
             "status" | "read" | "watched" => Self::Status,
+            "size" | "filesize" => Self::Size,
             _ => Self::Title,
         }
     }
@@ -28,16 +30,34 @@ impl LibrarySort {
             Self::Added => "added",
             Self::Published => "published",
             Self::Status => "status",
+            Self::Size => "size",
         }
     }
 
-    pub(crate) fn status_label(self, kind: &str) -> &'static str {
-        if kind == "movie" || kind == "tv" {
-            "Watched / unwatched"
+    /// Sort options offered for a media kind. Author ordering only makes
+    /// sense for authored media (books, audiobooks); every kind supports
+    /// title, added date, publication date, status, and file size.
+    pub(crate) fn options(kind: &str) -> &'static [Self] {
+        if kind == "books" || kind == "audiobooks" {
+            &[
+                Self::Title,
+                Self::Author,
+                Self::Added,
+                Self::Published,
+                Self::Status,
+                Self::Size,
+            ]
         } else {
-            "Read / unread"
+            &[
+                Self::Title,
+                Self::Added,
+                Self::Published,
+                Self::Status,
+                Self::Size,
+            ]
         }
     }
+
 }
 
 pub(crate) struct LibrarySortKey {
@@ -46,6 +66,7 @@ pub(crate) struct LibrarySortKey {
     pub(crate) added: i64,
     pub(crate) published: i64,
     pub(crate) status: u8,
+    pub(crate) size: u64,
 }
 
 impl LibrarySortKey {
@@ -64,7 +85,13 @@ impl LibrarySortKey {
             added,
             published: published_year(published),
             status: u8::from(finished),
+            size: 0,
         }
+    }
+
+    pub(crate) fn with_size(mut self, size: u64) -> Self {
+        self.size = size;
+        self
     }
 
     fn title_author(&self, other: &Self) -> Ordering {
@@ -93,6 +120,8 @@ pub(crate) fn compare(
         LibrarySort::Added => right.added.cmp(&left.added),
         LibrarySort::Published => right.published.cmp(&left.published),
         LibrarySort::Status => left.status.cmp(&right.status),
+        // Largest files first; the A–Z tiebreak keeps the order stable.
+        LibrarySort::Size => right.size.cmp(&left.size),
     };
     primary.then_with(|| left.title_author(right))
 }

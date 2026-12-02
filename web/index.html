@@ -23,7 +23,7 @@
         <div id="global-media-search-results" role="status" aria-live="polite" hidden></div>
       </div>
     </form>
-    <div class="topbar-right"><button type="button" id="btn-topbar-theater" class="btn-pill" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M7 5v14M17 5v14"/></svg><span class="theater-label">Theatrical</span><span class="kbd-hint">T</span></button></div>
+    <div class="topbar-right"><div class="topbar-sort" id="topbar-sort" hidden><label for="topbar-library-sort" id="topbar-sort-label">Sort</label><select id="topbar-library-sort" aria-label="Sort library"></select></div><button type="button" id="btn-topbar-theater" class="btn-pill" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M7 5v14M17 5v14"/></svg><span class="theater-label">Theatrical</span><span class="kbd-hint">T</span></button></div>
   </header>
   <aside class="sidebar">
     <div class="sidebar-top">
@@ -50,7 +50,7 @@
       </div>
       <div class="sidebar-footer" id="sidebar-footer">
         <form method="post" action="/auth/logout" id="sidebar-signout-form"><button type="submit" class="sidebar-link sidebar-signout" id="sidebar-signout-button"><span class="sidebar-icon" id="sidebar-signout-icon"><svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg></span><span>Sign out</span></button></form>
-        <div class="sidebar-version" id="sidebar-version"><span class="sidebar-version-name" id="sidebar-version-name">Harbinger</span> · <span class="sidebar-version-commit" id="sidebar-version-commit"></span><span class="sidebar-version-compact" id="sidebar-version-compact" aria-hidden="true"></span></div>
+        <div class="sidebar-version" id="sidebar-version"><span class="sidebar-version-name" id="sidebar-version-name">Harbinger</span><span class="sidebar-version-commit" id="sidebar-version-commit"></span><span class="sidebar-version-compact" id="sidebar-version-compact" aria-hidden="true"></span></div>
       </div>
     </div>
   </aside>

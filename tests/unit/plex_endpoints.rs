@@ -1957,7 +1957,9 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
     )
     .unwrap();
     assert!(body.contains("background-image:linear-gradient"));
-    assert!(body.contains("kind=banner"));
+    // @rules.harbinger.media_artwork_ids — the backdrop is id-addressed.
+    assert!(body.contains("/web/artwork/media/"));
+    assert!(body.contains("/banner"));
 
     let episode_app = build_web_listener_app(fixture.state.clone())
         .layer(axum::middleware::from_fn(inject_test_cookie));
@@ -1979,7 +1981,8 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
             .to_vec(),
     )
     .unwrap();
-    assert!(episode_body.contains("kind=banner"));
+    assert!(episode_body.contains("/web/artwork/media/"));
+    assert!(episode_body.contains("/banner"));
     assert!(episode_body.contains("path=Example%20Show"));
 }
 
@@ -2006,7 +2009,7 @@ async fn hbweb_show_backdrop_main_tag_closes_its_style_attribute() {
     )
     .unwrap();
 
-    let expected_main = r#"<main style="background-size:cover;background-position:center;background-attachment:fixed;background-image:linear-gradient(180deg,rgba(17,24,39,.72),rgba(17,24,39,.96)),url('/web/artwork?library=0&path=Example%20Show&kind=banner')">"#;
+    let expected_main = r#"<main style="background-size:cover;background-position:center;background-attachment:fixed;background-image:linear-gradient(180deg,rgba(17,24,39,.72),rgba(17,24,39,.96)),url('/web/artwork/media/tv-0/banner')""#;
     assert!(
         body.contains(expected_main),
         "show backdrop main tag must close its style attribute so the backdrop stays valid CSS"
@@ -3107,13 +3110,21 @@ async fn web_library_root_shows_audiobook_cards() {
     assert!(body.contains("Author One"));
     assert!(body.contains("id=\"media-card-cover-"));
     assert!(!body.contains("1 track"));
+    // @rules.harbinger.media_artwork_ids — the card page and cover are
+    // id-addressed, never `?library=&path=`.
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
     assert!(body.contains(&format!(
-        "path={}",
-        super::url_encode("Author One/Book One")
+        "href=\"/?id={}\"",
+        crate::media_store::short_id(&item_id)
     )));
-    assert!(body.contains(
-        "/web/artwork?library=0&amp;path=Author%20One%2FBook%20One&amp;kind=cover&amp;v="
-    ));
+    assert!(!body.contains("path=Author%20One%2FBook%20One"));
+    assert!(body.contains(&format!(
+        "/web/artwork/media/{item_id}/cover?v="
+    )));
     assert!(body.contains("<div class=\"media-card media-card-book\""));
     assert!(body.contains("</details></div><a class=\"media-card-info\""));
     assert_eq!(
@@ -3207,12 +3218,13 @@ async fn audiobook_without_cover_fails_fast_for_the_placeholder() {
     let root = fixture.root.join("audiobooks-no-cover");
     std::fs::remove_file(root.join("Author One/Book One/cover.png")).unwrap();
     crate::audiobookshelf::catalog::Catalog::clear_cache();
-    let _ = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item_id = catalog.libraries[0].items[0].id.clone();
 
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork?library=0&path=Author%20One%2FBook%20One&kind=cover",
+        &format!("/web/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -3514,10 +3526,13 @@ async fn web_watch_action_marks_audiobook_with_catalog_item_key() {
 #[tokio::test]
 async fn web_library_book_folder_renders_audiobook_player() {
     let fixture = audiobook_web_fixture("audiobooks-web-player");
-    let uri = format!(
-        "/?library=0&path={}",
-        super::url_encode("Author One/Book One")
-    );
+    // @rules.harbinger.media_artwork_ids — the detail page is id-addressed.
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
+    let uri = format!("/?id={item_id}");
     let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
@@ -3565,9 +3580,24 @@ async fn web_single_file_audiobook_renders_player() {
     assert_eq!(home.status(), StatusCode::OK);
     let home = body_string(home).await;
     assert!(home.contains("Ender&#39;s Game"));
-    assert!(home.contains(&format!("path={}", super::url_encode("Ender's Game.m4b"))));
+    // @rules.harbinger.media_artwork_ids — the card links by item id, not
+    // `?library=&path=`.
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items
+        .iter()
+        .find(|item| item.title.contains("Ender"))
+        .expect("Ender's Game is catalogued")
+        .id
+        .clone();
+    assert!(home.contains(&format!(
+        "href=\"/?id={}\"",
+        crate::media_store::short_id(&item_id)
+    )));
+    assert!(!home.contains(&format!("path={}", super::url_encode("Ender's Game.m4b"))));
 
-    let uri = format!("/?library=0&path={}", super::url_encode("Ender's Game.m4b"));
+    // The nav id (the one stored in the object directory) addresses the page.
+    let uri = format!("/?id={}", crate::media_store::short_id(&item_id));
     let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
@@ -3587,10 +3617,8 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
         [0]
     .id
     .clone();
-    let uri = format!(
-        "/?library=0&path={}",
-        super::url_encode("Author One/Book One")
-    );
+    // @rules.harbinger.media_artwork_ids — the detail page is id-addressed.
+    let uri = format!("/?id={item_id}");
     let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
@@ -3870,10 +3898,15 @@ async fn web_stream_serves_audio_with_range_requests() {
 #[tokio::test]
 async fn web_artwork_serves_local_audiobook_cover() {
     let fixture = audiobook_web_fixture("audiobooks-web-cover");
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork?library=0&path=Author%20One%2FBook%20One&kind=cover",
+        &format!("/web/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -3889,7 +3922,7 @@ async fn web_artwork_serves_local_audiobook_cover() {
     let versioned = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork?library=0&path=Author%20One%2FBook%20One&kind=cover&v=123",
+        &format!("/web/artwork/media/{item_id}/cover?v=123"),
         Body::empty(),
     )
     .await;
@@ -3918,6 +3951,7 @@ async fn web_artwork_serves_stored_sidecar_cover_before_catalog_rebuild() {
     assert_eq!(catalog.libraries.len(), 1);
     // No cover anywhere yet, so the cached item has no cover_path.
     assert!(catalog.libraries[0].items[0].cover_path.is_none());
+    let item_id = catalog.libraries[0].items[0].id.clone();
 
     // A background embedded-cover extraction wrote the cover to the item
     // sidecar after the catalog was cached. The cached catalog is still the
@@ -3930,7 +3964,7 @@ async fn web_artwork_serves_stored_sidecar_cover_before_catalog_rebuild() {
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork?library=0&path=Author%20One%2FBook%20One&kind=cover",
+        &format!("/web/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -3945,6 +3979,11 @@ async fn web_artwork_serves_stored_sidecar_cover_before_catalog_rebuild() {
 #[tokio::test]
 async fn web_audiobook_cover_upload_replaces_the_card_cover() {
     let fixture = audiobook_web_fixture("audiobooks-web-cover-upload");
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
     let upload = b"\xFF\xD8\xFF\xE0uploaded-cover".to_vec();
     let response = fixture
         .app
@@ -3978,7 +4017,7 @@ async fn web_audiobook_cover_upload_replaces_the_card_cover() {
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork?library=0&path=Author%20One%2FBook%20One&kind=cover",
+        &format!("/web/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -7505,14 +7544,14 @@ async fn hbweb_episode_uses_tmdb_details_still_and_show_banner() {
     assert!(episode_body
         .contains(r#"<h1 id="movie-title" class="movie-title">TMDB Episode Title</h1>"#));
     assert!(episode_body.contains("TMDB episode summary"));
-    assert!(episode_body.contains("kind=banner"));
+    assert!(episode_body.contains("/web/artwork/media/tv-0/banner"));
     assert!(episode_body.contains("<main style=\"background-size:cover"));
     assert!(episode_body.contains("path=Example%20Show"));
 
     let banner_response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork?library=0&path=Example%20Show&kind=banner",
+        "/web/artwork/media/tv-0/banner",
         Body::empty(),
     )
     .await;
@@ -13541,7 +13580,17 @@ async fn book_related_endpoint_finds_matching_audiobook() {
     let body = to_bytes(response.into_body(), 200_000).await.unwrap();
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("audiobook"));
-    assert!(body.contains("library=0"));
+    // @rules.harbinger.media_artwork_ids — related items link by item id,
+    // never `?library=&path=`.
+    let audiobook_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
+    assert!(body.contains(&format!(
+        "/?id={}",
+        crate::media_store::short_id(&audiobook_id)
+    )));
     assert!(body.contains("The Silent Harbor"));
     let overview_uri = format!(
         "/?library=1&path={}&view=overview",
@@ -13572,6 +13621,10 @@ async fn book_related_endpoint_finds_matching_audiobook() {
     let audiobook_library = fixture.config.lock().unwrap().libraries[0].name.clone();
     assert_eq!(audiobook["library"], audiobook_library);
     assert!(audiobook["cover"].to_string().contains("/web/artwork"));
+    // @rules.harbinger.media_artwork_ids — the link is id-addressed.
+    assert!(audiobook["href"]
+        .as_str()
+        .is_some_and(|href| href.starts_with("/?id=")));
 }
 
 #[tokio::test]
@@ -14281,7 +14334,7 @@ async fn tv_season_view_uses_show_cover_when_season_cover_is_missing() {
     )
     .unwrap();
     assert!(body.contains("metadata-panel-cover"));
-    assert!(body.contains("path=Example%20Show&amp;kind=cover"));
+    assert!(body.contains("/web/artwork/media/tv-0/cover"));
 }
 
 #[tokio::test]
@@ -15157,4 +15210,322 @@ async fn static_shell_serves_the_client_app() {
     assert!(body.contains(r#"<script type="module" src="/web/app.js">"#), "shell lost the module app");
     assert!(body.contains(r#"id="sidebar-library-links""#), "shell lost the sidebar library slot");
     assert!(body.contains(r#"id="global-media-search""#), "shell lost the global search");
+}
+
+#[tokio::test]
+async fn disabled_library_is_hidden_from_every_plex_surface() {
+    let fixture = fixture();
+
+    // Baseline: the section is published and listed.
+    let sections = send(&fixture.app, Method::GET, "/library/sections", Body::empty()).await;
+    assert_eq!(sections.status(), StatusCode::OK);
+    let sections: serde_json::Value =
+        serde_json::from_slice(&to_bytes(sections.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(sections["MediaContainer"]["size"], 1);
+
+    let set_enabled = |enabled: bool| {
+        let mut guard = fixture.config.lock().unwrap();
+        guard.libraries[0].enabled = enabled;
+    };
+
+    set_enabled(false);
+
+    // Disabled: the section list, section routes, /library/all, hubs, and
+    // search all answer as if the library does not exist.
+    let sections = send(&fixture.app, Method::GET, "/library/sections", Body::empty()).await;
+    let sections: serde_json::Value =
+        serde_json::from_slice(&to_bytes(sections.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(sections["MediaContainer"]["size"], 0);
+    assert!(sections["MediaContainer"]["Directory"].as_array().unwrap().is_empty());
+
+    assert_eq!(
+        send(&fixture.app, Method::GET, "/library/sections/1", Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&fixture.app, Method::GET, "/library/sections/1/all", Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let all = send(&fixture.app, Method::GET, "/library/all", Body::empty()).await;
+    assert_eq!(all.status(), StatusCode::OK);
+    let all: serde_json::Value =
+        serde_json::from_slice(&to_bytes(all.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(all["MediaContainer"]["size"], 0);
+
+    let hubs = send(&fixture.app, Method::GET, "/hubs", Body::empty()).await;
+    assert_eq!(hubs.status(), StatusCode::OK);
+    let hubs: serde_json::Value =
+        serde_json::from_slice(&to_bytes(hubs.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(hubs["MediaContainer"]["size"], 0);
+
+    let search = send(
+        &fixture.app,
+        Method::GET,
+        "/library/search?query=demo",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(search.status(), StatusCode::OK);
+    let search: serde_json::Value =
+        serde_json::from_slice(&to_bytes(search.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(search["MediaContainer"]["size"], 0);
+
+    // Re-enabling restores publication.
+    set_enabled(true);
+    let sections = send(&fixture.app, Method::GET, "/library/sections", Body::empty()).await;
+    let sections: serde_json::Value =
+        serde_json::from_slice(&to_bytes(sections.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(sections["MediaContainer"]["size"], 1);
+}
+
+fn book_grid_fixture(name: &str) -> Fixture {
+    let fixture = fixture();
+    let root = fixture.root.join(name);
+    let author_dir = root.join("Author One");
+    std::fs::create_dir_all(&author_dir).unwrap();
+    std::fs::write(author_dir.join("Book One.epub"), b"0123456789abcdef").unwrap();
+    std::fs::write(author_dir.join("Book Two.epub"), b"fedcba9876543210").unwrap();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].name = format!("{name} Books");
+        config.libraries[0].kind = "books".to_owned();
+        config.libraries[0].folders = vec![root];
+    }
+    crate::books::catalog::clear_cache();
+    fixture
+}
+
+#[tokio::test]
+async fn web_library_grid_answers_json_for_books_and_audiobooks() {
+    // Audiobook grid: JSON, id-addressed artwork, author sort offered.
+    let ab_fixture = audiobook_web_fixture("ab-json-grid");
+    let response = send(
+        &ab_fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let grid: serde_json::Value =
+        serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(grid["view"], "grid");
+    assert_eq!(grid["library"]["kind"], "audiobooks");
+    let items = grid["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["kind"], "audiobook");
+    let cover = items[0]["cover"].as_str().unwrap();
+    assert!(
+        cover.starts_with("/web/artwork/media/"),
+        "audiobook artwork must be id-addressed: {cover}"
+    );
+    let options = grid["sort"]["options"].as_array().unwrap();
+    assert!(options.iter().any(|option| option == "author"));
+
+    // The uniform artwork route resolves the audiobook cover by item id.
+    let item_id = items[0]["itemId"].as_str().unwrap().to_owned();
+    let cover_response = send(
+        &ab_fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{item_id}/cover"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(cover_response.status(), StatusCode::OK);
+
+    // Book grid: JSON work cards with id-addressed cover URLs.
+    let books = book_grid_fixture("book-json-grid");
+    let response = send(
+        &books.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let grid: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(grid["library"]["kind"], "books");
+    let items = grid["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["kind"], "book");
+    assert!(items[0]["cover"].is_null());
+    assert_eq!(grid["sort"]["current"], "title");
+    let author_grid = send(
+        &books.app,
+        Method::GET,
+        "/api/web/library?library=0&sort=author",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(author_grid.status(), StatusCode::OK);
+    let grid: serde_json::Value =
+        serde_json::from_str(&body_string(author_grid).await).unwrap();
+    assert_eq!(grid["sort"]["current"], "author");
+
+    // A disabled book library answers 404, like every other Plex/web surface.
+    {
+        let mut config = books.config.lock().unwrap();
+        config.libraries[0].enabled = false;
+    }
+    crate::books::catalog::clear_cache();
+    let disabled = send(&books.app, Method::GET, "/api/web/library?library=0", Body::empty()).await;
+    assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+
+    // Video media ids keep resolving through the same route.
+    let movie = fixture();
+    let media = crate::harbinger::media_snapshot(&movie.state)
+        .iter()
+        .find(|media| media.path.extension().is_some_and(|ext| ext == "mkv"))
+        .cloned()
+        .expect("fixture media");
+    let artwork = send(
+        &movie.app,
+        Method::GET,
+        &format!("/web/artwork/media/{}/cover", media.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(artwork.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn home_shelves_cap_continue_watching_and_recently_added() {
+    let fixture = fixture();
+    // Grow the media index to twelve movies so both shelves overflow.
+    let media_dir = fixture.config.lock().unwrap().libraries[0].folders[0].clone();
+    let mut media = crate::harbinger::media_snapshot(&fixture.state).to_vec();
+    for index in 0..11 {
+        let path = media_dir.join(format!("Shelf Movie {index}.mkv"));
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        media.push(Media {
+            id: format!("shelf-cap-{index}"),
+            title: format!("Shelf Movie {index}"),
+            path,
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+        });
+    }
+    *fixture.state.media.write().unwrap() = Arc::new(media.clone());
+    // Video progress rows key watch_progress by the library-relative path.
+    for (index, item) in media.iter().enumerate() {
+        let key = item
+            .path
+            .strip_prefix(&media_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        fixture.db.lock().unwrap().execute(
+            "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at)
+             VALUES ('admin', ?1, 120000, 60000, 0, 0, ?2)
+             ON CONFLICT(user_id, media_key) DO NOTHING",
+            rusqlite::params![key, index as i64],
+        )
+        .unwrap();
+    }
+    let response = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let home: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    // The client carousels 8/10 items per page, so the server returns the
+    // whole bounded shelf (cap 40), not a truncated one.
+    let continue_shelf = home["continueWatching"].as_array().unwrap();
+    let recent_shelf = home["recentlyAdded"].as_array().unwrap();
+    assert_eq!(
+        continue_shelf.len(),
+        12,
+        "all unwatched items must reach the carousel"
+    );
+    assert_eq!(
+        recent_shelf.len(),
+        12,
+        "all recent items must reach the carousel"
+    );
+}
+
+#[tokio::test]
+async fn audiobook_detail_page_is_addressed_by_item_id() {
+    let fixture = audiobook_web_fixture("audiobooks-detail-id");
+    let item = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .clone();
+    // @rules.harbinger.media_artwork_ids — the item page is id-addressed.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", super::url_encode(&item.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("Book One"));
+    assert!(body.contains("Author One"));
+
+    // The nav id — the same id that names the stored object directory —
+    // addresses the same page.
+    let nav_response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id(&item.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(nav_response.status(), StatusCode::OK);
+
+    // The legacy path form still resolves for deep links.
+    let path_response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Author%20One%2FBook%20One",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(path_response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn audiobook_detail_page_rereads_stored_metadata_on_open() {
+    let fixture = audiobook_web_fixture("audiobooks-reread-metadata");
+    let book_dir = fixture
+        .root
+        .join("audiobooks-reread-metadata")
+        .join("Author One")
+        .join("Book One");
+    // The fixture already loaded the catalog (with no stored metadata), so
+    // the cached in-memory item still has the old description.
+    std::fs::write(
+        book_dir.join("metadata.json"),
+        serde_json::json!({
+            "title": "The Silent Harbor",
+            "description": "A freshly edited description.",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
+
+    // Opening the item page by its nav id re-reads the stored metadata: the
+    // edit is visible without a catalog rebuild or a server restart.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id(&item_id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("The Silent Harbor"));
+    assert!(body.contains("A freshly edited description."));
 }

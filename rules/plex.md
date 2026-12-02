@@ -13,6 +13,8 @@
   - Verify: changing the configured name updates every listed surface; traces or tests assert the configured name in each surface; Plex shows the configured name in its resource list after registration.
 - plex_registration: complete hosted Plex sign-in, persist the account token, claim/register the server, and report success only when Plex's resource list shows the configured server name with usable local and remote connections, including the local HTTPS `plex.direct` URI. A PIN 404 or a resource list missing the HTTPS connection is not successful registration. Reconnect and disconnect must work.
   - Verify: complete hosted sign-in against Plex, confirm the resource entry under the configured name and its connections, change the name and reconfirm, then disconnect and reconnect successfully.
+- disabled_library_hidden: a library whose `enabled` flag is off is not published to Plex clients at all: it must not appear in the server registration/resource inventory, the `/library/sections` list, any hub (recently added, continue watching, recommended), search results, or `/library/all`, and section-scoped routes for its section must answer 404. Re-enabling the library restores publication. The same `enabled` flag gates the library in Harbinger's web surfaces (shell, home, search, catalogs) from one shared source of truth.
+  - Verify: disable a movie or TV library and confirm the Plex client no longer lists it, its items are absent from `/hubs` and search, and `/library/sections/{n}` answers 404; disable a books or audiobooks library and confirm its items leave web search, recently added, and cross-reference links; re-enable and confirm every surface returns.
 
 ## skipping
 

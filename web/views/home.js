@@ -42,24 +42,75 @@ function libraryCard(library) {
   return card;
 }
 
-function shelf(title, sectionId, gridClass, items, emptyMessage) {
+// @rules.harbinger.home_shelf_limits — a paged carousel: one window of
+// `pageSize` items per page, with < > buttons to page through overflow.
+function shelf(title, sectionId, gridClass, items, emptyMessage, pageSize) {
   const section = document.createElement("section");
-  section.className = "section";
+  section.className = "section shelf";
   section.id = sectionId;
+  const headingRow = document.createElement("div");
+  headingRow.className = "shelf-heading";
+  headingRow.id = `${sectionId}-heading-row`;
   const heading = document.createElement("h2");
   heading.textContent = title;
-  section.append(heading);
+  heading.id = `${sectionId}-heading`;
+  const prev = document.createElement("button");
+  prev.type = "button";
+  prev.className = "shelf-nav";
+  prev.id = `${sectionId}-prev`;
+  prev.setAttribute("aria-label", `Previous in ${title}`);
+  prev.title = "Previous";
+  prev.textContent = "‹";
+  const next = document.createElement("button");
+  next.type = "button";
+  next.className = "shelf-nav";
+  next.id = `${sectionId}-next`;
+  next.setAttribute("aria-label", `Next in ${title}`);
+  next.title = "Next";
+  next.textContent = "›";
+  headingRow.append(heading, prev, next);
+  section.append(headingRow);
   const grid = document.createElement("div");
   grid.className = gridClass;
-  if (items.length) {
-    renderItems(grid, items);
-  } else {
-    const empty = document.createElement("p");
-    empty.className = "note empty-state";
-    empty.textContent = emptyMessage;
-    grid.append(empty);
-  }
+  grid.id = `${sectionId}-grid`;
   section.append(grid);
+  const state = { page: 0 };
+  const pageCount = () => Math.max(1, Math.ceil(items.length / pageSize));
+  const render = () => {
+    grid.replaceChildren();
+    const start = state.page * pageSize;
+    const pageItems = items.slice(start, start + pageSize);
+    if (pageItems.length) {
+      renderItems(grid, pageItems);
+    } else {
+      const empty = document.createElement("p");
+      empty.className = "note empty-state";
+      empty.textContent = emptyMessage;
+      grid.append(empty);
+    }
+    syncArrows();
+  };
+  const syncArrows = () => {
+    const pages = pageCount();
+    prev.hidden = next.hidden = pages <= 1;
+    if (pages > 1) {
+      prev.disabled = state.page === 0;
+      next.disabled = state.page >= pages - 1;
+    }
+  };
+  prev.addEventListener("click", () => {
+    if (state.page > 0) {
+      state.page -= 1;
+      render();
+    }
+  });
+  next.addEventListener("click", () => {
+    if (state.page < pageCount() - 1) {
+      state.page += 1;
+      render();
+    }
+  });
+  render();
   return section;
 }
 
@@ -120,9 +171,9 @@ window.__harbingerRegisterView(
 
     main.append(
       shelf("Continue watching", "home-continue-section", "continue-grid", json.continueWatching || [],
-        "Nothing to resume yet. Start watching something and it will appear here."),
+        "Nothing to resume yet. Start watching something and it will appear here.", 8),
       shelf("Recently added", "home-recent-section", "recent-grid", json.recentlyAdded || [],
-        "No recently added media yet."),
+        "No recently added media yet.", 10),
     );
     const librariesSection = document.createElement("section");
     librariesSection.className = "section";

@@ -228,6 +228,81 @@ const activeLibrary = (url) => {
   return Number.isFinite(index) ? index : null;
 };
 
+// @rules.harbinger.library_sort_topbar — sort lives in the top navbar and the
+// options vary with the active media type.
+const SORT_OPTIONS = {
+  movie: ["title", "added", "published", "status", "size"],
+  tv: ["title", "added", "published", "status", "size"],
+  books: ["title", "author", "added", "published", "status", "size"],
+  audiobooks: ["title", "author", "added", "published", "status", "size"],
+};
+const SORT_LABELS = {
+  title: "Title A–Z",
+  author: "Author A–Z",
+  added: "Recently added",
+  published: "Publication date",
+  status: "Status",
+  size: "File size",
+};
+const sortLabel = (value, kind) =>
+  value === "status"
+    ? kind === "movie" || kind === "tv"
+      ? "Watched / unwatched"
+      : "Read / unread"
+    : SORT_LABELS[value] || value;
+
+// A top-level library grid: a bare `/?library=N` selection, no item/path/play
+// parameters.
+const isTopLevelGrid = (url) => {
+  if (url.pathname !== "/" || activeLibrary(url) === null) return false;
+  return !["path", "id", "play", "episode", "season", "view", "chapter", "at", "char", "last"].some(
+    (param) => url.searchParams.has(param),
+  );
+};
+
+const updateTopbarSort = (url) => {
+  const wrap = document.getElementById("topbar-sort");
+  const select = document.getElementById("topbar-library-sort");
+  if (!wrap || !select) return;
+  const library = activeLibrary(url);
+  const kind =
+    library !== null
+      ? (shellData?.libraries || []).find((item) => item.id === library)?.kind
+      : null;
+  const options = kind && isTopLevelGrid(url) ? SORT_OPTIONS[kind] : null;
+  if (!options) {
+    wrap.hidden = true;
+    select.dataset.kind = "";
+    return;
+  }
+  if (select.dataset.kind !== kind) {
+    select.replaceChildren(
+      ...options.map((value) => {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = sortLabel(value, kind);
+        return option;
+      }),
+    );
+    select.dataset.kind = kind;
+  }
+  const current = url.searchParams.get("sort") || "title";
+  select.value = options.includes(current) ? current : options[0];
+  wrap.hidden = false;
+};
+
+const bindTopbarSort = () => {
+  const select = document.getElementById("topbar-library-sort");
+  if (!select || select.dataset.harbingerBound) return;
+  select.dataset.harbingerBound = "1";
+  select.addEventListener("change", () => {
+    const url = new URL(location.href);
+    url.searchParams.set("sort", select.value);
+    url.searchParams.delete("offset");
+    window.__mplexNavigate?.(url.pathname + url.search);
+  });
+};
+
 const updateChrome = (url) => {
   const library = activeLibrary(url);
   document.querySelectorAll(".sidebar-library").forEach((link) => {
@@ -257,6 +332,7 @@ const updateChrome = (url) => {
   const settingsGroup = document.querySelector(".sidebar-settings-group");
   if (settingsGroup && isSettings) settingsGroup.open = true;
 
+  updateTopbarSort(url);
   const search = document.getElementById("global-media-search");
   if (search && document.activeElement !== search) {
     search.value =
@@ -389,15 +465,18 @@ const buildShellChrome = async () => {
     }
   }
 
+  bindTopbarSort();
   const version = document.getElementById("sidebar-version");
   if (version) {
     const name = document.getElementById("sidebar-version-name");
     const commit = document.getElementById("sidebar-version-commit");
     const compact = document.getElementById("sidebar-version-compact");
-    const display = shellData.serverName || "Harbinger";
+    // The sidebar identifies the product and build; the configured server
+    // name is the Plex identity (shown in Settings), not the sidebar label.
+    const display = "Harbinger";
     if (name) name.textContent = display;
     if (commit) {
-      commit.textContent = `v${shellData.version}`;
+      commit.textContent = `v${shellData.version} · ${shellData.commit}`;
       commit.title = `${shellData.version} · ${shellData.commit}`;
     }
     if (compact) compact.textContent = `v${shellData.version}`;

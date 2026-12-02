@@ -317,12 +317,11 @@ fn build_index(
                 continue;
             }
             for item in &library.items {
-                let (folder_index, relative) = audiobook_location(library, item);
+                // The item id addresses the cover through the uniform artwork
+                // route (@rules.harbinger.media_artwork_ids).
                 let cover = item.cover_path.as_ref().map(|_| {
-                    crate::harbinger::artwork_url_with_version(
-                        &relative,
-                        Some(library.source_index),
-                        (folder_index > 0).then_some(folder_index),
+                    crate::harbinger::item_artwork_url_with_version(
+                        &item.id,
                         "cover",
                         item.cover_version,
                     )
@@ -345,7 +344,7 @@ fn build_index(
                     content_hash: None,
                     library_index: library.source_index,
                     library: library.name.clone(),
-                    href: audiobook_href(library.source_index, folder_index, &relative),
+                    href: audiobook_href(&item.id),
                     cover,
                     self_key: audiobook_self_key(library.source_index, &item.rel_path),
                 });
@@ -434,30 +433,13 @@ fn build_index(
     Index::new(entries)
 }
 
-fn audiobook_location<'a>(
-    library: &'a crate::audiobookshelf::catalog::Library,
-    item: &crate::audiobookshelf::catalog::Item,
-) -> (usize, std::path::PathBuf) {
-    library
-        .folders
-        .iter()
-        .enumerate()
-        .find_map(|(index, folder)| {
-            item.path
-                .strip_prefix(std::path::Path::new(&folder.full_path))
-                .ok()
-                .map(|relative| (index, relative.to_path_buf()))
-        })
-        .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)))
-}
-
-fn audiobook_href(library: usize, folder_index: usize, relative: &std::path::Path) -> String {
-    let folder_query = (folder_index > 0)
-        .then(|| format!("folder={folder_index}&"))
-        .unwrap_or_default();
+/// Audiobook item pages are addressed by the navigation id (the same id that
+/// names the stored object directory), like book and media pages
+/// (@rules.harbinger.media_artwork_ids).
+fn audiobook_href(item_id: &str) -> String {
     format!(
-        "/?library={library}&{folder_query}path={}",
-        url_encode(&relative.to_string_lossy())
+        "/?id={}",
+        url_encode(&crate::media_store::short_id(item_id))
     )
 }
 

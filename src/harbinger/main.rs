@@ -12,11 +12,11 @@ pub(crate) mod metrics;
 mod subtitles;
 
 pub(crate) use api::{
-    app_shell_script, app_shell_style, artwork_url_with_version,
-    book_cover_dialog_markup, clean_relative_path, fix_match_dialog_markup, global_topbar_markup,
-    image_response, is_hidden_path, library_page_bounds, media_card_action_script, media_cover_url,
-    media_progress_markup, settings_error, sidebar_nav_for, spa_navigation_script, stream_for_id,
-    web_auth_gate, web_title_sort_key,
+    app_shell_script, app_shell_style, book_cover_dialog_markup, clean_relative_path,
+    description_html, fix_match_dialog_markup, global_topbar_markup, image_response,
+    is_hidden_path, item_artwork_url_with_version, library_page_bounds,
+    media_card_action_script, media_cover_url, media_progress_markup, settings_error,
+    sidebar_nav_for, spa_navigation_script, stream_for_id, web_auth_gate, web_title_sort_key,
 };
 #[cfg(test)]
 pub(crate) use api::{
@@ -126,6 +126,11 @@ use tracing_subscriber::{
 
 const POSTER_CARD_MIN_WIDTH: usize = 140;
 pub(crate) const WEB_LIBRARY_PAGE_SIZE: usize = 60;
+
+/// Per-shelf cap for /api/web/home. The client carousels the shelf in
+/// windows of 8 (continue watching) and 10 (recently added), so the server
+/// returns enough items to page through.
+pub(crate) const WEB_HOME_SHELF_LIMIT: usize = 40;
 const WEB_UI_PORT: u16 = 4826;
 const ABS_PORT: u16 = 13378;
 pub(crate) const USER_ID: &str = "admin";
@@ -1171,6 +1176,21 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     };
     let scan_state = state.clone();
     let inventory_scan_task = tokio::spawn(library_scan_scheduler(scan_state));
+    // Prewarm the book and audiobook catalogs in the background so the first
+    // click into a book or audiobook never blocks on a cold full-library
+    // scan (@rules.harbinger.interactive_priority).
+    let catalog_prewarm_state = state.clone();
+    let catalog_prewarm_task = tokio::spawn(async move {
+        tokio::time::sleep(AUTOMATIC_SCAN_STARTUP_GRACE).await;
+        let books_state = catalog_prewarm_state.clone();
+        tokio::spawn(async move {
+            let _ = crate::books::catalog::Catalog::load_async(&books_state).await;
+        });
+        let audiobooks_state = catalog_prewarm_state;
+        tokio::spawn(async move {
+            let _ = crate::audiobookshelf::catalog::Catalog::load_async(&audiobooks_state).await;
+        });
+    });
     let metrics_task = tokio::spawn(metrics::run_sampler(state.metrics.clone()));
     let remux_cleanup_state = state.clone();
     let remux_cleanup_task = tokio::spawn(async move {
@@ -1383,6 +1403,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     gdm_task.abort();
     publication_task.abort();
     inventory_scan_task.abort();
+    catalog_prewarm_task.abort();
     metrics_task.abort();
     remux_cleanup_task.abort();
     Ok(outcome)
@@ -7597,9 +7618,6 @@ pub(crate) struct WebPath {
     pub(crate) path: Option<String>,
     pub(crate) library: Option<usize>,
     pub(crate) folder: Option<usize>,
-    pub(crate) kind: Option<String>,
-    #[serde(alias = "v")]
-    pub(crate) version: Option<i64>,
     pub(crate) offset: Option<usize>,
     pub(crate) stream: Option<usize>,
     pub(crate) play: Option<String>,

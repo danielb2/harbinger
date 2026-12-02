@@ -1,14 +1,8 @@
 // Library grid view — rendered client-side from GET /api/web/library.
 // Watch pages, readers, overviews, and detail views 404 on this endpoint and
 // fall back to the in-page HTML path (registered with fallbackHtml below).
-import { renderItems, bindCardActions, esc } from "./cards.js";
-
-const SORT_LABELS = {
-  title: "Title",
-  author: "Author",
-  added: "Added",
-  published: "Published",
-};
+// Sorting lives in the top navbar (@rules.harbinger.library_sort_topbar).
+import { renderItems, bindCardActions } from "./cards.js";
 
 function breadcrumbNav(crumbs) {
   const nav = document.createElement("nav");
@@ -29,38 +23,6 @@ function breadcrumbNav(crumbs) {
     nav.append(link);
   });
   return nav;
-}
-
-function sortToolbar(library, sort, topLevel) {
-  if (!topLevel || !sort) return null;
-  const bar = document.createElement("div");
-  bar.className = "library-sort-bar";
-  bar.id = "library-sort-bar";
-  const label = document.createElement("label");
-  label.setAttribute("for", "library-sort");
-  label.textContent = "Sort";
-  const select = document.createElement("select");
-  select.id = "library-sort";
-  for (const option of sort.options || []) {
-    const element = document.createElement("option");
-    element.value = option;
-    element.textContent =
-      option === "status"
-        ? library.kind === "movie" || library.kind === "tv"
-          ? "Watched / unwatched"
-          : "Read / unread"
-        : SORT_LABELS[option] || option;
-    if (option === sort.current) element.selected = true;
-    select.append(element);
-  }
-  select.addEventListener("change", () => {
-    const url = new URL(location.href);
-    url.searchParams.set("sort", select.value);
-    url.searchParams.delete("offset");
-    window.__mplexNavigate?.(url.pathname + url.search);
-  });
-  bar.append(label, select);
-  return bar;
 }
 
 function attachInfiniteScroll(root, params, nextOffset) {
@@ -140,7 +102,6 @@ window.__harbingerRegisterView(
     layout.id = "library-view";
     const topLevel = (json.breadcrumbs || []).length === 0;
     if (!topLevel) layout.append(breadcrumbNav(json.breadcrumbs));
-    layout.append(sortToolbar(json.library, json.sort, topLevel));
     const grid = document.createElement("section");
     grid.className = "library";
     grid.id = "library-grid";

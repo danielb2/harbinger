@@ -217,8 +217,18 @@ window.__harbingerRegisterView(
     const description = document.createElement("div");
     description.className = "book-description";
     description.id = "overview-description";
-    if (json.description && json.description.trim()) {
-      json.description
+    const rawDescription = json.description || "";
+    // Provider descriptions may carry HTML; the server sanitizes it into
+    // `descriptionHtml`. Plain text keeps the paragraph-split rendering.
+    if (rawDescription.trim() && /<\s*\/?[a-z][\s\S]*?>/i.test(rawDescription)) {
+      if (json.descriptionHtml) description.innerHTML = json.descriptionHtml;
+      else {
+        const paragraph = document.createElement("p");
+        paragraph.textContent = rawDescription;
+        description.append(paragraph);
+      }
+    } else if (rawDescription.trim()) {
+      rawDescription
         .split(/\n{2,}/)
         .filter((part) => part.trim())
         .forEach((part) => {

@@ -316,7 +316,9 @@ pub(crate) fn recent_works_json(
     let show_flags = config
         .libraries
         .iter()
-        .map(|library| library.kind == "books" && library.show_recently_added)
+        .map(|library| {
+            library.kind == "books" && library.enabled && library.show_recently_added
+        })
         .collect::<Vec<_>>();
     if !show_flags.iter().any(|show| *show) {
         return Vec::new();
@@ -407,6 +409,7 @@ pub(crate) fn book_overview_json(
         "genres": book.genres,
         "tags": book.tags,
         "description": book.description,
+        "descriptionHtml": book.description.as_deref().map(crate::harbinger::description_html),
         "isbn": book.isbn,
         "rating": book.rating,
         "ratingsCount": book.ratings_count,
@@ -500,7 +503,7 @@ fn series_sequence(editions: &[&super::catalog::Book], series: &str) -> Option<f
         .find_map(crate::harbinger::library_sort::series_index)
 }
 
-fn work_progress(
+pub(crate) fn work_progress(
     progress: &std::collections::HashMap<String, ReadingProgress>,
     editions: &[&super::catalog::Book],
 ) -> Option<ReadingProgress> {
@@ -1430,14 +1433,9 @@ pub(crate) async fn reader_font(
         .into_response()
 }
 
-pub(crate) async fn book_cover(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    let catalog = Catalog::load_async(&state).await;
-    let Some(book) = catalog.find_id(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+/// Serve a book's stored cover bytes. Shared by the uniform artwork route
+/// (`/web/artwork/media/:id/cover`).
+pub(crate) async fn book_cover_response(book: &super::catalog::Book, versioned: bool) -> Response {
     let Some(path) = book.cover_path.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1457,7 +1455,8 @@ pub(crate) async fn book_cover(
         "webp" => "image/webp",
         _ => "application/octet-stream",
     };
-    image_response(content_type, bytes, 86_400)
+    let cache_seconds = if versioned { 31_536_000 } else { 86_400 };
+    image_response(content_type, bytes, cache_seconds)
 }
 
 pub(crate) async fn book_asset(
@@ -1497,7 +1496,6 @@ pub(crate) async fn book_asset(
 pub(crate) fn routes() -> axum::Router<AppState> {
     use axum::routing::{get, post};
     axum::Router::new()
-        .route("/web/book-cover/:id", get(book_cover))
         .route("/web/book-download", get(download_book))
         .route("/web/reader-font/:file", get(reader_font))
         .route("/web/book-asset/:id/*asset", get(book_asset))

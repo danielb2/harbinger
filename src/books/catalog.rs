@@ -86,10 +86,12 @@ impl Book {
         href
     }
 
+    /// Cover URL through the uniform, id-addressed artwork route
+    /// (@rules.harbinger.media_artwork_ids).
     pub(crate) fn cover_url(&self) -> Option<String> {
         self.cover_path
             .as_ref()
-            .map(|_| format!("/web/book-cover/{}?v={}", self.id, self.cover_modified))
+            .map(|_| format!("/web/artwork/media/{}/cover?v={}", self.id, self.cover_modified))
     }
 
     pub(crate) fn can_read(&self) -> bool {
@@ -111,6 +113,8 @@ struct CacheEntry {
 
 static CATALOG_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
 static BUILD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static CATALOG_REFRESH_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn clear_cache() {
     if let Ok(mut cache) = CATALOG_CACHE.get_or_init(Default::default).lock() {
@@ -129,12 +133,39 @@ fn cached_catalog(state: &AppState) -> Option<Arc<Catalog>> {
 }
 
 pub(crate) async fn load_async_catalog(state: &AppState) -> Arc<Catalog> {
+    load_inner(state, false).await
+}
+
+/// Rebuild the catalog off the request path so the next request hits a fresh
+/// cache. At most one refresh runs at a time.
+fn refresh_in_background(state: AppState) {
+    use std::sync::atomic::Ordering;
+    if CATALOG_REFRESH_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _ = load_inner(&state, true).await;
+        CATALOG_REFRESH_RUNNING.store(false, Ordering::Release);
+    });
+}
+
+async fn load_inner(state: &AppState, background: bool) -> Arc<Catalog> {
     let Ok(config) = state.config.lock().map(|config| config.clone()) else {
         return Arc::new(Catalog::default());
     };
     let key = cache_key(&config);
     if let Some(catalog) = cached_for(&key) {
         return catalog;
+    }
+    if !background {
+        // Stale-while-revalidate: a catalog for this exact configuration that
+        // is past its TTL is returned immediately and rebuilt in the
+        // background, so a request never blocks on a cold full-library scan
+        // (@rules.harbinger.interactive_priority).
+        if let Some(stale) = stale_entry_for(&key) {
+            refresh_in_background(state.clone());
+            return stale;
+        }
     }
     let _guard = BUILD_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
@@ -166,6 +197,13 @@ pub(crate) async fn load_async_catalog(state: &AppState) -> Arc<Catalog> {
     catalog
 }
 
+fn stale_entry_for(key: &str) -> Option<Arc<Catalog>> {
+    let guard = CATALOG_CACHE.get_or_init(Default::default).lock().ok()?;
+    guard.as_ref().and_then(|entry| {
+        (entry.key == key && entry.created.elapsed() >= CATALOG_TTL).then(|| entry.catalog.clone())
+    })
+}
+
 fn cached_for(key: &str) -> Option<Arc<Catalog>> {
     let guard = CATALOG_CACHE.get_or_init(Default::default).lock().ok()?;
     guard.as_ref().and_then(|entry| {
@@ -179,7 +217,10 @@ fn cache_key(config: &Config) -> String {
         if library.kind != "books" {
             continue;
         }
-        key.push_str(&format!("{index}|{}|", library.name));
+        key.push_str(&format!(
+            "{index}|{}|{}|",
+            library.name, library.enabled
+        ));
         for folder in &library.folders {
             key.push_str(&folder.to_string_lossy());
             key.push('|');
@@ -201,7 +242,10 @@ impl Catalog {
         let started = Instant::now();
         let mut books = Vec::new();
         for (library_index, library) in config.libraries.iter().enumerate() {
-            if library.kind != "books" {
+            // A disabled book library is not published anywhere; keeping it
+            // out of the catalog keeps search, recently added, and
+            // cross-reference surfaces in sync with the web shell.
+            if library.kind != "books" || !library.enabled {
                 continue;
             }
             let mut seen = HashSet::new();
