@@ -9,5 +9,8 @@ PLAN-*.md
 .DS_Store
 tmp/
 *.html
+!web/index.html
+*.mhtml
 *.txt
 *.png
+session-*.md

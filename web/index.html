@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <title>harbinger</title>
+  <link rel="stylesheet" href="/web/styles.css">
+</head>
+<body>
+<div class="app-shell" id="app-shell">
+  <header class="global-topbar" aria-label="Global navigation">
+    <div class="topbar-left">
+      <button type="button" id="sidebar-collapse-desktop" class="icon-btn sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true" title="Collapse sidebar"><svg class="collapse-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button>
+      <button type="button" id="mobile-menu-btn" class="icon-btn" aria-label="Open navigation" aria-expanded="false" aria-controls="app-sidebar-panel" title="Open navigation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      <a class="brand-link" data-spa-link href="/" aria-label="harbinger home"><img src="/favicon.ico" alt="" class="brand-logo" width="24" height="24"><span>harbinger</span></a>
+    </div>
+    <form class="global-topbar-form" id="global-media-search-form" role="search" action="/" method="get">
+      <div class="search-input-wrap">
+        <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+        <input id="global-media-search" name="search" type="search" value="" placeholder="Search movies, shows, books…" aria-label="Search all media" autocomplete="off">
+        <button type="button" id="global-search-clear" class="search-clear-btn" aria-label="Clear search" title="Clear search">×</button>
+        <div id="global-media-search-results" role="status" aria-live="polite" hidden></div>
+      </div>
+    </form>
+    <div class="topbar-right"><div class="topbar-sort" id="topbar-sort" hidden><label for="topbar-library-sort" id="topbar-sort-label">Sort</label><select id="topbar-library-sort" aria-label="Sort library"></select></div><button type="button" id="btn-topbar-theater" class="btn-pill" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M7 5v14M17 5v14"/></svg><span class="theater-label">Theatrical</span><span class="kbd-hint">T</span></button></div>
+  </header>
+  <aside class="sidebar">
+    <div class="sidebar-top">
+      <a class="sidebar-brand" data-spa-link href="/">harbinger</a>
+      <button class="sidebar-mobile-toggle" type="button" aria-label="Open navigation" aria-expanded="false" aria-controls="app-sidebar-panel" title="Open navigation"></button>
+      <button class="sidebar-toggle" type="button" aria-label="Collapse sidebar" aria-expanded="true" title="Collapse sidebar">‹</button>
+    </div>
+    <div class="sidebar-panel" id="app-sidebar-panel">
+      <div class="sidebar-scroll" id="sidebar-scroll">
+        <div class="sidebar-label" id="sidebar-browse-label">Browse</div>
+        <nav class="sidebar-nav" id="sidebar-main-nav" aria-label="Main navigation">
+          <a class="sidebar-link" id="sidebar-home-link" data-spa-link href="/"><span class="sidebar-icon" id="sidebar-home-icon"><svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg></span><span>Home</span></a>
+          <div id="sidebar-library-links"></div>
+          <details class="sidebar-settings-group" id="sidebar-settings-group">
+            <summary class="sidebar-link sidebar-settings" id="sidebar-settings-summary" aria-label="Settings" title="Settings"><span class="sidebar-icon" id="sidebar-settings-icon"><svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span class="sidebar-settings-label" id="sidebar-settings-label">Settings</span><span class="sidebar-chevron" id="sidebar-settings-chevron" aria-hidden="true">⌄</span></summary>
+            <div class="sidebar-subnav">
+              <a class="sidebar-sublink" id="sidebar-tab-general" href="/settings">General</a>
+              <a class="sidebar-sublink" id="sidebar-tab-dashboard" href="/settings?tab=dashboard">Dashboard</a>
+              <a class="sidebar-sublink" id="sidebar-tab-users" href="/settings?tab=users">Users</a>
+              <a class="sidebar-sublink" id="sidebar-tab-logs" href="/settings?tab=logs">Logs</a>
+            </div>
+          </details>
+        </nav>
+      </div>
+      <div class="sidebar-footer" id="sidebar-footer">
+        <form method="post" action="/auth/logout" id="sidebar-signout-form"><button type="submit" class="sidebar-link sidebar-signout" id="sidebar-signout-button"><span class="sidebar-icon" id="sidebar-signout-icon"><svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg></span><span>Sign out</span></button></form>
+        <div class="sidebar-version" id="sidebar-version"><span class="sidebar-version-name" id="sidebar-version-name">Harbinger</span><span class="sidebar-version-commit" id="sidebar-version-commit"></span><span class="sidebar-version-compact" id="sidebar-version-compact" aria-hidden="true"></span></div>
+      </div>
+    </div>
+  </aside>
+  <main id="app" class="spa-view">
+    <p class="note" id="spa-loading" role="status">Loading…</p>
+    <noscript><p class="note">Harbinger's web interface needs JavaScript enabled.</p></noscript>
+  </main>
+</div>
+<script type="module" src="/web/app.js"></script>
+</body>
+</html>

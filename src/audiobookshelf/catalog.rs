@@ -133,6 +133,11 @@ pub(crate) struct Library {
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
     pub(crate) libraries: Vec<Library>,
+    /// Navigation id (seven base62 chars, the same id that names the item's
+    /// `data/<shard>/<id>` object directory) to stable item id, so
+    /// `/?id=<nav>` links line up with what is stored on disk
+    /// (@rules.harbinger.media_artwork_ids).
+    pub(crate) nav_ids: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -244,7 +249,10 @@ fn catalog_cache_key(config: &crate::harbinger::Config) -> String {
                 .map(|folder| folder.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("{}|{}|{}", library.name, library.kind, folders)
+            format!(
+                "{}|{}|{}|{}",
+                library.name, library.kind, library.enabled, folders
+            )
         })
         .collect::<Vec<_>>()
         .join(";")
@@ -317,9 +325,7 @@ impl Catalog {
             Ok(catalog) => catalog,
             Err(error) => {
                 tracing::error!(error = %error, "audiobook catalog build task failed");
-                Arc::new(Catalog {
-                    libraries: Vec::new(),
-                })
+                Arc::new(Catalog::empty())
             }
         }
     }
@@ -383,11 +389,25 @@ impl Catalog {
         self.libraries.iter().find(|library| library.id == id)
     }
 
+    pub(crate) fn empty() -> Self {
+        Catalog {
+            libraries: Vec::new(),
+            nav_ids: HashMap::new(),
+        }
+    }
+
+    /// Look up an item by its stable id or its navigation id (the short id
+    /// used in `/?id=` links and the `data` object tree).
     pub(crate) fn find_item(&self, id: &str) -> Option<&Item> {
+        let full_id = self
+            .nav_ids
+            .get(id)
+            .map(|full| full.as_str())
+            .unwrap_or(id);
         self.libraries
             .iter()
             .flat_map(|library| library.items.iter())
-            .find(|item| item.id == id)
+            .find(|item| item.id == full_id)
     }
 
     pub(crate) fn item_library(&self, item: &Item) -> Option<&Library> {
@@ -446,7 +466,9 @@ fn build_catalog(
     let libraries: Vec<Library> = config_libraries
         .iter()
         .enumerate()
-        .filter(|(_, configured)| is_audiobook_library(&configured.kind))
+        .filter(|(_, configured)| {
+            is_audiobook_library(&configured.kind) && configured.enabled
+        })
         .map(|(index, configured)| {
             let roots = configured
                 .folders
@@ -508,7 +530,13 @@ fn build_catalog(
         elapsed_ms = started.elapsed().as_millis(),
         "audiobook catalog build finished"
     );
-    Catalog { libraries }
+    let mut nav_ids = HashMap::new();
+    for library in libraries.iter() {
+        for item in library.items.iter() {
+            nav_ids.insert(crate::media_store::short_id(&item.id), item.id.clone());
+        }
+    }
+    Catalog { libraries, nav_ids }
 }
 
 fn build_item(
@@ -728,38 +756,154 @@ fn resolve_cover(
     scanner::first_image(directory)
 }
 
+/// Every place an item's stored `metadata.json` may live, in lookup order:
+/// the configured sidecar, the other storage mode's sidecar, and the
+/// in-place file for folder items.
+fn metadata_candidates(
+    settings: &CoverSettings,
+    source_index: usize,
+    item_id: &str,
+    item_path: &Path,
+    is_file: bool,
+) -> Vec<PathBuf> {
+    let mut paths = vec![
+        sidecar_dir(settings, source_index, item_id, item_path, is_file).join("metadata.json"),
+        sidecar_dir(
+            &CoverSettings {
+                config_mode: !settings.config_mode,
+                config_dir: settings.config_dir.clone(),
+            },
+            source_index,
+            item_id,
+            item_path,
+            is_file,
+        )
+        .join("metadata.json"),
+    ];
+    if !is_file {
+        paths.push(item_path.join("metadata.json"));
+    }
+    paths
+}
+
 fn stored_metadata_path(
     book: &BookFiles,
     item_id: &str,
     source_index: usize,
     settings: &CoverSettings,
 ) -> Option<PathBuf> {
-    let primary = sidecar_dir(settings, source_index, item_id, &book.path, book.is_file)
-        .join("metadata.json");
-    if primary.is_file() {
-        return Some(primary);
+    metadata_candidates(settings, source_index, item_id, &book.path, book.is_file)
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Re-read the item's stored `metadata.json` so a user's edits show up the
+/// moment the item page is opened, without waiting for a catalog rebuild or
+/// a server restart. Only one small file is read, on the click itself.
+pub(crate) fn refresh_item_metadata(state: &AppState, source_index: usize, item: &mut Item) {
+    let config_mode = match state.config.lock() {
+        Ok(config) => config.metadata_storage == "config",
+        Err(poisoned) => poisoned.into_inner().metadata_storage == "config",
+    };
+    let settings = CoverSettings {
+        config_mode,
+        config_dir: state
+            .config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+    };
+    let Some(path) =
+        metadata_candidates(&settings, source_index, &item.id, &item.path, item.is_file)
+            .into_iter()
+            .find(|path| path.is_file())
+    else {
+        return;
+    };
+    let fresh = read_book_metadata(&path);
+    if !metadata_has_content(&fresh) {
+        return;
     }
-    let fallback = sidecar_dir(
-        &CoverSettings {
-            config_mode: !settings.config_mode,
-            config_dir: settings.config_dir.clone(),
-        },
-        source_index,
-        item_id,
-        &book.path,
-        book.is_file,
-    )
-    .join("metadata.json");
-    if fallback.is_file() {
-        return Some(fallback);
+    merge_metadata(&mut item.metadata, &fresh);
+    item.metadata_present = true;
+    if let Some(title) = item.metadata.title.clone() {
+        item.title = title;
     }
-    if !book.is_file {
-        let item_metadata = book.path.join("metadata.json");
-        if item_metadata.is_file() {
-            return Some(item_metadata);
+    item.author = if item.metadata.authors.is_empty() {
+        "Unknown".to_owned()
+    } else {
+        item.metadata.authors.join(", ")
+    };
+    item.description = item.metadata.description.clone();
+}
+
+/// Merge freshly parsed stored metadata over the values the catalog build
+/// already merged from the file, parsed paths, and `desc.txt`: non-empty
+/// file values win, empty ones keep the previous value.
+fn merge_metadata(current: &mut BookMetadata, fresh: &BookMetadata) {
+    let replace_string = |slot: &mut String, new: &str| {
+        if !new.trim().is_empty() {
+            *slot = new.to_owned();
+        }
+    };
+    if let Some(title) = fresh.title.as_deref() {
+        if !title.trim().is_empty() {
+            current.title = Some(title.to_owned());
         }
     }
-    None
+    if !fresh.authors.is_empty() {
+        current.authors = fresh.authors.clone();
+    }
+    if !fresh.narrators.is_empty() {
+        current.narrators = fresh.narrators.clone();
+    }
+    if !fresh.series.is_empty() {
+        current.series = fresh.series.clone();
+    }
+    if !fresh.genres.is_empty() {
+        current.genres = fresh.genres.clone();
+    }
+    if !fresh.tags.is_empty() {
+        current.tags = fresh.tags.clone();
+    }
+    replace_string(&mut current.subtitle, &fresh.subtitle);
+    replace_string(&mut current.published_year, &fresh.published_year);
+    replace_string(&mut current.published_date, &fresh.published_date);
+    replace_string(&mut current.publisher, &fresh.publisher);
+    replace_string(&mut current.description, &fresh.description);
+    replace_string(&mut current.isbn, &fresh.isbn);
+    replace_string(&mut current.asin, &fresh.asin);
+    replace_string(&mut current.language, &fresh.language);
+    if let Some(cover) = fresh.cover.as_deref() {
+        if !cover.trim().is_empty() {
+            current.cover = Some(cover.to_owned());
+        }
+    }
+    if !fresh.chapters.is_empty() {
+        current.chapters = fresh.chapters.clone();
+    }
+    if let Some(provider) = fresh.match_provider.as_deref() {
+        if !provider.trim().is_empty() {
+            current.match_provider = Some(provider.to_owned());
+        }
+    }
+    if let Some(provider_id) = fresh.match_provider_id.as_deref() {
+        if !provider_id.trim().is_empty() {
+            current.match_provider_id = Some(provider_id.to_owned());
+        }
+    }
+    if fresh.match_manual {
+        current.match_manual = true;
+    }
+    if fresh.cover_kept {
+        current.cover_kept = true;
+    }
+    if fresh.explicit {
+        current.explicit = true;
+    }
+    if fresh.abridged {
+        current.abridged = true;
+    }
 }
 
 fn sidecar_dir(

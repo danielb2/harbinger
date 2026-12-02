@@ -2,6 +2,14 @@ use super::*;
 use axum::routing::{any, get, post};
 
 const FAVICON: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/favicon.ico"));
+const APP_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+const VIEWS_CARDS_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+const VIEWS_HOME_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/home.js"));
+const VIEWS_LIBRARY_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/library.js"));
+const VIEWS_BOOKS_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/books.js"));
+const VIEWS_SETTINGS_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/settings.js"));
+const SHELL_HTML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/index.html"));
+const SHELL_CSS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
 const SIDEBAR_MOBILE_CSS: &str = r#"
 .sidebar-mobile-toggle { display: none; }
 .sidebar { display: flex; flex-direction: column; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -227,6 +235,32 @@ input[type="range"].volume-slider::-webkit-slider-thumb { -webkit-appearance: no
 .up-next-title { display: -webkit-box; overflow: hidden; color: var(--hb-text); font-size: 12.5px; font-weight: 600; line-height: 1.3; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .up-next-sub { color: var(--hb-text-secondary); font-size: 11px; }
 
+/* Photo detail view (images library): large image, EXIF facts, location map. */
+.photo-view { display: flex; flex-direction: column; gap: 18px; width: 100%; max-width: 1100px; margin: 0 auto; grid-column: 1 / -1; }
+.photo-view-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.photo-view-header-main { min-width: 0; }
+.photo-view-back { display: inline-block; margin-bottom: 8px; color: var(--hb-text-secondary); font-size: 13px; font-weight: 600; text-decoration: none; }
+.photo-view-back:hover { color: var(--hb-text); }
+.photo-view-heading h1 { margin: 0; color: var(--hb-text); font-size: 20px; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; }
+.photo-view-stage { display: grid; place-items: center; width: 100%; margin: 0; padding: 12px; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: radial-gradient(ellipse at 50% 0%, rgba(37, 99, 235, .1), transparent 60%), #0a0d14; }
+.photo-view-stage img { display: block; max-width: 100%; max-height: 72vh; object-fit: contain; border-radius: 4px; box-shadow: 0 18px 44px rgba(0, 0, 0, .5); }
+.photo-view-details { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.photo-exif { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 0; padding: 14px 16px; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: var(--hb-bg-surface); }
+.photo-exif-row { display: grid; gap: 2px; min-width: 0; }
+.photo-exif-row dt { color: var(--hb-text-muted); font-size: 10.5px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
+.photo-exif-row dd { margin: 0; color: var(--hb-text); font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.photo-map { position: relative; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); overflow: hidden; background: var(--hb-bg-elevated); }
+.photo-map-title { position: absolute; top: 8px; left: 8px; z-index: 1; padding: 3px 9px; border-radius: 999px; color: var(--hb-text); background: rgba(8, 11, 18, .78); font-size: 11px; font-weight: 600; }
+.photo-map iframe { display: block; width: 100%; height: 100%; min-height: 240px; border: 0; filter: grayscale(.15) contrast(1.02); }
+@media (max-width: 820px) {
+  .photo-view-details { grid-template-columns: minmax(0, 1fr); }
+  .photo-exif { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .photo-view-stage img { max-height: 52vh; }
+}
+@media (max-width: 560px) {
+  .photo-exif { grid-template-columns: 1fr; }
+}
+
 dialog.media-info-dialog { position: fixed; width: min(480px, calc(100vw - 24px)); margin: auto; padding: 0; border: 1px solid var(--hb-border-strong); border-radius: var(--hb-radius-md); color: var(--hb-text); background: #111622; box-shadow: 0 24px 60px rgba(0, 0, 0, .8); }
 dialog.media-info-dialog::backdrop { background: rgba(2, 6, 15, .78); }
 dialog.media-info-dialog > form { position: absolute; top: 8px; right: 8px; margin: 0; }
@@ -266,6 +300,90 @@ pub(crate) fn universal_ui_style() -> String {
     format!("<style>{UNIVERSAL_UI_CSS}</style>")
 }
 
+const SPA_UI_CSS: &str = r#"
+#spa-status { position: fixed; left: 50%; bottom: 1.25rem; z-index: 120; display: flex; align-items: center; gap: .75rem; max-width: min(34rem, calc(100vw - 2rem)); padding: .6rem .9rem; border: 1px solid rgba(248, 113, 113, .45); border-radius: 999px; color: #fee2e2; background: rgba(69, 10, 10, .94); box-shadow: 0 12px 30px rgba(0, 0, 0, .55); font-size: .82rem; transform: translateX(-50%); }
+#spa-status[hidden] { display: none; }
+#spa-status .spa-status-text { min-width: 0; overflow-wrap: anywhere; }
+#spa-status #spa-status-retry { flex: 0 0 auto; height: 26px; padding: 0 10px; color: #fff; background: rgba(248, 113, 113, .22); border-color: rgba(248, 113, 113, .55); }
+html.spa-loading { cursor: progress; }
+body:not(.has-player) #btn-topbar-theater { display: none; }
+body.reader-mode .global-topbar,
+body.reader-mode .sidebar,
+body.reader-mode #mobile-drawer-backdrop { display: none !important; }
+body.reader-mode .app-shell { display: block; padding-top: 0; }
+body.reader-mode .app-shell > main { height: 100vh; padding: 0; max-width: none; }
+.spa-view { min-height: 60vh; }
+"#;
+
+async fn web_app_js() -> Response {
+    js_module_response(APP_JS).await
+}
+
+async fn web_views_cards_js() -> Response {
+    js_module_response(VIEWS_CARDS_JS).await
+}
+
+async fn web_views_home_js() -> Response {
+    js_module_response(VIEWS_HOME_JS).await
+}
+
+async fn web_views_library_js() -> Response {
+    js_module_response(VIEWS_LIBRARY_JS).await
+}
+
+async fn web_views_books_js() -> Response {
+    js_module_response(VIEWS_BOOKS_JS).await
+}
+
+async fn web_views_settings_js() -> Response {
+    js_module_response(VIEWS_SETTINGS_JS).await
+}
+
+async fn js_module_response(source: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        source,
+    )
+        .into_response()
+}
+
+fn spa_view_request(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-harbinger-view")
+}
+
+fn spa_shell_available(headers: &HeaderMap) -> bool {
+    !spa_view_request(headers)
+        && headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_none_or(|value| value.contains("text/html") || value.contains("*/*"))
+}
+
+/// The one static document every UI route serves. The client app (web/app.js)
+/// fills in the shell chrome from /api/web/shell and renders views into
+/// <main id="app">, so no per-request HTML is built for the shell itself.
+fn spa_shell_response() -> Response {
+    let mut response = Html(SHELL_HTML).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn web_styles_css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        SHELL_CSS,
+    )
+        .into_response()
+}
+
 const SIDEBAR_MOBILE_SCRIPT: &str = r#"<script>
 (() => {
   const root = document.documentElement;
@@ -297,158 +415,22 @@ const SIDEBAR_MOBILE_SCRIPT: &str = r#"<script>
   });
 })();
 </script>"#;
-const SETTINGS_REDESIGN_CSS: &str = r#"
-.settings-stack { gap: 2rem; }
-.settings-page-header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 1rem; padding-bottom: 1.25rem; border-bottom: 1px solid #263449; }
-.settings-page-heading { min-width: 0; }
-.settings-eyebrow { margin: 0 0 .35rem; color: #82a9e5; font-size: .7rem; font-weight: 750; letter-spacing: .14em; text-transform: uppercase; }
-.settings-page-title { margin: 0; color: #f8fafc; font-size: clamp(1.6rem, 3vw, 1.9rem); letter-spacing: -.03em; }
-.settings-page-subtitle { max-width: 46rem; margin: .55rem 0 0; color: #94a3b8; line-height: 1.6; }
-.settings-section-tabs { display: inline-flex; flex-wrap: wrap; gap: .25rem; padding: .25rem; border: 1px solid #263449; border-radius: .9rem; background: #0f1727; }
-.settings-tab { min-height: 2.1rem; padding: .45rem .8rem; border: 0; border-radius: .65rem; color: #94a3b8; background: transparent; font: inherit; font-size: .78rem; font-weight: 650; cursor: pointer; }
-.settings-tab:hover { color: #e2e8f0; }
-.settings-tab.is-active { color: #fff; background: #2563eb; box-shadow: 0 5px 14px rgba(2, 6, 23, .45); }
-.settings-tab-count { margin-left: .35rem; padding: .1rem .4rem; border-radius: 999px; color: #cbd5e1; background: #1e293b; font-size: .68rem; }
-.settings-tab.is-active .settings-tab-count { color: #dbeafe; background: rgba(255, 255, 255, .18); }
-.settings-libraries-section { display: grid; gap: 1rem; }
-.settings-section-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .9rem; }
-.settings-section-heading { min-width: 0; }
-.settings-section-heading h2 { margin: 0; color: #f1f5fb; font-size: 1.15rem; letter-spacing: -.015em; }
-.settings-section-description { max-width: 42rem; margin: .35rem 0 0; color: #94a3b8; font-size: .85rem; line-height: 1.55; }
-.settings-library-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
-.settings-scan-all-form { display: inline-flex; flex-wrap: wrap; gap: .4rem; margin: 0; }
-.settings-action-button, .settings-primary-button { display: inline-flex; min-height: 2.45rem; align-items: center; justify-content: center; gap: .45rem; padding: .55rem .85rem; border: 1px solid #263449; border-radius: .7rem; color: #cbd5e1; background: #131c31; font: inherit; font-size: .8rem; font-weight: 650; text-decoration: none; cursor: pointer; transition: background .15s, border-color .15s, color .15s, transform .15s; }
-.settings-action-button:hover { border-color: #3b4f6e; color: #fff; background: #1b2841; }
-.settings-action-button.settings-action-subtle { border-color: transparent; color: #94a3b8; background: transparent; box-shadow: none; }
-.settings-action-button.settings-action-subtle:hover { border-color: transparent; color: #e2e8f0; background: #17243a; }
-.settings-action-button.is-expanded .settings-action-icon { transform: rotate(180deg); }
-.settings-action-icon { display: inline-flex; align-items: center; justify-content: center; font-size: .95rem; line-height: 1; transition: transform .15s; }
-.settings-primary-button { border-color: #2563eb; color: #fff; background: #2563eb; box-shadow: 0 8px 20px rgba(2, 6, 23, .4); }
-.settings-primary-button:hover { border-color: #3b82f6; background: #3b82f6; }
-.settings-primary-button:active, .settings-action-button:active { transform: translateY(1px); }
-.settings-link-button { padding: 0; border: 0; color: #60a5fa; background: transparent; font: inherit; font-size: .78rem; font-weight: 650; cursor: pointer; }
-.settings-link-button:hover { color: #93c5fd; }
-.library-list { display: grid; gap: .65rem; margin: 0; }
-.library-card { padding: 0; overflow: hidden; border: 1px solid #263449; border-radius: 1rem; background: linear-gradient(140deg, rgba(22, 32, 50, .94), rgba(15, 23, 39, .97)); box-shadow: 0 14px 34px rgba(0, 0, 0, .16); transition: border-color .15s, background .15s; }
-.library-card:hover { border-color: #344866; }
-.library-card[open] { border-color: #34507a; background: linear-gradient(140deg, rgba(24, 36, 58, .97), rgba(15, 23, 39, .98)); }
-.library-summary { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: .8rem; padding: .9rem 1.05rem; border: 0; border-radius: 0; color: #e8eef8; background: transparent; font-size: .95rem; text-align: left; list-style: none; cursor: pointer; }
-.library-summary::-webkit-details-marker { display: none; }
-.library-summary::before { content: none !important; }
-.library-summary::marker { content: ""; }
-.library-summary-main { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: .6rem; }
-.library-chevron { color: #93a7c4; font-size: 1.05rem; line-height: 1; transition: transform .15s, color .15s; }
-.library-card[open] .library-chevron { color: #60a5fa; transform: rotate(90deg); }
-.library-status-dot { width: .5rem; height: .5rem; flex: 0 0 auto; border-radius: 999px; }
-.library-status-dot.is-enabled { background: #4ade80; box-shadow: 0 0 8px rgba(74, 222, 128, .6); }
-.library-status-dot.is-disabled { background: #475569; }
-.library-summary-name { overflow: hidden; color: #f1f5fb; font-size: .95rem; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-.library-summary .type-pill { flex: 0 0 auto; padding: .2rem .55rem; border: 1px solid #35527d; border-radius: 999px; color: #bfdbfe; background: rgba(37, 99, 235, .14); font-size: .68rem; font-weight: 700; }
-.library-summary .folder-count { flex: 0 0 auto; padding: .15rem .45rem; border: 1px solid #253449; border-radius: .4rem; color: #94a3b8; background: rgba(12, 19, 34, .7); font-size: .68rem; font-weight: 500; }
-.library-summary-state { flex: 0 0 auto; color: #7f8ea3; font-size: .7rem; font-weight: 600; }
-.library-content { padding: 0 1.05rem 1.05rem; border-top: 1px solid rgba(38, 52, 73, .7); }
-.library-settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; padding-top: .95rem; }
-.library-panel { min-width: 0; padding: .8rem .9rem; border: 1px solid rgba(38, 52, 73, .85); border-radius: .75rem; background: rgba(12, 19, 34, .55); }
-.library-panel-label { display: block; margin-bottom: .55rem; color: #91a0b6; font-size: .68rem; font-weight: 750; letter-spacing: .08em; text-transform: uppercase; }
-.library-general-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: .75rem; }
-.library-name-field { margin: 0; }
-.library-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
-.library-panel-heading .library-panel-label { margin-bottom: 0; }
-.library-scan-interval { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-top: .65rem; color: #c9d4e4; font-size: .8rem; }
-.library-scan-interval input[type="number"] { width: 5rem; min-height: 2.1rem; padding: .35rem .5rem; }
-.library-scan-interval select { width: auto; min-height: 2.1rem; padding: .35rem .5rem; }
-.library-scan-action-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .4rem; }
-.library-scan-action-buttons button { min-height: 2.15rem; padding: .4rem .55rem; font-size: .75rem; }
-.library-display { margin: 0; }
-.library-display-options { display: grid; gap: .5rem; }
-.library-folders { margin-top: 1rem; padding-top: .9rem; border-top: 1px solid rgba(38, 52, 73, .7); }
-.library-folders-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem; }
-.library-folders-header .library-panel-label { margin-bottom: 0; }
-.library-add-folder { margin: 0; }
-.library-add-folder > summary { display: inline-flex; align-items: center; gap: .35rem; padding: .4rem .65rem; border: 1px solid #34527f; border-radius: .55rem; color: #93c5fd; background: rgba(37, 99, 235, .1); font-size: .76rem; font-weight: 650; list-style: none; cursor: pointer; }
-.library-add-folder > summary::-webkit-details-marker { display: none; }
-.library-add-folder[open] > summary { color: #dbeafe; background: rgba(37, 99, 235, .18); }
-.library-folder-list { display: grid; gap: .5rem; margin: .7rem 0 0; padding: 0; list-style: none; }
-.library-folder-row { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin: 0; padding: .5rem .55rem; border: 1px solid rgba(38, 52, 73, .8); border-radius: .65rem; background: rgba(9, 14, 26, .7); }
-.library-folder-edit { flex: 1 1 22rem; margin: 0; gap: .4rem; }
-.library-folder-edit input:not([type="hidden"]) { flex: 1 1 16rem; min-height: 2.15rem; padding: .4rem .55rem; font: .78rem ui-monospace, SFMono-Regular, Menlo, monospace; }
-.library-folder-edit button { min-height: 2.15rem; padding: .4rem .6rem; font-size: .74rem; }
-.library-folder-remove { margin: 0; }
-.library-folder-remove button { min-height: 2.15rem; padding: .4rem .6rem; font-size: .74rem; }
-.library-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .7rem; margin-top: .9rem; padding-top: .9rem; border-top: 1px solid rgba(38, 52, 73, .7); }
-.library-empty-state { padding: 1.6rem 1rem; border: 1px dashed #35445b; border-radius: .9rem; color: #94a3b8; text-align: center; background: rgba(15, 23, 39, .5); }
-.library-empty-state p { margin: 0; }
-.library-empty-state p + p { margin-top: .3rem; font-size: .8rem; color: #7f8ea3; }
-.settings-accordion { overflow: hidden; border: 1px solid #263449; border-radius: 1rem; background: linear-gradient(145deg, rgba(22, 32, 50, .94), rgba(15, 23, 39, .97)); box-shadow: 0 18px 44px rgba(0, 0, 0, .16); }
-.settings-accordion-summary { display: flex; width: 100%; align-items: center; gap: .85rem; padding: .95rem 1.1rem; border: 0; border-radius: 0; background: transparent; text-align: left; list-style: none; cursor: pointer; }
-.settings-accordion-summary::-webkit-details-marker { display: none; }
-.settings-accordion-summary::before { content: none; }
-.settings-accordion-summary::marker { content: ""; }
-.settings-accordion-summary:hover { background: rgba(255, 255, 255, .02); }
-.settings-accordion-icon { display: inline-flex; width: 2.25rem; height: 2.25rem; flex: 0 0 auto; align-items: center; justify-content: center; border: 1px solid #263449; border-radius: .7rem; background: #0c1322; font-size: 1rem; }
-.settings-accordion-icon-blue { color: #60a5fa; }
-.settings-accordion-icon-sky { color: #38bdf8; }
-.settings-accordion-icon-indigo { color: #818cf8; }
-.settings-accordion-icon-amber { color: #fbbf24; }
-.settings-accordion-copy { display: grid; min-width: 0; flex: 1; gap: .2rem; }
-.settings-accordion-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
-.settings-accordion-title-row strong { color: #f1f5fb; font-size: .95rem; }
-.settings-accordion-copy small { color: #94a3b8; font-size: .78rem; font-weight: 400; }
-.settings-accordion-chevron { flex: 0 0 auto; color: #93a7c4; font-size: 1rem; line-height: 1; transition: transform .15s; }
-.settings-accordion[open] .settings-accordion-chevron { transform: rotate(180deg); }
-.settings-accordion-body { padding: 1rem 1.1rem 1.1rem; border-top: 1px solid rgba(38, 52, 73, .7); }
-.settings-note { margin: 0 0 .9rem; color: #94a3b8; font-size: .82rem; line-height: 1.6; }
-.settings-status-badge { display: inline-flex; align-items: center; gap: .35rem; padding: .15rem .5rem; border: 1px solid #2f6b52; border-radius: 999px; color: #a7f3d0; background: rgba(16, 185, 129, .12); font-size: .66rem; font-weight: 700; }
-.settings-status-badge.is-connected .settings-status-dot { width: .35rem; height: .35rem; border-radius: 999px; background: #4ade80; box-shadow: 0 0 6px #4ade80; }
-.settings-status-badge.is-pending { border-color: #715a2a; color: #fde68a; background: rgba(245, 158, 11, .12); }
-.settings-status-badge.is-pending .settings-status-dot { width: .35rem; height: .35rem; border-radius: 999px; background: #fbbf24; }
-.settings-status-badge.is-offline { border-color: #475569; color: #cbd5e1; background: rgba(100, 116, 139, .12); }
-.settings-status-badge.is-offline .settings-status-dot { width: .35rem; height: .35rem; border-radius: 999px; background: #64748b; }
-.settings-form-row { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
-.settings-form-row .field { flex: 1 1 18rem; margin: 0; }
-.settings-form-row .settings-primary-button { flex: 0 0 auto; }
-.settings-form-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; padding-top: .9rem; border-top: 1px solid rgba(38, 52, 73, .7); }
-.settings-switch { display: inline-flex; align-items: center; gap: .55rem; color: #d4deec; font-size: .82rem; cursor: pointer; }
-.settings-switch .switch-input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-.settings-switch .switch-track { position: relative; display: inline-block; width: 2.35rem; height: 1.3rem; flex: 0 0 auto; border-radius: 999px; background: #374151; transition: background .18s ease; }
-.settings-switch .switch-track::after { content: ""; position: absolute; top: .16rem; left: .16rem; width: .98rem; height: .98rem; border-radius: 50%; background: #fff; transition: transform .18s ease; }
-.settings-switch .switch-input:checked + .switch-track { background: #2563eb; }
-.settings-switch .switch-input:checked + .switch-track::after { transform: translateX(1.05rem); }
-.settings-switch .switch-input:focus-visible + .switch-track { outline: 2px solid #93c5fd; outline-offset: 2px; }
-.settings-modal { position: fixed; inset: 0; width: min(40rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); margin: auto; padding: 0; overflow: hidden; border: 1px solid #263449; border-radius: 1rem; color: #e5eaf4; background: #11192c; box-shadow: 0 30px 80px rgba(0, 0, 0, .6); }
-.settings-modal::backdrop { background: rgba(4, 8, 16, .78); backdrop-filter: blur(3px); }
-.settings-modal[open] { display: flex; flex-direction: column; }
-.settings-modal-card { display: flex; max-height: calc(100vh - 2rem); flex-direction: column; overflow: hidden; }
-.settings-modal-header { position: relative; display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; padding: 1rem 1.2rem; border-bottom: 1px solid #263449; }
-.settings-modal-heading { padding-right: 2.5rem; }
-.settings-modal-heading h3 { margin: 0; color: #f1f5fb; font-size: 1rem; }
-.settings-modal-heading p { margin: .25rem 0 0; color: #94a3b8; font-size: .78rem; line-height: 1.5; }
-.settings-modal-close { position: absolute; top: .7rem; right: .85rem; display: inline-flex; width: 2rem; height: 2rem; align-items: center; justify-content: center; border: 1px solid #263449; border-radius: .5rem; color: #cbd5e1; background: #131c31; font-size: 1.1rem; line-height: 1; cursor: pointer; }
-.settings-modal-close:hover { color: #fff; background: #1e293b; }
-.settings-modal-form { display: grid; gap: .95rem; overflow-y: auto; padding: 1rem 1.2rem; }
-.settings-modal-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .55rem; padding-top: .9rem; border-top: 1px solid #263449; }
-.library-create-step { min-width: 0; margin: 0; padding: 0; border: 0; }
-.library-step-label { display: block; margin-bottom: .45rem; padding: 0; color: #94a3b8; font-size: .7rem; font-weight: 750; letter-spacing: .09em; text-transform: uppercase; }
-.library-step-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
-.library-step-heading .library-step-label { margin-bottom: 0; }
-.settings-field-help { margin: .45rem 0 .55rem; color: #7f8ea3; font-size: .76rem; line-height: 1.5; }
-.library-type-cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .45rem; }
-.library-type-card { display: block; min-width: 0; cursor: pointer; }
-.library-type-input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-.library-type-copy { display: flex; flex-direction: column; align-items: center; gap: .3rem; padding: .65rem .35rem; border: 1px solid #263449; border-radius: .7rem; color: #cbd5e1; background: #0c1322; font-size: .72rem; font-weight: 650; text-align: center; transition: border-color .15s, background .15s, color .15s; }
-.library-type-card:hover .library-type-copy { border-color: #3b4f6e; }
-.library-type-card:has(.library-type-input:checked) .library-type-copy { border-color: #3b82f6; color: #fff; background: rgba(37, 99, 235, .16); }
-.library-type-card:has(.library-type-input:focus-visible) .library-type-copy { outline: 2px solid #93c5fd; outline-offset: 2px; }
-.library-type-emoji { font-size: 1.15rem; line-height: 1; }
-@media (max-width: 820px) { .library-settings-grid { grid-template-columns: 1fr; } .library-summary-state { display: none; } }
-@media (max-width: 620px) { .settings-page-header { align-items: flex-start; } .settings-section-tabs { width: 100%; } .settings-tab { flex: 1 1 auto; } .settings-library-actions { width: 100%; } .settings-scan-all-form { flex: 1 1 100%; } .settings-scan-all-form button { flex: 1 1 auto; } .library-type-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } .library-create-step:first-of-type { grid-column: 1 / -1; } .library-general-row { grid-template-columns: 1fr; } .library-folder-row { align-items: stretch; } .library-folder-edit, .library-folder-remove { flex: 1 1 100%; } }
-"#;
-
 /// Routes owned by the Harbinger web UI and its 4826 listener surface.
 pub(crate) fn web_routes() -> Router<AppState> {
     Router::new()
         .route("/", get(root_handler))
         .route("/favicon.ico", get(favicon_handler))
+        .route("/web/app.js", get(web_app_js))
+        .route("/web/styles.css", get(web_styles_css))
+        .route("/web/views/cards.js", get(web_views_cards_js))
+        .route("/web/views/home.js", get(web_views_home_js))
+        .route("/web/views/library.js", get(web_views_library_js))
+        .route("/web/views/books.js", get(web_views_books_js))
+        .route("/web/views/settings.js", get(web_views_settings_js))
+        .route("/api/web/home", get(api_web_home))
+        .route("/api/web/library", get(api_web_library))
+        .route("/api/web/books/:library/:item", get(api_web_book))
+        .route("/api/web/settings", get(api_web_settings))
         .route("/auth", get(auth_page))
         .route("/auth/setup", post(auth_setup))
         .route("/auth/login", post(auth_login))
@@ -482,7 +464,6 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/web/subtitle", get(web_subtitle))
         .route("/web/translated-subtitle", post(web_translated_subtitle))
         .route("/web/translation-progress", post(web_translation_progress))
-        .route("/web/artwork", get(web_artwork))
         .route("/web/artwork/media/:id/:kind", get(web_media_artwork))
         .route("/web/episode-artwork/:id", get(web_episode_artwork))
         .route("/web/info", get(web_info))
@@ -543,141 +524,6 @@ pub(crate) async fn users_settings_page() -> Response {
     Redirect::to("/settings?tab=users").into_response()
 }
 
-fn users_settings_markup(state: &AppState, query: &SettingsQuery) -> String {
-    let rows = state
-        .db
-        .lock()
-        .ok()
-        .map(|db| {
-            db.prepare(
-                "SELECT id, username, user_type, is_active FROM users
-                 ORDER BY user_type = 'admin' DESC, username COLLATE NOCASE",
-            )
-            .ok()
-            .map(|mut stmt| {
-                stmt.query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                })
-                .ok()
-                .map(|rows| rows.flatten().collect::<Vec<_>>())
-                .unwrap_or_default()
-            })
-            .unwrap_or_default()
-        })
-        .unwrap_or_default();
-    let user_count = rows.len();
-    let count_label = if user_count == 1 { "user" } else { "users" };
-    let mut body = String::from(
-        r#"<style>
-.users-panel .user-count { display:inline-flex; align-items:center; justify-content:center; min-width:1.8rem; padding:.2rem .55rem; border:1px solid #354a68; border-radius:999px; color:#c6d8ef; background:#152238; font-size:.75rem; font-weight:700; }
-.user-list { display:grid; gap:.8rem; margin-top:1.15rem; }
-.user-card { overflow:hidden; border:1px solid #2c3a50; border-radius:.85rem; background:rgba(10,17,30,.46); transition:border-color .15s, background .15s; }
-.user-card:hover { border-color:#3a4d69; }
-.user-card[open] { border-color:#3d5577; background:rgba(13,22,38,.72); }
-.user-summary { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:.9rem; width:100%; padding:.95rem 1rem; border:0; border-radius:0; color:inherit; background:transparent; cursor:pointer; list-style:none; }
-.user-summary::before { content:none !important; }
-.user-summary::-webkit-details-marker { display:none; }
-.user-avatar { display:grid; place-items:center; width:2.7rem; height:2.7rem; border:1px solid #3d5577; border-radius:.8rem; color:#dbeafe; background:linear-gradient(145deg, #244a80, #16243a); font-size:1.05rem; font-weight:800; text-transform:uppercase; }
-.user-identity { display:grid; gap:.28rem; min-width:0; }
-.user-name-line { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; }
-.user-name-line strong { color:#f1f5fb; overflow-wrap:anywhere; }
-.user-meta { color:#91a0b6; font-size:.8rem; }
-.user-summary-action { display:flex; align-items:center; gap:.55rem; color:#9db7d8; font-size:.82rem; font-weight:650; white-space:nowrap; }
-.user-summary-action::after { content:"⌄"; color:#8fa9c9; font-size:1rem; transition:transform .15s; }
-.user-card[open] .user-summary-action::after { transform:rotate(180deg); }
-.user-editor { display:grid; gap:1.15rem; padding:0 1rem 1rem; }
-.user-editor .settings-form { padding-top:1rem; border-top:1px solid #26354a; }
-.user-editor h3 { margin:0; color:#e8eef8; font-size:.95rem; }
-.user-editor .action-row { margin-top:0; }
-.user-create { margin-top:1rem; }
-.type-pill.user-role-admin { border-color:#4f6f9d; color:#d5e6ff; background:#1a3152; }
-.type-pill.user-role-guest { border-color:#3f536e; color:#c3d2e6; background:#17243a; }
-.type-pill.user-state-disabled { border-color:#6b4a52; color:#f3c7ce; background:#35202a; }
-.users-panel .empty-note { margin:1.15rem 0 0; padding:1rem; border:1px dashed #33445c; border-radius:.75rem; color:#98a6bb; text-align:center; }
-@media (max-width: 560px) { .user-summary { grid-template-columns:auto minmax(0,1fr); } .user-summary-action { grid-column:2; justify-self:start; } }
-</style>"#,
-    );
-    body.push_str(&format!(
-        r#"<section class="settings-card users-panel" aria-labelledby="users-heading"><div class="section-heading"><div><h2 id="users-heading">Users</h2><p class="section-description">People who can sign in to Harbinger and compatible apps. Change names, roles, access, and passwords below.</p></div><span class="user-count" aria-label="{} {}">{}</span></div>"#,
-        user_count, count_label, user_count,
-    ));
-    if let Some(error) = query.user_error.as_deref() {
-        body.push_str(&format!(
-            "<div class=\"flash-error\" role=\"alert\">{}</div>",
-            html(error)
-        ));
-    }
-    if let Some(status) = query.user_status.as_deref() {
-        body.push_str(&format!(
-            "<div class=\"flash-notice\" role=\"status\">{}</div>",
-            html(status)
-        ));
-    }
-    if rows.is_empty() {
-        body.push_str(r#"<p class="empty-note">No users yet. Add the first account below.</p>"#);
-    } else {
-        body.push_str("<div class=\"user-list\">");
-        for (id, username, user_type, is_active) in rows {
-            let display_name = username.unwrap_or_else(|| id.clone());
-            let initial = display_name
-                .chars()
-                .next()
-                .map(|character| character.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".to_owned());
-            let role_label = if user_type == "admin" {
-                "Administrator"
-            } else {
-                "Guest"
-            };
-            let state_label = if is_active != 0 { "Active" } else { "Disabled" };
-            let state_pill = if is_active != 0 {
-                ""
-            } else {
-                "<span class=\"type-pill user-state-disabled\">Disabled</span>"
-            };
-            let admin_selected = if user_type == "admin" {
-                " selected"
-            } else {
-                ""
-            };
-            let guest_selected = if user_type == "admin" {
-                ""
-            } else {
-                " selected"
-            };
-            let active_checked = if is_active != 0 { " checked" } else { "" };
-            let id_path = url_encode(&id);
-            let name = html(&display_name);
-            body.push_str(&format!(
-                r#"<details class="user-card" data-user-id="{}"><summary class="user-summary"><span class="user-avatar" aria-hidden="true">{}</span><span class="user-identity"><span class="user-name-line"><strong>{}</strong><span class="type-pill user-role-{}">{}</span>{}</span><span class="user-meta">{} user</span></span><span class="user-summary-action">Manage</span></summary><div class="user-editor"><form method="post" action="/settings/users/{}/update" class="settings-form"><h3>Profile and access</h3><div class="form-grid"><label class="field"><span>Username</span><input name="username" type="text" value="{}" maxlength="64" required autocomplete="username"></label><label class="field"><span>Role</span><select name="user_type"><option value="admin"{}>Administrator</option><option value="guest"{}>Guest</option></select></label></div><label class="settings-toggle"><input type="checkbox" name="is_active" value="true"{}> Account is active</label><div class="action-row"><button type="submit">Save changes</button></div></form><form method="post" action="/settings/users/{}/password" class="settings-form"><h3>Change password</h3><div class="form-grid"><label class="field"><span>New password</span><input name="password" type="password" minlength="8" required autocomplete="new-password"></label><label class="field"><span>Confirm new password</span><input name="confirm_password" type="password" minlength="8" required autocomplete="new-password"></label></div><small class="note">Use at least 8 characters. Changing the administrator password also updates the web sign-in password.</small><div class="action-row"><button type="submit" class="button-secondary">Update password</button></div></form></div></details>"#,
-                html(&id),
-                html(&initial),
-                name,
-                if user_type == "admin" { "admin" } else { "guest" },
-                role_label,
-                state_pill,
-                state_label.to_lowercase(),
-                id_path,
-                name,
-                admin_selected,
-                guest_selected,
-                active_checked,
-                id_path,
-            ));
-        }
-        body.push_str("</div>");
-    }
-    body.push_str(
-        r#"<details class="add-library user-create"><summary>Add user</summary><form method="post" action="/settings/users" class="settings-form"><div class="form-grid"><label class="field"><span>Username</span><input name="username" type="text" maxlength="64" required autocomplete="off"></label><label class="field"><span>Password</span><input name="password" type="password" minlength="8" required autocomplete="new-password"></label></div><label class="field"><span>Role</span><select name="user_type"><option value="guest">Guest</option><option value="admin">Administrator</option></select></label><small class="note">Guests can use the account in compatible apps. Administrators can also manage Harbinger's settings.</small><div class="action-row"><button type="submit">Create user</button></div></form></details></section>"#,
-    );
-    body
-}
-
 fn users_redirect(status: Option<&str>, error: Option<&str>) -> Response {
     let mut url = String::from("/settings?tab=users");
     if let Some(status) = status {
@@ -691,6 +537,18 @@ fn users_redirect(status: Option<&str>, error: Option<&str>) -> Response {
     Redirect::to(&url).into_response()
 }
 
+/// Async-aware variant of `users_redirect`: SPA form posts get 204 or a plain
+/// error body instead of a redirect.
+fn users_response(headers: &HeaderMap, status: Option<&str>, error: Option<&str>) -> Response {
+    if is_async_settings_action(headers) {
+        if let Some(error) = error {
+            return (StatusCode::BAD_REQUEST, error.to_owned()).into_response();
+        }
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    users_redirect(status, error)
+}
+
 fn normalize_user_type(value: &str) -> Option<&'static str> {
     match value {
         "admin" => Some("admin"),
@@ -701,24 +559,25 @@ fn normalize_user_type(value: &str) -> Option<&'static str> {
 
 pub(crate) async fn create_user(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<UserCreateForm>,
 ) -> Response {
     let username = form.username.trim();
     if username.is_empty() || username.chars().count() > 64 {
-        return users_redirect(None, Some("Enter a username between 1 and 64 characters."));
+        return users_response(&headers, None, Some("Enter a username between 1 and 64 characters."));
     }
     if form.password.len() < 8 {
-        return users_redirect(None, Some("Password must be at least 8 characters."));
+        return users_response(&headers, None, Some("Password must be at least 8 characters."));
     }
     let Some(user_type) = normalize_user_type(&form.user_type) else {
-        return users_redirect(None, Some("Choose a valid role."));
+        return users_response(&headers, None, Some("Choose a valid role."));
     };
     let salt = SaltString::generate(&mut OsRng);
     let Ok(hash) = Argon2::default().hash_password(form.password.as_bytes(), &salt) else {
-        return users_redirect(None, Some("Could not create the user. Try again."));
+        return users_response(&headers, None, Some("Could not create the user. Try again."));
     };
     let Ok(db) = state.db.lock() else {
-        return users_redirect(None, Some("Could not access the user database. Try again."));
+        return users_response(&headers, None, Some("Could not access the user database. Try again."));
     };
     let exists = db
         .query_row(
@@ -728,7 +587,7 @@ pub(crate) async fn create_user(
         )
         .unwrap_or(false);
     if exists {
-        return users_redirect(None, Some("That username is already taken."));
+        return users_response(&headers, None, Some("That username is already taken."));
     }
     if db
         .execute(
@@ -737,25 +596,26 @@ pub(crate) async fn create_user(
         )
         .is_err()
     {
-        return users_redirect(None, Some("Could not create the user. Try again."));
+        return users_response(&headers, None, Some("Could not create the user. Try again."));
     }
-    users_redirect(Some("User created."), None)
+    users_response(&headers, Some("User created."), None)
 }
 
 pub(crate) async fn update_user(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<UserUpdateForm>,
 ) -> Response {
     let username = form.username.trim();
     if username.is_empty() || username.chars().count() > 64 {
-        return users_redirect(None, Some("Enter a username between 1 and 64 characters."));
+        return users_response(&headers, None, Some("Enter a username between 1 and 64 characters."));
     }
     let Some(user_type) = normalize_user_type(&form.user_type) else {
-        return users_redirect(None, Some("Choose a valid role."));
+        return users_response(&headers, None, Some("Choose a valid role."));
     };
     let Ok(db) = state.db.lock() else {
-        return users_redirect(None, Some("Could not access the user database. Try again."));
+        return users_response(&headers, None, Some("Could not access the user database. Try again."));
     };
     let current = db.query_row(
         "SELECT user_type, is_active FROM users WHERE id = ?1",
@@ -763,7 +623,7 @@ pub(crate) async fn update_user(
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
     );
     let Ok((current_type, current_active)) = current else {
-        return users_redirect(None, Some("That user no longer exists."));
+        return users_response(&headers, None, Some("That user no longer exists."));
     };
     let taken = db
         .query_row(
@@ -773,7 +633,7 @@ pub(crate) async fn update_user(
         )
         .unwrap_or(false);
     if taken {
-        return users_redirect(None, Some("That username is already taken."));
+        return users_response(&headers, None, Some("That username is already taken."));
     }
     let remains_admin = current_type == "admin" && current_active != 0;
     if remains_admin && (user_type != "admin" || !form.is_active) {
@@ -785,7 +645,8 @@ pub(crate) async fn update_user(
             )
             .unwrap_or(0);
         if other_admins == 0 {
-            return users_redirect(
+            return users_response(
+                &headers,
                 None,
                 Some("Keep at least one active administrator before changing this account."),
             );
@@ -798,36 +659,37 @@ pub(crate) async fn update_user(
         )
         .is_err()
     {
-        return users_redirect(None, Some("Could not save the user. Try again."));
+        return users_response(&headers, None, Some("Could not save the user. Try again."));
     }
-    users_redirect(Some("User updated."), None)
+    users_response(&headers, Some("User updated."), None)
 }
 
 pub(crate) async fn update_user_password(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<UserPasswordForm>,
 ) -> Response {
     if form.password.len() < 8 {
-        return users_redirect(None, Some("Password must be at least 8 characters."));
+        return users_response(&headers, None, Some("Password must be at least 8 characters."));
     }
     if form.password != form.confirm_password {
-        return users_redirect(None, Some("The new passwords do not match."));
+        return users_response(&headers, None, Some("The new passwords do not match."));
     }
     let salt = SaltString::generate(&mut OsRng);
     let Ok(hash) = Argon2::default().hash_password(form.password.as_bytes(), &salt) else {
-        return users_redirect(None, Some("Could not update the password. Try again."));
+        return users_response(&headers, None, Some("Could not update the password. Try again."));
     };
     let Ok(db) = state.db.lock() else {
-        return users_redirect(None, Some("Could not access the user database. Try again."));
+        return users_response(&headers, None, Some("Could not access the user database. Try again."));
     };
     match db.execute(
         "UPDATE users SET password_hash = ?1 WHERE id = ?2",
         params![hash.to_string(), id],
     ) {
-        Ok(0) => return users_redirect(None, Some("That user no longer exists.")),
+        Ok(0) => return users_response(&headers, None, Some("That user no longer exists.")),
         Ok(_) => {}
-        Err(_) => return users_redirect(None, Some("Could not update the password. Try again.")),
+        Err(_) => return users_response(&headers, None, Some("Could not update the password. Try again.")),
     }
     if id == "admin"
         && db
@@ -838,12 +700,13 @@ pub(crate) async fn update_user_password(
             )
             .is_err()
     {
-        return users_redirect(
+        return users_response(
+            &headers,
             Some("User password updated, but the web sign-in password could not be synchronized."),
             None,
         );
     }
-    users_redirect(Some("Password updated."), None)
+    users_response(&headers, Some("Password updated."), None)
 }
 
 #[derive(serde::Deserialize)]
@@ -917,22 +780,19 @@ pub(crate) struct LogLevelForm {
 
 pub(crate) async fn update_log_level(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<LogLevelForm>,
 ) -> Response {
     if let Err(error) = set_log_level(&form.level) {
-        return settings_error(&error);
+        return settings_action_error(&headers, StatusCode::BAD_REQUEST, &error);
     }
     store_explicit_setting(&state, "log_level", current_log_level());
-    let mut response = Redirect::to("/settings?tab=logs").into_response();
-    response.extensions_mut().insert(SuppressHttpResponseLog);
-    response
+    settings_action_response(&headers, "/settings?tab=logs")
 }
 
-pub(crate) async fn clear_logs() -> Response {
+pub(crate) async fn clear_logs(headers: HeaderMap) -> Response {
     clear_log_lines();
-    let mut response = Redirect::to("/settings?tab=logs").into_response();
-    response.extensions_mut().insert(SuppressHttpResponseLog);
-    response
+    settings_action_response(&headers, "/settings?tab=logs")
 }
 
 pub(crate) async fn settings_logs_socket(upgrade: WebSocketUpgrade) -> Response {
@@ -2570,7 +2430,10 @@ pub(crate) async fn start_plex_auth(State(state): State<AppState>, headers: Head
     response
 }
 
-pub(crate) async fn disconnect_plex(State(state): State<AppState>) -> Response {
+pub(crate) async fn disconnect_plex(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
     let credentials = state.db.lock().ok().and_then(|connection| {
         connection
             .query_row(
@@ -2583,7 +2446,11 @@ pub(crate) async fn disconnect_plex(State(state): State<AppState>) -> Response {
             .map(|token| (token, state.machine_identifier.to_string()))
     });
     let Some((token, machine_identifier)) = credentials else {
-        return settings_error("harbinger is not connected to Plex.tv");
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "harbinger is not connected to Plex.tv",
+        );
     };
     let client = reqwest::Client::new();
     let devices = match client
@@ -2615,7 +2482,11 @@ pub(crate) async fn disconnect_plex(State(state): State<AppState>) -> Response {
                 result.and_then(|response| response.error_for_status()),
                 Ok(_)
             ) {
-                return settings_error("Plex.tv refused to revoke harbinger");
+                return settings_action_error(
+                    &headers,
+                    StatusCode::BAD_REQUEST,
+                    "Plex.tv refused to revoke harbinger",
+                );
             }
         }
     }
@@ -2631,8 +2502,10 @@ pub(crate) async fn disconnect_plex(State(state): State<AppState>) -> Response {
     {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to("/settings?metadata_status=Disconnected%20and%20revoked%20from%20Plex.tv")
-        .into_response()
+    settings_action_response(
+        &headers,
+        "/settings?metadata_status=Disconnected%20and%20revoked%20from%20Plex.tv",
+    )
 }
 
 pub(crate) async fn translation_settings_page() -> Response {
@@ -2641,6 +2514,7 @@ pub(crate) async fn translation_settings_page() -> Response {
 
 pub(crate) async fn save_translation_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<TranslationSettingsForm>,
 ) -> Response {
     let Ok(mut config) = state.config.lock() else {
@@ -2704,11 +2578,12 @@ pub(crate) async fn save_translation_settings(
     if !config.bilingual_subtitles_enabled {
         cancel_all_translation_jobs();
     }
-    Redirect::to("/settings#language-settings").into_response()
+    settings_action_response(&headers, "/settings#language-settings")
 }
 
 pub(crate) async fn save_skip_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<SkipSettingsForm>,
 ) -> Response {
     let (Some(skip_intro_mode), Some(skip_credits_mode)) = (
@@ -2730,993 +2605,20 @@ pub(crate) async fn save_skip_settings(
     if save_config(&state.config_path, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to("/settings#skip-settings").into_response()
+    settings_action_response(&headers, "/settings#skip-settings")
 }
 
-pub(crate) async fn settings_page(
-    State(state): State<AppState>,
-    Query(query): Query<SettingsQuery>,
-) -> Response {
-    let (
-        libraries,
-        tmdb_token_saved,
-        bilingual_enabled,
-        audio_language_primary,
-        audio_language_secondary,
-        subtitle_language_primary,
-        subtitle_language_secondary,
-        skip_intro_mode,
-        skip_credits_mode,
-        marker_detection_enabled,
-    ) = {
-        let Ok(config) = state.config.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
-        let libraries = config
-            .libraries
-            .iter()
-            .enumerate()
-            .map(|(id, library)| {
-                (
-                    id as i64,
-                    library.name.clone(),
-                    library.kind.clone(),
-                    library.enabled,
-                    library
-                        .folders
-                        .iter()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>(),
-                    library.show_recently_added,
-                    library.show_continue_watching,
-                    library.scan_enabled,
-                    library.scan_interval_value,
-                    library.scan_interval_unit.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let token_saved = config
-            .tmdb_bearer_token
-            .as_deref()
-            .is_some_and(|token| !token.trim().is_empty());
-        (
-            libraries,
-            token_saved,
-            config.bilingual_subtitles_enabled,
-            config.audio_language_primary.clone(),
-            config.audio_language_secondary.clone(),
-            config.subtitle_language_primary.clone(),
-            config.subtitle_language_secondary.clone(),
-            config.skip_intro_mode,
-            config.skip_credits_mode,
-            config.marker_detection_enabled,
-        )
-    };
-    let list = libraries
-        .iter()
-        .map(
-            |(
-                id,
-                name,
-                kind,
-                enabled,
-                folders,
-                show_recently_added,
-                show_continue_watching,
-                scan_enabled,
-                interval_value,
-                interval_unit,
-            )| {
-                let unit_options = ["seconds", "minutes", "hours"]
-                    .into_iter()
-                    .map(|unit| {
-                        format!(
-                            "<option value=\"{unit}\" {}>{unit}</option>",
-                            if unit == interval_unit {
-                                "selected"
-                            } else {
-                                ""
-                            }
-                        )
-                    })
-                    .collect::<String>();
-                let library_name = html(name);
-                let library_kind = html(library_kind_label(kind));
-                let folder_count_label = format!(
-                    "{} folder{}",
-                    folders.len(),
-                    if folders.len() == 1 { "" } else { "s" }
-                );
-                let enabled_class = if *enabled { "is-enabled" } else { "is-disabled" };
-                let enabled_text = if *enabled { "Enabled" } else { "Disabled" };
-                let scan_state = if *scan_enabled {
-                    "Automatic scan on"
-                } else {
-                    "Automatic scan off"
-                };
-                let library_settings = format!(
-                    concat!(
-                        "<form class=\"library-settings\" id=\"library-settings-{0}\" method=\"post\" action=\"/settings/libraries/{0}/save\" aria-label=\"Library settings\"></form>",
-                        "<div class=\"library-settings-grid\" id=\"library-settings-grid-{0}\">",
-                        "<div class=\"library-panel\" id=\"library-general-panel-{0}\"><span class=\"library-panel-label\" id=\"library-general-label-{0}\">General</span><div class=\"library-general-row\" id=\"library-general-row-{0}\"><label class=\"field library-name-field\" id=\"library-name-field-{0}\"><span id=\"library-name-label-{0}\">Library name</span><input id=\"library-name-{0}\" name=\"name\" type=\"text\" form=\"library-settings-{0}\" value=\"{1}\" maxlength=\"64\" required></label><label class=\"settings-switch library-enabled\" id=\"library-enabled-{0}\" title=\"Enable or disable this library\"><input class=\"switch-input\" id=\"library-enabled-input-{0}\" type=\"checkbox\" name=\"enabled\" value=\"true\" form=\"library-settings-{0}\" {7} onchange=\"this.form.requestSubmit()\"><span class=\"switch-track\" id=\"library-enabled-track-{0}\" aria-hidden=\"true\"></span><span class=\"switch-label\" id=\"library-enabled-label-{0}\">{8}</span></label></div></div>",
-                        "<div class=\"library-panel library-scan-settings\" id=\"library-scan-settings-{0}\"><div class=\"library-panel-heading\" id=\"library-scan-heading-row-{0}\"><span class=\"library-panel-label\" id=\"library-scan-label-{0}\">Automatic scan</span><label class=\"settings-switch\" id=\"library-scan-enabled-label-{0}\"><input class=\"switch-input\" id=\"library-scan-enabled-{0}\" type=\"checkbox\" name=\"scan_enabled\" value=\"true\" form=\"library-settings-{0}\" {2}><span class=\"switch-track\" id=\"library-scan-track-{0}\" aria-hidden=\"true\"></span><span class=\"switch-label\" id=\"library-scan-enabled-text-{0}\">Enabled</span></label></div><div class=\"library-scan-interval\" id=\"library-scan-interval-{0}\"><span id=\"library-scan-interval-label-{0}\">Scan folders every</span><input id=\"library-scan-interval-input-{0}\" type=\"number\" name=\"scan_interval_value\" min=\"1\" value=\"{3}\" required form=\"library-settings-{0}\"><select id=\"library-scan-unit-{0}\" name=\"scan_interval_unit\" form=\"library-settings-{0}\">{4}</select></div></div>",
-                        "<fieldset class=\"library-panel library-display\" id=\"library-display-{0}\"><legend class=\"library-panel-label\" id=\"library-display-legend-{0}\">Home screen visibility</legend><div class=\"library-display-options\" id=\"library-display-options-{0}\"><label class=\"settings-switch\" id=\"library-recently-added-label-{0}\"><input class=\"switch-input\" id=\"library-recently-added-{0}\" type=\"checkbox\" name=\"show_recently_added\" value=\"true\" form=\"library-settings-{0}\" {5}><span class=\"switch-track\" id=\"library-recently-added-track-{0}\" aria-hidden=\"true\"></span><span class=\"switch-label\" id=\"library-recently-added-text-{0}\">Show Recently Added</span></label><label class=\"settings-switch\" id=\"library-continue-watching-label-{0}\"><input class=\"switch-input\" id=\"library-continue-watching-{0}\" type=\"checkbox\" name=\"show_continue_watching\" value=\"true\" form=\"library-settings-{0}\" {6}><span class=\"switch-track\" id=\"library-continue-watching-track-{0}\" aria-hidden=\"true\"></span><span class=\"switch-label\" id=\"library-continue-watching-text-{0}\">Show Continue Watching</span></label></div></fieldset>",
-                        "<div class=\"library-panel library-scan-actions\" id=\"library-scan-actions-{0}\"><span class=\"library-panel-label\" id=\"library-scan-actions-label-{0}\">Manual scan actions</span><div class=\"library-scan-action-buttons\" id=\"library-scan-action-buttons-{0}\"><button id=\"library-scan-metadata-{0}\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan\" formnovalidate>Scan metadata</button><button id=\"library-scan-files-{0}\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan-files\" formnovalidate>Scan files</button><button class=\"button-secondary\" id=\"library-scan-files-force-{0}\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan-files?force=true\" formnovalidate>Force scan &amp; detect</button><button class=\"button-secondary\" id=\"library-scan-metadata-force-{0}\" type=\"submit\" form=\"library-settings-{0}\" formmethod=\"post\" formaction=\"/settings/libraries/{0}/scan?force=true\" formnovalidate>Force metadata</button></div></div>",
-                        "</div>"
-                    ),
-
-                    id,
-                    library_name,
-                    if *scan_enabled { "checked" } else { "" },
-                    interval_value,
-                    unit_options,
-                    if *show_recently_added { "checked" } else { "" },
-                    if *show_continue_watching { "checked" } else { "" },
-                    if *enabled { "checked" } else { "" },
-                    enabled_text,
-                );
-                let add_folder_control = format!(
-                    "<details class=\"library-add-folder\" id=\"library-add-folder-{id}\"><summary id=\"library-add-folder-summary-{id}\">Add folder</summary><form method=\"post\" action=\"/settings/folders\" class=\"inline-form\" id=\"library-add-folder-form-{id}\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><label class=\"sr-only\" id=\"library-add-folder-label-{id}\" for=\"folder-{id}\">Folder path</label><input id=\"folder-{id}\" name=\"path\" type=\"text\" placeholder=\"/another/folder\" required><button type=\"submit\" id=\"library-add-folder-submit-{id}\">Add folder</button><button class=\"button-secondary\" id=\"library-add-folder-cancel-{id}\" type=\"button\" onclick=\"this.form.reset();this.closest('details').open=false\">Cancel</button></form></details>"
-                );
-                let folder_rows = folders
-                    .iter()
-                    .enumerate()
-                    .map(|(folder_index, path)| {
-                        let folder_path = html(path);
-                        format!(
-                            "<li class=\"library-folder-row\" id=\"library-folder-row-{id}-{folder_index}\"><form method=\"post\" action=\"/settings/folders/edit\" class=\"inline-form library-folder-edit\" id=\"library-folder-edit-form-{id}-{folder_index}\" data-settings-edit=\"folder\" onsubmit=\"return confirm('Update this folder path?')\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><input type=\"hidden\" name=\"folder_index\" value=\"{folder_index}\"><input type=\"hidden\" name=\"old_path\" value=\"{folder_path}\"><label class=\"sr-only\" id=\"library-folder-path-label-{id}-{folder_index}\" for=\"folder-path-{id}-{folder_index}\">Folder path</label><input id=\"folder-path-{id}-{folder_index}\" name=\"new_path\" type=\"text\" value=\"{folder_path}\" required><button class=\"button-secondary\" id=\"library-folder-save-{id}-{folder_index}\" type=\"submit\">Save path</button></form><form method=\"post\" action=\"/settings/folders/remove\" class=\"inline-form library-folder-remove\" id=\"library-folder-remove-form-{id}-{folder_index}\" data-settings-delete=\"folder\" onsubmit=\"return confirm('Remove this folder from the library? Media files will not be deleted.')\"><input type=\"hidden\" name=\"library_id\" value=\"{id}\"><input type=\"hidden\" name=\"folder_index\" value=\"{folder_index}\"><input type=\"hidden\" name=\"path\" value=\"{folder_path}\"><button class=\"button-danger-quiet\" id=\"library-folder-remove-{id}-{folder_index}\" type=\"submit\">Remove folder</button></form></li>"
-                        )
-                    })
-                    .collect::<String>();
-                format!(
-                    r#"<details class="library-card" id="library-card-{id}" data-library-id="{id}">
-<summary class="library-summary" id="library-summary-{id}">
-<span class="library-summary-main" id="library-summary-main-{id}">
-<span class="library-chevron" id="library-chevron-{id}" aria-hidden="true">›</span>
-<span class="library-status-dot {enabled_class}" id="library-status-{id}" title="{enabled_text}"></span>
-<strong class="library-summary-name" id="library-title-{id}">{library_name}</strong>
-<span class="type-pill" id="library-kind-{id}">{library_kind}</span>
-<span class="folder-count" id="library-folder-count-{id}">{folder_count_label}</span>
-</span>
-<span class="library-summary-state" id="library-summary-state-{id}">{scan_state}</span>
-</summary>
-<div class="library-content" id="library-content-{id}">
-{library_settings}
-<section class="library-folders" id="library-folders-{id}" aria-label="Folders">
-<div class="library-folders-header" id="library-folders-header-{id}"><span class="library-panel-label" id="library-folders-label-{id}">Monitored folders ({folder_count_label})</span>{add_folder_control}</div>
-<ul class="library-folder-list" id="library-folder-list-{id}">{folder_rows}</ul>
-</section>
-<div class="library-footer" id="library-footer-{id}"><form method="post" action="/settings/libraries/{id}/delete" class="library-delete" id="library-delete-form-{id}" data-settings-delete="library" onsubmit="return confirm('Delete this library from Harbinger? Media files will not be deleted.')"><button class="button-danger" id="library-delete-{id}" type="submit">Delete library</button></form><button class="settings-primary-button" id="library-save-{id}" type="submit" form="library-settings-{id}">Save changes</button></div>
-</div>
-</details>"#
-                )
-            },
-        )
-        .collect::<String>();
-    let subtitle_settings = format!(
-        r#"<details class="settings-accordion settings-section" id="language-settings" data-section="playback">
-<summary class="settings-accordion-summary" id="language-settings-summary">
-<span class="settings-accordion-icon settings-accordion-icon-indigo" id="language-settings-summary-icon" aria-hidden="true">文</span>
-<span class="settings-accordion-copy" id="language-settings-summary-copy"><span class="settings-accordion-title-row" id="language-settings-title-row"><strong id="language-settings-title">Playback Languages</strong></span><small id="language-settings-subtitle">Preferred voice and subtitle tracks, including bilingual subtitles.</small></span>
-<span class="settings-accordion-chevron" id="language-settings-chevron" aria-hidden="true">⌄</span>
-</summary>
-<div class="settings-accordion-body" id="language-settings-body">
-<p class="settings-note" id="language-settings-description">Primary and secondary voice languages set the preferred audio tracks shown to Plex clients and the built-in player. Bilingual subtitles combine the selected subtitle languages. No API key is required. Subtitle text is sent to Google for translation. Generated subtitle files use the selected metadata location.</p>
-<form method="post" action="/settings" class="settings-form settings-section-content" id="language-settings-form">
-<div class="form-grid" id="language-settings-grid"><label class="field" id="audio-language-primary-field"><span id="audio-language-primary-label">Primary voice</span><select id="audio-language-primary-select" name="audio_language_primary">{0}</select></label><label class="field" id="audio-language-secondary-field"><span id="audio-language-secondary-label">Secondary voice</span><select id="audio-language-secondary-select" name="audio_language_secondary">{1}</select></label><label class="field" id="language-primary-field"><span id="language-primary-label">Primary subtitles</span><select id="language-primary-select" name="language_primary">{2}</select></label><label class="field" id="language-secondary-field"><span id="language-secondary-label">Secondary subtitles</span><select id="language-secondary-select" name="language_secondary">{3}</select></label></div>
-<div class="settings-form-footer" id="language-settings-footer"><label class="settings-switch" id="bilingual-enabled-field"><input class="switch-input" id="bilingual-enabled-input" type="checkbox" name="bilingual_enabled" value="true"{4}><span class="switch-track" id="bilingual-enabled-track" aria-hidden="true"></span><span class="switch-label" id="bilingual-enabled-label">Enable bilingual subtitles</span></label><button class="settings-primary-button" id="language-settings-save" type="submit">Save languages</button></div>
-</form>
-</div>
-</details>"#,
-        translation_language_options(&audio_language_primary),
-        voice_language_options(audio_language_secondary.as_deref()),
-        subtitle_language_options(&subtitle_language_primary),
-        translation_language_options(&subtitle_language_secondary),
-        if bilingual_enabled { " checked" } else { "" },
-    );
-    let skip_settings = format!(
-        r#"<details class="settings-accordion settings-section" id="skip-settings" data-section="playback">
-<summary class="settings-accordion-summary" id="skip-settings-summary">
-<span class="settings-accordion-icon settings-accordion-icon-amber" id="skip-settings-summary-icon" aria-hidden="true">⏭</span>
-<span class="settings-accordion-copy" id="skip-settings-summary-copy"><span class="settings-accordion-title-row" id="skip-settings-title-row"><strong id="skip-settings-title">Intro &amp; Credits Skipping</strong></span><small id="skip-settings-subtitle">Choose how Harbinger's player reacts to detected markers.</small></span>
-<span class="settings-accordion-chevron" id="skip-settings-chevron" aria-hidden="true">⌄</span>
-</summary>
-<div class="settings-accordion-body" id="skip-settings-body">
-<p class="settings-note" id="skip-settings-description">Automatic seeks to two seconds before a marker ends. Manual shows a Skip Intro or Skip Credits button while playback is inside the marker. Off hides skip controls and disables automatic skipping.</p>
-<form method="post" action="/settings/skipping" class="settings-form settings-section-content" id="skip-settings-form">
-<div class="form-grid" id="skip-settings-grid"><label class="field" id="skip-intro-mode-field"><span id="skip-intro-mode-label">Intro skipping</span><select id="skip-intro-mode-select" name="skip_intro_mode">{0}</select></label><label class="field" id="skip-credits-mode-field"><span id="skip-credits-mode-label">Credits skipping</span><select id="skip-credits-mode-select" name="skip_credits_mode">{1}</select></label></div>
-<div class="settings-form-footer" id="skip-settings-footer"><label class="settings-switch" id="marker-detection-disabled-field"><input class="switch-input" id="marker-detection-disabled-input" type="checkbox" name="marker_detection_disabled" value="true"{2}><span class="switch-track" id="marker-detection-disabled-track" aria-hidden="true"></span><span class="switch-label" id="marker-detection-disabled-label">Disable automatic intro/credit detection</span></label><button class="settings-primary-button" id="skip-settings-save" type="submit">Save skipping</button></div>
-</form>
-<p class="settings-note" id="skip-settings-note">Automatic detection matches shared episode audio after library scans and uses TheIntroDB for single episodes and movies. Turning it off keeps existing markers and manual detection available.</p>
-</div>
-</details>"#,
-        skip_mode_options(skip_intro_mode),
-        skip_mode_options(skip_credits_mode),
-        if marker_detection_enabled {
-            ""
-        } else {
-            " checked"
-        },
-    );
-    let error = query
-        .error
-        .as_deref()
-        .map(|message| {
-            format!(
-                "<div class=\"flash-error\" role=\"alert\">{}</div>",
-                html(message)
-            )
-        })
-        .unwrap_or_default();
-    let error = if error.is_empty() && query.inventory_error.unwrap_or(false) {
-        "<div class=\"flash-error\" role=\"alert\">One or more libraries could not be scanned. Check the server log for details.</div>".to_owned()
-    } else {
-        error
-    };
-    let notice = query
-        .metadata_matched
-        .map(|count| {
-            format!(
-                "<div class=\"flash-notice\" role=\"status\">Matched {} metadata records.</div>",
-                count
-            )
-        })
-        .or_else(|| {
-            query.metadata_status.as_deref().map(|status| {
-                format!(
-                    "<div class=\"flash-notice\" role=\"status\">{}</div>",
-                    html(status)
-                )
-            })
-        })
-        .or_else(|| {
-            query.server_name_saved.map(|_| {
-                "<div class=\"flash-notice\" role=\"status\">Server name saved.</div>".to_owned()
-            })
-        })
-        .or_else(|| {
-            query.inventory_scan.map(|count| {
-                let mode = if query.force.unwrap_or(false) {
-                    "Forced scan"
-                } else {
-                    "Scanned"
-                };
-                format!(
-                    "<div class=\"flash-notice\" role=\"status\">{mode} all libraries; found {count} media files.</div>"
-                )
-            })
-        })
-        .or_else(|| {
-            query.library_created.filter(|created| *created).map(|_| {
-                "<div class=\"flash-notice\" role=\"status\">Library created and added to Plex discovery.</div>".to_owned()
-            })
-        })
-        .or_else(|| {
-            query.library_renamed.filter(|saved| *saved).map(|_| {
-                "<div class=\"flash-notice\" role=\"status\">Library name saved.</div>".to_owned()
-            })
-        })
-        .or_else(|| {
-            query.library_saved.filter(|saved| *saved).map(|_| {
-                "<div class=\"flash-notice\" role=\"status\">Library settings saved.</div>".to_owned()
-            })
-        })
-        .unwrap_or_default();
-    let logs_active = query.tab.as_deref() == Some("logs");
-    let dashboard_active = query.tab.as_deref() == Some("dashboard");
-    let users_active = query.tab.as_deref() == Some("users");
-    let settings_stack_style = if logs_active || dashboard_active || users_active {
-        " style=\"display:none\""
-    } else {
-        ""
-    };
-    let log_lines = recent_log_lines();
-    let logs_content = if logs_active {
-        let output = format!(
-            "<pre class=\"settings-logs\" id=\"settings-logs-output\">{}</pre>",
-            html(&log_lines.join("\n"))
-        );
-        let empty_notice = if log_lines.is_empty() {
-            "<p id=\"settings-logs-empty\" class=\"note\">No log entries yet.</p>"
-        } else {
-            "<p id=\"settings-logs-empty\" class=\"note\" hidden>No log entries yet.</p>"
-        };
-        let current_level = current_log_level();
-        let log_level_options = [
-            ("error", "Error"),
-            ("warn", "Warning"),
-            ("info", "Info"),
-            ("debug", "Debug"),
-            ("trace", "Trace"),
-        ]
-        .iter()
-        .map(|(value, label)| {
-            let selected = if *value == current_level {
-                " selected"
-            } else {
-                ""
-            };
-            format!("<option value=\"{value}\"{selected}>{label}</option>")
-        })
-        .collect::<String>();
-        let log_level_control = format!(
-            "<form method=\"post\" action=\"/settings/logs/level\" class=\"log-level-field\"><label>Log level <select id=\"settings-logs-level\" name=\"level\">{log_level_options}</select></label></form>"
-        );
-        format!(
-            "<section class=\"settings-card\" aria-labelledby=\"logs-heading\"><div class=\"section-heading\"><div><h2 id=\"logs-heading\">Logs</h2><p class=\"section-description\">Recent server and request events. The live view keeps up to 1000 entries; downloads include up to 20000.</p></div><span id=\"settings-logs-live\" role=\"status\">Live</span></div><div class=\"log-filters\"><label class=\"log-search-field\" for=\"settings-logs-search\">Search log entries <input id=\"settings-logs-search\" type=\"search\" placeholder=\"Search log entries…\" autocomplete=\"off\"></label><label class=\"log-reverse\" title=\"Reverse filter (show non-matching)\"><input id=\"settings-logs-reverse\" type=\"checkbox\"> Reverse</label>{log_level_control}<span id=\"settings-logs-count\" role=\"status\" aria-live=\"polite\"></span><div class=\"log-actions\"><button class=\"button-secondary log-icon-button\" id=\"settings-logs-pause\" type=\"button\" aria-label=\"Pause log updates\" title=\"Pause log updates\" aria-pressed=\"false\"><svg class=\"log-pause-icon\" viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><path d=\"M9 5v14\"/><path d=\"M15 5v14\"/></svg><svg class=\"log-play-icon\" viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"M8 5v14l11-7z\"/></svg></button><button class=\"button-secondary log-icon-button\" id=\"settings-logs-copy\" type=\"button\" aria-label=\"Copy visible log entries\" title=\"Copy visible log entries\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><rect x=\"9\" y=\"9\" width=\"11\" height=\"11\" rx=\"2\"/><path d=\"M5 15V5a2 2 0 0 1 2-2h10\"/></svg></button><a class=\"button-link button-secondary log-icon-button\" id=\"settings-logs-download\" href=\"/settings/logs/download\" download aria-label=\"Download log history\" title=\"Download log history\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><path d=\"M12 3v12\"/><path d=\"m7 10 5 5 5-5\"/><path d=\"M5 21h14\"/></svg></a><form method=\"post\" action=\"/settings/logs/clear\"><button class=\"button-secondary log-icon-button\" id=\"settings-logs-clear\" type=\"submit\" aria-label=\"Clear log\" title=\"Clear log\"><svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><path d=\"M4 7h16\"/><path d=\"M9 7V4h6v3\"/><path d=\"M6 7l1 14h10l1-14\"/></svg></button></form><button class=\"button-secondary log-follow\" id=\"settings-logs-follow\" type=\"button\" aria-label=\"Scroll to latest log entries\" title=\"Scroll to latest log entries\" hidden>↓ Latest</button></div><span id=\"settings-logs-copy-status\" role=\"status\" aria-live=\"polite\"></span></div>{empty_notice}{output}</section>"
-        )
-    } else {
-        String::new()
-    };
-    let dashboard_content_html = if dashboard_active {
-        dashboard_markup()
-    } else {
-        ""
-    };
-    let users_content_html = if users_active {
-        users_settings_markup(&state, &query)
-    } else {
-        String::new()
-    };
-    let notice = format!(
-        "{}<dialog id=\"folder-picker\" aria-labelledby=\"folder-picker-title\" style=\"position:relative;width:min(48rem,calc(100vw - 2rem));height:min(38rem,calc(100vh - 2rem));padding:3.5rem 0 0;border:1px solid #394a63;border-radius:1rem;color:#e5eaf4;background:#101a2b\"><header style=\"position:absolute;top:.65rem;left:1rem;right:1rem;display:flex;align-items:center;justify-content:space-between\"><h2 id=\"folder-picker-title\">Choose a media folder</h2><button id=\"folder-picker-close\" type=\"button\" aria-label=\"Close folder picker\" title=\"Close folder picker\">×</button></header><iframe id=\"folder-picker-frame\" title=\"Media folder browser\" src=\"/settings/browse\" style=\"width:100%;height:calc(100% - 1rem);border:0;border-radius:0 0 1rem 1rem\"></iframe></dialog>",
-        notice
-    );
-    let current_server_name = html(&server_name(&state));
-    let folder_picker_script = r#"<style>#folder-picker[open]{position:fixed!important;inset:0!important;margin:auto!important}#folder-picker::backdrop{background:rgba(4,8,16,.78)}#folder-picker-close{position:absolute;top:.3rem;right:0}</style><script>
-const folderPicker = document.querySelector('#folder-picker');
-const folderPickerFrame = document.querySelector('#folder-picker-frame');
-document.addEventListener('DOMContentLoaded', () => {
-  document.querySelectorAll('.library-add-folder .inline-form').forEach(form => {
-    const input = form.querySelector('input[name="path"]');
-    if (!input) return;
-    const browse = document.createElement('a');
-    browse.href = '/settings/browse';
-    browse.className = 'button-link button-secondary';
-    browse.textContent = 'Browse';
-    input.insertAdjacentElement('afterend', browse);
-  });
-  if (!new URLSearchParams(location.search).has('library_open')) {
-    document.querySelectorAll('.library-list details.library-card').forEach(card => card.removeAttribute('open'));
-  }
-});
-document.addEventListener('click', event => {
-  const browse = event.target.closest?.('a[href="/settings/browse"]');
-  if (browse) {
-    event.preventDefault();
-    const input = browse.previousElementSibling;
-    if (!input || !folderPicker) return;
-    folderPicker.dataset.target = input.id;
-    const url = new URL(browse.href, location.origin);
-    if (input.value.trim()) url.searchParams.set('path', input.value.trim());
-    folderPickerFrame.src = url.pathname + url.search;
-    folderPicker.showModal();
-    return;
-  }
-  if (event.target.closest?.('#folder-picker-close')) folderPicker?.close();
-});
-window.addEventListener('message', event => {
-  if (event.origin !== location.origin) return;
-  if (event.data?.type === 'mplex-folder-picker-close') {
-    folderPicker?.close();
-    return;
-  }
-  if (event.data?.type !== 'mplex-folder-selected') return;
-  const input = document.getElementById(folderPicker?.dataset.target || '');
-  if (input) input.value = event.data.path;
-  folderPicker?.close();
-});
-document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && folderPicker?.open) folderPicker.close();
-});
-</script>"#;
-
-    let settings_delete_script = r#"<style>.settings-delete-status{flex-basis:100%;margin:0;color:#ffd6dc;font-size:.8rem}</style><script>
-if (!window.__mplexSettingsDeleteBound) {
-  window.__mplexSettingsDeleteBound = true;
-  document.addEventListener("submit", async event => {
-    const form = event.target.closest("form[data-settings-delete]");
-    if (!form || event.defaultPrevented || form.dataset.pending === "true") return;
-    event.preventDefault();
-    form.dataset.pending = "true";
-    form.setAttribute("aria-busy", "true");
-    const button = form.querySelector('button[type="submit"]');
-    const originalLabel = button?.textContent || "Delete";
-    if (button) {
-      button.disabled = true;
-      button.textContent = form.dataset.settingsDelete === "folder" ? "Removing…" : "Deleting…";
-    }
-    form.querySelector(".settings-delete-status")?.remove();
-    const showError = message => {
-      const status = document.createElement("p");
-      status.className = "settings-delete-status";
-      status.setAttribute("role", "alert");
-      status.textContent = message || "Could not complete this action. Try again.";
-      form.append(status);
-    };
-    try {
-      const response = await fetch(form.action, {
-        method: "POST",
-        headers: {
-          "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
-          "X-Mplex-Async": "1"
-        },
-        body: new URLSearchParams(new FormData(form))
-      });
-      if (!response.ok) throw new Error((await response.text()).trim());
-      if (form.dataset.settingsDelete === "folder") {
-        const card = form.closest("details.library-card");
-        form.closest("li.library-folder-row")?.remove();
-        const folderCount = card?.querySelectorAll(".library-folders ul > li").length || 0;
-        const countLabel = card?.querySelector(".folder-count");
-        if (countLabel) countLabel.textContent = `${folderCount} folder${folderCount === 1 ? "" : "s"}`;
-        return;
-      }
-      const deletedId = Number(form.closest("details.library-card")?.dataset.libraryId);
-      const scrollTop = window.scrollY;
-      const openLibraryIds = new Set(
-        [...document.querySelectorAll(".library-list details.library-card[open]")]
-          .map(card => Number(card.dataset.libraryId))
-          .filter(id => Number.isInteger(id) && id !== deletedId)
-          .map(id => id > deletedId ? id - 1 : id)
-      );
-      const page = await fetch("/settings", { cache: "no-store" });
-      if (!page.ok) throw new Error("Library deleted. Reload Settings to refresh the library list.");
-      const parsed = new DOMParser().parseFromString(await page.text(), "text/html");
-      const currentList = document.querySelector(".library-list");
-      const nextList = parsed.querySelector(".library-list");
-      const currentNav = document.querySelector(".sidebar-nav");
-      const nextNav = parsed.querySelector(".sidebar-nav");
-      if (!currentList || !nextList || !currentNav || !nextNav) {
-        throw new Error("Library deleted. Reload Settings to refresh the library list.");
-      }
-      currentList.replaceWith(nextList);
-      currentNav.replaceWith(nextNav);
-      nextList.querySelectorAll("details.library-card[data-library-id]").forEach(card => {
-        if (openLibraryIds.has(Number(card.dataset.libraryId))) card.open = true;
-      });
-      window.scrollTo(0, scrollTop);
-    } catch (error) {
-      form.dataset.pending = "false";
-      form.removeAttribute("aria-busy");
-      if (button) {
-        button.disabled = false;
-        button.textContent = originalLabel;
-      }
-      showError(error instanceof Error ? error.message : "Could not complete this action. Try again.");
-    }
-  });
+pub(crate) async fn settings_page() -> Response {
+    // Settings renders client-side from /api/web/settings; the SPA shell
+    // is all this route serves now (the legacy HTML settings builder was
+    // retired in Phase 4).
+    spa_shell_response()
 }
-</script>"#;
-    let notice = format!("{notice}{folder_picker_script}{settings_delete_script}");
-    let tmdb_token_status = if tmdb_token_saved {
-        "<p class=\"credential-status is-saved\"><span class=\"status-dot\"></span>TMDB token is saved. Leave the field blank to keep it, or enter a new token to replace it.</p>"
-    } else {
-        "<p class=\"credential-status\">No TMDB token is saved. Add one to scan libraries for metadata.</p>"
-    };
-    let config_selected = state
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "config");
-    let plex_status = state
-        .db
-        .lock()
-        .ok()
-        .and_then(|connection| {
-            connection
-                .query_row(
-                    "SELECT plex_account_token IS NOT NULL, claimed, plex_last_error FROM server_identity WHERE id = 1",
-                    [],
-                    |row| {
-                        Ok((
-                            row.get::<_, bool>(0)?,
-                            row.get::<_, bool>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                        ))
-                    },
-                )
-                .ok()
-        })
-        .unwrap_or((false, false, None));
-    let dashboard_styles_html = if dashboard_active {
-        dashboard_styles()
-    } else {
-        ""
-    };
-    let dashboard_script_html = if dashboard_active {
-        dashboard_script()
-    } else {
-        ""
-    };
-    let plex_auth = if plex_status.1 {
-        if let Some(error) = plex_status.2.as_deref() {
-            format!(
-                "<p class=\"flash-error\" role=\"status\">Signed in, but secure Plex client publication failed: {}. HTTP access remains published.</p><div class=\"action-row\"><form method=\"get\" action=\"/settings/plex/start\"><button type=\"submit\">Reconnect to Plex.tv</button></form><form method=\"post\" action=\"/settings/plex/disconnect\"><button class=\"button-secondary\" type=\"submit\">Disconnect and revoke</button></form></div>",
-                html(error)
-            )
-        } else {
-            r#"<p class="status-line"><span class="status-dot"></span>Connected to Plex.tv and published for Plex clients.</p><div class="action-row"><form method="get" action="/settings/plex/start"><button type="submit">Reconnect to Plex.tv</button></form><form method="post" action="/settings/plex/disconnect" onsubmit="return confirm('Disconnect and revoke harbinger from Plex.tv?')"><button class="button-secondary" type="submit">Disconnect and revoke</button></form></div>"#.to_owned()
-        }
-    } else if plex_status.0 {
-        match plex_status.2.as_deref() {
-            Some(error) => format!(
-                "<p class=\"flash-error\" role=\"status\">harbinger is signed in to Plex.tv, but server claiming or resource publication failed: {}.</p><div class=\"action-row\"><form method=\"get\" action=\"/settings/plex/start\"><button type=\"submit\">Connect to Plex.tv again</button></form><form method=\"post\" action=\"/settings/plex/disconnect\"><button class=\"button-secondary\" type=\"submit\">Disconnect and revoke</button></form></div>",
-                html(error)
-            ),
-            None => r#"<p class="flash-error" role="status">harbinger has an older Plex.tv account token but has not completed server claiming or resource publication.</p><div class="action-row"><form method="get" action="/settings/plex/start"><button type="submit">Connect to Plex.tv again</button></form><form method="post" action="/settings/plex/disconnect"><button class="button-secondary" type="submit">Disconnect and revoke</button></form></div>"#.to_owned(),
-        }
-    } else {
-        r#"<p class="note">Connect harbinger to your Plex account so Plex clients can discover and authenticate with this server.</p><div class="action-row"><form method="get" action="/settings/plex/start"><button type="submit">Connect to Plex.tv</button></form></div>"#.to_owned()
-    };
-    let (plex_badge, plex_subtitle) = if plex_status.1 {
-        (
-            r#"<span class="settings-status-badge is-connected" id="plex-status-badge"><span class="settings-status-dot" id="plex-status-dot"></span>Connected</span>"#.to_owned(),
-            "Connected to Plex.tv and published for Plex clients.".to_owned(),
-        )
-    } else if plex_status.0 {
-        (
-            r#"<span class="settings-status-badge is-pending" id="plex-status-badge"><span class="settings-status-dot" id="plex-status-dot"></span>Needs attention</span>"#.to_owned(),
-            "Signed in to Plex.tv, but server publication is incomplete.".to_owned(),
-        )
-    } else {
-        (
-            r#"<span class="settings-status-badge is-offline" id="plex-status-badge"><span class="settings-status-dot" id="plex-status-dot"></span>Not connected</span>"#.to_owned(),
-            "Connect harbinger to Plex.tv for client discovery.".to_owned(),
-        )
-    };
-    let settings_header_html = format!(
-        r#"<header class="settings-page-header" id="settings-page-header">
-<div class="settings-page-heading" id="settings-page-heading">
-<p class="settings-eyebrow" id="settings-eyebrow">Administration</p>
-<h1 class="settings-page-title" id="settings-page-title">Server Settings</h1>
-<p class="settings-page-subtitle" id="settings-page-subtitle">Manage your media libraries, monitored folders, Plex integration, and playback defaults.</p>
-</div>
-<div class="settings-section-tabs" id="settings-section-tabs" role="tablist" aria-label="Settings sections">
-<button type="button" class="settings-tab is-active" id="settings-tab-all" data-settings-tab="all" role="tab" aria-selected="true">All</button>
-<button type="button" class="settings-tab" id="settings-tab-libraries" data-settings-tab="libraries" role="tab" aria-selected="false">Libraries <span class="settings-tab-count" id="settings-tab-library-count">{}</span></button>
-<button type="button" class="settings-tab" id="settings-tab-server" data-settings-tab="server" role="tab" aria-selected="false">Server &amp; Plex</button>
-<button type="button" class="settings-tab" id="settings-tab-metadata" data-settings-tab="metadata" role="tab" aria-selected="false">Metadata</button>
-<button type="button" class="settings-tab" id="settings-tab-playback" data-settings-tab="playback" role="tab" aria-selected="false">Playback</button>
-</div>
-</header>"#,
-        libraries.len()
-    );
-    let libraries_section_html = format!(
-        r#"<section class="settings-libraries-section" id="sec-libraries" data-section="libraries" aria-labelledby="libraries-heading">
-<div class="settings-section-header" id="libraries-section-header">
-<div class="settings-section-heading" id="libraries-section-heading">
-<h2 id="libraries-heading">Libraries &amp; Folders</h2>
-<p class="settings-section-description" id="libraries-section-description">A library groups media of one type from one or more monitored folders. Add a folder to an existing library when the same collection spans multiple locations.</p>
-</div>
-<div class="settings-library-actions" id="settings-library-actions">
-<button type="button" class="settings-action-button" id="toggle-expand-all" aria-pressed="false"><span class="settings-action-icon" id="toggle-expand-all-icon" aria-hidden="true">⌄</span><span class="settings-action-label" id="toggle-expand-all-label">Expand all</span></button>
-<form method="post" action="/settings/scan" class="settings-scan-all-form" id="settings-scan-all-form">
-<button type="submit" class="settings-action-button" id="scan-all-libraries"><span class="settings-action-icon" id="scan-all-libraries-icon" aria-hidden="true">↻</span>Scan All</button>
-<button type="submit" class="settings-action-button settings-action-subtle" id="force-scan-all-libraries" formaction="/settings/scan?force=true"><span class="settings-action-icon" id="force-scan-all-libraries-icon" aria-hidden="true">⚡</span>Force scan &amp; detect</button>
-</form>
-<button type="button" class="settings-primary-button" id="open-add-library"><span class="settings-action-icon" id="open-add-library-icon" aria-hidden="true">+</span>Add Library</button>
-</div>
-</div>
-<div class="library-list" id="settings-library-list">{}</div>
-</section>"#,
-        if list.is_empty() {
-            r#"<div class="library-empty-state" id="settings-library-empty"><p id="settings-library-empty-title">No libraries yet.</p><p id="settings-library-empty-copy">Add a library to start organizing your media.</p></div>"#.to_owned()
-        } else {
-            list
-        }
-    );
-    let initial_folder = html(query.folder.as_deref().unwrap_or(""));
-    let add_library_dialog = format!(
-        r#"<dialog class="settings-modal" id="add-library-dialog" aria-labelledby="add-library-title" aria-describedby="add-library-subtitle">
-<div class="settings-modal-card" id="add-library-card">
-<header class="settings-modal-header" id="add-library-header">
-<div class="settings-modal-heading" id="add-library-heading">
-<h3 id="add-library-title">Create New Library</h3>
-<p id="add-library-subtitle">Choose a media type, name your library, and attach one or more folders.</p>
-</div>
-<button type="button" class="settings-modal-close" id="add-library-close" data-close-add-library aria-label="Close Add Library" title="Close Add Library">×</button>
-</header>
-<form method="post" action="/settings/libraries" class="settings-modal-form" id="add-library-form">
-<fieldset class="library-create-step" id="add-library-type-step">
-<legend class="library-step-label" id="add-library-type-legend">1. Content type</legend>
-<div class="library-type-cards" id="add-library-type-cards">
-<label class="library-type-card" id="new-library-kind-movie-card"><input class="library-type-input" id="new-library-kind-movie" type="radio" name="kind" value="movie" checked><span class="library-type-copy" id="new-library-kind-movie-copy"><span class="library-type-emoji" id="new-library-kind-movie-emoji" aria-hidden="true">🎬</span><span id="new-library-kind-movie-label">Movies</span></span></label>
-<label class="library-type-card" id="new-library-kind-tv-card"><input class="library-type-input" id="new-library-kind-tv" type="radio" name="kind" value="tv"><span class="library-type-copy" id="new-library-kind-tv-copy"><span class="library-type-emoji" id="new-library-kind-tv-emoji" aria-hidden="true">📺</span><span id="new-library-kind-tv-label">TV Shows</span></span></label>
-<label class="library-type-card" id="new-library-kind-audiobooks-card"><input class="library-type-input" id="new-library-kind-audiobooks" type="radio" name="kind" value="audiobooks"><span class="library-type-copy" id="new-library-kind-audiobooks-copy"><span class="library-type-emoji" id="new-library-kind-audiobooks-emoji" aria-hidden="true">🎧</span><span id="new-library-kind-audiobooks-label">Audiobooks</span></span></label>
-<label class="library-type-card" id="new-library-kind-books-card"><input class="library-type-input" id="new-library-kind-books" type="radio" name="kind" value="books"><span class="library-type-copy" id="new-library-kind-books-copy"><span class="library-type-emoji" id="new-library-kind-books-emoji" aria-hidden="true">📚</span><span id="new-library-kind-books-label">Books</span></span></label>
-<label class="library-type-card" id="new-library-kind-other-card"><input class="library-type-input" id="new-library-kind-other" type="radio" name="kind" value="other"><span class="library-type-copy" id="new-library-kind-other-copy"><span class="library-type-emoji" id="new-library-kind-other-emoji" aria-hidden="true">📁</span><span id="new-library-kind-other-label">Other</span></span></label>
-</div>
-</fieldset>
-<label class="field" id="new-library-name-field"><span id="new-library-name-label">2. Library name</span><input id="new-library-name" name="name" type="text" placeholder="e.g. documentaries" maxlength="64" required></label>
-<div class="library-create-step" id="add-library-folders-step">
-<div class="library-step-heading" id="add-library-folders-heading"><span class="library-step-label" id="add-library-folders-legend">3. Media folders</span><button type="button" class="settings-link-button" id="add-path" aria-label="Add another folder path" title="Add another folder path">+ Add another folder</button></div>
-<p class="settings-field-help" id="add-library-folders-help">Add every folder that holds this library's media. Browse opens a folder picker.</p>
-<div class="path-list" id="new-library-paths"><div class="path-row" id="new-path-row-0"><label class="sr-only" id="new-path-label-0" for="new-path-0">Folder path</label><input id="new-path-0" name="path[]" type="text" placeholder="/path/to/folder" value="{initial_folder}" required><a class="button-link button-secondary" id="new-path-0-browse" href="/settings/browse">Browse</a><button type="button" class="button-quiet remove-path" id="new-path-0-remove" aria-label="Remove folder path 1" title="Remove folder path 1" disabled>−</button></div></div>
-</div>
-<div class="settings-modal-footer" id="add-library-footer">
-<button type="button" class="settings-action-button" id="add-library-cancel" data-close-add-library>Cancel</button>
-<button type="submit" class="settings-primary-button" id="create-library">Create Library</button>
-</div>
-</form>
-</div>
-</dialog>"#
-    );
-    let server_section_html = format!(
-        r#"<details id="sec-server" data-section="server" class="settings-accordion">
-<summary class="settings-accordion-summary" id="server-summary">
-<span class="settings-accordion-icon settings-accordion-icon-blue" id="server-summary-icon" aria-hidden="true">⚙</span>
-<span class="settings-accordion-copy" id="server-summary-copy"><span class="settings-accordion-title-row" id="server-summary-title-row"><strong id="plex-heading">Plex Account &amp; Server</strong>{plex_badge}</span><small id="server-summary-subtitle">{plex_subtitle}</small></span>
-<span class="settings-accordion-chevron" id="server-summary-chevron" aria-hidden="true">⌄</span>
-</summary>
-<div class="settings-accordion-body" id="server-body">
-<p class="settings-note" id="server-description">Connect harbinger to Plex so compatible clients can discover and authenticate with this server.</p>
-<div class="section-content" id="plex-section-content">{plex_auth}</div>
-<form method="post" action="/settings/server-name" class="settings-form server-name-form" id="server-name-form">
-<label class="field" id="server-name-field"><span id="server-name-label">Server name</span><input id="server-name-input" name="server_name" type="text" value="{current_server_name}" maxlength="64" required><small class="note" id="server-name-note">This is the name Plex clients see. It defaults to harbinger.</small></label>
-<div><button class="button-secondary" id="server-name-save" type="submit">Save server name</button></div>
-</form>
-</div>
-</details>"#
-    );
-    let config_checked = if config_selected { "checked" } else { "" };
-    let config_current = if config_selected { "(current)" } else { "" };
-    let media_checked = if config_selected { "" } else { "checked" };
-    let media_current = if config_selected { "" } else { "(current)" };
-    let metadata_section_html = format!(
-        r#"<details id="sec-metadata" data-section="metadata" class="settings-accordion">
-<summary class="settings-accordion-summary" id="metadata-summary">
-<span class="settings-accordion-icon settings-accordion-icon-sky" id="metadata-summary-icon" aria-hidden="true">▤</span>
-<span class="settings-accordion-copy" id="metadata-summary-copy"><span class="settings-accordion-title-row" id="metadata-summary-title-row"><strong id="metadata-heading">Metadata Storage</strong></span><small id="metadata-summary-subtitle">Choose where .hbgr metadata, artwork, and skip markers are stored.</small></span>
-<span class="settings-accordion-chevron" id="metadata-summary-chevron" aria-hidden="true">⌄</span>
-</summary>
-<div class="settings-accordion-body" id="metadata-body">
-<p class="settings-note" id="metadata-description">Both options use the same .hbgr sidecar format. Reads prefer the selected location and fall back to the other. New metadata, artwork, and skip markers are written only to the selected location. Config mode never writes to media folders.</p>
-<form method="post" action="/settings/preferences" class="settings-form" id="metadata-storage-form">
-<div class="metadata-options" id="metadata-storage-options">
-<label class="metadata-option" id="metadata-option-config"><input id="metadata-storage-config" type="radio" name="metadata_storage" value="config" {config_checked}><span class="option-copy" id="metadata-config-copy"><strong id="metadata-config-title">Store metadata in config folder {config_current}</strong><span class="note" id="metadata-config-note">Files are stored under the server config folder.</span></span></label>
-<label class="metadata-option" id="metadata-option-media"><input id="metadata-storage-media" type="radio" name="metadata_storage" value="media" {media_checked}><span class="option-copy" id="metadata-media-copy"><strong id="metadata-media-title">Store metadata with media {media_current}</strong><span class="note" id="metadata-media-note">Files are stored in each media folder’s <code id="metadata-media-code">.hbgr</code> directory.</span></span></label>
-</div>
-<div class="settings-form-row" id="metadata-token-row"><label class="field" id="metadata-token-field"><span id="metadata-token-label">TMDB bearer token</span><input id="tmdb-token-input" name="tmdb_bearer_token" type="password" autocomplete="new-password" placeholder="Enter a token to save or replace it"></label><button type="submit" class="settings-primary-button" id="metadata-save"><span id="metadata-save-icon" aria-hidden="true">✓</span>Save metadata settings</button></div>
-<input type="hidden" name="copy_existing" id="copy-existing" value="false">{tmdb_token_status}
-</form>
-<dialog id="metadata-storage-dialog" aria-labelledby="metadata-storage-dialog-title">
-<form method="dialog"><button id="metadata-storage-dialog-close" type="submit" aria-label="Close storage dialog" title="Close">×</button></form>
-<h2 id="metadata-storage-dialog-title">Change metadata storage?</h2>
-<p id="metadata-storage-dialog-description">Existing metadata and artwork stay in their current location unless you choose to copy them. Copying adds files to the new location and does not delete the originals or overwrite files already there.</p>
-<div class="action-row" id="metadata-storage-dialog-actions"><button type="button" class="button-secondary" id="storage-switch-only">Switch without copying</button><button type="button" id="storage-switch-copy">Switch and copy existing data</button></div>
-</dialog>
-</div>
-</details>"#
-    );
-    let settings_redesign_script = r#"<script>
-(() => {
-  const params = new URLSearchParams(location.search);
-  const tabs = document.querySelector('#settings-section-tabs');
-  const sections = [...document.querySelectorAll('.settings-stack [data-section]')];
-  tabs?.addEventListener('click', event => {
-    const tab = event.target.closest('[data-settings-tab]');
-    if (!tab) return;
-    const section = tab.dataset.settingsTab;
-    tabs.querySelectorAll('[data-settings-tab]').forEach(button => {
-      const active = button === tab;
-      button.classList.toggle('is-active', active);
-      button.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
-    sections.forEach(element => {
-      element.hidden = section !== 'all' && element.dataset.section !== section;
-    });
-  });
-  const cards = () => [...document.querySelectorAll('.library-list details.library-card')];
-  const expandButton = document.querySelector('#toggle-expand-all');
-  const updateExpandButton = () => {
-    const all = cards();
-    const expanded = all.length > 0 && all.every(card => card.open);
-    expandButton?.classList.toggle('is-expanded', expanded);
-    expandButton?.setAttribute('aria-pressed', expanded ? 'true' : 'false');
-    const label = expandButton?.querySelector('.settings-action-label');
-    if (label) label.textContent = expanded ? 'Collapse all' : 'Expand all';
-  };
-  expandButton?.addEventListener('click', () => {
-    const all = cards();
-    const open = !(all.length > 0 && all.every(card => card.open));
-    all.forEach(card => { card.open = open; });
-    updateExpandButton();
-  });
-  cards().forEach(card => card.addEventListener('toggle', updateExpandButton));
-  const dialog = document.querySelector('#add-library-dialog');
-  const openDialog = () => {
-    if (!dialog) return;
-    if (!dialog.open) {
-      if (typeof dialog.showModal === 'function') dialog.showModal();
-      else dialog.setAttribute('open', '');
-    }
-    dialog.querySelector('#new-library-name')?.focus();
-  };
-  document.querySelector('#open-add-library')?.addEventListener('click', openDialog);
-  document.querySelectorAll('[data-close-add-library]').forEach(button => button.addEventListener('click', () => dialog?.close()));
-  dialog?.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
-  if (params.get('add_library') === 'true') openDialog();
-  const openLibrary = Number(params.get('library_open'));
-  if (Number.isInteger(openLibrary) && openLibrary >= 0) cards()[openLibrary]?.setAttribute('open', '');
-  const paths = document.querySelector('#new-library-paths');
-  paths?.addEventListener('click', event => {
-    const remove = event.target.closest('.remove-path');
-    if (!remove) return;
-    if (paths.querySelectorAll('.path-row').length <= 1) return;
-    remove.closest('.path-row')?.remove();
-    paths.querySelectorAll('.path-row').forEach((row, index) => {
-      const input = row.querySelector('input[name="path[]"]');
-      const label = row.querySelector('label');
-      if (input) input.id = `new-path-${index}`;
-      if (label) { label.htmlFor = input?.id || ''; label.id = `new-path-label-${index}`; }
-      const browse = row.querySelector('a[href="/settings/browse"]');
-      if (browse) browse.id = `new-path-${index}-browse`;
-      const button = row.querySelector('.remove-path');
-      if (button) { button.id = `new-path-${index}-remove`; button.disabled = false; button.setAttribute('aria-label', `Remove folder path ${index + 1}`); button.title = `Remove folder path ${index + 1}`; }
-    });
-  });
-  updateExpandButton();
-})();
-</script>"#;
-    Html(add_build_info_footer(format!(
-        r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any">
-<title>harbinger settings</title><style>
-:root {{ color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0b1020; color: #e5eaf4; font-synthesis: none; }}
-* {{ box-sizing: border-box; }} body {{ margin: 0; min-height: 100vh; background: radial-gradient(ellipse at 75% -20%, #1b3151 0, transparent 44rem), #0b1020; }}
-.app-shell {{ display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; transition: grid-template-columns .2s ease; }} .app-shell.sidebar-collapsed {{ grid-template-columns: 68px minmax(0, 1fr); }}
-.sidebar {{ position: sticky; top: 0; height: 100vh; box-sizing: border-box; padding: 1.25rem .9rem; border-right: 1px solid #202a3c; background: rgba(10, 16, 29, .9); }} .sidebar-brand {{ display: block; padding: .5rem .7rem 1.5rem; color: #f8fafc; font-size: 1.25rem; font-weight: 750; text-decoration: none; }} .sidebar-top {{ display: flex; align-items: center; justify-content: space-between; padding-bottom: 1rem; }} .sidebar-top .sidebar-brand {{ padding-bottom: 0; }}
-.sidebar-toggle {{ width: 2rem; height: 2rem; border: 0; border-radius: .5rem; color: #cbd5e1; background: transparent; cursor: pointer; font-size: 1.15rem; }} .sidebar-collapsed .sidebar-top {{ justify-content: center; }} .sidebar-collapsed .sidebar-brand, .sidebar-collapsed .sidebar-label, .sidebar-collapsed .sidebar-link {{ font-size: 0; }} .sidebar-collapsed .sidebar-link {{ justify-content: center; }} .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }} .sidebar-label {{ padding: 0 .7rem .45rem; color: #77839a; font-size: .68rem; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }}
-.sidebar-nav {{ display: grid; gap: .3rem; }} .sidebar-link {{ display: flex; align-items: center; gap: .7rem; padding: .68rem .7rem; border-radius: .55rem; color: #aeb9cc; text-decoration: none; }} .sidebar-link:hover {{ background: #17243a; color: #fff; }} .sidebar-link.active {{ background: #1d4ed8; color: #fff; }} .sidebar-icon {{ width: 1.3rem; text-align: center; font-size: 1.1rem; }}
-main {{ min-width: 0; width: min(100%, 1020px); margin: 0 auto; padding: clamp(1.5rem, 4vw, 3.25rem); }} a {{ color: #9bc5ff; }} .page-heading {{ margin: 0 0 1.8rem; }} .eyebrow {{ margin: 0 0 .45rem; color: #82a9e5; font-size: .74rem; font-weight: 750; letter-spacing: .14em; text-transform: uppercase; }} h1 {{ margin: 0; color: #f8fafc; font-size: clamp(2rem, 4vw, 2.65rem); letter-spacing: -.04em; }} .page-subtitle {{ max-width: 48rem; margin: .6rem 0 0; color: #9aa8bf; line-height: 1.65; }}
-.settings-stack {{ display: grid; gap: 1.15rem; }} .settings-card {{ min-width: 0; padding: clamp(1.1rem, 2.8vw, 1.65rem); border: 1px solid #29364b; border-radius: 1rem; background: linear-gradient(145deg, rgba(22, 32, 50, .94), rgba(15, 23, 39, .97)); box-shadow: 0 18px 48px rgba(0, 0, 0, .14); }} .section-heading {{ display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; margin-bottom: 1.15rem; }} h2 {{ margin: 0; color: #f1f5fb; font-size: 1.18rem; letter-spacing: -.015em; }} h3 {{ margin: 0; color: #f1f5fb; font-size: 1.05rem; }} h4 {{ margin: 0 0 .6rem; color: #aab8cc; font-size: .77rem; letter-spacing: .07em; text-transform: uppercase; }} .note, .section-description {{ color: #98a6bb; line-height: 1.6; }} .section-description {{ max-width: 48rem; margin: .45rem 0 0; font-size: .91rem; }}
-.flash-error, .flash-notice {{ margin: 0 0 1rem; padding: .85rem 1rem; border-radius: .7rem; line-height: 1.5; }} .flash-error {{ border: 1px solid #793f50; color: #ffd6dc; background: #381d2a; }} .flash-notice {{ border: 1px solid #286a52; color: #c2f5d8; background: #123426; }} .status-line {{ display: flex; align-items: center; gap: .65rem; margin: 0; color: #c4d3e8; }} .status-dot {{ width: .58rem; height: .58rem; border-radius: 50%; background: #4ade80; box-shadow: 0 0 0 .24rem rgba(74, 222, 128, .13); }} .credential-status {{ display: flex; align-items: center; gap: .65rem; margin: -.35rem 0 0; color: #9aa8bf; font-size: .82rem; line-height: 1.55; }} .credential-status.is-saved {{ color: #bdebd1; }} .action-row {{ display: flex; flex-wrap: wrap; gap: .65rem; margin-top: 1rem; }}
-.settings-form, .inline-form, .library-display {{ margin: 0; }} .settings-form {{ display: grid; gap: 1rem; }} .server-name-form {{ margin-top: 1.15rem; padding-top: 1.05rem; border-top: 1px solid #26354a; }} .server-name-form .field {{ max-width: 34rem; }} .field small {{ font-size: .78rem; font-weight: 400; }} .form-grid {{ display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, .6fr); gap: 1rem; }} .field {{ display: grid; min-width: 0; gap: .45rem; }} .field > span, .field > label {{ color: #c9d4e4; font-size: .84rem; font-weight: 650; }} input:not([type="checkbox"]):not([type="radio"]), select {{ width: 100%; min-width: 0; min-height: 2.75rem; padding: .68rem .78rem; border: 1px solid #3a4961; border-radius: .6rem; outline: none; color: #f3f6fb; background: #0e1727; font: inherit; }} input::placeholder {{ color: #738198; }} input:focus, select:focus {{ border-color: #60a5fa; box-shadow: 0 0 0 3px rgba(96, 165, 250, .17); }}
-button, .button-link {{ display: inline-flex; min-height: 2.65rem; align-items: center; justify-content: center; gap: .4rem; padding: .65rem .95rem; border: 1px solid transparent; border-radius: .6rem; color: #fff; background: #2563eb; font: inherit; font-size: .87rem; font-weight: 700; text-decoration: none; cursor: pointer; transition: background .15s, border-color .15s, transform .15s; }} button:hover, .button-link:hover {{ background: #3476f6; }} button:active, .button-link:active {{ transform: translateY(1px); }} button:focus-visible, a:focus-visible, summary:focus-visible {{ outline: 2px solid #93c5fd; outline-offset: 2px; }} .button-secondary {{ border-color: #3a4961; color: #d4deec; background: #182337; }} .button-secondary:hover {{ border-color: #53647e; background: #22314a; }} .button-quiet {{ min-width: 2.65rem; padding-inline: .72rem; border-color: #3a4961; color: #c7d1df; background: #182337; }}
-.metadata-options {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; }} .metadata-option {{ display: flex; min-height: 9rem; align-items: flex-start; gap: .8rem; padding: 1rem; border: 1px solid #35445b; border-radius: .75rem; background: rgba(12, 21, 36, .68); cursor: pointer; transition: border-color .15s, background .15s; }} .metadata-option:has(input:checked) {{ border-color: #4e8cec; background: rgba(28, 65, 120, .22); }} .metadata-option input {{ flex: 0 0 auto; width: 1.05rem; height: 1.05rem; margin: .14rem 0 0; accent-color: #4389f5; }} .option-copy {{ display: grid; gap: .55rem; }} .option-copy strong {{ color: #e7edf7; }} .option-copy .note {{ margin: 0; font-size: .84rem; }} code {{ color: #c5dcff; font: .88em ui-monospace, SFMono-Regular, Menlo, monospace; }}
-.library-list {{ display: grid; gap: .85rem; margin: 1.2rem 0 0; padding: 0; list-style: none; }} .library-card {{ min-width: 0; padding: 1.05rem; border: 1px solid #2c3a50; border-radius: .8rem; background: rgba(10, 17, 30, .46); }} .library-heading {{ display: flex; align-items: center; justify-content: space-between; gap: 1rem; }} .library-heading > div {{ display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }} .type-pill {{ padding: .28rem .55rem; border: 1px solid #354a68; border-radius: 999px; color: #b9cee9; background: #17243a; font-size: .72rem; font-weight: 700; }} .library-folders {{ margin-top: 1.15rem; }} .library-folders ul {{ display: grid; gap: .45rem; margin: 0; padding: 0; list-style: none; }} .library-folders li {{ min-width: 0; margin: 0; padding: .6rem .7rem; overflow-wrap: anywhere; border-radius: .48rem; background: #0d1727; }} .library-folders code {{ overflow-wrap: anywhere; }} .library-add-folder, .add-library {{ margin-top: .8rem; }} .add-library {{ margin: 0; }} .add-library .settings-form {{ margin-top: 1rem; }} summary {{ display: inline-flex; align-items: center; gap: .5rem; padding: .48rem .68rem; border: 1px solid #394a63; border-radius: .55rem; color: #bfcee2; background: #172337; font-size: .82rem; font-weight: 650; cursor: pointer; list-style: none; }} summary::before {{ content: "+"; color: #83b4ff; font-size: 1rem; }} details[open] summary::before {{ content: "−"; }} summary::-webkit-details-marker {{ display: none; }} .inline-form {{ display: flex; flex-wrap: wrap; align-items: end; gap: .55rem; margin-top: .75rem; }} .inline-form input:not([type="hidden"]) {{ flex: 1 1 18rem; }} .path-list {{ display: grid; gap: .55rem; }} .path-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }} .path-row input {{ flex: 1 1 18rem; }} .path-row .button-link {{ flex: 0 0 auto; }} .library-tools {{ display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); align-items: start; gap: 1rem; margin-top: 1.1rem; padding-top: 1rem; border-top: 1px solid #26354a; }} .library-tools > .inline-form {{ margin: 0; }} .library-display fieldset {{ display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; min-width: 0; margin: 0; padding: 0; border: 0; }} .library-display legend {{ width: 100%; margin-bottom: .55rem; color: #91a0b6; font-size: .72rem; font-weight: 750; letter-spacing: .09em; text-transform: uppercase; }} .library-display label {{ display: inline-flex; align-items: center; gap: .4rem; color: #c6d0df; font-size: .82rem; }} input[type="checkbox"] {{ width: 1rem; height: 1rem; margin: 0; accent-color: #4389f5; }} .library-display button {{ min-height: 2.3rem; padding: .48rem .7rem; font-size: .78rem; }} .empty-state {{ margin: 0; padding: 1rem; border: 1px dashed #35445b; border-radius: .7rem; color: #9aa8bf; text-align: center; }} .sr-only {{ position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }}
-.library-card {{ padding: 0; overflow: hidden; }} .library-summary {{ display: flex; width: 100%; align-items: center; justify-content: space-between; gap: .8rem; padding: 1rem 1.05rem; border: 0; border-radius: 0; color: #e8eef8; background: transparent; font-size: .95rem; text-align: left; }} .library-summary::before {{ content: none !important; }} .library-summary::after {{ content: "⌄"; margin-left: auto; color: #91a8c7; transition: transform .15s; }} .library-card[open] > .library-summary::after {{ transform: rotate(180deg); }} .library-summary-title {{ display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }} .folder-count {{ flex: 0 0 auto; color: #91a0b6; font-size: .78rem; font-weight: 500; }} .library-content {{ padding: 0 1.05rem 1.05rem; }} .library-tools {{ grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; }} .library-delete {{ display: flex; justify-content: flex-end; }} .button-danger {{ border-color: #713841; color: #ffd3d7; background: #3a202a; }} .button-danger:hover {{ border-color: #9d4b55; background: #512630; }}
-@media (max-width: 820px) {{ .library-tools {{ grid-template-columns: 1fr; }} .library-delete {{ justify-content: flex-start; }} }} @media (max-width: 700px) {{ .app-shell {{ display: block; }} .sidebar {{ position: static; height: auto; padding: .7rem; border-right: 0; border-bottom: 1px solid #263244; }} .sidebar-top {{ justify-content: flex-start; padding-bottom: .35rem; }} .sidebar-brand {{ padding: .35rem .55rem; }} .sidebar-toggle {{ display: none; }} .sidebar-label {{ display: none; }} .sidebar-collapsed .sidebar-top {{ justify-content: flex-start; }} .sidebar-collapsed .sidebar-brand {{ font-size: 1.25rem; }} .sidebar-collapsed .sidebar-link {{ justify-content: flex-start; padding-left: .7rem; padding-right: .7rem; font-size: 1rem; }} .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }} .sidebar-nav {{ display: flex; flex-wrap: wrap; gap: .35rem; padding-bottom: .2rem; }} .sidebar-link {{ min-height: 2.75rem; white-space: nowrap; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: grid; }} main {{ padding: 1.35rem 1rem max(2.5rem, calc(1.35rem + env(safe-area-inset-bottom, 0px))); }} input, select, textarea {{ font-size: 16px; }} }} @media (max-width: 560px) {{ .metadata-options, .form-grid {{ grid-template-columns: 1fr; }} .metadata-option {{ min-height: auto; }} .section-heading {{ display: block; }} .library-tools .inline-form > * {{ flex: 1 1 auto; }} .library-display fieldset {{ align-items: flex-start; }} .action-row > form, .action-row button {{ width: 100%; }} .action-row > form {{ flex: 1 1 100%; }} }}
-.library-scan-settings {{ display: flex; grid-column: 1 / -1; flex-wrap: wrap; align-items: center; gap: .4rem; padding-top: .9rem; border-top: 1px solid #26354a; }} .library-scan-settings > strong {{ margin-right: .25rem; }} .library-scan-settings label {{ display: flex; align-items: center; gap: .4rem; color: #c9d4e4; font-size: .84rem; }} .library-scan-settings input[type="number"] {{ width: 5.5rem; }} .library-scan-settings select {{ width: auto; }}
-.library-enabled-toggle {{ position: relative; display: inline-flex; align-items: center; gap: .55rem; color: #c9d4e4; font-size: .84rem; cursor: pointer; }}
-.library-enabled-toggle input {{ position: absolute; width: 1px; height: 1px; opacity: 0; }}
-.library-enabled-toggle .toggle-slider {{ position: relative; flex: 0 0 auto; width: 2.35rem; height: 1.3rem; border-radius: 999px; background: #374151; transition: background .18s ease; }}
-.library-enabled-toggle .toggle-slider::after {{ content: ""; position: absolute; top: .16rem; left: .16rem; width: .98rem; height: .98rem; border-radius: 50%; background: #fff; transition: transform .18s ease; }}
-.library-enabled-toggle input:checked + .toggle-slider {{ background: #2563eb; }}
-.library-enabled-toggle input:checked + .toggle-slider::after {{ transform: translateX(1.05rem); }}
 
-.library-add-folder[open] > summary::before {{ content: "+"; }}
-#settings-logs-live {{ color: #8fd6a7; font-size: .82rem; }} .log-follow[hidden] {{ display: none; }}
-.settings-logs .log-timestamp {{ color: #4ade80; }} .settings-logs .log-tag-source {{ color: #7dd3fc; }} .settings-logs .log-level-info {{ color: #facc15; font-weight: 700; }} .settings-logs .log-level-warn {{ color: #fb923c; font-weight: 700; }} .settings-logs .log-level-error {{ color: #f87171; font-weight: 700; }} .settings-logs .log-level-debug, .settings-logs .log-level-trace {{ color: #94a3b8; }} .settings-logs .log-key {{ color: #7dd3fc; }} .settings-logs .log-value {{ color: #c4b5fd; }}
-.log-filters {{ display: flex; flex-wrap: wrap; align-items: end; gap: .55rem .8rem; margin-bottom: 1rem; }} .log-search-field {{ display: grid; flex: 1 1 18rem; gap: .35rem; color: #c9d4e4; font-size: .84rem; font-weight: 650; }} .log-search-field input {{ margin-top: 0; }} .log-reverse {{ display: flex; align-items: center; gap: .3rem; min-height: 2.4rem; color: #c9d4e4; font-size: .84rem; white-space: nowrap; }} .log-level-field {{ display: grid; gap: .3rem; margin: 0; color: #c9d4e4; font-size: .84rem; font-weight: 650; }} .log-level-field select {{ min-height: 2.4rem; }} .log-actions {{ display: flex; align-items: center; gap: .3rem; }} .log-actions form {{ margin: 0; }} .log-actions .button-secondary, .log-actions .button-link {{ display: inline-flex; align-items: center; justify-content: center; min-width: 2.4rem; min-height: 2.4rem; padding: .3rem; }} .log-actions .log-icon-button .log-play-icon {{ display: none; }} .log-actions .log-icon-button.is-paused {{ color: #fff; border-color: #3b82f6; background: #1d4ed8; }} .log-actions .log-icon-button.is-paused .log-pause-icon {{ display: none; }} .log-actions .log-icon-button.is-paused .log-play-icon {{ display: block; }} #settings-logs-count {{ margin-left: auto; color: #98a6bb; font-size: .82rem; }}
-.sidebar-settings-group {{ margin: 0; }} .sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }} .sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }} .sidebar-settings-group > summary::marker {{ content: ""; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }} .sidebar-collapsed .sidebar-chevron {{ display: none; }} .settings-logs {{ max-height: 70vh; margin: 0; padding: 1rem; overflow: auto; border: 1px solid #29364b; border-radius: .65rem; color: #d4deec; background: #0a111e; font: .8rem/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }}
-{dashboard_styles_html}
-.settings-section {{ padding: 0; overflow: hidden; }} .settings-section-summary {{ display: flex; width: 100%; align-items: center; justify-content: space-between; padding: 1.05rem; border: 0; border-radius: 0; background: transparent; text-align: left; }} .settings-section-summary span {{ display: grid; gap: .3rem; }} .settings-section-summary strong {{ color: #e8eef8; font-size: 1rem; }} .settings-section-summary small {{ color: #9aa8bf; font-size: .83rem; font-weight: 400; }} .settings-section-content {{ padding: 0 1.05rem 1.05rem; }} .settings-toggle {{ display: flex; align-items: center; gap: .55rem; color: #d4deec; }}
-{SETTINGS_REDESIGN_CSS}{SIDEBAR_MOBILE_CSS}</style>{universal_style}</head><body><div class="app-shell">{global_topbar}{}
-<main class="with-global-topbar">{}{}
-<div class="settings-stack"{}>{settings_header_html}
-{libraries_section_html}{server_section_html}
-{metadata_section_html}
-{}{}
-{add_library_dialog}
-</div>{}{dashboard_content_html}
-{users_content_html} </main></div><script>
-const pathList = document.querySelector('#new-library-paths'); const updatePathButtons = () => {{ const rows = [...pathList.querySelectorAll('.path-row')]; rows.forEach((row, index) => {{ const button = row.querySelector('.remove-path'); button.disabled = rows.length === 1; button.setAttribute('aria-label', `Remove folder path ${{index + 1}}`); button.title = `Remove folder path ${{index + 1}}`; }}); }};
-document.querySelector('#add-path')?.addEventListener('click', () => {{ const index = pathList.querySelectorAll('.path-row').length; const row = document.createElement('div'); row.className = 'path-row'; row.innerHTML = `<label class="sr-only" for="new-path-${{index}}">Folder path</label><input id="new-path-${{index}}" name="path[]" type="text" placeholder="/path/to/folder" required><a class="button-link button-secondary" href="/settings/browse">Browse</a><button type="button" class="button-quiet remove-path">−</button>`; row.querySelector('.remove-path').addEventListener('click', () => {{ row.remove(); updatePathButtons(); }}); pathList.appendChild(row); updatePathButtons(); }});
-const logOutput = document.querySelector('#settings-logs-output');
-const storageForm = document.querySelector('#metadata-storage-form'); const storageDialog = document.querySelector('#metadata-storage-dialog'); const copyExisting = document.querySelector('#copy-existing'); let storageConfirmed = false;
-storageDialog.style.cssText = 'position:fixed;inset:0;width:min(34rem,calc(100vw - 2rem));max-height:calc(100vh - 2rem);margin:auto;padding:1.5rem;color:#f1f5fb;border:1px solid #394a63;border-radius:.85rem;background:#101a2b'; storageDialog.querySelector('form').style.cssText = 'position:absolute;top:.55rem;right:.55rem;margin:0'; storageDialog.querySelector('form button').style.cssText = 'min-height:2.2rem;padding:.3rem .55rem';
-storageForm?.addEventListener('submit', event => {{ const selected = storageForm.querySelector('input[name="metadata_storage"]:checked')?.value; const current = storageForm.querySelector('input[name="metadata_storage"][value="config"]')?.parentElement?.querySelector('strong')?.textContent?.includes('(current)') ? 'config' : storageForm.querySelector('input[name="metadata_storage"][value="media"]')?.parentElement?.querySelector('strong')?.textContent?.includes('(current)') ? 'media' : null; if (!storageConfirmed && selected && current && selected !== current) {{ event.preventDefault(); storageDialog.showModal(); }} }});
-const confirmStorageChange = copy => {{ copyExisting.value = copy ? 'true' : 'false'; storageConfirmed = true; storageDialog.close(); storageForm.requestSubmit(); }};
-document.querySelector('#storage-switch-only')?.addEventListener('click', () => confirmStorageChange(false)); document.querySelector('#storage-switch-copy')?.addEventListener('click', () => confirmStorageChange(true));
-const logSearch = document.querySelector('#settings-logs-search');
-const logReverse = document.querySelector('#settings-logs-reverse');
-const logCount = document.querySelector('#settings-logs-count');
-const logEmpty = document.querySelector('#settings-logs-empty');
-const logFollowButton = document.querySelector('#settings-logs-follow');
-const logCopyButton = document.querySelector('#settings-logs-copy');
-const logCopyStatus = document.querySelector('#settings-logs-copy-status');
-const logLiveStatus = document.querySelector('#settings-logs-live');
-const logLevelSelect = document.querySelector('#settings-logs-level');
-const logPauseButton = document.querySelector('#settings-logs-pause');
-if (logOutput && logSearch && logReverse && logCount && logEmpty && logFollowButton && logCopyButton && logCopyStatus && logLiveStatus && logLevelSelect && logPauseButton) {{
-  let logLines = logOutput.textContent ? logOutput.textContent.split("\n") : [];
-  let visibleLogLines = [];
-  let followLogs = true;
-  let logsPaused = false;
-  let lastSequence = 0;
-  const isAtBottom = () => logOutput.scrollHeight - logOutput.scrollTop - logOutput.clientHeight <= 4;
-  const scrollToLatest = () => {{ logOutput.scrollTop = logOutput.scrollHeight; }};
-  const updateFollowButton = () => {{ logFollowButton.hidden = isAtBottom(); }};
-  const logTimestampPattern = /^(\d\d\d\d-\d\d-\d\d \d\d:\d\d:\d\d)(?:\s+([+-]\d\d:?\d\d))?\s+\[(TRC|DBG|INF|WRN|ERR)\]\s+tag=([^\s]+)(\s*)(.*)$/i;
-  const logLevelName = code => code.toUpperCase() === 'ERR' ? 'error' : code.toUpperCase() === 'WRN' ? 'warn' : code.toUpperCase() === 'DBG' ? 'debug' : code.toUpperCase() === 'TRC' ? 'trace' : 'info';
-  const padLogPart = value => String(value).padStart(2, '0');
-  const localLogTimestamp = (timestamp, offset) => {{
-    if (!offset) return timestamp;
-    const normalizedOffset = offset.replace(/^([+-]\d\d):?(\d\d)$/, '$1:$2');
-    const date = new Date(timestamp.replace(' ', 'T') + normalizedOffset);
-    if (Number.isNaN(date.getTime())) return timestamp;
-    return `${{date.getFullYear()}}-${{padLogPart(date.getMonth() + 1)}}-${{padLogPart(date.getDate())}} ${{padLogPart(date.getHours())}}:${{padLogPart(date.getMinutes())}}:${{padLogPart(date.getSeconds())}}`;
-  }};
-  const localLogLine = line => {{
-    const parts = line.match(logTimestampPattern);
-    if (!parts) return line;
-    return `${{localLogTimestamp(parts[1], parts[2])}} [${{parts[3].toUpperCase()}}] tag=${{parts[4]}}${{parts[5] || ' '}}${{parts[6]}}`;
-  }};
-  const levelThreshold = value => value === 'trace' ? 0 : value === 'debug' ? 1 : value === 'info' ? 2 : value === 'warn' ? 3 : 4;
-  const lineLevelRank = line => {{
-    const parts = line.match(logTimestampPattern);
-    if (!parts) return null;
-    const code = parts[3].toUpperCase();
-    return code === 'TRC' ? 0 : code === 'DBG' ? 1 : code === 'INF' ? 2 : code === 'WRN' ? 3 : 4;
-  }};
-  const appendLogSpan = (parent, className, text) => {{
-    const span = document.createElement('span');
-    span.className = className;
-    span.textContent = text;
-    parent.append(span);
-  }};
-  const appendLogMessage = (parent, message) => {{
-    const keyValuePattern = /(^|\s)([A-Za-z_][A-Za-z0-9_.-]*)=("(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s]+)/g;
-    let offset = 0;
-    let match;
-    while ((match = keyValuePattern.exec(message)) !== null) {{
-      const keyStart = match.index + match[1].length;
-      parent.append(document.createTextNode(message.slice(offset, keyStart)));
-      appendLogSpan(parent, 'log-key', `${{match[2]}}=`);
-      appendLogSpan(parent, 'log-value', match[3]);
-      offset = keyValuePattern.lastIndex;
-    }}
-    parent.append(document.createTextNode(message.slice(offset)));
-  }};
-  const renderLogLines = lines => {{
-    logOutput.replaceChildren();
-    lines.forEach((line, index) => {{
-      if (index > 0) logOutput.append(document.createTextNode('\n'));
-      const parts = line.match(logTimestampPattern);
-      if (!parts) {{
-        logOutput.append(document.createTextNode(line));
-        return;
-      }}
-      const styledLine = document.createElement('span');
-      appendLogSpan(styledLine, 'log-timestamp', localLogTimestamp(parts[1], parts[2]));
-      styledLine.append(document.createTextNode(' '));
-      const level = parts[3].toUpperCase();
-      appendLogSpan(styledLine, 'log-level-' + logLevelName(level), `[${{level}}]`);
-      styledLine.append(document.createTextNode(' '));
-      appendLogSpan(styledLine, 'log-key', 'tag=');
-      appendLogSpan(styledLine, 'log-tag-source', parts[4]);
-      if (parts[5]) styledLine.append(document.createTextNode(parts[5]));
-      else if (parts[6]) styledLine.append(document.createTextNode(' '));
-      appendLogMessage(styledLine, parts[6]);
-      logOutput.append(styledLine);
-    }});
-  }};
-  const filterLogs = () => {{
-    const query = logSearch.value.trim().toLocaleLowerCase();
-    const reverse = logReverse.checked && query !== "";
-    const threshold = levelThreshold(logLevelSelect.value);
-    visibleLogLines = logLines.filter(line => {{
-      const rank = lineLevelRank(line);
-      if (rank !== null && rank < threshold) return false;
-      if (query === "") return true;
-      return line.toLocaleLowerCase().includes(query) !== reverse;
-    }});
-    renderLogLines(visibleLogLines);
-    logEmpty.hidden = logLines.length !== 0;
-    logCount.textContent = `${{visibleLogLines.length}} of ${{logLines.length}} lines`;
-    if (followLogs) scrollToLatest();
-    updateFollowButton();
-  }};
-  logOutput.addEventListener('scroll', () => {{
-    followLogs = isAtBottom();
-    updateFollowButton();
-  }});
-  logFollowButton.addEventListener('click', () => {{
-    followLogs = true;
-    scrollToLatest();
-    updateFollowButton();
-  }});
-  const setLogPaused = paused => {{
-    logsPaused = paused;
-    const label = paused ? 'Resume log updates' : 'Pause log updates';
-    logPauseButton.setAttribute('aria-label', label);
-    logPauseButton.title = label;
-    logPauseButton.classList.toggle('is-paused', paused);
-    logPauseButton.setAttribute('aria-pressed', String(paused));
-    if (!paused) {{
-      followLogs = true;
-      filterLogs();
-      scrollToLatest();
-      updateFollowButton();
-    }}
-  }};
-  logPauseButton.addEventListener('click', () => setLogPaused(!logsPaused));
-  logSearch.addEventListener('input', filterLogs);
-  logReverse.addEventListener('change', filterLogs);
-  logLevelSelect.addEventListener('change', () => {{
-    filterLogs();
-    fetch(logLevelSelect.form.action, {{ method: 'POST', body: new URLSearchParams({{ level: logLevelSelect.value }}), redirect: 'manual' }}).catch(() => {{}});
-  }});
-  const copyLogText = async text => {{
-    if (navigator.clipboard?.writeText) {{
-      try {{
-        await navigator.clipboard.writeText(text);
-        return;
-      }} catch {{}}
-    }}
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.setAttribute('readonly', '');
-    textarea.style.position = 'fixed';
-    textarea.style.opacity = '0';
-    document.body.append(textarea);
-    textarea.select();
-    let copied = false;
-    try {{ copied = document.execCommand('copy'); }} finally {{ textarea.remove(); }}
-    if (!copied) throw new Error('Clipboard copy failed');
-  }};
-  logCopyButton.addEventListener('click', async () => {{
-    const lines = visibleLogLines.map(localLogLine);
-    logCopyButton.disabled = true;
-    try {{
-      await copyLogText(lines.join("\n"));
-      logCopyStatus.textContent = `Copied ${{lines.length}} visible log lines.`;
-    }} catch {{
-      logCopyStatus.textContent = 'Could not copy the visible log lines.';
-    }} finally {{
-      logCopyButton.disabled = false;
-    }}
-  }});
-
-  const connectLogs = () => {{
-    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const socket = new WebSocket(`${{protocol}}//${{location.host}}/settings/logs/socket`);
-    socket.addEventListener('open', () => {{ logLiveStatus.textContent = 'Live'; }});
-    socket.addEventListener('message', event => {{
-      let update;
-      try {{ update = JSON.parse(event.data); }} catch {{ return; }}
-      if (update.type === 'snapshot' && Array.isArray(update.lines)) {{
-        logLines = update.lines;
-        lastSequence = update.sequence;
-      }} else if (update.type === 'cleared') {{
-        logLines = [];
-        lastSequence = update.sequence;
-      }} else if (update.type === 'entry' && update.sequence > lastSequence) {{
-        logLines.push(update.line);
-        if (logLines.length > 1000) logLines.shift();
-        lastSequence = update.sequence;
-      }} else {{
-        return;
-      }}
-      if (!logsPaused) filterLogs();
-    }});
-    socket.addEventListener('close', () => {{
-      logLiveStatus.textContent = 'Reconnecting…';
-      window.setTimeout(connectLogs, 1500);
-    }});
-    socket.addEventListener('error', () => socket.close());
-  }};
-  filterLogs();
-  connectLogs();
-}}
-</script>{settings_redesign_script}{dashboard_script_html}{shell_script}</body></html>"#,
-        sidebar_nav_for_settings(&state, query.tab.as_deref()),
-        error,
-        notice,
-        settings_stack_style,
-        subtitle_settings,
-        skip_settings,
-        logs_content,
-        universal_style = universal_ui_style(),
-        global_topbar = global_topbar_markup(),
-        shell_script = app_shell_script()
-    )))
-    .into_response()
-}
 
 pub(crate) async fn update_preferences(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<PreferencesForm>,
 ) -> Response {
     let requested_token = form
@@ -3732,10 +2634,18 @@ pub(crate) async fn update_preferences(
             .send()
             .await
         else {
-            return settings_error("TMDB could not be reached; token was not saved");
+            return settings_action_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "TMDB could not be reached; token was not saved",
+            );
         };
         if !response.status().is_success() {
-            return settings_error("TMDB rejected this bearer token; token was not saved");
+            return settings_action_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "TMDB rejected this bearer token; token was not saved",
+            );
         }
     }
     let Ok(mut config) = state.config.lock() else {
@@ -3763,7 +2673,9 @@ pub(crate) async fn update_preferences(
             Ok(count) => Some(count),
             Err(error) => {
                 warn!(%error, "metadata storage copy failed");
-                return settings_error(
+                return settings_action_error(
+                    &headers,
+                    StatusCode::CONFLICT,
                     "Storage changed, but some existing metadata could not be copied",
                 );
             }
@@ -3779,16 +2691,19 @@ pub(crate) async fn update_preferences(
         None if token_saved => "/settings?metadata_status=TMDB%20token%20accepted".to_owned(),
         _ => "/settings?metadata_status=TMDB%20token%20cleared".to_owned(),
     };
-    Redirect::to(&location).into_response()
+    settings_action_response(&headers, &location)
 }
 
 pub(crate) async fn update_server_name(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<ServerNameForm>,
 ) -> Response {
     let name = form.server_name.trim();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-        return settings_error(
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
             "Server name must be 1–64 characters and contain no control characters",
         );
     }
@@ -3807,7 +2722,7 @@ pub(crate) async fn update_server_name(
     if let Ok(mut current_name) = state.server_name.write() {
         *current_name = name.to_owned();
     }
-    Redirect::to("/settings?server_name_saved=true").into_response()
+    settings_action_response(&headers, "/settings?server_name_saved=true")
 }
 
 #[derive(Deserialize)]
@@ -4422,10 +3337,15 @@ pub(crate) async fn scan_media_metadata(
         return settings_error("Library has no folders");
     };
     let path = match web_path(&state, root, &relative).await {
-        Ok(path) if path.is_file() && media_type(&path).is_some() => path,
+        Ok(path)
+            if path.is_file()
+                && crate::harbinger::images::library_item_type(&library.kind, &path).is_some() =>
+        {
+            path
+        }
         _ => return settings_error("Media file does not exist"),
     };
-    let Ok(files) = scan_media(root).await else {
+    let Ok(files) = scan_media(root, &library.kind).await else {
         return settings_error("Library could not be scanned");
     };
     let Some(media) = files.into_iter().find(|media| media.path == path) else {
@@ -4531,6 +3451,14 @@ pub(crate) fn library_form_error(message: &str) -> Response {
     .into_response()
 }
 
+pub(crate) fn library_form_response(headers: &HeaderMap, message: &str) -> Response {
+    if is_async_settings_action(headers) {
+        (StatusCode::BAD_REQUEST, message.to_owned()).into_response()
+    } else {
+        library_form_error(message)
+    }
+}
+
 pub(crate) async fn settings_browse(Query(query): Query<BrowseQuery>) -> Response {
     let at_root = query.path.is_none();
     let directory = query
@@ -4611,11 +3539,12 @@ pub(crate) async fn settings_browse(Query(query): Query<BrowseQuery>) -> Respons
 
 pub(crate) async fn create_library(
     State(state): State<AppState>,
+    headers: HeaderMap,
     RawForm(raw): RawForm,
 ) -> Response {
     let fields = match serde_urlencoded::from_bytes::<Vec<(String, String)>>(&raw) {
         Ok(fields) => fields,
-        Err(_) => return library_form_error("Invalid library form"),
+        Err(_) => return library_form_response(&headers, "Invalid library form"),
     };
     let mut name = String::new();
     let mut kind = String::new();
@@ -4629,15 +3558,15 @@ pub(crate) async fn create_library(
         }
     }
     let kind = match kind.as_str() {
-        "movie" | "tv" | "audiobooks" | "books" | "other" => kind,
-        _ => return library_form_error("Invalid library type"),
+        "movie" | "tv" | "images" | "audiobooks" | "books" | "other" => kind,
+        _ => return library_form_response(&headers, "Invalid library type"),
     };
     let name = name.trim();
     if name.is_empty() {
-        return library_form_error("Library name is required");
+        return library_form_response(&headers, "Library name is required");
     }
     if paths.is_empty() {
-        return library_form_error("At least one folder is required");
+        return library_form_response(&headers, "At least one folder is required");
     }
     let mut canonical_paths = Vec::with_capacity(paths.len());
     for value in paths
@@ -4646,26 +3575,32 @@ pub(crate) async fn create_library(
         .filter(|value| !value.is_empty())
     {
         let Ok(path_metadata) = tokio::fs::metadata(value).await else {
-            return library_form_error(&format!("Directory does not exist: {}", value));
+            return library_form_response(
+                &headers,
+                &format!("Directory does not exist: {}", value),
+            );
         };
         if !path_metadata.is_dir() {
-            return library_form_error(&format!("Not a directory: {}", value));
+            return library_form_response(&headers, &format!("Not a directory: {}", value));
         }
         let Ok(path) = tokio::fs::canonicalize(value).await else {
-            return library_form_error(&format!("Directory could not be resolved: {}", value));
+            return library_form_response(
+                &headers,
+                &format!("Directory could not be resolved: {}", value),
+            );
         };
         if !canonical_paths.contains(&path) {
             canonical_paths.push(path);
         }
     }
     if canonical_paths.is_empty() {
-        return library_form_error("At least one folder is required");
+        return library_form_response(&headers, "At least one folder is required");
     }
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if config.libraries.iter().any(|library| library.name == name) {
-        return library_form_error("A library with that name already exists");
+        return library_form_response(&headers, "A library with that name already exists");
     }
     config.libraries.push(ConfigLibrary {
         name: name.to_owned(),
@@ -4692,36 +3627,45 @@ pub(crate) async fn create_library(
     if sync_config_libraries(&connection, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to(&format!(
-        "/settings?library_created=true&add_library=true&library_open={}",
-        config.libraries.len() - 1
-    ))
-    .into_response()
+    settings_action_response(
+        &headers,
+        &format!(
+            "/settings?library_created=true&add_library=true&library_open={}",
+            config.libraries.len() - 1
+        ),
+    )
 }
 
 pub(crate) async fn add_library_folder(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<LibraryFolderForm>,
 ) -> Response {
     let requested = PathBuf::from(form.path.trim());
     let Ok(metadata) = tokio::fs::metadata(&requested).await else {
-        return settings_error("Directory does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Directory does not exist");
     };
     if !metadata.is_dir() {
-        return settings_error("Path is not a directory");
+        return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Path is not a directory");
     }
     let Ok(path) = tokio::fs::canonicalize(requested).await else {
-        return settings_error("Directory could not be resolved");
+        return settings_action_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            "Directory could not be resolved",
+        );
     };
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let Some(library) = config.libraries.get_mut(form.library_id as usize) else {
-        return settings_error("Library does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
     };
     if library.folders.iter().any(|folder| folder == &path) {
-        return Redirect::to(&format!("/settings?library_open={}", form.library_id))
-            .into_response();
+        return settings_action_response(
+            &headers,
+            &format!("/settings?library_open={}", form.library_id),
+        );
     }
     library.folders.push(path);
     if save_config(&state.config_path, &config).is_err() {
@@ -4733,7 +3677,10 @@ pub(crate) async fn add_library_folder(
     if sync_config_libraries(&connection, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to(&format!("/settings?library_open={}", form.library_id)).into_response()
+    settings_action_response(
+        &headers,
+        &format!("/settings?library_open={}", form.library_id),
+    )
 }
 
 pub(crate) async fn remove_library_folder(
@@ -4897,25 +3844,30 @@ pub(crate) async fn edit_library_folder(
 
 pub(crate) async fn rename_library(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(library_id): Path<usize>,
     RawForm(raw): RawForm,
 ) -> Response {
     let form = match serde_urlencoded::from_bytes::<RenameLibraryForm>(&raw) {
         Ok(form) => form,
-        Err(_) => return settings_error("Invalid library name form"),
+        Err(_) => return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Invalid library name form"),
     };
     let name = form.name.trim();
     if name.is_empty() {
-        return settings_error("Library name is required");
+        return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Library name is required");
     }
     if name.chars().count() > 64 {
-        return settings_error("Library names must be 64 characters or fewer");
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Library names must be 64 characters or fewer",
+        );
     }
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if library_id >= config.libraries.len() {
-        return settings_error("Library does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
     }
     let old_name = config.libraries[library_id].name.clone();
     if config
@@ -4924,7 +3876,11 @@ pub(crate) async fn rename_library(
         .enumerate()
         .any(|(index, library)| index != library_id && library.name.eq_ignore_ascii_case(name))
     {
-        return settings_error("A library with that name already exists");
+        return settings_action_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "A library with that name already exists",
+        );
     }
     config.libraries[library_id].name = name.to_owned();
     if save_config(&state.config_path, &config).is_err() {
@@ -4940,20 +3896,25 @@ pub(crate) async fn rename_library(
     if updated.is_err() || update_library_catalog_timestamp(&connection).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to("/settings?library_renamed=true").into_response()
+    settings_action_response(&headers, "/settings?library_renamed=true")
 }
 
 pub(crate) async fn save_library_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(library_id): Path<usize>,
     Form(form): Form<LibrarySettingsForm>,
 ) -> Response {
     let name = form.name.trim();
     if name.is_empty() {
-        return settings_error("Library name is required");
+        return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Library name is required");
     }
     if name.chars().count() > 64 {
-        return settings_error("Library names must be 64 characters or fewer");
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Library names must be 64 characters or fewer",
+        );
     }
     if form.scan_interval_value == 0
         || !matches!(
@@ -4961,13 +3922,17 @@ pub(crate) async fn save_library_settings(
             "seconds" | "minutes" | "hours"
         )
     {
-        return settings_error("Scan intervals need a positive integer and a valid time unit");
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Scan intervals need a positive integer and a valid time unit",
+        );
     }
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if library_id >= config.libraries.len() {
-        return settings_error("Library does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
     }
     let old_name = config.libraries[library_id].name.clone();
     if config
@@ -4976,7 +3941,11 @@ pub(crate) async fn save_library_settings(
         .enumerate()
         .any(|(index, library)| index != library_id && library.name.eq_ignore_ascii_case(name))
     {
-        return settings_error("A library with that name already exists");
+        return settings_action_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "A library with that name already exists",
+        );
     }
     let library = &mut config.libraries[library_id];
     library.name = name.to_owned();
@@ -5001,32 +3970,31 @@ pub(crate) async fn save_library_settings(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
-    Redirect::to(&format!(
-        "/settings?library_saved=true&library_open={library_id}"
-    ))
-    .into_response()
+    settings_action_response(&headers, &format!("/settings?library_saved=true&library_open={library_id}"))
 }
 
 pub(crate) async fn update_library_display(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<LibraryDisplayForm>,
 ) -> Response {
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let Some(library) = config.libraries.get_mut(form.library_id) else {
-        return settings_error("Library does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
     };
     library.show_recently_added = form.show_recently_added.is_some();
     library.show_continue_watching = form.show_continue_watching.is_some();
     if save_config(&state.config_path, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to("/settings").into_response()
+    settings_action_response(&headers, "/settings")
 }
 
 pub(crate) async fn update_library_scan_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<LibraryScanSettingsForm>,
 ) -> Response {
     if form.scan_interval_value == 0
@@ -5035,13 +4003,17 @@ pub(crate) async fn update_library_scan_settings(
             "seconds" | "minutes" | "hours"
         )
     {
-        return settings_error("Scan intervals need a positive integer and a valid time unit");
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Scan intervals need a positive integer and a valid time unit",
+        );
     }
     let Ok(mut config) = state.config.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let Some(library) = config.libraries.get_mut(form.library_id) else {
-        return settings_error("Library does not exist");
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
     };
     library.scan_enabled = form.scan_enabled.is_some();
     library.scan_interval_value = form.scan_interval_value;
@@ -5049,11 +4021,12 @@ pub(crate) async fn update_library_scan_settings(
     if save_config(&state.config_path, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Redirect::to("/settings").into_response()
+    settings_action_response(&headers, "/settings")
 }
 
 pub(crate) async fn scan_all_libraries(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
     let force = query_bool(&query, "force");
@@ -5072,23 +4045,39 @@ pub(crate) async fn scan_all_libraries(
             }
         }
     }
-    Redirect::to(&format!(
-        "/settings?inventory_scan={media_count}&inventory_error={failed}&force={force}"
-    ))
-    .into_response()
+    if failed {
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "One or more libraries could not be scanned. Check the server log for details.",
+        );
+    }
+    settings_action_response(
+        &headers,
+        &format!(
+            "/settings?inventory_scan={media_count}&inventory_error={failed}&force={force}"
+        ),
+    )
 }
 
 pub(crate) async fn scan_library_inventory_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(library_id): Path<usize>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
     let force = query_bool(&query, "force");
     match scan_library_inventory(&state, library_id, true, force, true).await {
-        Ok(count) => Redirect::to(&format!("/settings?inventory_scan={count}")).into_response(),
+        Ok(count) => {
+            settings_action_response(&headers, &format!("/settings?inventory_scan={count}"))
+        }
         Err(error) => {
             warn!(library_id, %error, "manual library scan failed");
-            Redirect::to("/settings?inventory_error=true").into_response()
+            settings_action_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "The library could not be scanned. Check the server log for details.",
+            )
         }
     }
 }
@@ -5154,50 +4143,26 @@ pub(crate) fn selected_library_folder_root(
         .unwrap_or_else(|| state.root.as_ref().clone())
 }
 
-pub(crate) async fn home_client(State(state): State<AppState>, search: Option<String>) -> Response {
-    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let media_index = media_snapshot(&state);
-    let metadata_by_library = config
-        .libraries
-        .iter()
-        .enumerate()
-        .map(|(index, _)| plex_section_metadata(&state, index + 1))
-        .collect::<Vec<_>>();
-    let mut libraries = String::new();
-    for (index, library) in config.libraries.iter().enumerate() {
-        if !library.enabled {
-            continue;
-        }
-        let artwork = library_artwork(&state, library, index).await;
-        let artwork_markup = artwork
-            .map(|(cover, banner)| {
-                format!(
-                    r#"<span class="library-art" style="display:grid;place-items:center;min-height:120px;background-size:cover;background-position:center;background-image:linear-gradient(90deg,rgba(17,24,39,.2),rgba(17,24,39,.8)),url('{}')">{}</span>"#,
-                    banner,
-                    cover_artwork_markup(&cover, &library.name)
-                )
-            })
-            .unwrap_or_else(|| {
-                format!(
-                    r#"<span class="library-art library-art-fallback" style="display:grid;place-items:center;min-height:120px;font-size:2.5rem;background:linear-gradient(135deg,#1e3a8a,#312e81)">{}</span>"#,
-                    library_kind_emoji(&library.kind)
-                )
-            });
-        libraries.push_str(&format!(
-            "<a class=\"library-card\" data-spa-link style=\"overflow:hidden;padding:0\" href=\"/?library={}\">{}<span class=\"library-card-info\" style=\"display:flex;flex-direction:column;gap:.25rem;padding:.85rem 1rem 1rem\"><strong>{}</strong><span class=\"note\">{}</span></span></a>",
-            index,
-            artwork_markup,
-            html(&library.name),
-            format!(
-                "{} · {} folders",
-                library_kind_label(&library.kind),
-                library.folders.len()
-            )
-        ));
-    }
-    let (continue_watching, watched_paths, hidden_paths, last_activity) = state
+/// One entry on a home shelf (continue watching / recently added).
+pub(crate) struct HomeShelfItem {
+    pub(crate) media: Media,
+    pub(crate) library_index: usize,
+    pub(crate) root: std::path::PathBuf,
+}
+
+/// Shared computation for the home page shelves, used by both the legacy HTML
+/// path and the /api/web/home JSON endpoint so the two can never disagree.
+async fn home_shelves_data(
+    state: &AppState,
+    config: &Config,
+    media_index: &[Media],
+) -> (Vec<HomeShelfItem>, Vec<HomeShelfItem>) {
+    let (
+        continue_watching,
+        watched_paths,
+        hidden_paths,
+        last_activity,
+    ) = state
         .db
         .lock()
         .ok()
@@ -5260,7 +4225,7 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
     }
     let mut continue_candidates = next_tv_episode_paths(
         &config.libraries,
-        media_index.as_ref(),
+        media_index,
         &watched_paths,
         &hidden_paths,
         &last_activity,
@@ -5271,178 +4236,76 @@ pub(crate) async fn home_client(State(state): State<AppState>, search: Option<St
         }
     }
     let continue_paths = ordered_continue_paths(continue_candidates);
-    let mut continue_cards = String::new();
+    let mut continue_items = Vec::new();
     for path in continue_paths {
-        let Some((library_index, root, media)) =
-            config
-                .libraries
-                .iter()
-                .enumerate()
-                .find_map(|(index, library)| {
-                    if !library.enabled || !library.show_continue_watching {
-                        return None;
-                    }
-                    library.folders.iter().find_map(|root| {
-                        media_index
-                            .iter()
-                            .find(|media| {
-                                media
-                                    .path
-                                    .strip_prefix(root)
-                                    .ok()
-                                    .is_some_and(|relative| relative.to_string_lossy() == path)
-                            })
-                            .map(|media| (index, root, media))
-                    })
+        let Some((library_index, root, media)) = config
+            .libraries
+            .iter()
+            .enumerate()
+            .find_map(|(index, library)| {
+                if !library.enabled || !library.show_continue_watching {
+                    return None;
+                }
+                library.folders.iter().find_map(|root| {
+                    media_index
+                        .iter()
+                        .find(|media| {
+                            media
+                                .path
+                                .strip_prefix(root)
+                                .ok()
+                                .is_some_and(|relative| relative.to_string_lossy() == path)
+                        })
+                        .map(|media| (index, root.clone(), media.clone()))
                 })
+            })
         else {
             continue;
         };
-        let Some(folder) = media.path.parent() else {
-            continue;
-        };
-        let Ok(relative_folder) = folder.strip_prefix(root) else {
-            continue;
-        };
-        let Ok(relative_media) = media.path.strip_prefix(root) else {
-            continue;
-        };
-        let metadata = metadata_by_library
-            .get(library_index)
-            .and_then(|items| items.get(&media.id));
-        continue_cards.push_str(&media_card_with_state(
-            &state,
+        continue_items.push(HomeShelfItem {
             media,
-            &config.libraries[library_index],
-            metadata,
-            root,
-            relative_folder,
-            relative_media,
             library_index,
-            true,
-        ));
+            root,
+        });
     }
-    let continue_watching = if continue_cards.is_empty() {
-        "<p class=\"note empty-state\">Nothing to resume yet. Start watching something and it will appear here.</p>".to_owned()
-    } else {
-        continue_cards
-    };
-    let mut recent = String::new();
-    let mut recent_count = 0;
+    let mut recent_items = Vec::new();
     for media in media_index.iter() {
-        if recent_count >= 12 {
+        if recent_items.len() >= crate::harbinger::WEB_HOME_SHELF_LIMIT {
             break;
         }
-        let Some((library_index, root)) =
-            config
-                .libraries
-                .iter()
-                .enumerate()
-                .find_map(|(index, library)| {
-                    if !library.enabled || !library.show_recently_added {
-                        return None;
-                    }
-                    library
-                        .folders
-                        .iter()
-                        .find(|folder| media.path.starts_with(folder))
-                        .map(|folder| (index, folder))
-                })
+        let Some((library_index, root)) = config
+            .libraries
+            .iter()
+            .enumerate()
+            .find_map(|(index, library)| {
+                if !library.enabled || !library.show_recently_added {
+                    return None;
+                }
+                library
+                    .folders
+                    .iter()
+                    .find(|folder| media.path.starts_with(folder))
+                    .map(|folder| (index, folder.clone()))
+            })
         else {
             continue;
         };
-        let Some(folder) = media.path.parent() else {
-            continue;
-        };
-        let Ok(relative_folder) = folder.strip_prefix(root) else {
-            continue;
-        };
-        let Ok(relative_media) = media.path.strip_prefix(root) else {
-            continue;
-        };
-        recent.push_str(&media_card_with_state(
-            &state,
-            media,
-            &config.libraries[library_index],
-            metadata_by_library
-                .get(library_index)
-                .and_then(|items| items.get(&media.id)),
-            root,
-            relative_folder,
-            relative_media,
+        recent_items.push(HomeShelfItem {
+            media: media.clone(),
             library_index,
-            false,
-        ));
-        recent_count += 1;
+            root,
+        });
     }
-    if recent_count < 12 {
-        recent.push_str(&crate::books::api::recent_cards(
-            &state,
-            USER_ID,
-            (12 - recent_count) as usize,
-        ));
-    }
-    if recent.is_empty() {
-        recent = "<p class=\"note empty-state\">No recently added media yet.</p>".to_owned();
-    }
-    let search_term = search.as_deref().unwrap_or_default().trim();
-    let book_cards = if search_term.is_empty() {
-        String::new()
-    } else {
-        all_book_search_cards(&state, USER_ID, search_term).await
-    };
-    let search_section = if search_term.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "<section class=\"section\"><h2>Search results</h2>{}</section>",
-            web_search_results_markup(
-                &state,
-                search_term,
-                &config.libraries,
-                &metadata_by_library,
-                &media_index,
-                &book_cards,
-            )
-        )
-    };
-    let sidebar_markup = sidebar_nav_for(&state, std::path::Path::new(""), None);
-    let search_markup = format!("{}{}", global_search_markup(), global_search_top_style()).replace(
-        "name=\"search\" type=\"search\" value=\"\"",
-        &format!(
-            "name=\"search\" type=\"search\" value=\"{}\"",
-            html(search_term)
-        ),
-    );
-    let mut home_page = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>harbinger</title><style>{}body {{ margin: 0; color: #f9fafb; background: #111827; font-family: system-ui, sans-serif; }} .app-shell {{ display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; }} .sidebar {{ position: sticky; top: 0; height: 100vh; box-sizing: border-box; padding: 1.25rem .9rem; border-right: 1px solid #263244; background: #0d1421; }} .sidebar-brand {{ display: block; padding: .5rem .7rem 1.5rem; color: #f9fafb; font-size: 1.25rem; font-weight: 700; text-decoration: none; }} .sidebar-top {{ display: flex; justify-content: space-between; align-items: center; }} .sidebar-toggle {{ background: none; border: 0; color: #cbd5e1; font-size: 1.3rem; cursor: pointer; }} .sidebar-label {{ padding: 1rem .7rem .4rem; color: #6b7280; font-size: .7rem; text-transform: uppercase; }} .sidebar-nav {{ display: grid; gap: .25rem; }} .sidebar-link {{ display: flex; gap: .7rem; padding: .65rem .7rem; border-radius: .5rem; color: #cbd5e1; text-decoration: none; }} .sidebar-link.active, .sidebar-link:hover {{ background: #1d4ed8; color: #fff; }} .sidebar-icon {{ width: 1.3rem; text-align: center; }} .sidebar-settings-group {{ margin: 0; }} .sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }} .sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }} .sidebar-settings-group > summary::marker {{ content: ""; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }} .sidebar-collapsed .sidebar-chevron {{ display: none; }} main {{ max-width: 1100px; width: 100%; box-sizing: border-box; margin: auto; padding: 2rem 1rem; }} a {{ color: #93c5fd; text-decoration: none; }} h1 {{ margin-top: 0; }} .section {{ margin: 2rem 0; }} .library-grid, .recent-grid, .continue-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax({}px, 1fr)); gap: 1rem; }} .library-card {{ display: flex; flex-direction: column; gap: .4rem; padding: 1rem; border: 1px solid #374151; border-radius: .7rem; background: #1f2937; }} .media-card {{ position: relative; min-width: 0; padding: .7rem; border: 1px solid transparent; border-radius: .6rem; background: #1f2937; transition: border-color .15s, transform .15s; }} .media-card:hover {{ border-color: #374151; transform: translateY(-2px); }} .media-card-artwork {{ position: relative; }} .media-card-info {{ display: grid; gap: .12rem; padding: .55rem 0 1.6rem; color: inherit; text-align: center; text-decoration: none; }} .media-card-title {{ display: block; height: 2.4em; overflow: hidden; margin: .25rem 0 .15rem; font-size: .8rem; font-weight: 500; line-height: 1.2; }} .media-card-tv .media-card-title {{ height: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }} .media-card-subtitle, .media-card-details {{ overflow: hidden; color: #9ca3af; font-size: .75rem; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }} .media-card-progress-row {{ display: flex; align-items: center; gap: .45rem; margin: .3rem 0 .4rem; }} .media-card-progress {{ flex: 1 1 auto; min-width: 0; height: .3rem; border-radius: 999px; background: #374151; overflow: hidden; }} .media-card-progress span {{ display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2563eb, #22c55e); }} .media-card-percent {{ flex: 0 0 auto; color: #93c5fd; font-size: .68rem; line-height: 1; }} .media-card-menu {{ position: absolute; right: .45rem; bottom: .45rem; z-index: 4; }} .media-card-menu summary {{ display: grid; width: 1.65rem; height: 1.65rem; place-items: center; border: 1px solid rgba(255,255,255,.25); border-radius: 50%; color: #f9fafb; background: rgba(17,24,39,.58); backdrop-filter: blur(3px); font-size: 1rem; font-weight: 800; line-height: 1; list-style: none; cursor: pointer; }} .media-card-menu summary::-webkit-details-marker {{ display: none; }} .media-card-menu-items {{ position: absolute; right: 0; bottom: calc(100% + .35rem); display: grid; min-width: 12.5rem; gap: .2rem; padding: .35rem; border: 1px solid #374151; border-radius: .5rem; background: #111827; box-shadow: 0 8px 24px #0008; }} .media-card-menu-items button {{ padding: .55rem .65rem; border: 0; border-radius: .3rem; color: #e5e7eb; background: transparent; font: inherit; font-size: .78rem; text-align: left; cursor: pointer; }} .media-card-menu-items button:hover {{ background: #263244; }} .library-icon {{ font-size: 2rem; }} .note {{ color: #9ca3af; }} .empty-state {{ padding: 1.5rem; border: 1px dashed #4b5563; border-radius: .7rem; }} .continue-grid > .empty-state {{ grid-column: 1 / -1; }} @media (max-width: 700px) {{ .app-shell {{ display: block; }} .sidebar {{ position: static; height: auto; width: 100%; padding: .7rem; border-right: 0; border-bottom: 1px solid #263244; }} .sidebar-top {{ justify-content: flex-start; padding-bottom: .35rem; }} .sidebar-brand {{ display: inline-block; padding: .35rem .55rem; }} .sidebar-toggle {{ display: none; }} .sidebar-label {{ display: none; }} .sidebar-collapsed .sidebar-top {{ justify-content: flex-start; }} .sidebar-collapsed .sidebar-brand {{ font-size: 1.25rem; }} .sidebar-collapsed .sidebar-link {{ justify-content: flex-start; padding-left: .7rem; padding-right: .7rem; font-size: 1rem; }} .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }} .sidebar-nav {{ display: flex; flex-wrap: wrap; gap: .35rem; padding-bottom: .2rem; }} .sidebar-link {{ min-height: 2.75rem; white-space: nowrap; }} .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: grid; }} main {{ padding: 1rem .9rem max(2rem, calc(1.25rem + env(safe-area-inset-bottom, 0px))); }} h1 {{ font-size: clamp(1.65rem, 7vw, 2rem); line-height: 1.15; overflow-wrap: anywhere; }} .library-grid, .recent-grid, .continue-grid {{ gap: .7rem; }} .media-card {{ padding: .55rem; }} .media-card-menu summary {{ min-width: 2.5rem; min-height: 2.5rem; padding: .45rem; }} .media-card-menu-items {{ right: 0; min-width: 9rem; max-width: calc(100vw - 2rem); }} .media-card-menu-items button {{ min-height: 2.5rem; }} input, select, textarea {{ font-size: 16px; }} }}{SIDEBAR_MOBILE_CSS}</style>{universal_style}</head><body><div class="app-shell">{global_topbar}{}<main><form class="section" method="get" action="/" role="search"><label for="media-search">Search all media</label><div style="display:flex;gap:.5rem;margin-top:.5rem"><input id="media-search" name="search" type="search" value="{}" style="flex:1;min-width:0;padding:.7rem;border:1px solid #374151;border-radius:.45rem;color:#fff;background:#0d1421" autocomplete="off"><button type="submit">Search</button></div></form>{}<section class="section"><h2>Continue watching</h2><div class="continue-grid">{}</div></section><section class="section"><h2>Recently added</h2><div class="recent-grid">{}</div></section><section class="section"><h2>Your libraries</h2><div class="library-grid">{}</div></section></main></div>{}{}{}{shell_script}</body></html>"#,
-        crate::harbinger::cross_reference::style(),
-        POSTER_CARD_MIN_WIDTH,
-        sidebar_markup,
-        html(search_term),
-        search_section,
-        continue_watching,
-        recent,
-        libraries,
-        format!(
-            "{}{}",
-            fix_match_dialog_markup(),
-            book_cover_dialog_markup()
-        ),
-        media_card_action_script(),
-        spa_navigation_script(),
-        universal_style = universal_ui_style(),
-        global_topbar = search_markup,
-        shell_script = app_shell_script()
-    );
-    if let Some(start) =
-        home_page.find("<form class=\"section\" method=\"get\" action=\"/\" role=\"search\">")
-    {
-        if let Some(end) = home_page[start..].find("</form>") {
-            home_page.replace_range(start..start + end + "</form>".len(), "");
-        }
-    }
-    Html(add_build_info_footer(home_page)).into_response()
+    (continue_items, recent_items)
+}
+
+pub(crate) async fn home_client(
+    State(_state): State<AppState>,
+    _search: Option<String>,
+) -> Response {
+    // Home renders client-side from /api/web/home; the SPA shell is all
+    // this route serves now (the legacy HTML home builder was retired in Phase 4).
+    spa_shell_response()
 }
 
 pub(crate) fn ordered_continue_paths(mut candidates: Vec<(String, i64)>) -> Vec<String> {
@@ -5455,7 +4318,7 @@ pub(crate) fn ordered_continue_paths(mut candidates: Vec<(String, i64)>) -> Vec<
     candidates
         .into_iter()
         .filter_map(|(path, _)| seen.insert(path.clone()).then_some(path))
-        .take(12)
+        .take(crate::harbinger::WEB_HOME_SHELF_LIMIT)
         .collect()
 }
 
@@ -5467,10 +4330,6 @@ pub(crate) fn web_title_sort_key(title: &str) -> String {
         .map(|_| &title[4..])
         .unwrap_or(title);
     sortable.to_lowercase()
-}
-
-fn global_search_top_style() -> &'static str {
-    ""
 }
 
 pub(crate) async fn web_search(
@@ -5550,17 +4409,16 @@ async fn audiobook_search_cards(state: &AppState, query: &str) -> String {
         if !seen.insert(canonical) {
             continue;
         }
-        let (folder_index, relative) = library
+        let relative = library
             .folders
             .iter()
-            .enumerate()
-            .find_map(|(index, folder)| {
+            .find_map(|folder| {
                 item.path
                     .strip_prefix(std::path::Path::new(&folder.full_path))
                     .ok()
-                    .map(|path| (index, path.to_path_buf()))
+                    .map(std::path::PathBuf::from)
             })
-            .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
+            .unwrap_or_else(|| std::path::PathBuf::from(&item.rel_path));
         let saved_progress = progress.get(&item.id).copied().unwrap_or((0, None, false));
         let related = crate::harbinger::cross_reference::card_links(
             &crate::harbinger::cross_reference::links_for(
@@ -5572,7 +4430,6 @@ async fn audiobook_search_cards(state: &AppState, query: &str) -> String {
             item,
             &relative,
             library.source_index,
-            (folder_index > 0).then_some(folder_index),
             saved_progress,
             &related,
         ));
@@ -5600,6 +4457,9 @@ fn web_search_results_markup(
     for media in searchable_media {
         let Some((library_index, library, root)) =
             libraries.iter().enumerate().find_map(|(index, library)| {
+                if !library.enabled {
+                    return None;
+                }
                 let root = library
                     .folders
                     .iter()
@@ -5698,7 +4558,6 @@ pub(crate) async fn library_artwork(
         } else {
             group_path.as_path()
         };
-        let relative = parent.strip_prefix(root).ok()?;
         let key = database_media_key(index + 1, &media.id);
         let config_dir = config_metadata_sidecar_path(state, &key)
             .parent()
@@ -5711,65 +4570,18 @@ pub(crate) async fn library_artwork(
         let Some(cover_path) = paths.iter().find(|path| path.is_file()) else {
             continue;
         };
-        let cover = artwork_url(relative, Some(index), "cover");
+        // The item id resolves the same group sidecar through
+        // /web/artwork/media/:id/:kind (@rules.harbinger.media_artwork_ids).
+        let cover = media_cover_url(&media.id);
         let banner_path = cover_path.parent()?.join("banner.jpg");
         let banner = if banner_path.is_file() {
-            artwork_url(relative, Some(index), "banner")
+            item_artwork_url(&media.id, "banner")
         } else {
             cover.clone()
         };
         return Some((cover, banner));
     }
     None
-}
-
-pub(crate) fn cover_artwork_markup(url: &str, label: &str) -> String {
-    format!(
-        r#"<img class="cover-art" style="width:30%;max-height:110px;object-fit:cover;border-radius:.25rem;box-shadow:0 3px 12px #0008" src="{}" alt="Cover for {}">"#,
-        html(url),
-        html(label)
-    )
-}
-
-fn library_sort_markup(kind: &str, current: crate::harbinger::library_sort::LibrarySort) -> String {
-    use crate::harbinger::library_sort::LibrarySort;
-    let mut options = vec![
-        (LibrarySort::Title, "Title A–Z"),
-        (LibrarySort::Added, "Recently added"),
-        (LibrarySort::Published, "Publication date"),
-        (LibrarySort::Status, current.status_label(kind)),
-    ];
-    if kind == "books" || kind == "audiobooks" {
-        options.insert(1, (LibrarySort::Author, "Author A–Z"));
-    }
-    let options = options
-        .into_iter()
-        .map(|(sort, label)| {
-            format!(
-                r#"<option value="{}"{}>{}</option>"#,
-                sort.value(),
-                if sort == current { " selected" } else { "" },
-                html(label)
-            )
-        })
-        .collect::<String>();
-    format!(
-        r#"<div class="library-sort-bar"><label for="library-sort">Sort</label><select id="library-sort" data-library-sort>{options}</select></div><script>
-if (!window.__mplexLibrarySortBound) {{
-  window.__mplexLibrarySortBound = true;
-  document.addEventListener("change", event => {{
-    const select = event.target.closest?.("[data-library-sort]");
-    if (!select) return;
-    const url = new URL(window.location.href);
-    url.searchParams.set("sort", select.value);
-    url.searchParams.delete("offset");
-    const target = url.pathname + url.search + url.hash;
-    if (window.__mplexNavigate) window.__mplexNavigate(target);
-    else window.location.assign(target);
-  }});
-}}
-</script>"#
-    )
 }
 
 pub(crate) fn library_page_bounds(total: usize, offset: usize) -> (std::ops::Range<usize>, bool) {
@@ -5880,11 +4692,45 @@ pub(crate) async fn web_client(
             if response.status() != StatusCode::NOT_FOUND {
                 return response;
             }
-            missing_media_id = true;
-            query = WebPath {
-                library: query.library,
-                ..WebPath::default()
-            };
+            // A book id was not it either: an audiobook item id addresses
+            // its detail page, the same way a book id or media id does
+            // (@rules.harbinger.media_artwork_ids).
+            let audiobook_catalog =
+                crate::audiobookshelf::catalog::Catalog::load_async(&s).await;
+            let resolved = audiobook_catalog
+                .find_item(&id)
+                .and_then(|item| {
+                    audiobook_catalog
+                        .item_library(item)
+                        .map(|library| {
+                            let folder_index = library
+                                .folders
+                                .iter()
+                                .position(|folder| {
+                                    item.path
+                                        .starts_with(std::path::Path::new(&folder.full_path))
+                                })
+                                .unwrap_or(0);
+                            (library.source_index, folder_index, item.rel_path.clone())
+                        })
+                })
+                .map(|(source_index, folder_index, rel_path)| {
+                    WebPath {
+                        library: Some(source_index),
+                        folder: (folder_index > 0).then_some(folder_index),
+                        path: Some(rel_path),
+                        ..WebPath::default()
+                    }
+                });
+            if let Some(resolved) = resolved {
+                query = resolved;
+            } else {
+                missing_media_id = true;
+                query = WebPath {
+                    library: query.library,
+                    ..WebPath::default()
+                };
+            }
         }
     }
     if query.library.is_none() {
@@ -5931,11 +4777,6 @@ pub(crate) async fn web_client(
     });
     let library_top_level =
         relative.as_os_str().is_empty() && query.play.is_none() && query.episode.is_none();
-    let sort_toolbar = if library_top_level && query.library.is_some() {
-        library_sort_markup(library_kind.as_deref().unwrap_or("movie"), sort_mode)
-    } else {
-        String::new()
-    };
     let requested_path = match web_path(&s, &library_root, &relative).await {
         Ok(path) => path,
         Err(status) => return status.into_response(),
@@ -5969,7 +4810,7 @@ pub(crate) async fn web_client(
     } else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let audiobook_detail_item = if audiobook_request {
+    let mut audiobook_detail_item = if audiobook_request {
         let catalog = crate::audiobookshelf::catalog::Catalog::load_async(&s).await;
         catalog
             .find_item_path(
@@ -5982,6 +4823,15 @@ pub(crate) async fn web_client(
     } else {
         None
     };
+    // Opening an item page re-reads its stored metadata.json so edits show
+    // up immediately, without a catalog rebuild or restart.
+    if let Some(item) = audiobook_detail_item.as_mut() {
+        crate::audiobookshelf::catalog::refresh_item_metadata(
+            &s,
+            query.library.unwrap_or_default(),
+            item,
+        );
+    }
     let selected_relative = query
         .episode
         .as_deref()
@@ -5990,7 +4840,11 @@ pub(crate) async fn web_client(
         .or_else(|| direct_media_selection.then_some(requested_relative));
     if let Some(selected_relative) = selected_relative.as_deref() {
         match web_path(&s, &library_root, selected_relative).await {
-            Ok(path) if path.is_file() && web_media_type(&path).is_some() => {}
+            Ok(path)
+                if path.is_file()
+                    && (web_media_type(&path).is_some()
+                        || (library_kind.as_deref() == Some("images")
+                            && crate::harbinger::images::image_media_type(&path).is_some())) => {}
             _ => return StatusCode::NOT_FOUND.into_response(),
         }
     }
@@ -5999,6 +4853,16 @@ pub(crate) async fn web_client(
         && library_kind
             .as_deref()
             .is_some_and(|kind| kind == "movie" || kind == "tv");
+    // Photos get their own detail view (large image, EXIF, map) instead of a
+    // watch page or a folder listing.
+    let image_photo_item = (library_kind.as_deref() == Some("images"))
+        .then(|| selected_relative.as_ref())
+        .flatten()
+        .and_then(|selected| {
+            let path = library_root.join(selected);
+            media_index.iter().find(|media| media.path == path)
+        })
+        .cloned();
     let mut player_article = String::new();
     let mut watch_audio_summary = TrackSummary::default();
     let mut watch_subtitle_summary = TrackSummary::default();
@@ -6008,10 +4872,24 @@ pub(crate) async fn web_client(
         tv_episode_show_directory(&library_root, &selected_path)
     });
     let banner_directory = episode_banner_directory.unwrap_or_else(|| directory.clone());
-    let banner_relative = banner_directory
-        .strip_prefix(&library_root)
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|_| relative.clone());
+    let banner_group_matches = |media: &Media| {
+        let group_directory = tv_episode_show_directory(&library_root, &media.path)
+            .unwrap_or_else(|| {
+                let group_path = metadata_group_path(
+                    &library_root,
+                    &media.path,
+                    library_kind.as_deref().unwrap_or("movie"),
+                );
+                if group_path.is_file() {
+                    group_path.parent().unwrap_or(&group_path).to_path_buf()
+                } else {
+                    group_path
+                }
+            });
+        group_directory == banner_directory
+            || std::fs::canonicalize(&group_directory)
+                .is_ok_and(|canonical| canonical == banner_directory)
+    };
     let config_banner_exists = query.library.is_some_and(|library_index| {
         media_index
             .iter()
@@ -6020,37 +4898,31 @@ pub(crate) async fn web_client(
                     .as_ref()
                     .is_some_and(|library| media_in_library(media, library))
             })
+            .filter(|media| banner_group_matches(media))
             .any(|media| {
-                let group_directory = tv_episode_show_directory(&library_root, &media.path)
-                    .unwrap_or_else(|| {
-                        let group_path = metadata_group_path(
-                            &library_root,
-                            &media.path,
-                            library_kind.as_deref().unwrap_or("movie"),
-                        );
-                        if group_path.is_file() {
-                            group_path.parent().unwrap_or(&group_path).to_path_buf()
-                        } else {
-                            group_path
-                        }
-                    });
-                let group_matches_banner = group_directory == banner_directory
-                    || std::fs::canonicalize(&group_directory)
-                        .is_ok_and(|canonical| canonical == banner_directory);
-                if !group_matches_banner {
-                    return false;
-                }
                 let key = database_media_key(library_index + 1, &media.id);
                 config_metadata_sidecar_path(&s, &key)
                     .parent()
                     .is_some_and(|path| path.join("banner.jpg").is_file())
             })
     });
-    let pane_banner = if banner_directory.join(".hbgr/banner.jpg").is_file() || config_banner_exists
+    // The banner is addressed by a stable media id in the banner group
+    // (@rules.harbinger.media_artwork_ids).
+    let banner_media_id = media_index
+        .iter()
+        .filter(|media| {
+            library_config
+                .as_ref()
+                .is_some_and(|library| media_in_library(media, library))
+        })
+        .find(|media| banner_group_matches(media))
+        .map(|media| media.id.clone());
+    let pane_banner = if banner_media_id.is_some()
+        && (banner_directory.join(".hbgr/banner.jpg").is_file() || config_banner_exists)
     {
         format!(
             r#" style="background-size:cover;background-position:center;background-attachment:fixed;background-image:linear-gradient(180deg,rgba(17,24,39,.72),rgba(17,24,39,.96)),url('{}')""#,
-            artwork_url(&banner_relative, query.library, "banner")
+            item_artwork_url(&banner_media_id.unwrap(), "banner")
         )
     } else {
         String::new()
@@ -6108,7 +4980,9 @@ pub(crate) async fn web_client(
         let cover_url = if tv_show_view {
             group_cover_exists(&s, &media_index, &show_metadata_directory)
                 .await
-                .then(|| artwork_url(&relative, query.library, "cover"))
+                .then(|| representative_media_id(&media_index, &show_metadata_directory))
+                .flatten()
+                .map(|id| item_artwork_url(&id, "cover"))
         } else if tv_season_view {
             let season = query
                 .season
@@ -6129,10 +5003,6 @@ pub(crate) async fn web_client(
             } else {
                 tv_season_directory(&directory, season, &directory)
             };
-            let season_relative = season_directory
-                .strip_prefix(&library_root)
-                .unwrap_or(&relative)
-                .to_path_buf();
             let season_cover_exists = tokio::fs::metadata(season_directory.join(".hbgr/cover.jpg"))
                 .await
                 .is_ok();
@@ -6141,12 +5011,17 @@ pub(crate) async fn web_client(
                 .next()
                 .map(|component| PathBuf::from(component.as_os_str()))
                 .unwrap_or_default();
+            let show_directory = library_root.join(&show_relative);
             let show_cover_exists =
-                group_cover_exists(&s, &media_index, &library_root.join(&show_relative)).await;
+                group_cover_exists(&s, &media_index, &show_directory).await;
+            // Season/show covers are addressed by a media id in the group
+            // (@rules.harbinger.media_artwork_ids).
             if season_cover_exists {
-                Some(artwork_url(&season_relative, query.library, "cover"))
+                representative_media_id(&media_index, &season_directory)
+                    .map(|id| item_artwork_url(&id, "cover"))
             } else if show_cover_exists {
-                Some(artwork_url(&show_relative, query.library, "cover"))
+                representative_media_id(&media_index, &show_directory)
+                    .map(|id| item_artwork_url(&id, "cover"))
             } else {
                 None
             }
@@ -6277,7 +5152,25 @@ pub(crate) async fn web_client(
     let mut files = Vec::new();
     let virtual_tv_view =
         library_kind.as_deref() == Some("tv") && (tv_show_view || query.season.is_some());
-    if audiobook_detail_item.is_none() && !library_top_level && !virtual_tv_view {
+    // Top-level movie/TV library grids and folder browsing now render
+    // client-side from /api/web/library (Phase 4d). The in-page HTML grid
+    // remains only for the kinds that endpoint answers 404 for (books,
+    // audiobooks); watch pages and TV show/season views stay on the HTML path.
+    if library_kind
+        .as_deref()
+        .is_some_and(|kind| kind == "movie" || kind == "tv")
+        && !watch_page
+        && !tv_show_view
+        && !tv_season_view
+        && audiobook_detail_item.is_none()
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if audiobook_detail_item.is_none()
+        && image_photo_item.is_none()
+        && !library_top_level
+        && !virtual_tv_view
+    {
         let mut entries = match tokio::fs::read_dir(&directory).await {
             Ok(entries) => entries,
             Err(_) => return StatusCode::NOT_FOUND.into_response(),
@@ -6368,6 +5261,19 @@ pub(crate) async fn web_client(
             ),
         ));
         has_content = true;
+    }
+    if let Some(media) = image_photo_item.as_ref() {
+        if let Some(selected) = selected_relative.as_deref() {
+            items.push_str(&photo_view_page(
+                &s,
+                query.library,
+                query.folder,
+                media,
+                selected,
+            )
+            .await);
+            has_content = true;
+        }
     }
     let section_metadata = query
         .library
@@ -6619,15 +5525,15 @@ pub(crate) async fn web_client(
                         let (range, more) = library_page_bounds(items.len(), library_offset);
                         library_has_more = more;
                         for item in &items[range] {
-                            let Some((folder_index, item_relative)) =
-                                abs_library.folders.iter().enumerate().find_map(
-                                    |(index, folder)| {
-                                        item.path
-                                            .strip_prefix(std::path::Path::new(&folder.full_path))
-                                            .ok()
-                                            .map(|path| (index, path.to_path_buf()))
-                                    },
-                                )
+                            let Some(item_relative) = abs_library
+                                .folders
+                                .iter()
+                                .find_map(|folder| {
+                                    item.path
+                                        .strip_prefix(std::path::Path::new(&folder.full_path))
+                                        .ok()
+                                        .map(std::path::PathBuf::from)
+                                })
                             else {
                                 continue;
                             };
@@ -6648,7 +5554,6 @@ pub(crate) async fn web_client(
                                 item,
                                 &item_relative,
                                 library_index,
-                                (folder_index > 0).then_some(folder_index),
                                 progress,
                                 &related,
                             ));
@@ -6917,27 +5822,32 @@ pub(crate) async fn web_client(
             }
         }
         let include_audio = library_kind.as_deref() == Some("audiobooks");
-        let media_count = media_file_count(&directory, include_audio).await;
+        let media_count = media_file_count(&directory, include_audio, library_kind.as_deref())
+            .await;
         if media_count > 0 {
-            let preview = first_media_file(&directory, include_audio)
+            let preview = first_media_file(&directory, include_audio, library_kind.as_deref())
                 .await
                 .and_then(|path| path.strip_prefix(&library_root).ok().map(PathBuf::from));
-            let cover = sidecar_mode
+            let cover_id = (sidecar_mode
                 && tokio::fs::metadata(directory.join(".hbgr/cover.jpg"))
                     .await
-                    .is_ok();
-            let banner = sidecar_mode
+                    .is_ok())
+            .then(|| representative_media_id(&media_index, &directory))
+            .flatten();
+            let banner_id = (sidecar_mode
                 && tokio::fs::metadata(directory.join(".hbgr/banner.jpg"))
                     .await
-                    .is_ok();
+                    .is_ok())
+            .then(|| representative_media_id(&media_index, &directory))
+            .flatten();
             folder_cards.push_str(&folder_card(
                 &name,
                 &child_relative,
                 query.library,
                 query.folder,
                 preview.as_deref(),
-                cover,
-                banner,
+                cover_id.as_deref(),
+                banner_id.as_deref(),
                 None,
             ));
         }
@@ -7009,9 +5919,12 @@ pub(crate) async fn web_client(
                 .await
                 .is_ok()
             {
-                path.parent()
-                    .and_then(|parent| parent.strip_prefix(&library_root).ok())
-                    .map(|parent| artwork_url(parent, query.library, "cover"))
+                // The folder cover is addressed by a media id inside the folder
+                // (@rules.harbinger.media_artwork_ids).
+                path.parent().and_then(|parent| {
+                    representative_media_id(&media_index, parent)
+                        .map(|id| item_artwork_url(&id, "cover"))
+                })
             } else {
                 None
             };
@@ -7360,12 +6273,11 @@ pub(crate) async fn web_client(
     } else {
         format!(
             r#"<div class="standard-layout">
-  {heading}{info}{sort}
+  {heading}{info}
   <section class="library">{items}</section>
 </div>"#,
             heading = page_heading,
             info = info_panel,
-            sort = sort_toolbar,
             items = items
         )
     };
@@ -7719,7 +6631,9 @@ pub(crate) async fn web_client(
     document.querySelectorAll(".info-button").forEach(button => {{
       button.addEventListener("click", async () => {{
         infoContent.replaceChildren();
-        renderMarkerInfo(button);
+        // Only video watch pages carry skip markers; photo/file info
+        // buttons omit the Markers section.
+        if (button.hasAttribute("data-skip-markers")) renderMarkerInfo(button);
         const loadingRow = addInfoRow(infoContent, "Technical details", "Loading…");
         infoModal.showModal();
         try {{
@@ -8672,7 +7586,7 @@ pub(crate) async fn web_client(
       if (window.document.visibilityState !== "visible") return;
       refreshing = true;
       try {{
-        const response = await fetch(window.location.href, {{ cache: "no-store" }});
+        const response = await fetch(window.location.href, {{ cache: "no-store", headers: {{ "X-Harbinger-View": "1" }} }});
         if (!response.ok) {{
           window.__mplexShowConnected?.();
           if (response.status === 404) {{
@@ -8724,7 +7638,7 @@ pub(crate) async fn web_client(
         try {{
           const url = new URL(window.location.href);
           url.searchParams.set("offset", nextOffset);
-          const response = await fetch(url, {{ cache: "no-store" }});
+          const response = await fetch(url, {{ cache: "no-store", headers: {{ "X-Harbinger-View": "1" }} }});
           if (!response.ok) {{
             window.__mplexShowConnectionLost?.("Could not load more items.");
             return;
@@ -9129,6 +8043,19 @@ async fn group_cover_exists(
     }
 }
 
+/// First media id inside a group directory. Show, season, and folder
+/// artwork is addressed through this stable id rather than the directory
+/// path (@rules.harbinger.media_artwork_ids).
+fn representative_media_id(
+    media_index: &[Media],
+    group_directory: &std::path::Path,
+) -> Option<String> {
+    media_index
+        .iter()
+        .find(|media| media.path.starts_with(group_directory))
+        .map(|media| media.id.clone())
+}
+
 async fn tv_episode_overview(
     state: &AppState,
     root: &std::path::Path,
@@ -9353,126 +8280,306 @@ pub(crate) fn render_toml_value(value: &toml::Value) -> String {
     }
 }
 
-pub(crate) async fn web_artwork(
-    State(s): State<AppState>,
-    Query(query): Query<WebPath>,
-) -> Response {
-    let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(kind) = query
-        .kind
-        .as_deref()
-        .filter(|kind| matches!(*kind, "cover" | "banner"))
-    else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let root = selected_library_folder_root(&s, query.library, query.folder);
-    let requested_path = match web_path(&s, &root, &relative).await {
-        Ok(path) => path,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let library_index = query.library.unwrap_or_default();
-    let library = s
-        .config
-        .lock()
-        .ok()
-        .and_then(|config| config.libraries.get(library_index).cloned());
-    let Some(library) = library else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if is_audiobook_library(&library.kind) && kind == "cover" {
-        let catalog = crate::audiobookshelf::catalog::Catalog::load_async(&s).await;
-        let item = catalog.find_item_path(library_index, &relative, &root, &requested_path);
-        let Some(item) = item else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let cover = match item.cover_path.clone().filter(|path| path.is_file()) {
-            Some(cover) => Some(cover),
-            None => {
-                crate::audiobookshelf::catalog::spawn_embedded_cover_extraction(
-                    s.clone(),
-                    library_index,
-                    item.clone(),
-                );
-                None
-            }
-        };
-        if let Some(cover) = cover {
-            if let Ok(bytes) = tokio::fs::read(&cover).await {
-                let content_type = crate::audiobookshelf::catalog::image_content_type(&cover);
-                let cache_seconds = if query.version.is_some() {
-                    31_536_000
-                } else {
-                    300
-                };
-                return image_response(content_type, bytes, cache_seconds);
-            }
-        }
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let directory = if requested_path.is_dir() {
-        requested_path
-    } else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let media_index = media_snapshot(&s);
-    let group_media = media_index
-        .iter()
-        .filter(|media| media_in_library(media, &library))
-        .filter(|media| {
-            let group_directory =
-                tv_episode_show_directory(&root, &media.path).unwrap_or_else(|| {
-                    let group_path = metadata_group_path(&root, &media.path, &library.kind);
-                    if group_path.is_file() {
-                        group_path.parent().unwrap_or(&group_path).to_path_buf()
-                    } else {
-                        group_path
-                    }
-                });
-            group_directory == directory
-        })
-        .collect::<Vec<_>>();
-    let config_mode = s
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "config");
-    let mut paths = Vec::new();
-    if let Some(media) = group_media.first() {
-        let key = database_media_key(library_index + 1, &media.id);
-        paths.push(
-            config_metadata_sidecar_path(&s, &key)
-                .parent()
-                .unwrap_or(s.subtitle_checkpoints_dir.as_path())
-                .join(format!("{kind}.jpg")),
-        );
-    }
-    paths.push(directory.join(".hbgr").join(format!("{kind}.jpg")));
-    if !config_mode {
-        paths.reverse();
-    }
-    for path in paths {
-        if let Ok(bytes) = tokio::fs::read(&path).await {
-            let content_type = crate::audiobookshelf::catalog::image_content_type(&path);
-            return ([(header::CONTENT_TYPE, content_type)], bytes).into_response();
-        }
-    }
-    StatusCode::NOT_FOUND.into_response()
+#[derive(Deserialize)]
+pub(crate) struct ArtworkQuery {
+    #[serde(alias = "v")]
+    version: Option<i64>,
 }
 
+/// The single artwork route for every media kind (@rules.harbinger.media_artwork_ids).
+/// `:id` is a stable item id: a video media id, a book id, or an audiobook
+/// item id. A `?v=` version marks the URL immutable for long caching.
 pub(crate) async fn web_media_artwork(
     State(state): State<AppState>,
     Path((id, kind)): Path<(String, String)>,
+    Query(query): Query<ArtworkQuery>,
 ) -> Response {
+    let versioned = query.version.is_some();
+    // The photo kind serves the image itself (original or a large generated
+    // JPEG), not stored artwork, so it resolves before the filename switch.
+    if kind == "photo" {
+        return web_photo_original(&state, &id, versioned).await;
+    }
     let filename = match kind.as_str() {
         "cover" => "cover.jpg",
         "banner" => "banner.jpg",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    plex_artwork(&state, &id, filename).await
+    // Video media ids resolve through the shared Plex artwork source, which
+    // also covers show/season group sidecars.
+    if find_media(&state, &id).is_some() {
+        return plex_artwork(&state, &id, filename).await;
+    }
+    if kind == "cover" {
+        let book_catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        if let Some(book) = book_catalog.find_id(&id).cloned() {
+            return crate::books::api::book_cover_response(&book, versioned).await;
+        }
+        let audiobook_catalog = crate::audiobookshelf::catalog::Catalog::load_async(&state).await;
+        if let Some(item) = audiobook_catalog.find_item(&id) {
+            let source_index = audiobook_catalog
+                .item_library(item)
+                .map(|library| library.source_index)
+                .unwrap_or_default();
+            return audiobook_item_cover(&state, source_index, item, versioned).await;
+        }
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// Full-size photo for the web photo view. Browser-displayable formats
+/// (JPEG/PNG/WebP/GIF/AVIF) stream the original straight from the library
+/// folder; anything the browser cannot decode (HEIC, TIFF, ...) falls back
+/// to a large generated JPEG, then to the original bytes — no second copy is
+/// ever stored (`@rules.immich.immich_no_second_copy`).
+pub(crate) async fn web_photo_original(
+    state: &AppState,
+    id: &str,
+    versioned: bool,
+) -> Response {
+    let Some(media) = find_media(state, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some((_, library)) = media_library(state, &media) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !crate::harbinger::images::is_image_library(&library.kind) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let displayable = matches!(
+        media.mime.as_str(),
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/avif"
+    );
+    let (content_type, bytes) = if displayable {
+        let Ok(bytes) = tokio::fs::read(&media.path).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let mime = crate::harbinger::images::image_media_type(&media.path)
+            .map(|(_, mime)| mime)
+            .unwrap_or("image/jpeg");
+        (mime, bytes)
+    } else if let Some(bytes) = crate::harbinger::images::image_thumb_jpeg(state, &media, 2048)
+        .await
+    {
+        ("image/jpeg", bytes)
+    } else {
+        let Ok(bytes) = tokio::fs::read(&media.path).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        ("image/jpeg", bytes)
+    };
+    image_response(content_type, bytes, if versioned { 31_536_000 } else { 300 })
+}
+
+/// Render a photo EXIF value the way a caption would: `f/1.8`, `1/60 s`,
+/// `35 mm`. Whole numbers drop the decimal; sub-second exposures use the
+/// 1/N form.
+fn photo_exif_label(value: f64, unit: &str, inverse: bool) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return String::new();
+    }
+    if inverse && value < 1.0 {
+        return format!("1/{} {}", (1.0 / value).round(), unit);
+    }
+    if (value - value.round()).abs() < 0.05 {
+        format!("{} {}", value.round(), unit)
+    } else {
+        format!("{:.1} {}", value, unit)
+    }
+}
+
+/// Stable element id fragment for a label: "Focal length" → "focal-length".
+fn slugify_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .map(|word| word.to_lowercase())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Photo detail page for `?id=` on `images` libraries: the full-size image,
+/// an EXIF summary, and — when the photo carries GPS EXIF — an embedded
+/// Google map of where it was taken.
+async fn photo_view_page(
+    state: &AppState,
+    library_index: Option<usize>,
+    folder: Option<usize>,
+    media: &Media,
+    selected: &std::path::Path,
+) -> String {
+    let library_name = library_index
+        .and_then(|index| {
+            state
+                .config
+                .lock()
+                .ok()
+                .and_then(|config| config.libraries.get(index).map(|library| library.name.clone()))
+        })
+        .unwrap_or_else(|| "Photos".to_owned());
+    let info = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| crate::harbinger::images::image_info_read(&db, media));
+    let exif = info.as_ref().map(|info| &info.exif);
+    let exif_str = |key: &str| -> Option<String> {
+        exif.and_then(|exif| exif.get(key)).and_then(serde_json::Value::as_str).map(str::to_owned)
+    };
+    let exif_num = |key: &str| -> Option<f64> {
+        exif.and_then(|exif| exif.get(key)).and_then(serde_json::Value::as_f64)
+    };
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    if let Some(info) = info.as_ref() {
+        if info.taken_at > 0 {
+            if let Some(date) = chrono::DateTime::from_timestamp(info.taken_at, 0) {
+                rows.push(("Taken", date.format("%Y-%m-%d %H:%M").to_string()));
+            }
+        }
+    }
+    if let Some(value) = exif_str("camera") {
+        rows.push(("Camera", value));
+    }
+    if let Some(value) = exif_str("lens") {
+        rows.push(("Lens", value));
+    }
+    if let Some(value) = exif_num("aperture") {
+        rows.push(("Aperture", format!("f/{value:.1}")));
+    }
+    if let Some(value) = exif_num("shutterSeconds") {
+        let label = photo_exif_label(value, "s", true);
+        if !label.is_empty() {
+            rows.push(("Shutter", label));
+        }
+    }
+    if let Some(value) = exif_num("iso") {
+        if value > 0.0 {
+            rows.push(("ISO", format!("{}", value.round())));
+        }
+    }
+    if let Some(value) = exif_num("focalLengthMm") {
+        rows.push(("Focal length", photo_exif_label(value, "mm", false)));
+    }
+    if let Some(info) = info.as_ref() {
+        if info.width > 0 && info.height > 0 {
+            rows.push(("Dimensions", format!("{} × {}", info.width, info.height)));
+        }
+    }
+    rows.push(("File size", format_file_size(media.size)));
+    if !media.container.is_empty() {
+        rows.push(("Format", media.container.to_ascii_uppercase()));
+    }
+
+    let exif_rows = rows
+        .iter()
+        .map(|(label, value)| {
+            format!(
+                r#"<div class="photo-exif-row" id="photo-exif-{slug}"><dt>{label}</dt><dd>{value}</dd></div>"#,
+                slug = slugify_label(label),
+                label = html(label),
+                value = html(value),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+
+    // Embedded Google map when the photo's EXIF carries a GPS position.
+    let map_markup = match (exif_num("latitude"), exif_num("longitude")) {
+        (Some(latitude), Some(longitude))
+            if latitude.abs() <= 90.0 && longitude.abs() <= 180.0 =>
+        {
+            format!(
+                r#"<div class="photo-map" id="photo-view-map"><div class="photo-map-title" id="photo-view-map-title">Taken here</div><iframe id="photo-view-map-frame" title="Photo location" loading="lazy" referrerpolicy="no-referrer-when-downgrade" src="https://www.google.com/maps?q={},{}&z=15&amp;output=embed"></iframe></div>"#,
+                latitude, longitude
+            )
+        }
+        _ => String::new(),
+    };
+
+    let chips: Vec<String> = rows
+        .iter()
+        .filter(|(label, _)| matches!(*label, "Taken" | "Dimensions" | "File size"))
+        .take(3)
+        .map(|(label, value)| {
+            format!(
+                r#"<span id="photo-chip-{}" class="meta-chip tabular-nums">{}</span>"#,
+                slugify_label(label),
+                html(value)
+            )
+        })
+        .collect();
+    let chips = chips.join("");
+
+    let info_url = format!(
+        "/web/info?{}{}path={}",
+        library_index.map(|index| format!("library={index}&")).unwrap_or_default(),
+        folder.map(|index| format!("folder={index}&")).unwrap_or_default(),
+        url_encode(&selected.to_string_lossy().replace('\\', "/"))
+    );
+    let photo_url = item_artwork_url(&media.id, "photo");
+    let title = media.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| media.title.clone());
+    format!(
+        r#"<section class="photo-view" id="photo-view" data-media-id="{media_id}">
+  <header class="photo-view-header" id="photo-view-header">
+    <div class="photo-view-header-main">
+      <a class="photo-view-back" id="photo-view-back" data-spa-link href="{back_href}">‹ {library_name}</a>
+      <div class="photo-view-heading">
+        <h1 id="photo-view-title">{title}</h1>
+        <div class="meta-badges-row">{chips}</div>
+      </div>
+    </div>
+    <button type="button" id="photo-view-info" class="action-chip-btn info-button" data-info-url="{info_url}" aria-label="File information" title="File information"><span>File information</span></button>
+  </header>
+  <figure class="photo-view-stage" id="photo-view-stage">
+    <img id="photo-view-photo" src="{photo_url}" alt="{title}" decoding="async">
+  </figure>
+  <div class="photo-view-details" id="photo-view-details">
+    <dl class="photo-exif" id="photo-exif">{exif_rows}</dl>
+    {map_markup}
+  </div>
+</section>"#,
+        media_id = html(&media.id),
+        back_href = html(&format!("/?library={}", library_index.unwrap_or_default())),
+        library_name = html(&library_name),
+        title = html(&title),
+        chips = chips,
+        info_url = html(&info_url),
+        photo_url = html(&photo_url),
+        exif_rows = exif_rows,
+        map_markup = map_markup,
+    )
+}
+
+/// Stored cover for an audiobook item: sidecar cover first, then a cover
+/// extracted from the embedded audio metadata. Missing covers spawn the
+/// background extraction and 404 so the client falls back to a placeholder.
+async fn audiobook_item_cover(
+    state: &AppState,
+    library_index: usize,
+    item: &crate::audiobookshelf::catalog::Item,
+    versioned: bool,
+) -> Response {
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(state, library_index, item);
+    let cover = item
+        .cover_path
+        .clone()
+        .filter(|path| path.is_file())
+        .or_else(|| crate::audiobookshelf::scanner::stored_cover(&sidecar));
+    let Some(cover) = cover else {
+        crate::audiobookshelf::catalog::spawn_embedded_cover_extraction(
+            state.clone(),
+            library_index,
+            item.clone(),
+        );
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let cache_seconds = if versioned { 31_536_000 } else { 300 };
+    match tokio::fs::read(&cover).await {
+        Ok(bytes) => {
+            let content_type = crate::audiobookshelf::catalog::image_content_type(&cover);
+            image_response(content_type, bytes, cache_seconds)
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 pub(crate) async fn web_episode_artwork(
@@ -9589,6 +8696,109 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
                 }
             }
         }
+    } else if library
+        .as_ref()
+        .is_some_and(|library| library.kind == "images")
+        && crate::harbinger::images::image_media_type(&path).is_some()
+    {
+        // Photo file info: dimensions, taken date, EXIF camera/exposure
+        // data, and the GPS location — no ffprobe involved.
+        let media = media_snapshot(&s)
+            .iter()
+            .find(|media| {
+                media.path == path
+                    || media
+                        .path
+                        .strip_prefix(&root)
+                        .is_ok_and(|media_relative| media_relative == relative)
+            })
+            .cloned();
+        info["Title"] = serde_json::json!(path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| relative.to_string_lossy().into_owned()));
+        info["Files"] = serde_json::json!([{
+            "Path": path.to_string_lossy(),
+            "Size": media.as_ref().map(|media| media.size),
+            "Format": media.as_ref().map(|media| media.container.clone()),
+        }]);
+        if let Some(media) = media.as_ref() {
+            if let Some(image_info) = s
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| crate::harbinger::images::image_info_read(&db, media))
+            {
+                let exif = &image_info.exif;
+                let exif_str = |key: &str| -> Option<String> {
+                    exif.get(key).and_then(serde_json::Value::as_str).map(str::to_owned)
+                };
+                let exif_num = |key: &str| -> Option<f64> {
+                    exif.get(key).and_then(serde_json::Value::as_f64)
+                };
+                let mut photo = serde_json::Map::new();
+                if image_info.width > 0 && image_info.height > 0 {
+                    photo.insert(
+                        "Dimensions".to_owned(),
+                        serde_json::json!(format!(
+                            "{} × {}",
+                            image_info.width, image_info.height
+                        )),
+                    );
+                }
+                if image_info.taken_at > 0 {
+                    if let Some(taken) =
+                        chrono::DateTime::from_timestamp(image_info.taken_at, 0)
+                    {
+                        photo.insert(
+                            "Taken".to_owned(),
+                            serde_json::json!(taken.format("%Y-%m-%d %H:%M").to_string()),
+                        );
+                    }
+                }
+                if let Some(value) = exif_str("camera") {
+                    photo.insert("Camera".to_owned(), serde_json::json!(value));
+                }
+                if let Some(value) = exif_str("lens") {
+                    photo.insert("Lens".to_owned(), serde_json::json!(value));
+                }
+                if let Some(value) = exif_num("aperture") {
+                    photo.insert("Aperture".to_owned(), serde_json::json!(format!("f/{value:.1}")));
+                }
+                if let Some(value) = exif_num("shutterSeconds") {
+                    photo.insert(
+                        "Shutter".to_owned(),
+                        serde_json::json!(photo_exif_label(value, "s", true)),
+                    );
+                }
+                if let Some(value) = exif_num("iso").filter(|value| *value > 0.0) {
+                    photo.insert("ISO".to_owned(), serde_json::json!(value.round()));
+                }
+                if let Some(value) = exif_num("focalLengthMm") {
+                    photo.insert(
+                        "Focal length".to_owned(),
+                        serde_json::json!(photo_exif_label(value, "mm", false)),
+                    );
+                }
+                if !photo.is_empty() {
+                    info["Photo"] = serde_json::Value::Object(photo);
+                }
+                let location = match (exif_num("latitude"), exif_num("longitude")) {
+                    (Some(latitude), Some(longitude))
+                        if latitude.abs() <= 90.0 && longitude.abs() <= 180.0 =>
+                    {
+                        Some((latitude, longitude))
+                    }
+                    _ => None,
+                };
+                if let Some((latitude, longitude)) = location {
+                    info["Location"] = serde_json::json!({
+                        "Latitude": latitude,
+                        "Longitude": longitude,
+                    });
+                }
+            }
+        }
     } else if path.is_file() {
         let media = media_snapshot(&s)
             .iter()
@@ -9630,49 +8840,24 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
     Json(info).into_response()
 }
 
-pub(crate) fn artwork_url(
-    relative: &std::path::Path,
-    library: Option<usize>,
-    kind: &str,
-) -> String {
-    artwork_url_with_folder(relative, library, None, kind)
+/// Uniform artwork URL for any media item, addressed by its stable id
+/// (@rules.harbinger.media_artwork_ids): video media ids, book ids, and
+/// audiobook item ids all resolve through `/web/artwork/media/:id/:kind`.
+pub(crate) fn item_artwork_url(id: &str, kind: &str) -> String {
+    format!("/web/artwork/media/{}/{}", url_encode(id), kind)
 }
 
-pub(crate) fn artwork_url_with_version(
-    relative: &std::path::Path,
-    library: Option<usize>,
-    folder: Option<usize>,
-    kind: &str,
-    version: Option<i64>,
-) -> String {
-    let mut url = artwork_url_with_folder(relative, library, folder, kind);
-    if let Some(version) = version {
-        url.push_str(&format!("&v={version}"));
+pub(crate) fn item_artwork_url_with_version(id: &str, kind: &str, version: Option<i64>) -> String {
+    match version {
+        Some(version) => {
+            format!(
+                "/web/artwork/media/{}/{}?v={version}",
+                url_encode(id),
+                kind
+            )
+        }
+        None => item_artwork_url(id, kind),
     }
-    url
-}
-
-fn artwork_url_with_folder(
-    relative: &std::path::Path,
-    library: Option<usize>,
-    folder: Option<usize>,
-    kind: &str,
-) -> String {
-    let location_query = format!(
-        "{}{}",
-        library
-            .map(|index| format!("library={index}&"))
-            .unwrap_or_default(),
-        folder
-            .map(|index| format!("folder={index}&"))
-            .unwrap_or_default()
-    );
-    format!(
-        "/web/artwork?{}path={}&kind={}",
-        location_query,
-        url_encode(&relative.to_string_lossy()),
-        kind
-    )
 }
 
 pub(crate) fn web_client_item(
@@ -9902,37 +9087,41 @@ pub(crate) fn web_client_item(
     )
 }
 
+/// The fixed 639-1 language table shared by the HTML option builders and the
+/// settings JSON data layer.
+pub(crate) const TRANSLATION_LANGUAGES: &[(&str, &str)] = &[
+    ("ar", "Arabic"),
+    ("zh", "Chinese"),
+    ("cs", "Czech"),
+    ("da", "Danish"),
+    ("nl", "Dutch"),
+    ("en", "English"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("he", "Hebrew"),
+    ("hi", "Hindi"),
+    ("hu", "Hungarian"),
+    ("id", "Indonesian"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("no", "Norwegian"),
+    ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("ro", "Romanian"),
+    ("ru", "Russian"),
+    ("es", "Spanish"),
+    ("sv", "Swedish"),
+    ("th", "Thai"),
+    ("tr", "Turkish"),
+    ("uk", "Ukrainian"),
+    ("vi", "Vietnamese"),
+];
+
 pub(crate) fn translation_language_options(selected: &str) -> String {
-    [
-        ("ar", "Arabic"),
-        ("zh", "Chinese"),
-        ("cs", "Czech"),
-        ("da", "Danish"),
-        ("nl", "Dutch"),
-        ("en", "English"),
-        ("fi", "Finnish"),
-        ("fr", "French"),
-        ("de", "German"),
-        ("el", "Greek"),
-        ("he", "Hebrew"),
-        ("hi", "Hindi"),
-        ("hu", "Hungarian"),
-        ("id", "Indonesian"),
-        ("it", "Italian"),
-        ("ja", "Japanese"),
-        ("ko", "Korean"),
-        ("no", "Norwegian"),
-        ("pl", "Polish"),
-        ("pt", "Portuguese"),
-        ("ro", "Romanian"),
-        ("ru", "Russian"),
-        ("es", "Spanish"),
-        ("sv", "Swedish"),
-        ("th", "Thai"),
-        ("tr", "Turkish"),
-        ("uk", "Ukrainian"),
-        ("vi", "Vietnamese"),
-    ]
+    TRANSLATION_LANGUAGES
     .iter()
     .map(|(code, name)| {
         format!(
@@ -9941,24 +9130,6 @@ pub(crate) fn translation_language_options(selected: &str) -> String {
         )
     })
     .collect()
-}
-
-pub(crate) fn subtitle_language_options(selected: &str) -> String {
-    let mut options = format!(
-        "<option value=\"off\"{}>Off</option>",
-        if selected == "off" { " selected" } else { "" }
-    );
-    options.push_str(&translation_language_options(selected));
-    options
-}
-
-fn voice_language_options(selected: Option<&str>) -> String {
-    let mut options = format!(
-        "<option value=\"none\"{}>None</option>",
-        if selected.is_none() { " selected" } else { "" }
-    );
-    options.push_str(&translation_language_options(selected.unwrap_or("")));
-    options
 }
 
 pub(crate) fn app_shell_style() -> String {
@@ -10002,6 +9173,7 @@ main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; ma
     style.push_str(crate::harbinger::cross_reference::style());
     style.push_str("</style>");
     style.push_str(&universal_ui_style());
+    style.push_str(&format!("<style>{SPA_UI_CSS}</style>"));
     style
 }
 
@@ -10120,11 +9292,6 @@ pub(crate) fn sidebar_nav_for(
         false,
         &library_links,
     )
-}
-
-pub(crate) fn sidebar_nav_for_settings(state: &AppState, settings_tab: Option<&str>) -> String {
-    let library_links = sidebar_library_links(state, None);
-    sidebar_nav_markup(false, true, &library_links, settings_tab)
 }
 
 pub(crate) fn sidebar_library_links(state: &AppState, selected_library: Option<usize>) -> String {
@@ -10328,10 +9495,6 @@ if (!window.__mplexGlobalSearchBound) {
   });
 }
 </script>"##
-}
-
-fn global_search_markup() -> String {
-    global_topbar_markup()
 }
 
 pub(crate) fn breadcrumb_nav(
@@ -11074,17 +10237,26 @@ pub(crate) fn folder_card(
     library: Option<usize>,
     folder: Option<usize>,
     preview: Option<&std::path::Path>,
-    cover: bool,
-    banner: bool,
+    cover_id: Option<&str>,
+    banner_id: Option<&str>,
     progress: Option<f64>,
 ) -> String {
     folder_card_with_badge(
-        name, relative, library, folder, preview, cover, banner, progress, None, None,
+        name,
+        relative,
+        library,
+        folder,
+        preview,
+        cover_id,
+        banner_id,
+        progress,
+        None,
+        None,
     )
 }
 
 pub(crate) fn media_cover_url(media_id: &str) -> String {
-    format!("/web/artwork/media/{}/cover", url_encode(media_id))
+    item_artwork_url(media_id, "cover")
 }
 
 /// Serve image bytes with a short private cache. Versioned cover URLs may be
@@ -11656,7 +10828,6 @@ bindCardAction(fixMatchResults, "click", async event => {
     if (!response.ok) throw new Error(payload.error || "Could not save this match.");
     fixMatchDialog.close();
     if (window.__mplexRefresh) window.__mplexRefresh();
-    else window.location.reload();
   } catch (error) {
     select.disabled = false;
     if (error instanceof TypeError) {
@@ -11673,7 +10844,6 @@ bindCardAction(fixMatchDialog, "click", event => {
 });
 const refreshPage = () => {
   if (window.__mplexRefresh) window.__mplexRefresh();
-  else window.location.reload();
 };
 const chooseBookCover = async (source, file) => {
   const response = await fetch("/web/audiobook-cover/select", {
@@ -11856,7 +11026,6 @@ bindCardAction(document, "click", async event => {
       const error = resultUrl.searchParams.get("error");
       if (!response.ok || error) throw new Error(error || "Could not refresh metadata.");
       if (window.__mplexRefresh) window.__mplexRefresh();
-      else window.location.reload();
     } catch (error) {
       refreshMetadataButton.disabled = false;
       refreshMetadataButton.textContent = originalLabel;
@@ -12005,7 +11174,7 @@ bindCardAction(document, "click", async event => {
     if (continueGrid && !continueGrid.querySelector(".media-card")) {
       continueGrid.innerHTML = '<p class="note empty-state">Nothing to resume yet. Start watching something and it will appear here.</p>';
     }
-    if (action === "watched" && continueGrid) window.location.reload();
+    if (action === "watched" && continueGrid && window.__mplexRefresh) window.__mplexRefresh();
   } catch (_) {
     button.disabled = false;
     showFailure();
@@ -12235,8 +11404,8 @@ pub(crate) fn folder_card_with_badge(
     library: Option<usize>,
     folder: Option<usize>,
     preview: Option<&std::path::Path>,
-    cover: bool,
-    banner: bool,
+    cover_id: Option<&str>,
+    banner_id: Option<&str>,
     progress: Option<f64>,
     badge: Option<&str>,
     subtitle: Option<&str>,
@@ -12250,7 +11419,7 @@ pub(crate) fn folder_card_with_badge(
             .map(|index| format!("folder={index}&"))
             .unwrap_or_default()
     );
-    let preview_markup = if cover { None } else { preview }
+    let preview_markup = if cover_id.is_some() { None } else { preview }
         .map(|path| {
             format!(
                 r#"<video class="folder-preview-video" muted playsinline preload="auto" src="/web/stream?{}path={}" aria-label="Preview of {}"></video>"#,
@@ -12260,28 +11429,30 @@ pub(crate) fn folder_card_with_badge(
             )
         })
         .unwrap_or_default();
-    let artwork_markup = if cover {
-        format!(
-            r#"<img class="folder-cover" src="{}" alt="Cover for {}">"#,
-            artwork_url_with_folder(relative, library, folder, "cover"),
-            html(name)
-        )
-    } else {
-        String::new()
-    };
-    let fallback_icon = if cover || preview.is_some() {
+    // Folder artwork is addressed by a stable media id in the folder
+    // (@rules.harbinger.media_artwork_ids).
+    let artwork_markup = cover_id
+        .map(|id| {
+            format!(
+                r#"<img class="folder-cover" src="{}" alt="Cover for {}">"#,
+                item_artwork_url(id, "cover"),
+                html(name)
+            )
+        })
+        .unwrap_or_default();
+    let fallback_icon = if cover_id.is_some() || preview.is_some() {
         String::new()
     } else {
         r#"<span class="folder-preview-icon" aria-hidden="true">📁</span>"#.to_owned()
     };
-    let banner_style = if banner {
-        format!(
-            r#" style="background-image: linear-gradient(90deg, rgba(17,24,39,.45), rgba(17,24,39,.8)), url('{}')""#,
-            artwork_url_with_folder(relative, library, folder, "banner")
-        )
-    } else {
-        String::new()
-    };
+    let banner_style = banner_id
+        .map(|id| {
+            format!(
+                r#" style="background-image: linear-gradient(90deg, rgba(17,24,39,.45), rgba(17,24,39,.8)), url('{}')""#,
+                item_artwork_url(id, "banner")
+            )
+        })
+        .unwrap_or_default();
     let progress_markup = progress.map(media_progress_markup).unwrap_or_default();
     let badge_markup = badge
         .filter(|value| !value.is_empty())
@@ -12400,16 +11571,15 @@ fn audiobook_media_card(
     item: &crate::audiobookshelf::catalog::Item,
     relative: &std::path::Path,
     library: usize,
-    folder: Option<usize>,
     saved_progress: (i64, Option<i64>, bool),
     related: &str,
 ) -> String {
-    let folder_query = folder
-        .map(|index| format!("folder={index}&"))
-        .unwrap_or_default();
+    // The navigation id addresses the page (the same id that names the
+    // stored object directory); the stable id addresses the cover
+    // (@rules.harbinger.media_artwork_ids).
     let href = format!(
-        "/?library={library}&{folder_query}path={}",
-        url_encode(&relative.to_string_lossy())
+        "/?id={}",
+        url_encode(&crate::media_store::short_id(&item.id))
     );
     let mut details_parts = Vec::new();
     if !item.metadata.series.is_empty() {
@@ -12429,10 +11599,8 @@ fn audiobook_media_card(
         ));
     }
     let details = details_parts.join(" · ");
-    let cover_url = Some(artwork_url_with_version(
-        relative,
-        Some(library),
-        folder,
+    let cover_url = Some(item_artwork_url_with_version(
+        &item.id,
         "cover",
         item.cover_version,
     ));
@@ -12468,7 +11636,9 @@ fn audiobook_media_card(
     )
 }
 
-pub(crate) fn audiobook_description_html(value: &str) -> String {
+/// Sanitize a provider-supplied description so it can be rendered as HTML in
+/// the UI. Shared by audiobook detail pages and book overviews.
+pub(crate) fn description_html(value: &str) -> String {
     let mut sanitizer = ammonia::Builder::new();
     sanitizer
         .tags(std::collections::HashSet::from([
@@ -12517,10 +11687,10 @@ fn audiobook_detail(
 ) -> String {
     let book = &item.metadata;
     let folder_index = folder.unwrap_or_default();
-    let cover_url = Some(artwork_url_with_version(
-        relative,
-        Some(library),
-        folder,
+    // The item id addresses the cover through the uniform artwork route
+    // (@rules.harbinger.media_artwork_ids).
+    let cover_url = Some(item_artwork_url_with_version(
+        &item.id,
         "cover",
         item.cover_version,
     ));
@@ -12757,7 +11927,7 @@ fn audiobook_detail(
     } else {
         &item.description
     };
-    let description = audiobook_description_html(description_source);
+    let description = description_html(description_source);
     let first_track = tracks
         .first()
         .and_then(|track| track["url"].as_str())
@@ -12858,9 +12028,23 @@ fn web_media_type(path: &std::path::Path) -> Option<(&'static str, &'static str)
         .or_else(|| crate::audiobookshelf::catalog::audio_mime(path).map(|mime| ("audio", mime)))
 }
 
+/// Whether `path` is a browsable media file for a library of `kind`: image
+/// files for `images` libraries, video (plus audio for audiobook libraries)
+/// otherwise.
+fn web_library_media_type(kind: Option<&str>, include_audio: bool, path: &std::path::Path) -> bool {
+    match kind {
+        Some(kind) if crate::harbinger::images::is_image_library(kind) => {
+            crate::harbinger::images::image_media_type(path).is_some()
+        }
+        _ => web_media_type(path).is_some()
+            && (include_audio || media_type(path).is_some()),
+    }
+}
+
 pub(crate) async fn first_media_file(
     directory: &std::path::Path,
     include_audio: bool,
+    kind: Option<&str>,
 ) -> Option<PathBuf> {
     let mut pending = vec![directory.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -12874,9 +12058,7 @@ pub(crate) async fn first_media_file(
             let path = entry.path();
             let file_type = entry.file_type().await.ok()?;
             if file_type.is_file()
-                && (media_type(&path).is_some()
-                    || (include_audio
-                        && crate::audiobookshelf::catalog::audio_mime(&path).is_some()))
+                && web_library_media_type(kind, include_audio, &path)
             {
                 return Some(path);
             }
@@ -12890,7 +12072,11 @@ pub(crate) async fn first_media_file(
     None
 }
 
-pub(crate) async fn media_file_count(directory: &std::path::Path, include_audio: bool) -> usize {
+pub(crate) async fn media_file_count(
+    directory: &std::path::Path,
+    include_audio: bool,
+    kind: Option<&str>,
+) -> usize {
     let mut pending = vec![directory.to_path_buf()];
     let mut count = 0;
     while let Some(directory) = pending.pop() {
@@ -12908,9 +12094,7 @@ pub(crate) async fn media_file_count(directory: &std::path::Path, include_audio:
             if file_type.is_dir() {
                 pending.push(path);
             } else if file_type.is_file()
-                && (media_type(&path).is_some()
-                    || (include_audio
-                        && crate::audiobookshelf::catalog::audio_mime(&path).is_some()))
+                && web_library_media_type(kind, include_audio, &path)
             {
                 count += 1;
             }
@@ -12939,7 +12123,11 @@ pub(crate) async fn web_stream(
     let Ok(metadata) = tokio::fs::metadata(&path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((container, mime)) = web_media_type(&path) else {
+    // Image files stream their original bytes straight through (photo
+    // browsing); everything else stays a video/audio container.
+    let Some((container, mime)) =
+        web_media_type(&path).or_else(|| crate::harbinger::images::image_media_type(&path))
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if !metadata.is_file() {
@@ -13101,258 +12289,6 @@ pub(crate) async fn dashboard_stats(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-fn dashboard_styles() -> &'static str {
-    r##"
-#dashboard-status { display: inline-flex; align-items: center; gap: .65rem; margin: 0 0 1rem; padding: .5rem .8rem; border: 1px solid #26354a; border-radius: 999px; color: #bdebd1; background: rgba(18, 52, 38, .45); font-size: .82rem; }
-#dashboard-status.is-error { color: #ffd6dc; background: rgba(56, 29, 42, .55); }
-#dashboard-status.is-error .status-dot { background: #f87171; box-shadow: 0 0 0 .22rem rgba(248, 113, 113, .14); }
-.dashboard-stack { display: grid; gap: 1.1rem; } .chart-grid, .dashboard-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.1rem; } .dashboard-grid { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
-.metric-value { flex: 0 0 auto; color: #dbeafe; font-size: .88rem; font-weight: 700; text-align: right; }
-.dashboard-stack canvas { display: block; width: 100%; height: 170px; border: 1px solid #243248; border-radius: .6rem; background: #0a111e; }
-.dashboard-stack .legend { display: flex; flex-wrap: wrap; gap: 1rem; margin-top: .65rem; color: #93a4bd; font-size: .78rem; } .dashboard-stack .legend span::before { display: inline-block; width: .6rem; height: .6rem; margin-right: .4rem; border-radius: 50%; background: var(--legend-color); content: ""; }
-.dashboard-stack .stat-list { display: grid; gap: .75rem; margin: 0; } .dashboard-stack .stat-row { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; padding-bottom: .6rem; border-bottom: 1px solid #243248; } .dashboard-stack .stat-row:last-child { border-bottom: 0; padding-bottom: 0; } .dashboard-stack .stat-row dt { color: #98a6bb; font-size: .84rem; } .dashboard-stack .stat-row dd { margin: 0; color: #e8eef8; font-size: .95rem; font-weight: 700; text-align: right; }
-.dashboard-stack table { width: 100%; border-collapse: collapse; font-size: .84rem; } .dashboard-stack th, .dashboard-stack td { padding: .6rem .5rem; border-bottom: 1px solid #243248; text-align: left; vertical-align: top; } .dashboard-stack th { color: #93a4bd; font-size: .72rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; } .dashboard-stack td { color: #d7e0ee; } .dashboard-stack tbody tr:last-child td { border-bottom: 0; } .dashboard-stack .empty-note { margin: .5rem 0 0; color: #8fa0b8; font-size: .85rem; }
-.scan-progress-list { display: grid; gap: .8rem; }
-.scan-progress-row { display: grid; gap: .35rem; }
-.scan-progress-header { display: flex; justify-content: space-between; gap: 1rem; color: #cbd5e1; font-size: .82rem; }
-.scan-progress-bar { height: .55rem; overflow: hidden; border-radius: 999px; background: #1f2937; }
-.scan-progress-bar span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2563eb, #22c55e); transition: width .25s ease; }
-.scan-progress-total { margin-top: .35rem; padding-top: .8rem; border-top: 1px solid #243248; }
-@media (max-width: 900px) { .chart-grid, .dashboard-grid { grid-template-columns: 1fr; } }
-"##
-}
-
-fn dashboard_markup() -> &'static str {
-    r##"<div class="dashboard-stack">
-<section class="settings-card" aria-labelledby="dashboard-heading"><div class="section-heading"><div><h2 id="dashboard-heading">Server dashboard</h2><p class="section-description">Live resource use and background work on this server. Samples are collected once a second and retained for two minutes.</p></div></div><p id="dashboard-status" class="status-line" role="status" aria-live="polite"><span class="status-dot"></span><span id="dashboard-status-text">Connecting to the metrics feed…</span></p></section>
-<div class="chart-grid">
-<section class="settings-card" aria-labelledby="cpu-heading"><div class="section-heading"><div><h2 id="cpu-heading">Processor</h2><p class="section-description">Whole host versus the Harbinger process.</p></div><span id="dashboard-cpu-summary" class="metric-value">—</span></div><canvas id="dashboard-cpu-chart" role="img" aria-label="CPU usage over time"></canvas><div class="legend"><span style="--legend-color:#60a5fa">Host CPU</span><span style="--legend-color:#f472b6">Harbinger CPU</span></div></section>
-<section class="settings-card" aria-labelledby="memory-heading"><div class="section-heading"><div><h2 id="memory-heading">Memory</h2><p class="section-description">Host utilization and resident process memory.</p></div><span id="dashboard-memory-summary" class="metric-value">—</span></div><canvas id="dashboard-memory-chart" role="img" aria-label="Memory usage over time"></canvas><div class="legend"><span style="--legend-color:#60a5fa">Host memory</span><span style="--legend-color:#f472b6">Harbinger memory</span></div></section>
-<section class="settings-card" aria-labelledby="network-heading"><div class="section-heading"><div><h2 id="network-heading">Network traffic</h2><p class="section-description">Aggregate non-loopback receive and transmit rates.</p></div><span id="dashboard-network-summary" class="metric-value">—</span></div><canvas id="dashboard-network-chart" role="img" aria-label="Network traffic over time"></canvas><div class="legend"><span style="--legend-color:#4ade80">Received</span><span style="--legend-color:#fbbf24">Transmitted</span></div></section>
-<section class="settings-card" aria-labelledby="disk-heading"><div class="section-heading"><div><h2 id="disk-heading">Disk activity</h2><p class="section-description">Filesystem reads and writes, plus Harbinger's own disk I/O.</p></div><span id="dashboard-disk-summary" class="metric-value">—</span></div><canvas id="dashboard-disk-chart" role="img" aria-label="Disk activity over time"></canvas><div class="legend"><span style="--legend-color:#4ade80">Read</span><span style="--legend-color:#fbbf24">Write</span><span style="--legend-color:#f472b6">Harbinger read</span></div></section>
-</div>
-<section class="settings-card" aria-labelledby="scan-progress-heading"><div class="section-heading"><div><h2 id="scan-progress-heading">Scan progress</h2><p class="section-description">Processed items for each library currently scanning.</p></div></div><div id="dashboard-scan-progress" class="scan-progress-list"></div><p id="dashboard-scan-empty" class="empty-note">No library scan is currently running.</p></section>
-<div class="dashboard-grid">
-<section class="settings-card" aria-labelledby="activity-heading"><div class="section-heading"><div><h2 id="activity-heading">Active work</h2><p class="section-description">Library scans and intro/credit detection currently running.</p></div></div><table id="dashboard-activities-table"><thead><tr><th>Type</th><th>Item</th><th>Location</th><th>Elapsed</th></tr></thead><tbody id="dashboard-activities-body"></tbody></table><p id="dashboard-activities-empty" class="empty-note">No active scans or detection tasks.</p></section>
-<section class="settings-card" aria-labelledby="library-heading"><div class="section-heading"><div><h2 id="library-heading">Library</h2><p class="section-description">Configured content and stored skip markers.</p></div></div><dl class="stat-list"><div class="stat-row"><dt>Libraries</dt><dd id="dashboard-library-count">—</dd></div><div class="stat-row"><dt>Audiobooks</dt><dd id="dashboard-audiobook-count">—</dd></div><div class="stat-row"><dt>Movies</dt><dd id="dashboard-movie-count">—</dd></div><div class="stat-row"><dt>TV series</dt><dd id="dashboard-series-count">—</dd></div><div class="stat-row"><dt>Media items</dt><dd id="dashboard-media-count">—</dd></div><div class="stat-row"><dt>Stored markers</dt><dd id="dashboard-marker-count">—</dd></div><div class="stat-row"><dt>Markers added in 24h</dt><dd id="dashboard-marker-recent">—</dd></div><div class="stat-row"><dt>Last sample</dt><dd id="dashboard-updated">—</dd></div></dl></section>
-</div>
-<section class="settings-card" aria-labelledby="disks-heading"><div class="section-heading"><div><h2 id="disks-heading">Filesystems</h2><p class="section-description">Capacity of mounted disks visible to Harbinger.</p></div></div><table id="dashboard-disks-table"><thead><tr><th>Disk</th><th>Mount</th><th>Used</th><th>Capacity</th></tr></thead><tbody id="dashboard-disks-body"></tbody></table><p id="dashboard-disks-empty" class="empty-note">No filesystem information is available.</p></section>
-</div>
-"##
-}
-
-fn dashboard_script() -> &'static str {
-    r##"<script>
-(() => {
-  const status = document.querySelector("#dashboard-status");
-  const statusText = document.querySelector("#dashboard-status-text");
-  let timer = null;
-  let latest = null;
-
-  const formatBytes = value => {
-    const number = Number(value) || 0;
-    if (number < 1024) return `${Math.round(number)} B`;
-    const units = ["KiB", "MiB", "GiB", "TiB"];
-    let scaled = number / 1024;
-    let unit = 0;
-    while (scaled >= 1024 && unit < units.length - 1) { scaled /= 1024; unit += 1; }
-    return `${scaled.toFixed(scaled >= 10 ? 0 : 1)} ${units[unit]}`;
-  };
-  const formatRate = value => `${formatBytes(value)}/s`;
-  const formatPercent = value => `${(Number(value) || 0).toFixed(1)}%`;
-  const setStatus = (text, live) => {
-    if (!statusText || !status) return;
-    statusText.textContent = text;
-    status.classList.toggle("is-error", !live);
-  };
-
-  const charts = [
-    { id: "dashboard-cpu-chart", max: 100, lines: [{ key: "host_cpu_percent", color: "#60a5fa" }, { key: "process_cpu_percent", color: "#f472b6" }] },
-    { id: "dashboard-memory-chart", max: 100, lines: [{ key: "host_memory_percent", color: "#60a5fa" }, { key: "process_memory_bytes", color: "#f472b6", scale: "memory" }] },
-    { id: "dashboard-network-chart", max: "auto", lines: [{ key: "network_received_bytes_per_sec", color: "#4ade80" }, { key: "network_transmitted_bytes_per_sec", color: "#fbbf24" }] },
-    { id: "dashboard-disk-chart", max: "auto", lines: [{ key: "disk_read_bytes_per_sec", color: "#4ade80" }, { key: "disk_write_bytes_per_sec", color: "#fbbf24" }, { key: "process_disk_read_bytes_per_sec", color: "#f472b6" }] },
-  ];
-
-  const valueFor = (sample, line) => {
-    const value = Number(sample[line.key]) || 0;
-    return line.scale === "memory" && sample.host_memory_total_bytes > 0
-      ? (value / sample.host_memory_total_bytes) * 100
-      : value;
-  };
-
-  function drawCharts() {
-    if (!latest) return;
-    const series = latest.series || [];
-    for (const chart of charts) {
-      const canvas = document.querySelector(`#${chart.id}`);
-      if (!canvas) continue;
-      const context = canvas.getContext("2d");
-      if (!context) continue;
-      const ratio = window.devicePixelRatio || 1;
-      const width = canvas.clientWidth || 800;
-      const height = canvas.clientHeight || 170;
-      const pixelWidth = Math.round(width * ratio);
-      const pixelHeight = Math.round(height * ratio);
-      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-        canvas.width = pixelWidth;
-        canvas.height = pixelHeight;
-      }
-      context.setTransform(ratio, 0, 0, ratio, 0, 0);
-      context.clearRect(0, 0, width, height);
-      context.strokeStyle = "#243248";
-      context.lineWidth = 1;
-      for (let index = 0; index <= 4; index += 1) {
-        const y = Math.round((height - 1) * index / 4) + 0.5;
-        context.beginPath();
-        context.moveTo(0, y);
-        context.lineTo(width, y);
-        context.stroke();
-      }
-      if (series.length < 2) {
-        context.fillStyle = "#8091aa";
-        context.font = "13px system-ui, sans-serif";
-        context.fillText("Waiting for samples…", 12, height / 2);
-        continue;
-      }
-      let max = chart.max;
-      if (max === "auto") {
-        max = 1;
-        for (const sample of series) for (const line of chart.lines) max = Math.max(max, valueFor(sample, line));
-        max *= 1.15;
-      }
-      chart.lines.forEach(line => {
-        context.beginPath();
-        context.strokeStyle = line.color;
-        context.lineWidth = 2;
-        series.forEach((sample, index) => {
-          const x = (index / (series.length - 1)) * (width - 2) + 1;
-          const y = height - 1 - Math.min(valueFor(sample, line) / max, 1) * (height - 2);
-          if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
-        });
-        context.stroke();
-      });
-    }
-  }
-
-  function fillRows(tableBody, empty, rows) {
-    if (!tableBody || !empty) return;
-    tableBody.replaceChildren();
-    for (const values of rows) {
-      const row = document.createElement("tr");
-      for (const value of values) {
-        const cell = document.createElement("td");
-        cell.textContent = value;
-        row.append(cell);
-      }
-      tableBody.append(row);
-    }
-    empty.hidden = rows.length > 0;
-  }
-
-  function renderScans() {
-    const list = document.querySelector("#dashboard-scan-progress");
-    const empty = document.querySelector("#dashboard-scan-empty");
-    if (!list || !empty) return;
-    const scans = latest.scans || [];
-    list.replaceChildren();
-    const makeRow = (label, processed, total, totalRow) => {
-      const row = document.createElement("div");
-      row.className = totalRow ? "scan-progress-row scan-progress-total" : "scan-progress-row";
-      const header = document.createElement("div");
-      header.className = "scan-progress-header";
-      const name = document.createElement("span");
-      name.textContent = label;
-      const count = document.createElement("span");
-      count.textContent = `${processed} / ${total}`;
-      header.append(name, count);
-      const bar = document.createElement("div");
-      bar.className = "scan-progress-bar";
-      bar.setAttribute("role", "progressbar");
-      bar.setAttribute("aria-valuemin", "0");
-      bar.setAttribute("aria-valuemax", String(total));
-      bar.setAttribute("aria-valuenow", String(processed));
-      const fill = document.createElement("span");
-      fill.style.width = total > 0 ? `${Math.min(100, (processed / total) * 100)}%` : "0%";
-      bar.append(fill);
-      row.append(header, bar);
-      list.append(row);
-    };
-    let processed = 0;
-    let total = 0;
-    for (const scan of scans) {
-      const scanProcessed = Number(scan.processed) || 0;
-      const scanTotal = Number(scan.total) || 0;
-      processed += scanProcessed;
-      total += scanTotal;
-      makeRow(`${scan.library || "Library"} — ${scan.phase || "Scanning"}`, scanProcessed, scanTotal, false);
-    }
-    if (scans.length > 1) {
-      makeRow("All libraries", processed, total, true);
-    }
-    empty.hidden = scans.length > 0;
-  }
-
-  function render() {
-    if (!latest) return;
-    const current = latest.current || {};
-    const library = latest.library || {};
-    const setText = (selector, value) => { const element = document.querySelector(selector); if (element) element.textContent = value; };
-    setText("#dashboard-cpu-summary", `Host ${formatPercent(current.host_cpu_percent)} · App ${formatPercent(current.process_cpu_percent)}`);
-    setText("#dashboard-memory-summary", `Host ${formatPercent(current.host_memory_percent)} · ${formatBytes(current.process_memory_bytes)}`);
-    setText("#dashboard-network-summary", `↓ ${formatRate(current.network_received_bytes_per_sec)} · ↑ ${formatRate(current.network_transmitted_bytes_per_sec)}`);
-    setText("#dashboard-disk-summary", `↓ ${formatRate(current.disk_read_bytes_per_sec)} · ↑ ${formatRate(current.disk_write_bytes_per_sec)}`);
-    setText("#dashboard-library-count", String(library.libraries ?? 0));
-    setText("#dashboard-audiobook-count", String(library.audiobooks ?? 0));
-    setText("#dashboard-movie-count", String(library.movies ?? 0));
-    setText("#dashboard-series-count", String(library.series ?? 0));
-    setText("#dashboard-media-count", String(library.media_items ?? 0));
-    setText("#dashboard-marker-count", String(library.markers_total ?? 0));
-    setText("#dashboard-marker-recent", String(library.markers_last_24h ?? 0));
-    setText("#dashboard-updated", latest.generated_at ? new Date(latest.generated_at * 1000).toLocaleTimeString() : "—");
-
-    fillRows(
-      document.querySelector("#dashboard-activities-body"),
-      document.querySelector("#dashboard-activities-empty"),
-      (latest.activities || []).map(activity => [activity.kind, activity.title, activity.detail, `${activity.elapsed_seconds}s`]),
-    );
-    renderScans();
-    fillRows(
-      document.querySelector("#dashboard-disks-body"),
-      document.querySelector("#dashboard-disks-empty"),
-      (latest.disks || []).map(disk => [
-        disk.name || "Disk",
-        disk.mount_point || "—",
-        `${formatPercent(disk.used_percent)} used · ${formatBytes(disk.available_bytes)} free`,
-        formatBytes(disk.total_bytes),
-      ]),
-    );
-    drawCharts();
-  }
-
-  async function refresh() {
-    try {
-      const response = await fetch("/web/dashboard/stats", { cache: "no-store" });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      latest = await response.json();
-      render();
-      setStatus(`Live · updated ${new Date().toLocaleTimeString()}`, true);
-    } catch (error) {
-      setStatus("Connection lost · retrying", false);
-    }
-  }
-
-  window.__harbingerDashboardCleanup?.();
-  window.__harbingerDashboardCleanup = () => {
-    if (timer !== null) clearInterval(timer);
-    window.removeEventListener("resize", drawCharts);
-  };
-  window.addEventListener("resize", drawCharts);
-  refresh();
-  timer = setInterval(refresh, 2000);
-})();
-</script>"##
-}
-
 pub(crate) async fn web_index_redirect(
     headers: HeaderMap,
     surface: Option<axum::Extension<ListenerSurface>>,
@@ -13400,13 +12336,18 @@ pub(crate) async fn root_handler(
     if matches!(surface, Some(axum::Extension(ListenerSurface::Plex))) {
         return plex_root(&s).await;
     }
+    // An empty path param is not a media selection: the client router treats
+    // it as the (client-rendered) top-level grid, so serve the shell for it.
+    let has_media_selection = query.library.is_some()
+        || query.id.is_some()
+        || query.path.as_deref().is_some_and(|path| !path.is_empty())
+        || query.play.is_some()
+        || query.episode.is_some();
     if matches!(surface, Some(axum::Extension(ListenerSurface::Web))) {
-        return if query.library.is_some()
-            || query.id.is_some()
-            || query.path.is_some()
-            || query.play.is_some()
-            || query.episode.is_some()
-        {
+        if spa_shell_available(&headers) {
+            return spa_shell_response();
+        }
+        return if has_media_selection {
             timed_web_client(s, query, uri.to_string(), headers).await
         } else {
             home_client(State(s), query.search).await
@@ -13420,12 +12361,7 @@ pub(crate) async fn root_handler(
         || plex_query_value(&uri, "X-Plex-Token").is_some();
     if is_plex_client || is_plex_query {
         plex_root(&s).await
-    } else if query.library.is_some()
-        || query.id.is_some()
-        || query.path.is_some()
-        || query.play.is_some()
-        || query.episode.is_some()
-    {
+    } else if has_media_selection {
         timed_web_client(s, query, uri.to_string(), headers).await
     } else {
         home_client(State(s), query.search).await
@@ -13463,6 +12399,28 @@ pub(crate) fn users_exist(state: &AppState) -> bool {
             .ok()
         })
         .unwrap_or(false)
+}
+
+/// Verify a password against the Harbinger administrator hash. Shared by the
+/// web login and the Immich-compatible login (which asks for an email plus
+/// the account password).
+pub(crate) fn admin_password_valid(state: &AppState, password: &str) -> bool {
+    let Some(hash) = state.db.lock().ok().and_then(|db| {
+        db.query_row(
+            "SELECT password_hash FROM web_admin WHERE id = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    }) else {
+        return false;
+    };
+    let Ok(parsed) = PasswordHash::new(&hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
 }
 
 pub(crate) fn web_session_valid(state: &AppState, headers: &HeaderMap) -> bool {
@@ -13679,4 +12637,1449 @@ pub(crate) async fn stream_for_id(
         return StatusCode::NOT_FOUND.into_response();
     };
     stream_file(&media, method, headers, false).await
+}
+
+// ============================================================================
+// /api/web/* — JSON data layer for the client-side SPA
+//
+// The static shell (web/index.html) + web/app.js fetch these endpoints and
+// render the views client-side. The data is computed with the same catalog,
+// config, and cross-reference helpers as the legacy HTML paths so the two can
+// never disagree. The playback watch page is intentionally absent: it stays
+// on the in-page HTML path, and endpoints below answer 404 for it so the
+// client router falls back.
+// ============================================================================
+
+/// A photo's card subtitle: its EXIF taken date (date only — EXIF dates are
+/// camera-local and carry no timezone), or nothing when the file has not
+/// been indexed yet.
+fn photo_card_date(taken_at: i64) -> Option<String> {
+    (taken_at > 0)
+        .then(|| {
+            chrono::DateTime::from_timestamp(taken_at, 0)
+                .map(|date| date.format("%Y-%m-%d").to_string())
+                .unwrap_or_default()
+        })
+        .filter(|date| !date.is_empty())
+}
+
+/// Card JSON for a media item (movie/TV/episode) — the client-side counterpart
+/// of `media_card_render`.
+fn media_card_json(
+    state: &AppState,
+    media: &Media,
+    library: &ConfigLibrary,
+    metadata: Option<&serde_json::Value>,
+    image: Option<&crate::harbinger::images::ImageInfo>,
+    root: &std::path::Path,
+    library_index: usize,
+    show_remove_from_continue: bool,
+) -> serde_json::Value {
+    let folder_index = library
+        .folders
+        .iter()
+        .position(|folder| folder == root)
+        .unwrap_or_default();
+    let folder_query = (folder_index > 0)
+        .then(|| format!("folder={folder_index}&"))
+        .unwrap_or_default();
+    let tv = library.kind == "tv";
+    let href = if tv {
+        format!(
+            "/?{folder_query}id={}&view=show",
+            url_encode(&crate::media_store::short_id(&media.id))
+        )
+    } else {
+        format!(
+            "/?{folder_query}id={}",
+            url_encode(&crate::media_store::short_id(&media.id))
+        )
+    };
+    let title = if tv {
+        metadata
+            .and_then(|item| item.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                media
+                    .path
+                    .strip_prefix(root)
+                    .ok()?
+                    .components()
+                    .next()
+                    .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| media.title.clone())
+    } else {
+        metadata
+            .and_then(|item| item.get("title"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&media.title)
+            .to_owned()
+    };
+    let year = metadata
+        .and_then(|item| item.get("year"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(release_year)
+        .or_else(|| {
+            metadata
+                .and_then(|item| item.get("release_date"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(release_year)
+        })
+        .or_else(|| title_year(&title))
+        .or_else(|| title_year(&media.title));
+    let is_image = crate::harbinger::images::is_image_library(&library.kind);
+    let (subtitle, details) = if tv {
+        tv_episode_card_labels(root, &media.path, metadata)
+    } else if is_image {
+        // Photos have no release metadata: the EXIF taken date is their
+        // human-readable "when" on the card.
+        (image.and_then(|info| photo_card_date(info.taken_at)), None)
+    } else {
+        year.map(|year| year.to_string())
+            .map(|year| (Some(year), None))
+            .unwrap_or_default()
+    };
+    let related = if is_image {
+        // Photos are not video works: they never cross-reference movies.
+        Vec::new()
+    } else {
+        let identity = if tv {
+            let show_path = media
+                .path
+                .components()
+                .next()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            crate::harbinger::cross_reference::tv_identity(library_index, &show_path, &title, year)
+        } else {
+            crate::harbinger::cross_reference::movie_identity(
+                library_index,
+                &media.path.to_string_lossy(),
+                &title,
+                year,
+            )
+        };
+        crate::harbinger::cross_reference::links_for(state, &identity)
+    };
+    let progress = metadata.map(media_card_progress).unwrap_or_default();
+    let watched = progress >= 0.999;
+    let card_path = media
+        .path
+        .strip_prefix(root)
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| media.title.clone());
+    let watch_key = if tv {
+        media
+            .path
+            .components()
+            .next()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_else(|| card_path.clone())
+    } else {
+        card_path.clone()
+    };
+    let allow_metadata_actions = is_metadata_library(&library.kind);
+    let allow_cover_upload = !is_audiobook_library(&library.kind);
+    let metadata_action_path = if allow_metadata_actions {
+        let action_path = if tv {
+            media
+                .path
+                .components()
+                .next()
+                .map(|component| std::path::PathBuf::from(component.as_os_str()))
+                .unwrap_or_default()
+        } else {
+            media
+                .path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| media.path.clone())
+        };
+        serde_json::json!({
+            "library": library_index,
+            "path": action_path.to_string_lossy(),
+        })
+    } else {
+        serde_json::Value::Null
+    };
+    serde_json::json!({
+        "key": crate::media_store::short_id(&media.id),
+        "kind": if tv { "tv" } else if is_image { "image" } else { "media" },
+        "mediaId": media.id,
+        "href": href,
+        "title": title,
+        "subtitle": subtitle,
+        "details": details,
+        "cover": media_cover_url(&media.id),
+        "progress": progress,
+        "watched": watched,
+        "unwatched": null,
+        "library": library_index,
+        "folder": folder_index,
+        "path": card_path,
+        "watchScope": "item",
+        "watchKey": watch_key,
+        "actions": {
+            "info": true,
+            "watched": !is_image,
+            "removeFromContinue": show_remove_from_continue,
+            "setCover": allow_cover_upload,
+            "match": null,
+            "metadata": metadata_action_path,
+        },
+        "related": crate::harbinger::cross_reference::links_json(&related),
+    })
+}
+
+/// Card JSON for a TV show (top-level TV grid) — mirrors the show card in
+/// `web_client`.
+fn show_card_json(
+    state: &AppState,
+    show: &crate::harbinger::PlexTvShowGroup,
+    library: &ConfigLibrary,
+    section_metadata: &HashMap<String, serde_json::Value>,
+    library_index: usize,
+) -> Option<serde_json::Value> {
+    let representative = show.episodes.iter().max_by_key(|episode| {
+        section_metadata
+            .get(&episode.id)
+            .and_then(|metadata| metadata.get("mplex_last_viewed_at"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_default()
+    })?;
+    let source_root = library
+        .folders
+        .iter()
+        .find(|root| representative.path.starts_with(root))?;
+    let show_path = representative.path.strip_prefix(source_root).ok()?.components().next()?;
+    let show_path_buf = std::path::PathBuf::from(show_path.as_os_str());
+    let folder_index = library
+        .folders
+        .iter()
+        .position(|root| representative.path.starts_with(root))
+        .unwrap_or_default();
+    let folder_query = (folder_index > 0)
+        .then(|| format!("folder={folder_index}&"))
+        .unwrap_or_default();
+    let href = format!(
+        "/?{folder_query}id={}&view=show",
+        url_encode(&crate::media_store::short_id(&representative.id))
+    );
+    let progress = average_media_progress(&show.episodes, section_metadata);
+    let unwatched = unwatched_episode_count(
+        &show.episodes,
+        &library.folders,
+        section_metadata,
+    );
+    let season_count = show
+        .episodes
+        .iter()
+        .filter_map(|episode| {
+            library
+                .folders
+                .iter()
+                .find(|root| episode.path.starts_with(root))
+                .and_then(|root| tv_season_number(root, &episode.path))
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let season_label = format!(
+        "{season_count} season{}",
+        if season_count == 1 { "" } else { "s" }
+    );
+    let show_path_lossy = show_path_buf.to_string_lossy();
+    let show_year = section_metadata
+        .get(&representative.id)
+        .and_then(|metadata| {
+            metadata
+                .get("year")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    metadata
+                        .get("release_date")
+                        .and_then(serde_json::Value::as_str)
+                })
+        })
+        .and_then(release_year)
+        .or_else(|| title_year(&show.title));
+    let related = crate::harbinger::cross_reference::links_for(
+        state,
+        &crate::harbinger::cross_reference::tv_identity(
+            library_index,
+            &show_path_lossy,
+            &show.title,
+            show_year,
+        ),
+    );
+    Some(serde_json::json!({
+        "key": crate::media_store::short_id(&representative.id),
+        "kind": "show",
+        "mediaId": representative.id,
+        "href": href,
+        "title": show.title,
+        "subtitle": season_label,
+        "details": null,
+        "cover": media_cover_url(&representative.id),
+        "progress": progress,
+        "watched": unwatched == 0 && !show.episodes.is_empty(),
+        "unwatched": unwatched,
+        "library": library_index,
+        "folder": folder_index,
+        "path": show_path_buf.to_string_lossy().into_owned(),
+        "watchScope": "show",
+        "watchKey": show_path_lossy.into_owned(),
+        "actions": {
+            "info": true,
+            "watched": false,
+            "removeFromContinue": false,
+            "setCover": true,
+            "match": null,
+            "metadata": { "library": library_index, "path": show_path_buf.to_string_lossy() },
+        },
+        "related": crate::harbinger::cross_reference::links_json(&related),
+    }))
+}
+
+/// Folder card JSON — mirrors `folder_card`.
+fn folder_card_json(
+    name: &str,
+    relative: &std::path::Path,
+    library: Option<usize>,
+    folder: Option<usize>,
+    preview: Option<&std::path::Path>,
+    cover_id: Option<&str>,
+    banner_id: Option<&str>,
+    media_count: usize,
+) -> serde_json::Value {
+    let location_query = format!(
+        "{}{}",
+        library
+            .map(|index| format!("library={index}&"))
+            .unwrap_or_default(),
+        folder
+            .map(|index| format!("folder={index}&"))
+            .unwrap_or_default()
+    );
+    serde_json::json!({
+        "kind": "folder",
+        "name": name,
+        "href": format!("/?{}path={}", location_query, url_encode(&relative.to_string_lossy())),
+        "mediaCount": media_count,
+        "preview": preview.map(|path| {
+            format!(
+                "/web/stream?{}path={}",
+                location_query,
+                url_encode(&path.to_string_lossy())
+            )
+        }),
+        // Folder artwork is addressed by a media id in the folder
+        // (@rules.harbinger.media_artwork_ids).
+        "cover": cover_id.map(|id| item_artwork_url(id, "cover")),
+        "banner": banner_id.map(|id| item_artwork_url(id, "banner")),
+    })
+}
+
+/// Card JSON for an audiobook catalog item — mirrors `audiobook_media_card`.
+fn audiobook_card_json(
+    state: &AppState,
+    item: &crate::audiobookshelf::catalog::Item,
+    relative: &std::path::Path,
+    library_index: usize,
+    folder: Option<usize>,
+    saved_progress: (i64, Option<i64>, bool),
+) -> serde_json::Value {
+    // The navigation id addresses the page (the same id that names the
+    // stored object directory); the stable id addresses the cover
+    // (@rules.harbinger.media_artwork_ids).
+    let href = format!(
+        "/?id={}",
+        url_encode(&crate::media_store::short_id(&item.id))
+    );
+    let mut details_parts = Vec::new();
+    if !item.metadata.series.is_empty() {
+        details_parts.push(
+            item.metadata
+                .series
+                .iter()
+                .map(|series| series_display_label(series))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    if !item.metadata.narrators.is_empty() {
+        details_parts.push(format!(
+            "Narrated by {}",
+            item.metadata.narrators.join(", ")
+        ));
+    }
+    let details = details_parts.join(" · ");
+    let cover = item_artwork_url_with_version(&item.id, "cover", item.cover_version);
+    let (position, duration, watched) = saved_progress;
+    let progress = if watched {
+        1.0
+    } else {
+        match duration {
+            Some(duration) if duration > 0 => (position as f64 / duration as f64).clamp(0.0, 1.0),
+            _ => 0.0,
+        }
+    };
+    let related = crate::harbinger::cross_reference::links_for(
+        state,
+        &crate::harbinger::cross_reference::audiobook_identity(library_index, item),
+    );
+    serde_json::json!({
+        "key": crate::media_store::short_id(&item.id),
+        "kind": "audiobook",
+        "itemId": item.id,
+        "href": href,
+        "title": item.title,
+        "subtitle": item.author,
+        "details": (!details.is_empty()).then_some(details),
+        "cover": cover,
+        "progress": progress,
+        "watched": watched,
+        "unwatched": watched.then_some(0usize),
+        "library": library_index,
+        "folder": folder,
+        "path": relative.to_string_lossy().into_owned(),
+        "watchScope": "audiobook",
+        "watchKey": relative.to_string_lossy().into_owned(),
+        "actions": {
+            "info": true,
+            "watched": true,
+            "removeFromContinue": false,
+            "setCover": true,
+            "match": "audiobook",
+            "metadata": null,
+        },
+        "related": crate::harbinger::cross_reference::links_json(&related),
+    })
+}
+
+/// Live search results as JSON (video + books + audiobooks) — the
+/// client-side counterpart of `web_search_results_markup`.
+async fn web_api_search_results(
+    state: &AppState,
+    config: &Config,
+    media_index: &[Media],
+    metadata_by_library: &[HashMap<String, serde_json::Value>],
+    user_id: &str,
+    query: &str,
+) -> Vec<serde_json::Value> {
+    let needle = query.to_lowercase();
+    let mut results = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut seen_episodes = std::collections::HashSet::new();
+    let mut searchable_media = media_index.iter().collect::<Vec<_>>();
+    searchable_media.sort_by_key(|media| web_title_sort_key(&media.title));
+    for media in searchable_media {
+        let Some((library_index, library, root)) =
+            config.libraries.iter().enumerate().find_map(|(index, library)| {
+                if !library.enabled {
+                    return None;
+                }
+                let root = library
+                    .folders
+                    .iter()
+                    .find(|root| media.path.starts_with(*root))?;
+                media_in_library(media, library).then_some((index, library, root))
+            })
+        else {
+            continue;
+        };
+        let canonical_path =
+            std::fs::canonicalize(&media.path).unwrap_or_else(|_| media.path.clone());
+        if !seen_paths.insert(canonical_path) {
+            continue;
+        }
+        let metadata = metadata_by_library
+            .get(library_index)
+            .and_then(|items| items.get(&media.id));
+        let title = metadata
+            .and_then(|item| item.get("title").or_else(|| item.get("name")))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&media.title);
+        let original_title_matches = metadata
+            .and_then(|item| item.get("originalTitle"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|title| title.to_lowercase().contains(&needle));
+        if !title.to_lowercase().contains(&needle) && !original_title_matches {
+            continue;
+        }
+        if library.kind == "tv" {
+            if let Some(episode) = tv_episode_info(root, &media.path) {
+                let show = media
+                    .path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|path| path.components().next())
+                    .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if !seen_episodes
+                    .insert((library_index, show, episode.season, episode.episode))
+                {
+                    continue;
+                }
+            }
+        }
+        results.push(media_card_json(
+            state,
+            media,
+            library,
+            metadata,
+            None,
+            root,
+            library_index,
+            false,
+        ));
+    }
+    let book_catalog = crate::books::catalog::Catalog::load_async(state).await;
+    results.extend(crate::books::api::search_works_json(
+        state,
+        user_id,
+        query,
+        &book_catalog,
+    ));
+    let audiobook_catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
+    let progress_map = audiobook_progress_map(state);
+    for library in &audiobook_catalog.libraries {
+        for item in &library.items {
+            if !audiobook_item_matches(item, &needle) {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
+            if !seen_paths.insert(canonical) {
+                continue;
+            }
+            let (folder_index, relative) = library
+                .folders
+                .iter()
+                .enumerate()
+                .find_map(|(index, folder)| {
+                    item.path
+                        .strip_prefix(std::path::Path::new(&folder.full_path))
+                        .ok()
+                        .map(|path| (index, path.to_path_buf()))
+                })
+                .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
+            let saved_progress = progress_map.get(&item.id).copied().unwrap_or((0, None, false));
+            results.push(audiobook_card_json(
+                state,
+                item,
+                &relative,
+                library.source_index,
+                (folder_index > 0).then_some(folder_index),
+                saved_progress,
+            ));
+        }
+    }
+    results
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WebApiHomeQuery {
+    pub(crate) search: Option<String>,
+}
+
+/// `GET /api/web/home` — home page data: libraries, continue watching,
+/// recently added, and live search results.
+pub(crate) async fn api_web_home(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<WebApiHomeQuery>,
+) -> Response {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let media_index = media_snapshot(&state);
+    let metadata_by_library: Vec<HashMap<String, serde_json::Value>> = config
+        .libraries
+        .iter()
+        .enumerate()
+        .map(|(index, _)| plex_section_metadata(&state, index + 1))
+        .collect();
+
+    let mut libraries = Vec::new();
+    for (index, library) in config.libraries.iter().enumerate() {
+        if !library.enabled {
+            continue;
+        }
+        let artwork = library_artwork(&state, library, index)
+            .await
+            .map(|(cover, banner)| serde_json::json!({ "cover": cover, "banner": banner }))
+            .unwrap_or(serde_json::Value::Null);
+        libraries.push(serde_json::json!({
+            "id": index,
+            "name": library.name,
+            "kind": library.kind,
+            "label": library_kind_label(&library.kind),
+            "emoji": library_kind_emoji(&library.kind),
+            "href": format!("/?library={index}"),
+            "folders": library.folders.len(),
+            "artwork": artwork,
+        }));
+    }
+
+    let (continue_items, recent_items) =
+        home_shelves_data(&state, &config, &media_index[..]).await;
+    // Photos can surface on the home shelves; batch their EXIF taken dates
+    // once so the card subtitles don't fan out per item.
+    let home_image_ids: Vec<String> = continue_items
+        .iter()
+        .chain(recent_items.iter())
+        .filter(|item| config.libraries[item.library_index].kind == "images")
+        .map(|item| item.media.id.clone())
+        .collect();
+    let home_image_infos = crate::harbinger::images::image_info_batch(&state, &home_image_ids);
+    let continue_cards: Vec<serde_json::Value> = continue_items
+        .iter()
+        .map(|item| {
+            media_card_json(
+                &state,
+                &item.media,
+                &config.libraries[item.library_index],
+                metadata_by_library
+                    .get(item.library_index)
+                    .and_then(|items| items.get(&item.media.id)),
+                home_image_infos.get(&item.media.id),
+                &item.root,
+                item.library_index,
+                true,
+            )
+        })
+        .collect();
+    let mut recent_cards: Vec<serde_json::Value> = recent_items
+        .iter()
+        .map(|item| {
+            media_card_json(
+                &state,
+                &item.media,
+                &config.libraries[item.library_index],
+                metadata_by_library
+                    .get(item.library_index)
+                    .and_then(|items| items.get(&item.media.id)),
+                home_image_infos.get(&item.media.id),
+                &item.root,
+                item.library_index,
+                false,
+            )
+        })
+        .collect();
+    let user_id = crate::books::progress::web_user_id(&state, &headers);
+    if recent_cards.len() < crate::harbinger::WEB_HOME_SHELF_LIMIT {
+        recent_cards.extend(crate::books::api::recent_works_json(
+            &state,
+            &user_id,
+            crate::harbinger::WEB_HOME_SHELF_LIMIT - recent_cards.len(),
+        ));
+    }
+
+    let search = match query.search.as_deref().unwrap_or_default().trim() {
+        query if query.is_empty() => serde_json::Value::Null,
+        query => serde_json::json!({
+            "query": query,
+            "results": web_api_search_results(
+                &state,
+                &config,
+                &media_index[..],
+                &metadata_by_library,
+                &user_id,
+                query,
+            )
+            .await,
+        }),
+    };
+
+    Json(serde_json::json!({
+        "libraries": libraries,
+        "continueWatching": continue_cards,
+        "recentlyAdded": recent_cards,
+        "search": search,
+    }))
+    .into_response()
+}
+
+/// `GET /api/web/library` — library grid data for every media kind: movie
+/// top-level and folder browsing, TV show grid, book work grid, and audiobook
+/// item grid. Watch pages, readers, overviews, audiobook details, and TV
+/// show/season views answer 404 so the client router falls back to the
+/// in-page HTML path.
+pub(crate) async fn api_web_library(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(mut query): Query<WebPath>,
+) -> Response {
+    if query.play.is_some()
+        || query.episode.is_some()
+        || query.chapter.is_some()
+        || query.at.is_some()
+        || query.char_offset.is_some()
+        || query.last.is_some()
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if query.view.is_some() || query.season.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(id) = query.id.clone() {
+        // Media ids are watch pages, book ids belong to /api/web/books.
+        let _ = media_for_item_id(&s, &id);
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if query.library.is_none() {
+        query.library = s
+            .config
+            .lock()
+            .ok()
+            .and_then(|config| (!config.libraries.is_empty()).then_some(0));
+    }
+    let Some(library_index) = query.library else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(library) = s
+        .config
+        .lock()
+        .ok()
+        .and_then(|config| config.libraries.get(library_index).cloned())
+        .filter(|library| library.enabled)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let relative = match clean_relative_path(query.path.as_deref().unwrap_or("")) {
+        Some(path) => path,
+        None => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    if contains_hidden_component(&relative) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let sort_mode = crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref());
+    let offset = query.offset.unwrap_or(0);
+    match library.kind.as_str() {
+        "books" => {
+            return api_web_book_grid(
+                &s,
+                &headers,
+                &query,
+                &library,
+                library_index,
+                &relative,
+                sort_mode,
+                offset,
+            )
+            .await;
+        }
+        "audiobooks" => {
+            return api_web_audiobook_grid(
+                &s,
+                &query,
+                &library,
+                library_index,
+                sort_mode,
+                offset,
+            )
+            .await;
+        }
+        _ => {}
+    }
+    let tv = library.kind == "tv";
+    // Any TV path is a show or season view (HTML); only the TV top level is a grid.
+    if tv && !relative.as_os_str().is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let library_root = selected_library_folder_root(&s, Some(library_index), query.folder);
+    let requested_path = match web_path(&s, &library_root, &relative).await {
+        Ok(path) => path,
+        Err(status) => return status.into_response(),
+    };
+    if !requested_path.is_dir() {
+        // A movie file path is the watch page.
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let directory = requested_path;
+    let media_index = media_snapshot(&s);
+    let section_metadata = plex_section_metadata(&s, library_index + 1);
+    let sidecar_mode = s
+        .config
+        .lock()
+        .is_ok_and(|config| config.metadata_storage == "media");
+
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    let has_more: bool;
+
+    let media_sort_key = |item: &Media| {
+        let metadata = section_metadata.get(&item.id);
+        let title = metadata
+            .and_then(|metadata| metadata.get("title").or_else(|| metadata.get("name")))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&item.title);
+        let published = metadata.and_then(|metadata| {
+            metadata
+                .get("year")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    metadata
+                        .get("release_date")
+                        .and_then(serde_json::Value::as_str)
+                })
+        });
+        crate::harbinger::library_sort::LibrarySortKey::new(
+            title,
+            None,
+            item.metadata_revision as i64,
+            published,
+            metadata.map(media_card_progress).unwrap_or_default() >= 0.999,
+        )
+        .with_size(item.size)
+    };
+
+    if tv {
+        let mut media: Vec<&Media> = media_index
+            .iter()
+            .filter(|item| media_in_library(item, &library))
+            .collect();
+        let mut seen_paths = std::collections::HashSet::new();
+        media.retain(|item| seen_paths.insert(item.path.clone()));
+        crate::harbinger::library_sort::sort_items(&mut media, sort_mode, |item| {
+            media_sort_key(*item)
+        });
+        let mut shows = plex_tv_show_groups(
+            library_index + 1,
+            &library.folders,
+            media.iter().copied(),
+        );
+        crate::harbinger::library_sort::sort_items(&mut shows, sort_mode, |show| {
+            let representative = show.episodes.first();
+            let published = representative
+                .and_then(|episode| section_metadata.get(&episode.id))
+                .and_then(|metadata| {
+                    metadata
+                        .get("year")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            metadata
+                                .get("release_date")
+                                .and_then(serde_json::Value::as_str)
+                        })
+                });
+            crate::harbinger::library_sort::LibrarySortKey::new(
+                &show.title,
+                None,
+                show.episodes
+                    .iter()
+                    .map(|episode| episode.metadata_revision as i64)
+                    .max()
+                    .unwrap_or_default(),
+                published,
+                unwatched_episode_count(
+                    &show.episodes,
+                    &library.folders,
+                    &section_metadata,
+                ) == 0,
+            )
+            .with_size(show.episodes.iter().map(|episode| episode.size).sum())
+        });
+        let (range, more) = library_page_bounds(shows.len(), offset);
+        has_more = more;
+        for show in &shows[range] {
+            if let Some(card) =
+                show_card_json(&s, show, &library, &section_metadata, library_index)
+            {
+                items.push(card);
+            }
+        }
+    } else if relative.as_os_str().is_empty() {
+        let mut media: Vec<Media> = media_index
+            .iter()
+            .filter(|item| media_in_library(item, &library))
+            .cloned()
+            .collect();
+        let mut seen_paths = std::collections::HashSet::new();
+        media.retain(|item| seen_paths.insert(item.path.clone()));
+        let is_images = crate::harbinger::images::is_image_library(&library.kind);
+        // Photos: batch the library's EXIF index once so the sort keys (taken
+        // date, indexed date) and card subtitles don't fan out per item.
+        let image_infos: std::collections::HashMap<
+            String,
+            crate::harbinger::images::ImageInfo,
+        > = if is_images {
+            let ids: Vec<String> = media.iter().map(|item| item.id.clone()).collect();
+            crate::harbinger::images::image_info_batch(&s, &ids)
+        } else {
+            std::collections::HashMap::new()
+        };
+        if is_images {
+            crate::harbinger::library_sort::sort_items(&mut media, sort_mode, |item| {
+                let info = image_infos.get(&item.id);
+                let mut key = crate::harbinger::library_sort::LibrarySortKey::new(
+                    &item.title,
+                    None,
+                    info.map(|info| info.indexed_at).unwrap_or_default(),
+                    None,
+                    false,
+                )
+                .with_size(item.size);
+                // A photo's "publication" is its EXIF taken date (full
+                // timestamp, not a coarse year).
+                if let Some(taken_at) = info.filter(|info| info.taken_at > 0) {
+                    key.published = taken_at.taken_at;
+                }
+                key
+            });
+        } else {
+            crate::harbinger::library_sort::sort_items(&mut media, sort_mode, &media_sort_key);
+        }
+        let (range, more) = library_page_bounds(media.len(), offset);
+        has_more = more;
+        for media_item in &media[range] {
+            let Some(source_root) = library
+                .folders
+                .iter()
+                .find(|root| media_item.path.starts_with(root))
+            else {
+                continue;
+            };
+            items.push(media_card_json(
+                &s,
+                media_item,
+                &library,
+                section_metadata.get(&media_item.id),
+                image_infos.get(&media_item.id),
+                source_root,
+                library_index,
+                false,
+            ));
+        }
+    } else {
+        // Movie folder browsing: subfolder cards + media cards.
+        let mut directories = Vec::new();
+        let mut files = Vec::new();
+        let mut entries = match tokio::fs::read_dir(&directory).await {
+            Ok(entries) => entries,
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type().await else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let child_relative = relative.join(&name);
+            if file_type.is_dir() {
+                directories.push((name, child_relative));
+            } else if file_type.is_file()
+                && web_library_media_type(Some(library.kind.as_str()), false, &path)
+            {
+                files.push((child_relative, path));
+            }
+        }
+        directories.sort_by_key(|(name, _)| name.to_ascii_lowercase());
+        files.sort_by_key(|(relative, _)| relative.to_string_lossy().to_lowercase());
+        // Folders list first, then files, paginated one window at a time
+        // (`@rules.harbinger.library_infinite_scroll`).
+        let total = directories.len() + files.len();
+        let (range, more) = library_page_bounds(total, offset);
+        has_more = more;
+        let dir_total = directories.len();
+        let dir_end = range.end.min(dir_total);
+        let dir_range = range.start..dir_end;
+        let file_range = range.start.saturating_sub(dir_total)
+            ..range.end.saturating_sub(dir_total);
+        for (name, child_relative) in &directories[dir_range.clone()] {
+            let folder_path = directory.join(name);
+            let media_count =
+                media_file_count(&folder_path, false, Some(library.kind.as_str())).await;
+            if media_count == 0 {
+                continue;
+            }
+            let preview = first_media_file(&folder_path, false, Some(library.kind.as_str()))
+                .await
+                .and_then(|path| path.strip_prefix(&library_root).ok().map(PathBuf::from));
+            let cover_id = (sidecar_mode
+                && tokio::fs::metadata(folder_path.join(".hbgr/cover.jpg"))
+                    .await
+                    .is_ok())
+            .then(|| representative_media_id(&media_index, &folder_path))
+            .flatten();
+            let banner_id = (sidecar_mode
+                && tokio::fs::metadata(folder_path.join(".hbgr/banner.jpg"))
+                    .await
+                    .is_ok())
+            .then(|| representative_media_id(&media_index, &folder_path))
+            .flatten();
+            items.push(folder_card_json(
+                name,
+                child_relative,
+                Some(library_index),
+                query.folder,
+                preview.as_deref(),
+                cover_id.as_deref(),
+                banner_id.as_deref(),
+                media_count,
+            ));
+        }
+        for (child_relative, _path) in &files[file_range.clone()] {
+            if let Some(media) =
+                web_media_for_relative(&s, &library_root, child_relative).await
+            {
+                let source_root = library
+                    .folders
+                    .iter()
+                    .find(|root| media.path.starts_with(root))
+                    .unwrap_or(&library_root);
+                items.push(media_card_json(
+                    &s,
+                    &media,
+                    &library,
+                    section_metadata.get(&media.id),
+                    None,
+                    source_root,
+                    library_index,
+                    false,
+                ));
+            }
+        }
+    }
+
+    let mut breadcrumbs = Vec::new();
+    let prefix = format!("library={library_index}&");
+    let mut current = std::path::PathBuf::new();
+    for component in relative.components() {
+        if let std::path::Component::Normal(name) = component {
+            current.push(name);
+            breadcrumbs.push(serde_json::json!({
+                "label": name.to_string_lossy(),
+                "href": format!("/?{}path={}", prefix, url_encode(&current.to_string_lossy())),
+            }));
+        }
+    }
+
+    library_grid_response(&library, library_index, breadcrumbs, items, sort_mode, has_more, offset)
+}
+
+/// Shared JSON shape for every kind of /api/web/library grid answer.
+fn library_grid_response(
+    library: &ConfigLibrary,
+    library_index: usize,
+    breadcrumbs: Vec<serde_json::Value>,
+    items: Vec<serde_json::Value>,
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
+    has_more: bool,
+    offset: usize,
+) -> Response {
+    let options = crate::harbinger::library_sort::LibrarySort::options(&library.kind)
+        .iter()
+        .map(|option| option.value())
+        .collect::<Vec<_>>();
+    Json(serde_json::json!({
+        "view": "grid",
+        "library": { "id": library_index, "name": library.name, "kind": library.kind },
+        "breadcrumbs": breadcrumbs,
+        "items": items,
+        "sort": {
+            "current": sort_mode.value(),
+            "options": options,
+        },
+        "nextOffset": has_more.then(|| offset + crate::harbinger::WEB_LIBRARY_PAGE_SIZE),
+    }))
+    .into_response()
+}
+
+/// Book work grid: one card per work (shared editions), filterable by
+/// `?path=` prefix, author, series, and genre — the client-side counterpart
+/// of the retired HTML book grid.
+async fn api_web_book_grid(
+    s: &AppState,
+    headers: &HeaderMap,
+    query: &WebPath,
+    library: &ConfigLibrary,
+    library_index: usize,
+    relative: &std::path::Path,
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
+    offset: usize,
+) -> Response {
+    let catalog = crate::books::catalog::Catalog::load_async(s).await;
+    let user_id = crate::books::progress::web_user_id(s, headers);
+    let progress = crate::books::progress::progress_map(s, &user_id);
+    let prefix = relative.to_string_lossy().replace('\\', "/");
+    let author = query.author.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let series = query.series.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let genre = query.genre.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let mut works: Vec<Vec<&crate::books::catalog::Book>> = catalog
+        .works_for_library(library_index)
+        .into_iter()
+        .filter(|editions| {
+            let book = crate::books::api::display_edition(editions);
+            if !prefix.is_empty()
+                && !editions
+                    .iter()
+                    .any(|edition| edition.rel_path.starts_with(&prefix))
+            {
+                return false;
+            }
+            if let Some(author) = author {
+                if !crate::books::catalog::authors_compatible(
+                    book.author.as_deref(),
+                    Some(author),
+                ) {
+                    return false;
+                }
+            }
+            if let Some(series) = series {
+                let Some(book_series) = book.series.as_deref() else {
+                    return false;
+                };
+                let needle = crate::books::api::series_base(series).to_lowercase();
+                if !crate::books::api::series_base(book_series)
+                    .to_lowercase()
+                    .contains(&needle)
+                {
+                    return false;
+                }
+            }
+            if let Some(genre) = genre {
+                let needle = genre.to_lowercase();
+                if !book
+                    .genres
+                    .iter()
+                    .any(|value| value.to_lowercase().contains(&needle))
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    crate::harbinger::library_sort::sort_items(&mut works, sort_mode, |editions| {
+        let book = crate::books::api::display_edition(editions);
+        let reading = crate::books::api::work_progress(&progress, editions);
+        crate::harbinger::library_sort::LibrarySortKey::new(
+            &book.title,
+            book.author.as_deref(),
+            book.modified as i64,
+            book.published_year.as_deref(),
+            reading.is_some_and(|progress| progress.finished),
+        )
+        .with_size(book.size)
+    });
+    let (range, more) = library_page_bounds(works.len(), offset);
+    let items = works[range]
+        .iter()
+        .map(|editions| crate::books::api::work_card_json(s, &progress, editions))
+        .collect::<Vec<_>>();
+    library_grid_response(
+        library,
+        library_index,
+        Vec::new(),
+        items,
+        sort_mode,
+        more,
+        offset,
+    )
+}
+
+/// Audiobook item grid. `?path=` selects an item detail page and therefore
+/// 404s here so the client router falls back to the in-page HTML detail.
+async fn api_web_audiobook_grid(
+    s: &AppState,
+    query: &WebPath,
+    library: &ConfigLibrary,
+    library_index: usize,
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
+    offset: usize,
+) -> Response {
+    if query.path.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(s).await;
+    let Some(abs_library) = catalog
+        .libraries
+        .iter()
+        .find(|entry| entry.source_index == library_index)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let progress = audiobook_progress_map(s);
+    let author = query.author.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let series = query.series.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let genre = query.genre.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let mut items: Vec<&crate::audiobookshelf::catalog::Item> = abs_library
+        .items
+        .iter()
+        .filter(|item| {
+            let author_ok = author.is_none_or(|author| {
+                crate::books::catalog::authors_compatible(Some(&item.author), Some(author))
+            });
+            let series_ok = series.is_none_or(|series| {
+                item.metadata.series.iter().any(|value| {
+                    crate::books::api::series_base(value)
+                        .to_lowercase()
+                        .contains(&crate::books::api::series_base(series).to_lowercase())
+                })
+            });
+            let genre_ok = genre.is_none_or(|genre| {
+                let needle = genre.to_lowercase();
+                item.metadata.genres.iter().any(|value| {
+                    value.to_lowercase().contains(&needle)
+                }) || item.metadata.tags.iter().any(|value| value.to_lowercase().contains(&needle))
+            });
+            author_ok && series_ok && genre_ok
+        })
+        .collect();
+    crate::harbinger::library_sort::sort_items(&mut items, sort_mode, |item| {
+        let title = item
+            .metadata
+            .title
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&item.title);
+        let published = {
+            let year = item.metadata.published_year.trim();
+            let date = item.metadata.published_date.trim();
+            if !year.is_empty() {
+                Some(year)
+            } else if !date.is_empty() {
+                Some(date)
+            } else {
+                None
+            }
+        };
+        let watched = progress
+            .get(&item.id)
+            .is_some_and(|(_, _, watched)| *watched);
+        crate::harbinger::library_sort::LibrarySortKey::new(
+            title,
+            Some(&item.author),
+            item.added_ms,
+            published,
+            watched,
+        )
+        .with_size(item.size)
+    });
+    let (range, more) = library_page_bounds(items.len(), offset);
+    let cards = items[range].iter().map(|item| {
+        let (folder_index, relative) = abs_library
+            .folders
+            .iter()
+            .enumerate()
+            .find_map(|(index, folder)| {
+                item.path
+                    .strip_prefix(std::path::Path::new(&folder.full_path))
+                    .ok()
+                    .map(|path| (index, path.to_path_buf()))
+            })
+            .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
+        let saved = progress.get(&item.id).copied().unwrap_or((0, None, false));
+        audiobook_card_json(
+            s,
+            item,
+            &relative,
+            library_index,
+            (folder_index > 0).then_some(folder_index),
+            saved,
+        )
+    });
+    library_grid_response(
+        library,
+        library_index,
+        Vec::new(),
+        cards.collect(),
+        sort_mode,
+        more,
+        offset,
+    )
+}
+
+/// `GET /api/web/books/:library/:item` — book overview data. `:library` may
+/// be `auto` (or any non-numeric value), in which case the book id alone
+/// identifies the item.
+pub(crate) async fn api_web_book(
+    State(state): State<AppState>,
+    Path((library, item)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+    let Some(book) = catalog.find_id(&item).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Ok(library) = library.parse::<usize>() {
+        if book.library_index != library {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
+    let user_id = crate::books::progress::web_user_id(&state, &headers);
+    Json(crate::books::api::book_overview_json(&state, &catalog, &user_id, &book))
+        .into_response()
+}
+
+/// `GET /api/web/settings` — everything the tabbed settings views render.
+pub(crate) async fn api_web_settings(State(state): State<AppState>) -> Response {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let (
+        bilingual_enabled,
+        audio_primary,
+        audio_secondary,
+        subtitle_primary,
+        subtitle_secondary,
+    ) = effective_plex_language_settings(&state);
+    let users = state
+        .db
+        .lock()
+        .ok()
+        .map(|db| {
+            db.prepare(
+                "SELECT id, username, user_type, is_active FROM users
+                 ORDER BY user_type = 'admin' DESC, username COLLATE NOCASE",
+            )
+            .ok()
+            .map(|mut stmt| {
+                stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .ok()
+                .map(|rows| {
+                    rows.filter_map(Result::ok)
+                        .map(|(id, username, user_type, is_active)| {
+                            serde_json::json!({
+                                "id": id,
+                                "username": username.unwrap_or(id.clone()),
+                                "role": user_type,
+                                "active": is_active != 0,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+            })
+            .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let plex_pin = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| crate::plex::api::plex_auth_pin_id(&db, None))
+        .is_some();
+    // Same server_identity state the legacy settings page renders from:
+    // signed-in to Plex.tv, claiming/publication complete, last error.
+    let plex_status = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|connection| {
+            connection
+                .query_row(
+                    "SELECT plex_account_token IS NOT NULL, claimed, plex_last_error FROM server_identity WHERE id = 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, bool>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .ok()
+        })
+        .unwrap_or((false, false, None));
+    let tmdb_token_saved = config
+        .tmdb_bearer_token
+        .as_deref()
+        .is_some_and(|token| !token.trim().is_empty());
+    Json(serde_json::json!({
+        "server": {
+            "name": crate::harbinger::server_name(&state),
+            "metadataStorage": config.metadata_storage,
+        },
+        "plex": {
+            "authorized": plex_pin,
+            "signedIn": plex_status.0,
+            "claimed": plex_status.1,
+            "lastError": plex_status.2,
+        },
+        "languages": {
+            "bilingualSubtitles": bilingual_enabled,
+            "audioPrimary": audio_primary,
+            "audioSecondary": audio_secondary,
+            "subtitlePrimary": subtitle_primary,
+            "subtitleSecondary": subtitle_secondary,
+        },
+        "skipping": {
+            "intro": config.skip_intro_mode.as_str(),
+            "credits": config.skip_credits_mode.as_str(),
+            "markerDetection": config.marker_detection_enabled,
+        },
+        "logLevel": current_log_level().to_string(),
+        "tmdbTokenSaved": tmdb_token_saved,
+        "options": {
+            "languages": TRANSLATION_LANGUAGES
+                .iter()
+                .map(|(code, label)| serde_json::json!({ "value": code, "label": label }))
+                .collect::<Vec<_>>(),
+            "skipModes": [
+                serde_json::json!({ "value": "automatic", "label": "Automatic" }),
+                serde_json::json!({ "value": "manual", "label": "Manual" }),
+                serde_json::json!({ "value": "off", "label": "Off" })
+            ],
+            "logLevels": [
+                serde_json::json!({ "value": "error", "label": "Error" }),
+                serde_json::json!({ "value": "warn", "label": "Warning" }),
+                serde_json::json!({ "value": "info", "label": "Info" }),
+                serde_json::json!({ "value": "debug", "label": "Debug" }),
+                serde_json::json!({ "value": "trace", "label": "Trace" })
+            ],
+            "scanUnits": [
+                serde_json::json!({ "value": "seconds", "label": "seconds" }),
+                serde_json::json!({ "value": "minutes", "label": "minutes" }),
+                serde_json::json!({ "value": "hours", "label": "hours" })
+            ],
+            "libraryKinds": [
+                serde_json::json!({ "value": "movie", "label": "Movies", "emoji": "🎬" }),
+                serde_json::json!({ "value": "tv", "label": "TV Shows", "emoji": "📺" }),
+                serde_json::json!({ "value": "images", "label": "Images", "emoji": "🖼️" }),
+                serde_json::json!({ "value": "audiobooks", "label": "Audiobooks", "emoji": "🎧" }),
+                serde_json::json!({ "value": "books", "label": "Books", "emoji": "📚" }),
+                serde_json::json!({ "value": "other", "label": "Other", "emoji": "📁" })
+            ]
+        },
+        "libraries": config
+            .libraries
+            .iter()
+            .enumerate()
+            .map(|(id, library)| {
+                serde_json::json!({
+                    "id": id,
+                    "name": library.name,
+                    "kind": library.kind,
+                    "enabled": library.enabled,
+                    "folders": library.folders.iter().map(|folder| folder.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+                    "showRecentlyAdded": library.show_recently_added,
+                    "showContinueWatching": library.show_continue_watching,
+                    "scanEnabled": library.scan_enabled,
+                    "scanIntervalValue": library.scan_interval_value,
+                    "scanIntervalUnit": library.scan_interval_unit,
+                    "plexAgent": library.plex_agent,
+                    "plexScanner": library.plex_scanner,
+                    "plexLanguage": library.plex_language,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "users": users,
+    }))
+    .into_response()
 }

@@ -1215,29 +1215,32 @@ async fn settings_server_name_is_saved_and_advertised_to_plex_clients() {
 #[tokio::test]
 async fn settings_indicates_saved_tmdb_token_without_disclosing_it() {
     let fixture = fixture();
-    let initial = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
-    let initial_html = String::from_utf8(
-        to_bytes(initial.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let initial = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial: serde_json::Value = serde_json::from_slice(
+        &to_bytes(initial.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(initial_html.contains("No TMDB token is saved."));
+    assert_eq!(initial["tmdbTokenSaved"], false);
+    // The client renders both status strings from this flag.
+    let view_js = body_string(
+        send(&fixture.app, Method::GET, "/web/views/settings.js", Body::empty()).await,
+    )
+    .await;
+    assert!(view_js.contains("No TMDB token is saved."));
+    assert!(view_js.contains("TMDB token is saved."));
+    assert!(view_js.contains("Leave the field blank to keep it"));
 
     let secret = "tmdb-test-token-must-not-render";
     fixture.config.lock().unwrap().tmdb_bearer_token = Some(secret.to_owned());
-    let saved = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
-    let saved_html = String::from_utf8(
-        to_bytes(saved.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let saved = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved: serde_json::Value = serde_json::from_slice(
+        &to_bytes(saved.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(saved_html.contains("TMDB token is saved."));
-    assert!(saved_html.contains("Leave the field blank to keep it"));
-    assert!(!saved_html.contains(secret));
+    assert_eq!(saved["tmdbTokenSaved"], true);
+    assert!(!saved.to_string().contains(secret));
 }
 
 #[tokio::test]
@@ -1255,76 +1258,87 @@ async fn settings_logs_tab_displays_recent_events() {
     }
     assert!(streamed_lines.contains(&"event=http_request method=GET path=/settings".to_owned()));
     assert!(streamed_lines.contains(&"event=tmdb search finished".to_owned()));
-    let response = send(
+    let response = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let log_levels = settings["options"]["logLevels"].as_array().unwrap();
+    assert_eq!(log_levels[0]["value"], "error");
+    assert_eq!(log_levels.last().unwrap()["value"], "trace");
+
+    // The logs tab (search, reverse, copy, download, level, clear, live
+    // socket) renders client-side from the settings view module.
+    let view_js = body_string(
+        send(&fixture.app, Method::GET, "/web/views/settings.js", Body::empty()).await,
+    )
+    .await;
+    for needle in [
+        "id=\"settings-logs-search\"",
+        "id=\"settings-logs-reverse\"",
+        "id=\"settings-logs-copy\"",
+        "id=\"settings-logs-copy-status\"",
+        "id=\"settings-logs-download\"",
+        "href=\"/settings/logs/download\"",
+        "aria-label=\"Download log history\"",
+        "aria-label=\"Copy visible log entries\"",
+        "/settings/logs/level",
+        "id=\"settings-logs-level\"",
+        "Log level",
+        "id=\"settings-logs-clear\"",
+        "aria-label=\"Clear log\"",
+        "/settings/logs/clear",
+        "visibleLogLines.map(localLogLine)",
+        "navigator.clipboard?.writeText",
+        "\"log-timestamp\"",
+        "\"log-tag-source\"",
+        "const logTimestampPattern = /^(\\d\\d\\d\\d-\\d\\d-\\d\\d",
+        "\\[(TRC|DBG|INF|WRN|ERR)\\]",
+        "localLogTimestamp(parts[1], parts[2])",
+        "const threshold = levelThreshold(logLevelSelect.value)",
+        "lineLevelRank(line)",
+        "logLevelSelect.addEventListener(\"change\"",
+        "\"log-key\"",
+        "\"log-value\"",
+        "renderLogLines(visibleLogLines)",
+        "update.type === \"cleared\"",
+        "id=\"settings-logs-output\"",
+        "Reverse filter (show non-matching)",
+        "id=\"settings-logs-live\"",
+        "id=\"settings-logs-follow\"",
+        "id=\"settings-logs-pause\"",
+        "aria-label=\"Pause log updates\"",
+        "aria-pressed=\"false\"",
+        "classList.toggle(\"is-paused\", paused)",
+        "class=\"log-actions\"",
+        "class=\"log-search-field\"",
+        "const setLogPaused",
+        "if (!logsPaused) filterLogs();",
+        "/settings/logs/socket",
+    ] {
+        assert!(view_js.contains(needle), "logs view is missing {needle}");
+    }
+    assert!(!view_js.contains(">Refresh</a>"));
+
+    // Recent events reach the UI through the log download feed.
+    let download = send(
         &fixture.app,
         Method::GET,
-        "/settings?tab=logs",
+        "/settings/logs/download",
         Body::empty(),
     )
     .await;
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(body.contains("<h2 id=\"logs-heading\">Logs</h2>"));
-    assert!(!body.contains("<h1>Settings</h1>"));
-    assert!(body.contains("id=\"settings-logs-search\" type=\"search\""));
-    assert!(body.contains("id=\"settings-logs-reverse\" type=\"checkbox\""));
-    assert!(body.contains("id=\"settings-logs-copy\" type=\"button\""));
-    assert!(body.contains("id=\"settings-logs-copy-status\""));
-    assert!(body.contains("id=\"settings-logs-download\""));
-    assert!(body.contains("href=\"/settings/logs/download\""));
-    assert!(body.contains("aria-label=\"Download log history\""));
-    assert!(body.contains("aria-label=\"Copy visible log entries\""));
-    assert!(body.contains("action=\"/settings/logs/level\""));
-    assert!(body.contains("id=\"settings-logs-level\""));
-    assert!(body.contains("Log level"));
-    assert!(body.contains("id=\"settings-logs-clear\""));
-    assert!(body.contains("aria-label=\"Clear log\""));
-    assert!(body.contains("action=\"/settings/logs/clear\""));
-    assert!(body.contains("visibleLogLines.map(localLogLine)"));
-    assert!(body.contains("navigator.clipboard?.writeText"));
-    assert!(body.contains(".log-timestamp"));
-    assert!(body.contains(".log-tag-source"));
-    assert!(body.contains("const logTimestampPattern = /^(\\d\\d\\d\\d-\\d\\d-\\d\\d"));
-    assert!(body.contains("\\[(TRC|DBG|INF|WRN|ERR)\\]"));
-    assert!(body.contains("localLogTimestamp(parts[1], parts[2])"));
-    assert!(body.contains("const threshold = levelThreshold(logLevelSelect.value)"));
-    assert!(body.contains("lineLevelRank(line)"));
-    assert!(body.contains("logLevelSelect.addEventListener('change'"));
-    assert!(body.contains(".log-level-info"));
-    assert!(body.contains(".log-level-warn"));
-    assert!(body.contains(".log-level-error"));
-    assert!(body.contains(".log-key"));
-    assert!(body.contains(".log-value"));
-    assert!(body.contains("renderLogLines(visibleLogLines)"));
-    assert!(body.contains("update.type === 'cleared'"));
-    assert!(body.contains("span.textContent = text;"));
-    assert!(body.contains("id=\"settings-logs-output\""));
-    assert!(body.contains("Reverse filter (show non-matching)"));
-    assert!(body.contains("id=\"settings-logs-live\""));
-    assert!(body.contains("id=\"settings-logs-follow\""));
-    assert!(body.contains("id=\"settings-logs-pause\""));
-    assert!(body.contains("aria-label=\"Pause log updates\""));
-    assert!(body.contains("aria-pressed=\"false\""));
-    assert!(body.contains("classList.toggle('is-paused', paused)"));
-    assert!(body.contains(".log-icon-button.is-paused"));
-    assert!(body.contains("class=\"log-actions\""));
-    assert!(body.contains("class=\"log-search-field\""));
-    assert!(body.contains("title=\"Reverse filter (show non-matching)\""));
-    assert!(body.contains("> Reverse</label>"));
-    assert!(body.contains("const setLogPaused"));
-    assert!(body.contains("if (!logsPaused) filterLogs();"));
-    assert!(body.contains("/settings/logs/socket"));
-    assert!(!body.contains(">Refresh</a>"));
-    assert!(body.contains("<div class=\"settings-stack\" style=\"display:none\">"));
-    assert!(body.contains("event=http_request method=GET path=/settings"));
-    assert!(body.contains("event=tmdb search finished"));
-    assert!(!body.contains('\u{1b}'));
+    assert_eq!(download.status(), StatusCode::OK);
+    let download = body_string(download).await;
+    assert!(download.contains("event=http_request method=GET path=/settings"));
+    assert!(download.contains("event=tmdb search finished"));
+    assert!(!download.contains('\u{1b}'));
+
     let (_, log_snapshot) = super::recent_log_snapshot();
     assert!(log_snapshot.contains(&"event=http_request method=GET path=/settings".to_owned()));
     assert!(log_snapshot.contains(&"event=tmdb search finished".to_owned()));
-    assert!(body.contains("class=\"sidebar-settings-group\" open"));
-    assert!(body.contains("class=\"sidebar-sublink active\" href=\"/settings?tab=logs\""));
-    assert!(!body.contains("class=\"settings-tabs\""));
+
 }
 
 #[tokio::test]
@@ -1362,15 +1376,31 @@ async fn settings_logs_can_clear_the_in_memory_buffer() {
 }
 
 #[tokio::test]
-async fn library_refresh_updates_only_changed_cards() {
+async fn library_refresh_rerenders_the_view_from_json() {
+    // The SPA refreshes the library view by re-fetching /api/web/library and
+    // re-rendering it client-side (no server-side card diffing anymore).
     let fixture = fixture();
-    let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(body.contains("window.document.visibilityState !== \"visible\""));
-    assert!(body.contains("currentCard.outerHTML !== nextCard.outerHTML"));
-    assert!(body.contains("currentCard.replaceWith(nextCard)"));
-    assert!(body.contains("const currentCards = [...current.children]"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["view"], "grid");
+    assert!(!payload["items"].as_array().unwrap().is_empty());
+    let app_js = body_string(
+        send(&fixture.app, Method::GET, "/web/app.js", Body::empty()).await,
+    )
+    .await;
+    assert!(app_js.contains(
+        "window.__mplexRefresh = () => navigate(location.href, { push: false, keepScroll: true })"
+    ));
 }
 
 #[tokio::test]
@@ -1418,20 +1448,15 @@ async fn settings_logs_can_select_the_lowest_visible_level() {
         "/settings?tab=logs"
     );
     assert_eq!(super::current_log_level(), "trace");
-    let page = send(
-        &fixture.app,
-        Method::GET,
-        "/settings?tab=logs",
-        Body::empty(),
-    )
-    .await;
-    let body = to_bytes(page.into_body(), usize::MAX).await.unwrap();
-    let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(body.contains("Log level"));
-    assert!(body.contains("<option value=\"error\">Error</option>"));
-    assert!(body.contains("<option value=\"trace\" selected>Trace</option>"));
-    assert!(body.find("value=\"error\"").unwrap() < body.find("value=\"trace\"").unwrap());
-    assert!(body.contains("aria-label=\"Clear log\""));
+    let page = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page: serde_json::Value =
+        serde_json::from_slice(&to_bytes(page.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(page["logLevel"], "trace");
+    let levels = page["options"]["logLevels"].as_array().unwrap();
+    assert_eq!(levels[0]["value"], "error");
+    assert!(levels.iter().position(|level| level["value"] == "trace").unwrap()
+        > levels.iter().position(|level| level["value"] == "error").unwrap());
 
     let response = send_form(
         &fixture.app,
@@ -1442,16 +1467,10 @@ async fn settings_logs_can_select_the_lowest_visible_level() {
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(super::current_log_level(), "error");
-    let page = send(
-        &fixture.app,
-        Method::GET,
-        "/settings?tab=logs",
-        Body::empty(),
-    )
-    .await;
-    let body = to_bytes(page.into_body(), usize::MAX).await.unwrap();
-    let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(body.contains("<option value=\"error\" selected>Error</option>"));
+    let page = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    let page: serde_json::Value =
+        serde_json::from_slice(&to_bytes(page.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(page["logLevel"], "error");
 
     let response = send_form(
         &fixture.app,
@@ -1520,35 +1539,15 @@ async fn settings_can_rename_a_library() {
     let saved_config = std::fs::read_to_string(fixture.root.join("config/config.toml")).unwrap();
     assert!(saved_config.contains("My Films"));
 
-    let response = send(
-        &fixture.app,
-        Method::GET,
-        "/settings?library_renamed=true",
-        Body::empty(),
+    let response = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
-    .await;
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(body.contains("Library name saved."));
-    assert!(body.contains("value=\"My Films\" maxlength=\"64\""));
-    assert!(body.contains("action=\"/settings/libraries/0/save\""));
-    let settings_form_start = body.find("<form class=\"library-settings\"").unwrap();
-    let name_row = body.find("id=\"library-name-field-0\"").unwrap();
-    let folders_start = body.find("<section class=\"library-folders\"").unwrap();
-    assert!(settings_form_start < name_row && name_row < folders_start);
-    assert!(body.contains(
-        "name=\"name\" type=\"text\" form=\"library-settings-0\" value=\"My Films\" maxlength=\"64\" required"
-    ));
-    assert!(body.contains(".sidebar-collapsed .sidebar-brand { font-size: 1.25rem; }"));
-    assert!(body.contains(".sidebar-nav { display: flex; flex-wrap: wrap;"));
-    assert!(body.contains(
-        ".sidebar-chevron { margin-left: auto; color: #7f8ea3; transform: rotate(-90deg);"
-    ));
-    assert!(body.contains(".sidebar-subnav { display: grid; gap: .15rem;"));
-    assert!(body.contains("input, select, textarea { font-size: 16px; }"));
-    assert!(body.contains(
-        "id=\"library-save-0\" type=\"submit\" form=\"library-settings-0\">Save changes</button>"
-    ));
+    .unwrap();
+    let library = &settings["libraries"][0];
+    assert_eq!(library["id"], 0);
+    assert_eq!(library["name"], "My Films");
 }
 
 #[tokio::test]
@@ -1847,23 +1846,16 @@ async fn other_library_tile_falls_back_to_first_item_cover() {
     fixture.config.lock().unwrap().libraries[0].kind = "other".to_owned();
     std::fs::remove_file(fixture.root.join("media/.hbgr/cover.jpg")).unwrap();
 
-    let home = send(&fixture.app, Method::GET, "/", Body::empty()).await;
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
     assert_eq!(home.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(home.into_body(), usize::MAX)
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(home.into_body(), 1_000_000)
             .await
-            .unwrap()
-            .to_vec(),
+            .unwrap(),
     )
     .unwrap();
-    let card = body
-        .split("class=\"library-card\"")
-        .nth(1)
-        .unwrap()
-        .split("</a>")
-        .next()
-        .unwrap();
-    assert!(card.contains("/web/artwork/media/1-1/cover"));
+    let cover = &payload["libraries"][0]["artwork"]["cover"];
+    assert!(cover.to_string().contains("/web/artwork/media/1-1/cover"));
 }
 
 #[tokio::test]
@@ -1950,6 +1942,7 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
         .oneshot(
             Request::builder()
                 .uri("/?library=0&path=Example%20Show")
+                .header("X-Harbinger-View", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1964,7 +1957,9 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
     )
     .unwrap();
     assert!(body.contains("background-image:linear-gradient"));
-    assert!(body.contains("kind=banner"));
+    // @rules.harbinger.media_artwork_ids — the backdrop is id-addressed.
+    assert!(body.contains("/web/artwork/media/"));
+    assert!(body.contains("/banner"));
 
     let episode_app = build_web_listener_app(fixture.state.clone())
         .layer(axum::middleware::from_fn(inject_test_cookie));
@@ -1972,6 +1967,7 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
         .oneshot(
             Request::builder()
                 .uri("/?library=0&path=Example%20Show%2FSeason%2001&episode=Example%20Show%2FSeason%2001%2FExample.Show.S01E01.Pilot.mkv")
+                .header("X-Harbinger-View", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1985,7 +1981,8 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
             .to_vec(),
     )
     .unwrap();
-    assert!(episode_body.contains("kind=banner"));
+    assert!(episode_body.contains("/web/artwork/media/"));
+    assert!(episode_body.contains("/banner"));
     assert!(episode_body.contains("path=Example%20Show"));
 }
 
@@ -2012,7 +2009,7 @@ async fn hbweb_show_backdrop_main_tag_closes_its_style_attribute() {
     )
     .unwrap();
 
-    let expected_main = r#"<main style="background-size:cover;background-position:center;background-attachment:fixed;background-image:linear-gradient(180deg,rgba(17,24,39,.72),rgba(17,24,39,.96)),url('/web/artwork?library=0&path=Example%20Show&kind=banner')">"#;
+    let expected_main = r#"<main style="background-size:cover;background-position:center;background-attachment:fixed;background-image:linear-gradient(180deg,rgba(17,24,39,.72),rgba(17,24,39,.96)),url('/web/artwork/media/tv-0/banner')""#;
     assert!(
         body.contains(expected_main),
         "show backdrop main tag must close its style attribute so the backdrop stays valid CSS"
@@ -2182,105 +2179,47 @@ fn plex_registration_contract_accepts_local_http_with_remote_plex_direct_https()
 #[tokio::test]
 async fn settings_saves_and_validates_per_library_scan_schedule() {
     let fixture = fixture();
-    let page = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
-    let page = to_bytes(page.into_body(), usize::MAX).await.unwrap();
-    let page = String::from_utf8(page.to_vec()).unwrap();
-    assert!(page.contains("<div class=\"settings-stack\">"));
-    assert!(page.contains("id=\"settings-page-header\""));
-    assert!(page.contains("id=\"settings-page-title\">Server Settings</h1>"));
-    assert!(page.contains("data-settings-tab=\"libraries\""));
-    assert!(page.contains("id=\"open-add-library\""));
-    assert!(page.contains("id=\"add-library-dialog\""));
-    assert!(page.contains("id=\"sec-server\" data-section=\"server\""));
-    assert!(page.contains("id=\"sec-metadata\" data-section=\"metadata\""));
-    assert!(page.contains("id=\"language-settings\" data-section=\"playback\""));
-    assert!(page.contains("id=\"skip-settings\" data-section=\"playback\""));
-    assert!(page.contains("<div class=\"section-content\" id=\"plex-section-content\">"));
-    assert!(!page.contains("class=\"settings-stack\" style=\"<div"));
-    assert!(page.contains("name=\"scan_interval_value\" min=\"1\" value=\"5\""));
-    assert!(page.contains("<option value=\"minutes\" selected>minutes</option>"));
-    let library_start = page
-        .find("<details class=\"library-card\" id=\"library-card-0\" data-library-id=\"0\">")
-        .unwrap();
-    let library_end = page[library_start..].find("</div>\n</details>").unwrap() + library_start;
-    let library_markup = &page[library_start..library_end];
-    let settings_form_start = library_markup
-        .find("<form class=\"library-settings\"")
-        .unwrap();
-    let scan_settings = library_markup
-        .find("<div class=\"library-panel library-scan-settings\"")
-        .unwrap();
-    let scan_actions = library_markup
-        .find("<div class=\"library-panel library-scan-actions\"")
-        .unwrap();
-    let add_folder = library_markup
-        .find("id=\"library-add-folder-summary-0\">Add folder</summary>")
-        .unwrap();
-    let scan = library_markup.find(">Scan metadata</button>").unwrap();
-    let scan_files = library_markup.find(">Scan files</button>").unwrap();
-    let force_scan = library_markup
-        .find(">Force scan &amp; detect</button>")
-        .unwrap();
-    let force_metadata = library_markup.find(">Force metadata</button>").unwrap();
-    let folders_section = library_markup
-        .find("<section class=\"library-folders\"")
-        .unwrap();
-    let folders_heading = library_markup
-        .find("id=\"library-folders-label-0\"")
-        .unwrap();
-    let folder_list = library_markup
-        .find("<ul class=\"library-folder-list\" id=\"library-folder-list-0\">")
-        .unwrap();
-    let delete = library_markup.find("class=\"library-delete\"").unwrap();
-    let save = library_markup
-        .find("id=\"library-save-0\" type=\"submit\" form=\"library-settings-0\">Save changes</button>")
-        .unwrap();
-    assert!(settings_form_start < scan_settings);
-    assert!(
-        scan_settings < scan_actions
-            && scan_actions < scan
-            && scan < scan_files
-            && scan_files < force_scan
-            && force_scan < force_metadata
+    let response = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let library = &settings["libraries"][0];
+    assert_eq!(library["scanIntervalValue"], 5);
+    assert_eq!(library["scanIntervalUnit"], "minutes");
+    assert_eq!(library["scanEnabled"], true);
+    let scan_units = settings["options"]["scanUnits"].as_array().unwrap();
+    assert_eq!(
+        scan_units
+            .iter()
+            .map(|unit| unit["value"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["seconds", "minutes", "hours"]
     );
-    assert!(force_metadata < folders_section);
-    assert!(library_markup.contains("id=\"library-scan-actions-0\""));
-    assert!(library_markup
-        .contains("class=\"library-scan-action-buttons\" id=\"library-scan-action-buttons-0\""));
-    assert!(
-        folders_section < folders_heading
-            && folders_heading < add_folder
-            && add_folder < folder_list
-    );
-    assert!(folder_list < delete && delete < save);
-    assert_eq!(library_markup.matches(">Save changes</button>").count(), 1);
-    assert!(!library_markup.contains("Save scan schedule"));
-    assert!(!library_markup.contains("Save Home sections"));
-    assert!(library_markup.contains("id=\"library-footer-0\""));
-    assert!(library_markup.contains("id=\"library-delete-form-0\""));
-    assert!(library_markup.contains("form=\"library-settings-0\" formmethod=\"post\" formaction=\"/settings/libraries/0/scan\" formnovalidate"));
-    assert!(library_markup.contains("formaction=\"/settings/libraries/0/scan-files\""));
-    assert!(library_markup.contains("formaction=\"/settings/libraries/0/scan-files?force=true\""));
-    assert!(library_markup.contains("formaction=\"/settings/libraries/0/scan?force=true\""));
-    assert!(page.contains("formaction=\"/settings/scan?force=true\""));
-    assert!(page.contains(".library-add-folder[open] > summary::before { content: \"+\"; }"));
-    assert!(library_markup.contains("action=\"/settings/folders/remove\""));
-    assert!(library_markup.contains("name=\"folder_index\""));
-    assert!(library_markup.contains("Remove folder</button>"));
-    assert!(library_markup.contains(
-        "onclick=\"this.form.reset();this.closest('details').open=false\">Cancel</button>"
-    ));
-    assert!(library_markup.contains("onsubmit=\"return confirm('Remove this folder from the library? Media files will not be deleted.')\""));
-
-    assert!(library_markup.contains("data-settings-delete=\"folder\""));
-    assert!(library_markup.contains("data-settings-delete=\"library\""));
-    assert!(page.contains("Store metadata with media"));
-    assert!(page.contains("Store metadata in config folder"));
-    assert!(page.contains("Both options use the same .hbgr sidecar format"));
-    assert!(!page.contains("SQLite database"));
-    assert!(page.contains("X-Mplex-Async"));
-    assert!(page.contains("currentList.replaceWith(nextList)"));
-    assert!(page.contains("window.scrollTo(0, scrollTop)"));
+    // The library card chrome (scan actions, folders, delete, save) ships in
+    // the client settings module.
+    let view_js = body_string(
+        send(&fixture.app, Method::GET, "/web/views/settings.js", Body::empty()).await,
+    )
+    .await;
+    for needle in [
+        "library-scan-metadata-",
+        "library-scan-files-force-",
+        "/settings/libraries/${i}/scan",
+        "library-add-folder-form-",
+        "action=\"/settings/folders/remove\"",
+        "Remove folder",
+        "library-delete-form-",
+        "library-save-${i}",
+        "open-add-library",
+        "Store metadata with media",
+        "Store metadata in config folder",
+        "X-Mplex-Async",
+        "window.scrollTo(0, scrollTop)",
+    ] {
+        assert!(view_js.contains(needle), "settings view is missing {needle}");
+    }
 
     let saved = fixture
         .app
@@ -2494,11 +2433,8 @@ async fn forced_scan_all_libraries_reports_forced_mode() {
     let location = response.headers()[header::LOCATION].to_str().unwrap();
     assert!(location.contains("force=true"));
 
-    let response = send(&fixture.app, Method::GET, location, Body::empty()).await;
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(body.contains("Forced scan all libraries; found"));
-    assert!(!body.contains("Scanned all libraries; found"));
+    // The forced-mode report rides the redirect query; the SPA surfaces it.
+    assert!(location.contains("inventory_scan=1"));
 }
 
 #[tokio::test]
@@ -2522,10 +2458,21 @@ async fn manual_scan_updates_web_and_plex_inventory_without_changing_existing_id
     .await;
     assert_eq!(refreshed.status(), StatusCode::OK);
 
-    let web = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
-    let web = to_bytes(web.into_body(), usize::MAX).await.unwrap();
-    let web = String::from_utf8(web.to_vec()).unwrap();
-    assert!(web.contains("Added"));
+    let web = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(web.status(), StatusCode::OK);
+    let web: serde_json::Value =
+        serde_json::from_slice(&to_bytes(web.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert!(web["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["title"] == "Added"));
 
     let plex = send(
         &fixture.app,
@@ -2553,7 +2500,7 @@ async fn manual_scan_updates_web_and_plex_inventory_without_changing_existing_id
         StatusCode::OK
     );
     let canonical_root = tokio::fs::canonicalize(&media_dir).await.unwrap();
-    let mut restarted_media = super::scan_media(&canonical_root).await.unwrap();
+    let mut restarted_media = super::scan_media(&canonical_root, "movie").await.unwrap();
     {
         let connection = fixture.db.lock().unwrap();
         super::assign_media_ids(
@@ -3163,13 +3110,21 @@ async fn web_library_root_shows_audiobook_cards() {
     assert!(body.contains("Author One"));
     assert!(body.contains("id=\"media-card-cover-"));
     assert!(!body.contains("1 track"));
+    // @rules.harbinger.media_artwork_ids — the card page and cover are
+    // id-addressed, never `?library=&path=`.
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
     assert!(body.contains(&format!(
-        "path={}",
-        super::url_encode("Author One/Book One")
+        "href=\"/?id={}\"",
+        crate::media_store::short_id(&item_id)
     )));
-    assert!(body.contains(
-        "/web/artwork?library=0&amp;path=Author%20One%2FBook%20One&amp;kind=cover&amp;v="
-    ));
+    assert!(!body.contains("path=Author%20One%2FBook%20One"));
+    assert!(body.contains(&format!(
+        "/web/artwork/media/{item_id}/cover?v="
+    )));
     assert!(body.contains("<div class=\"media-card media-card-book\""));
     assert!(body.contains("</details></div><a class=\"media-card-info\""));
     assert_eq!(
@@ -3221,17 +3176,40 @@ async fn web_library_root_shows_audiobook_cards() {
 #[tokio::test]
 async fn video_media_cards_offer_set_cover_image() {
     let fixture = fixture();
-    let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
-    let body = body_string(response).await;
-    assert!(body.contains("data-media-id=\"1-1\""));
-    assert!(body.contains("data-set-cover"));
-    assert!(body.contains("Set cover image"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let items = payload["items"].as_array().unwrap();
+    let card = items.iter().find(|item| item["mediaId"] == "1-1").unwrap();
+    assert_eq!(card["actions"]["setCover"], true);
 
     let tv = tv_fixture();
-    let response = send(&tv.app, Method::GET, "/?library=0", Body::empty()).await;
-    let body = body_string(response).await;
-    assert!(body.contains("data-set-cover"));
-    assert!(body.contains("Set cover image"));
+    let response = send(
+        &tv.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    assert!(payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["actions"]["setCover"] == true));
 }
 
 #[tokio::test]
@@ -3240,12 +3218,13 @@ async fn audiobook_without_cover_fails_fast_for_the_placeholder() {
     let root = fixture.root.join("audiobooks-no-cover");
     std::fs::remove_file(root.join("Author One/Book One/cover.png")).unwrap();
     crate::audiobookshelf::catalog::Catalog::clear_cache();
-    let _ = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item_id = catalog.libraries[0].items[0].id.clone();
 
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork?library=0&path=Author%20One%2FBook%20One&kind=cover",
+        &format!("/web/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -3311,10 +3290,22 @@ async fn web_connection_check_uses_a_lightweight_ping() {
     let response = send(&fixture.app, Method::GET, "/web/ping", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
-    let page = send(&fixture.app, Method::GET, "/", Body::empty()).await;
-    let page = body_string(page).await;
+    // The SPA shell detects connectivity from its data fetches; the remaining
+    // server-rendered pages (watch/TV/reader) still run the lightweight ping.
+    let watch = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(watch.status(), StatusCode::OK);
+    let page = body_string(watch).await;
     assert!(page.contains("fetch(\"/web/ping\", { cache: \"no-store\" })"));
     assert!(!page.contains("fetch(\"/\", { cache: \"no-store\" })"));
+    let shell = send(&fixture.app, Method::GET, "/", Body::empty()).await;
+    assert_eq!(shell.status(), StatusCode::OK);
+    assert!(!body_string(shell).await.contains("/web/ping"));
 }
 
 #[tokio::test]
@@ -3338,30 +3329,31 @@ async fn movie_library_paginates_with_a_scroll_sentinel() {
         .collect::<Vec<_>>();
     *fixture.state.media.write().unwrap() = Arc::new(items);
 
-    let first = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
+    let first = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(first.status(), StatusCode::OK);
-    let first = body_string(first).await;
-    assert_eq!(
-        first.matches("<div class=\"media-card\" style=").count(),
-        60
-    );
-    assert!(first.contains("id=\"library-sentinel\""));
-    assert!(first.contains("data-next-offset=\"60\""));
+    let first: serde_json::Value =
+        serde_json::from_slice(&to_bytes(first.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(first["items"].as_array().unwrap().len(), 60);
+    assert_eq!(first["nextOffset"], 60);
 
     let second = send(
         &fixture.app,
         Method::GET,
-        "/?library=0&offset=60",
+        "/api/web/library?library=0&offset=60",
         Body::empty(),
     )
     .await;
     assert_eq!(second.status(), StatusCode::OK);
-    let second = body_string(second).await;
-    assert_eq!(
-        second.matches("<div class=\"media-card\" style=").count(),
-        1
-    );
-    assert!(!second.contains("id=\"library-sentinel\""));
+    let second: serde_json::Value =
+        serde_json::from_slice(&to_bytes(second.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["nextOffset"], serde_json::Value::Null);
 }
 
 #[tokio::test]
@@ -3389,34 +3381,33 @@ async fn tv_library_paginates_with_a_scroll_sentinel() {
         .collect::<Vec<_>>();
     *fixture.state.media.write().unwrap() = Arc::new(items);
 
-    let first = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
+    let first = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(first.status(), StatusCode::OK);
-    let first = body_string(first).await;
-    assert_eq!(
-        first
-            .matches("<div class=\"media-card media-card-tv\" style=")
-            .count(),
-        60
-    );
-    assert!(first.contains("id=\"library-sentinel\""));
-    assert!(first.contains("data-next-offset=\"60\""));
+    let first: serde_json::Value =
+        serde_json::from_slice(&to_bytes(first.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 60);
+    assert!(items.iter().all(|item| item["kind"] == "show"));
+    assert_eq!(first["nextOffset"], 60);
 
     let second = send(
         &fixture.app,
         Method::GET,
-        "/?library=0&offset=60",
+        "/api/web/library?library=0&offset=60",
         Body::empty(),
     )
     .await;
     assert_eq!(second.status(), StatusCode::OK);
-    let second = body_string(second).await;
-    assert_eq!(
-        second
-            .matches("<div class=\"media-card media-card-tv\" style=")
-            .count(),
-        1
-    );
-    assert!(!second.contains("id=\"library-sentinel\""));
+    let second: serde_json::Value =
+        serde_json::from_slice(&to_bytes(second.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["nextOffset"], serde_json::Value::Null);
 }
 
 #[tokio::test]
@@ -3425,14 +3416,19 @@ async fn web_search_finds_audiobooks_by_author() {
     let response = send(
         &fixture.app,
         Method::GET,
-        "/?search=Author%20One",
+        "/api/web/home?search=Author%20One",
         Body::empty(),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains("Book One"));
-    assert!(body.contains("media-card-book"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let results = payload["search"]["results"].as_array().unwrap();
+    let book = results
+        .iter()
+        .find(|item| item["title"] == "Book One")
+        .expect("audiobook search finds Book One");
+    assert_eq!(book["kind"], "audiobook");
 
     let response = send(
         &fixture.app,
@@ -3530,10 +3526,13 @@ async fn web_watch_action_marks_audiobook_with_catalog_item_key() {
 #[tokio::test]
 async fn web_library_book_folder_renders_audiobook_player() {
     let fixture = audiobook_web_fixture("audiobooks-web-player");
-    let uri = format!(
-        "/?library=0&path={}",
-        super::url_encode("Author One/Book One")
-    );
+    // @rules.harbinger.media_artwork_ids — the detail page is id-addressed.
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
+    let uri = format!("/?id={item_id}");
     let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
@@ -3581,9 +3580,24 @@ async fn web_single_file_audiobook_renders_player() {
     assert_eq!(home.status(), StatusCode::OK);
     let home = body_string(home).await;
     assert!(home.contains("Ender&#39;s Game"));
-    assert!(home.contains(&format!("path={}", super::url_encode("Ender's Game.m4b"))));
+    // @rules.harbinger.media_artwork_ids — the card links by item id, not
+    // `?library=&path=`.
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items
+        .iter()
+        .find(|item| item.title.contains("Ender"))
+        .expect("Ender's Game is catalogued")
+        .id
+        .clone();
+    assert!(home.contains(&format!(
+        "href=\"/?id={}\"",
+        crate::media_store::short_id(&item_id)
+    )));
+    assert!(!home.contains(&format!("path={}", super::url_encode("Ender's Game.m4b"))));
 
-    let uri = format!("/?library=0&path={}", super::url_encode("Ender's Game.m4b"));
+    // The nav id (the one stored in the object directory) addresses the page.
+    let uri = format!("/?id={}", crate::media_store::short_id(&item_id));
     let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
@@ -3603,10 +3617,8 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
         [0]
     .id
     .clone();
-    let uri = format!(
-        "/?library=0&path={}",
-        super::url_encode("Author One/Book One")
-    );
+    // @rules.harbinger.media_artwork_ids — the detail page is id-addressed.
+    let uri = format!("/?id={item_id}");
     let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
@@ -3886,10 +3898,15 @@ async fn web_stream_serves_audio_with_range_requests() {
 #[tokio::test]
 async fn web_artwork_serves_local_audiobook_cover() {
     let fixture = audiobook_web_fixture("audiobooks-web-cover");
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork?library=0&path=Author%20One%2FBook%20One&kind=cover",
+        &format!("/web/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -3905,7 +3922,7 @@ async fn web_artwork_serves_local_audiobook_cover() {
     let versioned = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork?library=0&path=Author%20One%2FBook%20One&kind=cover&v=123",
+        &format!("/web/artwork/media/{item_id}/cover?v=123"),
         Body::empty(),
     )
     .await;
@@ -3917,8 +3934,56 @@ async fn web_artwork_serves_local_audiobook_cover() {
 }
 
 #[tokio::test]
+async fn web_artwork_serves_stored_sidecar_cover_before_catalog_rebuild() {
+    let fixture = fixture();
+    let root = fixture.root.join("audiobooks-web-sidecar-cover");
+    let book_dir = root.join("Author One").join("Book One");
+    std::fs::create_dir_all(&book_dir).unwrap();
+    std::fs::write(book_dir.join("Chapter 01.m4b"), b"0123456789abcdef").unwrap();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].name = "Audiobooks".to_owned();
+        config.libraries[0].kind = "audiobooks".to_owned();
+        config.libraries[0].folders = vec![root];
+    }
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    assert_eq!(catalog.libraries.len(), 1);
+    // No cover anywhere yet, so the cached item has no cover_path.
+    assert!(catalog.libraries[0].items[0].cover_path.is_none());
+    let item_id = catalog.libraries[0].items[0].id.clone();
+
+    // A background embedded-cover extraction wrote the cover to the item
+    // sidecar after the catalog was cached. The cached catalog is still the
+    // one the artwork endpoint sees, so it must find the stored cover on
+    // disk instead of 404ing until the next catalog rebuild.
+    let sidecar = book_dir.join(".hbgr");
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(sidecar.join("cover.jpg"), b"extracted-cover").unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{item_id}/cover"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(
+        &to_bytes(response.into_body(), usize::MAX).await.unwrap()[..],
+        b"extracted-cover"
+    );
+}
+
+#[tokio::test]
 async fn web_audiobook_cover_upload_replaces_the_card_cover() {
     let fixture = audiobook_web_fixture("audiobooks-web-cover-upload");
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
     let upload = b"\xFF\xD8\xFF\xE0uploaded-cover".to_vec();
     let response = fixture
         .app
@@ -3952,7 +4017,7 @@ async fn web_audiobook_cover_upload_replaces_the_card_cover() {
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork?library=0&path=Author%20One%2FBook%20One&kind=cover",
+        &format!("/web/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -4585,22 +4650,19 @@ async fn library_home_visibility_flags_hide_plex_continue_watching_and_recently_
     .await;
     assert_eq!(timeline.status(), StatusCode::OK);
 
-    let home = send(&fixture.app, Method::GET, "/", Body::empty()).await;
-    let home = String::from_utf8(
-        to_bytes(home.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    assert_eq!(home.status(), StatusCode::OK);
+    let home: serde_json::Value = serde_json::from_slice(
+        &to_bytes(home.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    let continue_cards = home
-        .split("class=\"continue-grid\">")
-        .nth(1)
+    let continue_paths: Vec<&str> = home["continueWatching"]
+        .as_array()
         .unwrap()
-        .split("</div>")
-        .next()
-        .unwrap();
-    assert!(!continue_cards.contains("data-media-path=\"Demo.mkv\""));
+        .iter()
+        .map(|card| card["path"].as_str().unwrap())
+        .collect();
+    assert!(!continue_paths.iter().any(|path| *path == "Demo.mkv"));
 
     let hub = send(
         &fixture.app,
@@ -4659,22 +4721,19 @@ async fn library_home_visibility_flags_hide_plex_continue_watching_and_recently_
         config.libraries[0].show_recently_added = false;
     }
 
-    let home = send(&fixture.app, Method::GET, "/", Body::empty()).await;
-    let home = String::from_utf8(
-        to_bytes(home.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    assert_eq!(home.status(), StatusCode::OK);
+    let home: serde_json::Value = serde_json::from_slice(
+        &to_bytes(home.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    let recent_cards = home
-        .split("class=\"recent-grid\">")
-        .nth(1)
+    let recent_paths: Vec<&str> = home["recentlyAdded"]
+        .as_array()
         .unwrap()
-        .split("</div>")
-        .next()
-        .unwrap();
-    assert!(!recent_cards.contains("data-media-path=\"Demo.mkv\""));
+        .iter()
+        .map(|card| card["path"].as_str().unwrap())
+        .collect();
+    assert!(!recent_paths.iter().any(|path| *path == "Demo.mkv"));
 
     let home_hubs = send(&fixture.app, Method::GET, "/hubs", Body::empty()).await;
     assert_eq!(home_hubs.status(), StatusCode::OK);
@@ -4788,22 +4847,19 @@ async fn watch_card_actions_change_and_hide_continue_progress() {
     let progress: serde_json::Value =
         serde_json::from_slice(&to_bytes(progress.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(progress["positionMs"], 2500);
-    let home = send(&fixture.app, Method::GET, "/", Body::empty()).await;
-    let home = String::from_utf8(
-        to_bytes(home.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    assert_eq!(home.status(), StatusCode::OK);
+    let home: serde_json::Value = serde_json::from_slice(
+        &to_bytes(home.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    let continue_cards = home
-        .split("class=\"continue-grid\">")
-        .nth(1)
+    let continue_paths: Vec<&str> = home["continueWatching"]
+        .as_array()
         .unwrap()
-        .split("</div>")
-        .next()
-        .unwrap();
-    assert!(!continue_cards.contains("data-media-path=\"Demo.mkv\""));
+        .iter()
+        .map(|card| card["path"].as_str().unwrap())
+        .collect();
+    assert!(!continue_paths.iter().any(|path| *path == "Demo.mkv"));
 
     let unwatched = fixture
         .app
@@ -4881,23 +4937,24 @@ async fn marking_a_tv_episode_watched_shows_the_next_episode_in_continue_watchin
         .unwrap();
     assert_eq!(watched.status(), StatusCode::NO_CONTENT);
 
-    let home = send(&fixture.app, Method::GET, "/", Body::empty()).await;
-    let home = String::from_utf8(
-        to_bytes(home.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    assert_eq!(home.status(), StatusCode::OK);
+    let home: serde_json::Value = serde_json::from_slice(
+        &to_bytes(home.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    let continue_cards = home
-        .split("class=\"continue-grid\">")
-        .nth(1)
+    let continue_paths: Vec<String> = home["continueWatching"]
+        .as_array()
         .unwrap()
-        .split("</div>")
-        .next()
-        .unwrap();
-    assert!(continue_cards.contains("Example.Show.S01E02.Next.mkv"));
-    assert!(!continue_cards.contains("Example.Show.S01E01.Pilot.mkv"));
+        .iter()
+        .map(|card| card["path"].to_string())
+        .collect();
+    assert!(continue_paths
+        .iter()
+        .any(|path| path.contains("Example.Show.S01E02.Next.mkv")));
+    assert!(!continue_paths
+        .iter()
+        .any(|path| path.contains("Example.Show.S01E01.Pilot.mkv")));
 }
 
 #[tokio::test]
@@ -5032,25 +5089,17 @@ async fn continue_watching_shows_only_the_first_unwatched_episode_per_show() {
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
 
-    let home = send(&fixture.app, Method::GET, "/", Body::empty()).await;
-    let home = String::from_utf8(
-        to_bytes(home.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    assert_eq!(home.status(), StatusCode::OK);
+    let home: serde_json::Value = serde_json::from_slice(
+        &to_bytes(home.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    let continue_cards = home
-        .split("class=\"continue-grid\">")
-        .nth(1)
-        .unwrap()
-        .split("</section>")
-        .next()
-        .unwrap();
-
-    assert!(continue_cards.contains("Example.Show.S01E01.Pilot.mkv"));
-    assert!(!continue_cards.contains("Example.Show.S01E02.Next.mkv"));
-    assert_eq!(continue_cards.matches("class=\"media-card ").count(), 1);
+    let continue_cards = home["continueWatching"].as_array().unwrap();
+    assert_eq!(continue_cards.len(), 1);
+    let path = &continue_cards[0]["path"];
+    assert!(path.to_string().contains("Example.Show.S01E01.Pilot.mkv"));
+    assert!(!path.to_string().contains("Example.Show.S01E02.Next.mkv"));
 
     let plex_hub = send(
         &fixture.app,
@@ -5304,23 +5353,19 @@ async fn marking_a_continue_watching_episode_unwatched_keeps_it_at_zero_progress
     assert_eq!(progress["positionMs"], 0);
     assert_eq!(progress["watched"], false);
 
-    let home = send(&fixture.app, Method::GET, "/", Body::empty()).await;
-    let home = String::from_utf8(
-        to_bytes(home.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    assert_eq!(home.status(), StatusCode::OK);
+    let home: serde_json::Value = serde_json::from_slice(
+        &to_bytes(home.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    let continue_cards = home
-        .split("class=\"continue-grid\">")
-        .nth(1)
+    let card = home["continueWatching"]
+        .as_array()
         .unwrap()
-        .split("</div>")
-        .next()
-        .unwrap();
-    assert!(continue_cards.contains("Example.Show.S01E01.Pilot.mkv"));
-    assert!(home.contains("aria-valuenow=\"0\""));
+        .iter()
+        .find(|card| card["path"].to_string().contains("Example.Show.S01E01.Pilot.mkv"))
+        .expect("Pilot stays in continue watching at zero progress");
+    assert_eq!(card["progress"].as_f64(), Some(0.0));
 }
 
 #[tokio::test]
@@ -5749,21 +5794,24 @@ async fn built_in_player_selects_primary_embedded_subtitle_by_default() {
 #[tokio::test]
 async fn translation_settings_do_not_require_credentials() {
     let fixture = fixture();
-    let response = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
+    // The language settings section ships in the client settings module and
+    // needs no API credentials.
+    let view_js = body_string(
+        send(&fixture.app, Method::GET, "/web/views/settings.js", Body::empty()).await,
+    )
+    .await;
+    assert!(view_js.contains("No API key is required"));
+    assert!(view_js.contains("Enable bilingual subtitles"));
+    assert!(view_js.contains("id=\"language-settings\""));
+    assert!(!view_js.contains("google_translate_api_key"));
+    let response = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let page = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(page.contains("No API key is required"));
-    assert!(page.contains("Enable bilingual subtitles"));
-    assert!(page.contains("checked"));
-    assert!(page.contains("id=\"language-settings\""));
-    assert!(!page.contains("href=\"/settings/translation\""));
-    assert!(!page.contains("google_translate_api_key"));
+    assert!(settings["languages"]["bilingualSubtitles"].is_boolean());
+    assert!(settings["options"]["languages"].as_array().unwrap().len() > 1);
 }
 
 #[tokio::test]
@@ -5817,19 +5865,17 @@ async fn language_settings_save_voice_preferences_and_sync_plex_preferences() {
     assert!(stored("plex_account_preferences").contains("\"defaultSubtitleLanguage\":\"ja\""));
     drop(db);
 
-    let response = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
+    let response = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let page = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(page.contains("name=\"audio_language_primary\">"));
-    assert!(page.contains("name=\"audio_language_secondary\">"));
-    assert!(page.contains("<option value=\"ja\" selected>Japanese</option>"));
-    assert!(page.contains("<option value=\"ko\" selected>Korean</option>"));
+    assert_eq!(settings["languages"]["audioPrimary"], "ja");
+    assert_eq!(settings["languages"]["audioSecondary"], "ko");
+    assert_eq!(settings["languages"]["subtitlePrimary"], "ja");
+    assert_eq!(settings["languages"]["subtitleSecondary"], "ko");
+    assert_eq!(settings["languages"]["bilingualSubtitles"], true);
 }
 
 #[tokio::test]
@@ -5908,16 +5954,14 @@ async fn primary_subtitle_off_disables_bilingual_and_is_mirrored_to_plex() {
         Some("off")
     );
 
-    let settings = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
-    let settings = String::from_utf8(
-        to_bytes(settings.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let settings = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    assert_eq!(settings.status(), StatusCode::OK);
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(settings.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(settings.contains("<option value=\"off\" selected>Off</option>"));
-    assert!(!settings.contains("name=\"bilingual_enabled\" value=\"true\" checked"));
+    assert_eq!(settings["languages"]["subtitlePrimary"], "off");
+    assert_eq!(settings["languages"]["bilingualSubtitles"], false);
 
     let player = send(
         &fixture.app,
@@ -7193,31 +7237,29 @@ async fn plex_metadata_and_selection_expose_configured_bilingual_track() {
 #[tokio::test]
 async fn library_media_view_starts_with_flat_cover_cards_and_progress() {
     let fixture = fixture();
-    let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(body.contains("Cover for Demo"));
-    assert!(body.contains("/web/artwork/media/1-1/cover"));
+    let card = &payload["items"][0];
+    assert_eq!(card["title"], "Demo");
+    assert_eq!(card["kind"], "media");
+    assert!(card["cover"]
+        .to_string()
+        .contains("/web/artwork/media/1-1/cover"));
     let movie_nav = crate::media_store::short_id("1-1");
-    assert!(body.contains(&format!("/?id={movie_nav}")));
-    assert!(body.contains("class=\"media-card-progress-row\""));
-    assert!(body.contains("class=\"media-card-percent\""));
-    assert!(body.contains("margin: .3rem 0 0"));
-    assert!(body.contains("padding: .55rem 0 0"));
-    assert!(body.contains("radial-gradient(ellipse at 75% -20%"));
-    assert!(body.contains("data-watch-action=\"unwatched\""));
-    assert!(body.contains("data-watch-action=\"watched\""));
-    assert!(!body.contains("data-watch-action=\"remove_from_continue\""));
-    assert!(body.contains("watchAction: action"));
-    assert!(body.contains(">0%</span>"));
-    assert!(!body.contains("<video class=\"folder-preview-video\""));
-    assert!(!body.contains("<span class=\"folder-preview-icon\""));
+    assert_eq!(card["href"], format!("/?id={movie_nav}"));
+    assert_eq!(card["progress"], 0.0);
+    assert_eq!(card["actions"]["watched"], true);
+    assert_eq!(card["actions"]["removeFromContinue"], false);
 }
 
 #[tokio::test]
@@ -7243,19 +7285,27 @@ async fn web_library_combines_multiple_folders_and_streams_from_the_selected_fol
     });
     *fixture.state.media.write().unwrap() = Arc::new(media);
 
-    let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(body.contains("Second Folder Movie"));
-    let second_nav = crate::media_store::short_id("1-2");
-    assert!(body.contains(&format!("folder=1&amp;id={second_nav}")));
+    let items = payload["items"].as_array().unwrap();
+    let second = items
+        .iter()
+        .find(|item| item["title"] == "Second Folder Movie")
+        .expect("second-folder media in the grid");
+    assert_eq!(second["folder"], 1);
+    assert!(second["href"].to_string().contains("folder=1&"));
 
+    let second_nav = crate::media_store::short_id("1-2");
     let response = send(
         &fixture.app,
         Method::GET,
@@ -7334,19 +7384,27 @@ async fn web_tv_library_lists_and_navigates_shows_from_all_folders() {
     media.push(episode);
     *fixture.state.media.write().unwrap() = Arc::new(media);
 
-    let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(body.contains("Another Show"));
-    let show_nav = crate::media_store::short_id("tv-second");
-    assert!(body.contains(&format!("folder=1&amp;id={show_nav}&amp;view=show")));
-    assert!(body.contains("media-card-unwatched"));
+    let items = payload["items"].as_array().unwrap();
+    let show = items
+        .iter()
+        .find(|item| item["title"] == "Another Show")
+        .expect("show from the second folder");
+    assert_eq!(show["kind"], "show");
+    assert!(show["href"].to_string().contains("folder=1&"));
+    assert!(show["href"].to_string().contains("view=show"));
+    assert!(show["unwatched"].is_number());
 
     let response = send(
         &fixture.app,
@@ -7486,14 +7544,14 @@ async fn hbweb_episode_uses_tmdb_details_still_and_show_banner() {
     assert!(episode_body
         .contains(r#"<h1 id="movie-title" class="movie-title">TMDB Episode Title</h1>"#));
     assert!(episode_body.contains("TMDB episode summary"));
-    assert!(episode_body.contains("kind=banner"));
+    assert!(episode_body.contains("/web/artwork/media/tv-0/banner"));
     assert!(episode_body.contains("<main style=\"background-size:cover"));
     assert!(episode_body.contains("path=Example%20Show"));
 
     let banner_response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork?library=0&path=Example%20Show&kind=banner",
+        "/web/artwork/media/tv-0/banner",
         Body::empty(),
     )
     .await;
@@ -7697,126 +7755,112 @@ async fn show_sidecar_stores_show_metadata_without_a_representative_episode_path
 #[tokio::test]
 async fn tv_show_cards_display_the_season_count() {
     let fixture = tv_fixture();
-    let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-
-    assert!(body.contains(
-        "class=\"media-card-title\" title=\"Example Show\" style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\" id=\"media-card-title-"
-    ));
-
-    assert!(body.contains("class=\"media-card-subtitle\">1 season</span>"));
-    assert!(body.contains(
-        "data-refresh-metadata data-library=\"0\" data-path=\"Example Show\">Refresh metadata</button>"
-    ));
-    assert!(!body.contains("class=\"metadata-panel\""));
-    assert!(body.contains(
-        "data-fix-match data-library=\"0\" data-path=\"Example Show\">Fix Match</button>"
-    ));
-    assert!(body.contains("id=\"tv-fix-match-dialog\""));
-    assert!(body.contains("aria-label=\"Search TV shows\""));
-    assert!(body.contains("aria-label=\"Close Fix Match dialog\" title=\"Close\""));
-    assert!(body.contains("/web/tv-match/search"));
-    assert!(body.contains("Lost connection to Harbinger."));
-    assert!(body.contains("window.__mplexShowConnected"));
-    assert!(body.contains("notice.textContent = \"Connected\""));
-    assert!(body.contains("background:#166534"));
-    assert!(body.contains("position:fixed;top:0;left:0;right:0"));
-    assert!(body.contains("window.setTimeout(() => notice.remove(), 2500)"));
-    assert!(body.contains("window.__mplexConnectionCheckTimer = window.setInterval"));
-    assert!(!body.contains("then reload the page"));
-    assert!(body.contains("Review the title, then click Search to look for a match."));
-    assert!(body.contains("window.__mplexCardActionsCleanup?.()"));
-    assert!(body.contains("window.__mplexCardActionsCleanup ="));
+    let card = payload["items"][0].clone();
+    assert_eq!(card["kind"], "show");
+    assert_eq!(card["title"], "Example Show");
+    assert_eq!(card["subtitle"], "1 season");
+    assert!(card["actions"]["metadata"].is_object());
+    // The Fix Match dialog ships in the client card module.
+    let cards_js = body_string(
+        send(&fixture.app, Method::GET, "/web/views/cards.js", Body::empty()).await,
+    )
+    .await;
+    assert!(cards_js.contains("/web/tv-match/search"));
 }
 
 #[tokio::test]
 async fn home_page_renders_the_fix_match_dialog_for_home_card_actions() {
     let fixture = tv_fixture();
-    let response = send(&fixture.app, Method::GET, "/", Body::empty()).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    // Home cards carry the fix-match action in JSON; the client card module
+    // renders the Fix Match button and the shared dialog.
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    assert_eq!(home.status(), StatusCode::OK);
+    let home: serde_json::Value = serde_json::from_slice(
+        &to_bytes(home.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(body.contains("data-fix-match data-library=\"0\""));
-    assert!(body.contains("id=\"tv-fix-match-dialog\""));
-    assert!(body.contains("id=\"tv-fix-match-search\""));
-    assert!(body.contains("if (!fixMatchDialog || !fixMatchQuery"));
+    let shelves: Vec<&serde_json::Value> = home["continueWatching"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(home["recentlyAdded"].as_array().unwrap().iter())
+        .collect();
+    assert!(
+        shelves.iter().any(|card| {
+            card["actions"]["metadata"].is_object()
+                && card["actions"]["metadata"]["library"] == 0
+                && card["kind"] == "tv"
+        }),
+        "a home card exposes the fix match action"
+    );
+
+    let cards_js = send(&fixture.app, Method::GET, "/web/views/cards.js", Body::empty()).await;
+    assert_eq!(cards_js.status(), StatusCode::OK);
+    let cards_js = body_string(cards_js).await;
+    assert!(cards_js.contains("tv-fix-match-dialog"));
+    assert!(cards_js.contains("tv-fix-match-search"));
+    assert!(cards_js.contains("data-fix-match"));
+    assert!(cards_js.contains("!fixMatchDialog ||"));
 }
 
 #[tokio::test]
 async fn home_page_search_returns_matching_media_and_empty_state() {
     let fixture = fixture();
-    let response = send(&fixture.app, Method::GET, "/?search=Demo", Body::empty()).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(body.contains("Search all media"));
-    assert!(body.contains("id=\"global-media-search\""));
-    assert!(!body.contains("<h1>Home</h1>"));
-    assert!(body.contains(".sidebar-collapsed .sidebar-brand { font-size: 1.25rem; }"));
-    assert!(body.contains(".sidebar-toggle { display: none; } .sidebar-label { display: none; }"));
-    assert!(body.contains(".sidebar-nav { display: flex; flex-wrap: wrap;"));
-    assert!(body.contains(
-        ".sidebar-chevron { margin-left: auto; color: #7f8ea3; transform: rotate(-90deg);"
-    ));
-    assert!(body.contains(".sidebar-subnav { display: grid; gap: .15rem;"));
-    assert!(body.contains(".media-card-menu-items { right: 0; min-width: 9rem;"));
-    assert!(body.contains(".continue-grid > .empty-state { grid-column: 1 / -1; }"));
-    assert!(body.contains("input, select, textarea { font-size: 16px; }"));
-    assert!(body.contains("@media(max-width:700px){.harbinger-build-info{display:none}}"));
+    // The shell keeps the global search input; the results come from the
+    // home JSON contract.
+    let shell = send(&fixture.app, Method::GET, "/", Body::empty()).await;
+    assert_eq!(shell.status(), StatusCode::OK);
+    let shell = body_string(shell).await;
+    assert!(shell.contains("Search all media"));
+    assert!(shell.contains("id=\"global-media-search\""));
+    assert!(!shell.contains("<h1>Home</h1>"));
     assert!(
-        body.find("class=\"global-topbar\"").unwrap()
-            < body.find("<aside class=\"sidebar\">").unwrap()
+        shell.find("class=\"global-topbar\"").unwrap()
+            < shell.find("<aside class=\"sidebar\">").unwrap()
     );
-    assert!(body.find("<aside class=\"sidebar\">").unwrap() < body.find("<main").unwrap());
-    assert!(
-        body.contains(".global-topbar { position: fixed; top: 0; left: 0; right: 0; z-index: 60;")
-    );
-    assert!(body.contains(
-        ".global-topbar-form { position: relative; flex: 1 1 auto; width: 100%; max-width: 520px; }"
-    ));
-    assert!(body
-        .contains("#global-media-search { box-sizing: border-box; width: 100%; min-height: 36px;"));
-    assert!(body.contains("background: var(--hb-bg-glass); backdrop-filter: blur(14px);"));
-    assert!(body.contains("id=\"mobile-menu-btn\""));
-    assert!(!body.contains("id=\"btn-topbar-theater\""));
-    assert!(body.contains("class=\"brand-link\""));
-    assert!(body.contains("/web/search?query="));
-    assert!(!body.contains("id=\"media-search\""));
-    assert!(body.contains("<h2>Search results</h2>"));
-    assert!(body.contains("data-media-path=\"Demo.mkv\""));
+    assert!(shell.find("<aside class=\"sidebar\">").unwrap() < shell.find("<main").unwrap());
 
     let response = send(
         &fixture.app,
         Method::GET,
-        "/?search=not-a-real-title",
+        "/api/web/home?search=Demo",
         Body::empty(),
     )
     .await;
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(body.contains("No matching media found"));
+    assert_eq!(payload["search"]["query"], "Demo");
+    let results = payload["search"]["results"].as_array().unwrap();
+    assert!(results.iter().any(|item| item["path"] == "Demo.mkv"));
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/home?search=not-a-real-title",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    assert!(payload["search"]["results"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -7847,20 +7891,20 @@ async fn web_media_library_deduplicates_the_same_canonical_file() {
     media.push(media[0].clone());
     *fixture.state.media.write().unwrap() = Arc::new(media);
 
-    let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert_eq!(body.matches("data-media-path=\"Demo.mkv\"").count(), 1);
-    assert!(body.contains("id=\"global-media-search\""));
-    assert!(!body.contains("Library view"));
-    assert!(!body.contains("view=files"));
-    assert!(!body.contains("<h1>"));
+    assert_eq!(payload["items"].as_array().unwrap().len(), 1);
+    assert!(payload["breadcrumbs"].as_array().unwrap().is_empty());
 }
 
 fn rendered_breadcrumb(body: &str) -> String {
@@ -8282,21 +8326,22 @@ async fn hbweb_movie_view_places_cover_beside_description() {
     )
     .unwrap();
 
-    let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-
-    assert!(body.contains("A film description"));
-    assert!(body.contains("src=\"/web/artwork/media/1-1/cover\""));
-    let cover = body.find("class=\"metadata-panel-cover\"").unwrap();
-    let title = body.find("<h2>Demo Film</h2>").unwrap();
-    assert!(cover < title);
+    let card = &payload["items"][0];
+    assert_eq!(card["title"], "Demo Film");
+    assert!(card["cover"].to_string().contains("/web/artwork/media/1-1/cover"));
+    assert_eq!(card["kind"], "media");
 }
 
 #[tokio::test]
@@ -8835,17 +8880,27 @@ async fn library_creation_keeps_settings_open_and_publishes_stable_scan_metadata
     assert!(location.contains("add_library=true"));
     assert!(location.contains("library_open=1"));
 
-    let settings = send(&fixture.app, Method::GET, location, Body::empty()).await;
-    let settings_body = to_bytes(settings.into_body(), usize::MAX).await.unwrap();
-    let settings_body = String::from_utf8(settings_body.to_vec()).unwrap();
-    assert!(settings_body.contains("Library created and added to Plex discovery."));
-    assert!(settings_body.contains("id=\"folder-picker\""));
-    assert!(settings_body.contains("id=\"add-library-dialog\""));
-    assert!(settings_body.contains("params.get('add_library') === 'true'"));
-    assert!(settings_body.contains("mplex-folder-selected"));
-    assert!(settings_body.contains("mplex-folder-picker-close"));
-    assert!(settings_body.contains("event.key === 'Escape'"));
-    assert!(!settings_body.contains("<strong>Scan all libraries</strong>"));
+    let settings = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    assert_eq!(settings.status(), StatusCode::OK);
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(settings.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let libraries = settings["libraries"].as_array().unwrap();
+    assert_eq!(libraries.len(), 2);
+    assert_eq!(libraries[1]["name"], "TV");
+    assert_eq!(libraries[1]["kind"], "tv");
+    // The add-library dialog and folder picker are client-rendered; the
+    // add_library redirect param drives the dialog open.
+    let view_js = body_string(
+        send(&fixture.app, Method::GET, "/web/views/settings.js", Body::empty()).await,
+    )
+    .await;
+    assert!(view_js.contains("id=\"add-library-dialog\""));
+    assert!(view_js.contains("id=\"folder-picker\""));
+    assert!(view_js.contains("url_param(\"add_library\")"));
+    assert!(view_js.contains("mplex-folder-selected"));
+    assert!(view_js.contains("mplex-folder-picker-close"));
     let browser = send(&fixture.app, Method::GET, "/settings/browse", Body::empty()).await;
     let browser_body = to_bytes(browser.into_body(), usize::MAX).await.unwrap();
     let browser_body = String::from_utf8(browser_body.to_vec()).unwrap();
@@ -8950,13 +9005,15 @@ async fn library_creation_accepts_audiobooks_kind() {
         "audiobooks"
     );
 
-    let settings = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
-    let settings_body = to_bytes(settings.into_body(), usize::MAX).await.unwrap();
-    let settings_body = String::from_utf8(settings_body.to_vec()).unwrap();
-    assert!(settings_body.contains(
-        "class=\"library-type-input\" id=\"new-library-kind-audiobooks\" type=\"radio\" name=\"kind\" value=\"audiobooks\""
-    ));
-    assert!(settings_body.contains("class=\"type-pill\" id=\"library-kind-1\">Audiobooks</span>"));
+    let settings = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    assert_eq!(settings.status(), StatusCode::OK);
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(settings.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let library = &settings["libraries"][1];
+    assert_eq!(library["kind"], "audiobooks");
+    assert_eq!(library["name"], "Books");
 }
 
 #[tokio::test]
@@ -11198,11 +11255,17 @@ async fn dashboard_settings_tab_shows_live_charts_without_entering_browse_naviga
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let page = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let page = String::from_utf8(page.to_vec()).unwrap();
+    let page = body_string(response).await;
+    assert!(page.contains("src=\"/web/app.js\""));
+
+    // The dashboard tab (live charts, scans, activities, filesystems) renders
+    // client-side from the settings view module.
+    let view_js = body_string(
+        send(&fixture.app, Method::GET, "/web/views/settings.js", Body::empty()).await,
+    )
+    .await;
     for needle in [
-        "<h2 id=\"dashboard-heading\">Server dashboard</h2>",
-        "class=\"sidebar-sublink active\" href=\"/settings?tab=dashboard\"",
+        "id=\"dashboard-heading\"",
         "id=\"dashboard-cpu-chart\"",
         "id=\"dashboard-memory-chart\"",
         "id=\"dashboard-network-chart\"",
@@ -11214,10 +11277,8 @@ async fn dashboard_settings_tab_shows_live_charts_without_entering_browse_naviga
         "fetch(\"/web/dashboard/stats\"",
         "window.__harbingerDashboardCleanup",
         "setInterval(refresh, 2000)",
-        "</script><script>\n(() => {",
-        "})();\n</script>",
     ] {
-        assert!(page.contains(needle), "dashboard is missing {needle}");
+        assert!(view_js.contains(needle), "dashboard is missing {needle}");
     }
     let sidebar = sidebar_nav_with_settings(false);
     assert!(!sidebar.contains("href=\"/dashboard\""));
@@ -11294,6 +11355,15 @@ async fn web_ui_pages_show_the_build_version_and_commit() {
         env!("HARBINGER_GIT_COMMIT")
     );
 
+    // The SPA shell renders the build identity into the sidebar from
+    // /api/web/shell; server-rendered chrome pages keep the inline badge.
+    let shell = send(&fixture.app, Method::GET, "/api/web/shell", Body::empty()).await;
+    assert_eq!(shell.status(), StatusCode::OK);
+    let shell: serde_json::Value =
+        serde_json::from_slice(&to_bytes(shell.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(shell["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(shell["commit"], env!("HARBINGER_GIT_COMMIT"));
+
     for path in [
         "/",
         "/?path=",
@@ -11304,52 +11374,57 @@ async fn web_ui_pages_show_the_build_version_and_commit() {
     ] {
         let response = send(&fixture.app, Method::GET, path, Body::empty()).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
-        let page = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let page = String::from_utf8(page.to_vec()).unwrap();
-        assert!(
-            page.contains("class=\"harbinger-build-info\""),
-            "{path} is missing the build info badge"
-        );
-        assert!(page.contains(&expected), "{path} is missing {expected}");
-        assert!(page.contains("position:fixed;left:.75rem;bottom:.65rem"));
-        assert!(page.contains("scrollbar-gutter:stable"));
-        assert!(page.contains("box-sizing:border-box;width:100%;height:100%"));
+        let page = body_string(response).await;
+        if path == "/settings/browse" || path == "/auth" {
+            assert!(
+                page.contains("class=\"harbinger-build-info\""),
+                "{path} is missing the build info badge"
+            );
+            assert!(page.contains(&expected), "{path} is missing {expected}");
+        } else {
+            assert!(
+                page.contains("id=\"sidebar-version\""),
+                "{path} is missing the sidebar version slot"
+            );
+            assert!(
+                page.contains("src=\"/web/app.js\""),
+                "{path} is missing the SPA app"
+            );
+        }
     }
 }
 
 #[tokio::test]
 async fn web_sidebar_uses_reference_icons_signout_and_version() {
     let fixture = fixture();
-    let expected_version = format!(
-        "Harbinger v{} · <span class=\"sidebar-version-commit\" id=\"sidebar-version-commit\">{}</span>",
-        env!("CARGO_PKG_VERSION"),
-        env!("HARBINGER_GIT_COMMIT")
-    );
+    // The SPA shell carries the sidebar chrome; the version text is filled by
+    // the client from /api/web/shell.
     for path in ["/", "/settings"] {
         let response = send(&fixture.app, Method::GET, path, Body::empty()).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains("id=\"sidebar-home-icon\""), "{path}");
-        assert!(body.contains("id=\"sidebar-settings-icon\""), "{path}");
-        assert!(body.contains("id=\"sidebar-signout-icon\""), "{path}");
-        assert!(body.contains("id=\"sidebar-footer\""), "{path}");
-        assert!(body.contains("id=\"sidebar-version\""), "{path}");
-        assert!(body.contains(&expected_version), "{path}");
+        let body = body_string(response).await;
+        for id in [
+            "sidebar-home-icon",
+            "sidebar-settings-icon",
+            "sidebar-signout-icon",
+            "sidebar-footer",
+            "sidebar-version",
+        ] {
+            assert!(body.contains(&format!("id=\"{id}\"")), "{path} missing {id}");
+        }
         assert!(
             body.find("id=\"sidebar-main-nav\"").unwrap()
                 < body.find("id=\"sidebar-footer\"").unwrap(),
             "{path}"
         );
-        assert!(
-            body.contains(".sidebar { display: flex; flex-direction: column; font-family: Inter,"),
-            "{path}"
-        );
-        assert!(
-            body.contains(".harbinger-build-info { display: none !important; }"),
-            "{path}"
-        );
+        assert!(body.contains("action=\"/auth/logout\""), "{path} signout form");
     }
+    let shell = send(&fixture.app, Method::GET, "/api/web/shell", Body::empty()).await;
+    assert_eq!(shell.status(), StatusCode::OK);
+    let shell: serde_json::Value =
+        serde_json::from_slice(&to_bytes(shell.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(shell["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(shell["commit"], env!("HARBINGER_GIT_COMMIT"));
 }
 
 #[tokio::test]
@@ -11813,25 +11888,22 @@ fn marker_detection_groups_keep_duplicate_episode_files() {
 #[tokio::test]
 async fn skipping_settings_render_validate_and_persist_both_modes() {
     let fixture = fixture();
-    let response = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
+    let response = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let page = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(page.contains("id=\"skip-settings\""));
-    assert!(page.contains("name=\"skip_intro_mode\""));
-    assert!(page.contains("name=\"skip_credits_mode\""));
-    assert_eq!(page.matches("<option value=\"automatic\"").count(), 2);
+    assert_eq!(settings["skipping"]["intro"], "manual");
+    assert_eq!(settings["skipping"]["credits"], "manual");
+    let skip_modes = settings["options"]["skipModes"].as_array().unwrap();
     assert_eq!(
-        page.matches("<option value=\"manual\" selected>Manual</option>")
-            .count(),
-        2
+        skip_modes
+            .iter()
+            .map(|mode| mode["value"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["automatic", "manual", "off"]
     );
-    assert_eq!(page.matches("<option value=\"off\"").count(), 3);
 
     let response = send_form(
         &fixture.app,
@@ -11851,16 +11923,14 @@ async fn skipping_settings_render_validate_and_persist_both_modes() {
         assert_eq!(config.skip_credits_mode, super::SkipMode::Off);
     }
 
-    let response = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
-    let page = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let response = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(page.contains("<option value=\"automatic\" selected>Automatic</option>"));
-    assert!(page.contains("<option value=\"off\" selected>Off</option>"));
+    assert_eq!(settings["skipping"]["intro"], "automatic");
+    assert_eq!(settings["skipping"]["credits"], "off");
 
     let response = send_form(
         &fixture.app,
@@ -11880,18 +11950,13 @@ async fn skipping_settings_render_validate_and_persist_both_modes() {
 #[tokio::test]
 async fn automatic_marker_detection_can_be_disabled_in_settings() {
     let fixture = tv_fixture();
-    let response = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
+    let response = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let page = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(page.contains(
-        "id=\"marker-detection-disabled-input\" type=\"checkbox\" name=\"marker_detection_disabled\" value=\"true\">"
-    ));
+    assert_eq!(settings["skipping"]["markerDetection"], true);
 
     let response = send_form(
         &fixture.app,
@@ -11910,15 +11975,13 @@ async fn automatic_marker_detection_can_be_disabled_in_settings() {
             .marker_detection_enabled
     );
 
-    let response = send(&fixture.app, Method::GET, "/settings", Body::empty()).await;
-    let page = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let response = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(page.contains("name=\"marker_detection_disabled\" value=\"true\" checked"));
+    assert_eq!(settings["skipping"]["markerDetection"], false);
 
     assert!(!super::marker_detection_allowed(false, false));
     assert!(super::marker_detection_allowed(false, true));
@@ -12086,26 +12149,20 @@ async fn settings_users_edits_accounts_and_resets_passwords() {
             .is_ok());
     }
 
-    let response = send(
-        &fixture.app,
-        Method::GET,
-        "/settings?tab=users",
-        Body::empty(),
-    )
-    .await;
+    let response = send(&fixture.app, Method::GET, "/api/web/settings", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let page = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(page.contains("action=\"/settings/users/alice/update\""));
-    assert!(page.contains("action=\"/settings/users/alice/password\""));
-    assert!(page.contains("Profile and access"));
-    assert!(page.contains("Change password"));
-    assert!(page.contains("Administrator"));
+    let alice = settings["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|user| user["username"] == "alice")
+        .expect("alice is listed in the users settings data");
+    assert_eq!(alice["role"], "admin");
+    assert_eq!(alice["active"], true);
 }
 
 #[tokio::test]
@@ -12192,18 +12249,12 @@ async fn home_continue_watching_reads_admin_progress_rows() {
             rusqlite::params![crate::harbinger::USER_ID, now],
         )
         .unwrap();
-    let response = send(&fixture.app, Method::GET, "/", Body::empty()).await;
+    let response = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    let continue_cards = body
-        .split("class=\"continue-grid\">")
-        .nth(1)
-        .expect("continue watching section")
-        .split("</div>")
-        .next()
-        .expect("continue watching content");
-    assert!(continue_cards.contains("data-media-path=\"Demo.mkv\""));
-    assert!(!continue_cards.contains("Nothing to resume yet"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let continue_cards = payload["continueWatching"].as_array().unwrap();
+    assert!(continue_cards.iter().any(|card| card["path"] == "Demo.mkv"));
 }
 
 #[tokio::test]
@@ -12780,14 +12831,22 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
-    let response = send(&fixture.app, Method::GET, "/?search=Cross", Body::empty()).await;
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/home?search=Cross",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
-    let response = send(&fixture.app, Method::GET, "/", Body::empty()).await;
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    assert!(payload["search"]["results"].to_string().contains("Cross Reference Test"));
+    let response = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    assert!(payload["recentlyAdded"].to_string().contains("Cross Reference Test"));
 
     let unsupported_uri = format!(
         "/?library=1&path={}",
@@ -12805,14 +12864,27 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("Page 1"));
     let pdf_overview_uri = format!("{pdf_uri}&view=overview");
     let response = send(&fixture.app, Method::GET, &pdf_overview_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    // The overview data ships through the books JSON contract.
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let pdf = catalog
+        .find(1, "Author/Notes.pdf")
+        .expect("pdf catalog entry");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/books/1/{}", pdf.id),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("overview-read"));
-    assert!(body.contains("data-author=\"Test Author\""));
-    assert!(body.contains("detail?.dataset.author"));
-    assert!(body.contains("PDF"));
-    assert!(body.contains("1 page"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert_eq!(payload["author"], "Test Author");
+    let editions = payload["editions"].as_array().unwrap();
+    assert!(editions
+        .iter()
+        .any(|edition| edition["format"] == "PDF" && edition["detail"] == "1 page"));
 
     let reader_uri = format!("/?library=1&path={}", super::url_encode("Author/Book.epub"));
     let response = send(&fixture.app, Method::GET, &reader_uri, Body::empty()).await;
@@ -13099,30 +13171,33 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
-    let overview_uri = format!(
-        "/?library=1&path={}&view=overview",
-        super::url_encode("Author/Book.epub")
-    );
-    let response = send(&fixture.app, Method::GET, &overview_uri, Body::empty()).await;
+    // The overview now ships as JSON; the client renders the matched metadata.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/books/1/{}", book_id),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("A matched book description."));
-    assert!(body.contains("Book 2 in"));
-    assert!(body.contains("Matched Series"));
-    assert!(body.contains("Matched from Google Books"));
-    assert!(body.contains("Provider ID"));
-    assert!(body.contains("google-book-1"));
-    assert!(body.contains("Automatic match"));
-    assert!(body.contains("Replaced with matched cover"));
-    assert!(body.contains("Science Fiction"));
-    assert!(body.contains("4.5"));
-    assert!(body.contains("author=Test"));
-    assert!(body.contains("series=Matched"));
-    assert!(body.contains("genre=Science"));
-    assert!(body.contains("book-download"));
-    assert!(body.matches("Download").count() >= 2);
-    assert!(body.contains("app-shell"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert!(payload["description"].to_string().contains("A matched book description."));
+    assert!(payload["series"].to_string().contains("Matched Series"));
+    assert_eq!(payload["matched"]["providerLabel"], "Google Books");
+    assert_eq!(payload["matched"]["providerId"], "google-book-1");
+    assert_eq!(payload["matched"]["manual"], false);
+    assert_eq!(payload["matched"]["coverKept"], false);
+    let genres = payload["genres"].as_array().unwrap();
+    assert!(genres.iter().any(|genre| genre == "Science Fiction"));
+    assert_eq!(payload["rating"], 4.5);
+    let editions = payload["editions"].as_array().unwrap();
+    assert!(!editions.is_empty());
+    for edition in editions {
+        assert!(edition["downloadHref"]
+            .to_string()
+            .contains("/web/book-download"));
+    }
     let download_uri = format!(
         "/web/book-download?library=1&path={}",
         super::url_encode("Author/Book.epub")
@@ -13164,13 +13239,23 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert_eq!(metadata["coverKept"], true);
     assert_eq!(metadata["matchManual"], true);
     crate::books::catalog::clear_cache();
-    let response = send(&fixture.app, Method::GET, &overview_uri, Body::empty()).await;
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/books/1/{}", book_id),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Movie · Movies"));
-    assert!(body.contains("Manual match"));
-    assert!(body.contains("Kept current cover"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert_eq!(payload["title"], "Demo");
+    let related = payload["related"].as_array().unwrap();
+    assert!(related
+        .iter()
+        .any(|link| link["kind"] == "movie" && link["library"] == "Movies"));
+    assert_eq!(payload["matched"]["manual"], true);
+    assert_eq!(payload["matched"]["coverKept"], true);
     let response = send(
         &fixture.app,
         Method::GET,
@@ -13495,18 +13580,51 @@ async fn book_related_endpoint_finds_matching_audiobook() {
     let body = to_bytes(response.into_body(), 200_000).await.unwrap();
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("audiobook"));
-    assert!(body.contains("library=0"));
+    // @rules.harbinger.media_artwork_ids — related items link by item id,
+    // never `?library=&path=`.
+    let audiobook_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
+    assert!(body.contains(&format!(
+        "/?id={}",
+        crate::media_store::short_id(&audiobook_id)
+    )));
     assert!(body.contains("The Silent Harbor"));
     let overview_uri = format!(
         "/?library=1&path={}&view=overview",
         super::url_encode("Nora Vale/The Silent Harbor.epub")
     );
     let response = send(&fixture.app, Method::GET, &overview_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    // The related links are exposed through the books JSON contract instead.
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(1, "Nora Vale/The Silent Harbor.epub")
+        .expect("book catalog entry");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/books/1/{}", book.id),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("related-cover"));
-    assert!(body.contains("/web/artwork"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    let related = payload["related"].as_array().unwrap();
+    let audiobook = related
+        .iter()
+        .find(|link| link["kind"] == "audiobook" && link["title"] == "The Silent Harbor")
+        .expect("related audiobook link");
+    let audiobook_library = fixture.config.lock().unwrap().libraries[0].name.clone();
+    assert_eq!(audiobook["library"], audiobook_library);
+    assert!(audiobook["cover"].to_string().contains("/web/artwork"));
+    // @rules.harbinger.media_artwork_ids — the link is id-addressed.
+    assert!(audiobook["href"]
+        .as_str()
+        .is_some_and(|href| href.starts_with("/?id=")));
 }
 
 #[tokio::test]
@@ -13655,15 +13773,28 @@ async fn cross_reference_links_every_medium_in_both_directions() {
     assert!(audiobook_page.contains("TV · Shows"));
     assert!(audiobook_page.contains("media-card-related"));
 
-    let book_page = get(format!(
-        "/?library={book_library}&path={}&view=overview",
-        super::url_encode("Nora Vale/The Silent Harbor.epub")
-    ))
+    // The book overview is client-rendered; its related links come from the
+    // books JSON contract.
+    let book_catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = book_catalog
+        .find(book_library, "Nora Vale/The Silent Harbor.epub")
+        .expect("book catalog entry");
+    let book_response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/books/{book_library}/{}", book.id),
+        Body::empty(),
+    )
     .await;
-    assert!(book_page.contains("Also available as"));
-    assert!(book_page.contains("Audiobook · "));
-    assert!(book_page.contains("Movie · Films"));
-    assert!(book_page.contains("TV · Shows"));
+    assert_eq!(book_response.status(), StatusCode::OK);
+    let book_payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(book_response.into_body(), 200_000).await.unwrap(),
+    )
+    .unwrap();
+    let related = book_payload["related"].as_array().unwrap();
+    assert!(related.iter().any(|link| link["kind"] == "audiobook"));
+    assert!(related.iter().any(|link| link["kind"] == "movie"));
+    assert!(related.iter().any(|link| link["kind"] == "tv"));
 
     let movie_page = get(format!(
         "/?library={movie_library}&play={}",
@@ -13697,12 +13828,30 @@ async fn cross_reference_links_every_medium_in_both_directions() {
     let audiobook_grid = get("/?library=0".to_owned()).await;
     assert!(audiobook_grid.contains("media-card-related"));
     assert!(audiobook_grid.contains("Book · Ebooks"));
-    let movie_grid = get(format!("/?library={movie_library}")).await;
-    assert!(movie_grid.contains("media-card-related"));
-    assert!(movie_grid.contains("Audiobook · "));
-    let tv_grid = get(format!("/?library={tv_library}")).await;
-    assert!(tv_grid.contains("media-card-related"));
-    assert!(tv_grid.contains("Audiobook · "));
+    // The movie/TV grids are client-rendered; their related links come from
+    // the library JSON contract.
+    let grid = |library_index: usize| {
+        let app = fixture.app.clone();
+        async move {
+            let response = send(
+                &app,
+                Method::GET,
+                &format!("/api/web/library?library={library_index}"),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "library {library_index} grid");
+            serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap())
+                .unwrap()
+        }
+    };
+    let movie_grid: serde_json::Value = grid(movie_library).await;
+    let tv_grid: serde_json::Value = grid(tv_library).await;
+    for payload in [movie_grid, tv_grid] {
+        let related = payload["items"][0]["related"].as_array().unwrap();
+        assert!(related.iter().any(|link| link["kind"] == "audiobook"));
+        assert!(related.iter().any(|link| link["kind"] == "book"));
+    }
 
     let search = get(format!(
         "/web/search?query={}",
@@ -14123,6 +14272,8 @@ async fn book_overview_renders_from_the_id_link() {
         .iter()
         .find(|book| book.title == "Overview Title")
         .expect("book catalog entry");
+    // The overview no longer renders server-side; the client renders it from
+    // the books JSON API.
     let response = send(
         &fixture.app,
         Method::GET,
@@ -14130,33 +14281,35 @@ async fn book_overview_renders_from_the_id_link() {
         Body::empty(),
     )
     .await;
+    // The server no longer renders the overview for that URL shape.
+    assert!(!body_string(response).await.contains("Overview Title"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/books/auto/{}", book.id),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(body.contains("overview-page"));
-    assert!(body.contains("Overview Title"));
+    assert_eq!(payload["title"], "Overview Title");
 }
 
 #[tokio::test]
 async fn library_cards_keep_the_cover_menu_above_the_sidebar() {
     let fixture = fixture();
-    let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
+    let response = send(&fixture.app, Method::GET, "/web/styles.css", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(body.contains("z-index: 80"));
-    assert!(body.contains("z-index: 81"));
-    assert!(body.contains("position: relative; z-index: 1"));
+    let body = body_string(response).await;
+    assert!(body.contains(
+        ".media-card-menu { position: absolute; right: 0; bottom: 0; z-index: 4; }"
+    ));
+    assert!(body.contains(
+        ".media-card-menu-items { position: absolute; right: 0; bottom: calc(100% + .35rem); z-index: 5;"
+    ));
 }
 
 #[tokio::test]
@@ -14181,7 +14334,7 @@ async fn tv_season_view_uses_show_cover_when_season_cover_is_missing() {
     )
     .unwrap();
     assert!(body.contains("metadata-panel-cover"));
-    assert!(body.contains("path=Example%20Show&amp;kind=cover"));
+    assert!(body.contains("/web/artwork/media/tv-0/cover"));
 }
 
 #[tokio::test]
@@ -14262,33 +14415,36 @@ async fn home_hides_disabled_libraries() {
         disabled.enabled = false;
         config.libraries.push(disabled);
     }
-    let response = send(&fixture.app, Method::GET, "/", Body::empty()).await;
+    let response = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
     )
     .unwrap();
-    assert!(body.contains("Movies"));
-    assert!(!body.contains("Hidden Library"));
+    let names: Vec<String> = payload["libraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|library| library["name"].to_string())
+        .collect();
+    assert!(names.iter().any(|name| name.contains("Movies")));
+    assert!(!names.iter().any(|name| name.contains("Hidden Library")));
 }
 
 #[tokio::test]
-async fn missing_media_id_renders_an_in_page_not_found() {
+async fn missing_media_id_answers_not_found() {
     let fixture = fixture();
+    // Unknown media ids answer 404; the client router surfaces the failure.
     let response = send(&fixture.app, Method::GET, "/?id=ZZZZZZZ", Body::empty()).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let api = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?id=ZZZZZZZ",
+        Body::empty(),
     )
-    .unwrap();
-    assert!(body.contains("id=\"mplex-not-found\""));
-    assert!(body.contains("That media is no longer available"));
+    .await;
+    assert_eq!(api.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -14511,4 +14667,1261 @@ async fn tv_watch_page_lists_the_four_next_episodes_in_order() {
     assert!(body.contains(">S01E04<"));
     assert!(body.contains(">S01E05<"));
     assert!(!body.contains(">S01E06<"));
+}
+
+#[tokio::test]
+async fn web_listener_serves_the_spa_shell_for_ui_routes() {
+    let fixture = fixture();
+    let app = build_web_listener_app(fixture.state.clone());
+    for uri in ["/", "/settings", "/settings?tab=logs"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, "harbinger_session=unit-test-session")
+                    .header(header::ACCEPT, "text/html,application/xhtml+xml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains(r#"<main id="app""#), "{uri} did not render the app shell");
+        assert!(body.contains(r#"src="/web/app.js""#), "{uri} did not load the client router");
+        assert!(body.contains(r#"id="sidebar-version""#), "{uri} lost the sidebar");
+        assert!(!body.contains(r#"id="settings-page-header""#), "{uri} embedded the settings view");
+    }
+}
+
+#[tokio::test]
+async fn web_listener_serves_shell_for_spa_views_and_unwrapped_html_views() {
+    let fixture = fixture();
+    let app = build_web_listener_app(fixture.state.clone());
+    // SPA routes answer view requests with the shell itself; the client
+    // renders the view into it.
+    for uri in ["/", "/settings"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, "harbinger_session=unit-test-session")
+                    .header(header::ACCEPT, "text/html")
+                    .header("X-Harbinger-View", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            body.contains(r#"<main id="app""#),
+            "{uri} should return the SPA shell"
+        );
+        assert!(
+            body.contains(r#"src="/web/app.js""#),
+            "{uri} should load the SPA app"
+        );
+    }
+
+    // The remaining server-rendered views still unwrap without the shell.
+    let browse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/settings/browse")
+                .header(header::COOKIE, "harbinger_session=unit-test-session")
+                .header(header::ACCEPT, "text/html")
+                .header("X-Harbinger-View", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(browse.status(), StatusCode::OK);
+    let browse = String::from_utf8(
+        to_bytes(browse.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!browse.contains(r#"<main id="app""#), "browse returned the shell");
+    assert!(browse.contains("<main"), "browse returned no view content");
+}
+
+#[tokio::test]
+async fn web_shell_api_reports_libraries_and_build_identity() {
+    let fixture = fixture();
+    let app = build_web_listener_app(fixture.state.clone());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/web/shell")
+                .header(header::COOKIE, "harbinger_session=unit-test-session")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["version"], env!("CARGO_PKG_VERSION"));
+    assert!(payload["commit"].is_string());
+    assert_eq!(payload["libraries"][0]["name"], "Movies");
+    assert_eq!(payload["libraries"][0]["kind"], "movie");
+    assert_eq!(payload["libraries"][0]["href"], "/?library=0");
+    assert_eq!(payload["user"]["id"], "admin");
+}
+
+#[tokio::test]
+async fn web_app_router_is_served_as_javascript() {
+    let fixture = fixture();
+    let app = build_web_listener_app(fixture.state.clone());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/web/app.js")
+                .header(header::COOKIE, "harbinger_session=unit-test-session")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/javascript"));
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("__harbingerSpaBooted"));
+    assert!(body.contains("history.pushState"));
+    assert!(body.contains("popstate"));
+    assert!(!body.contains("window.location.reload"));
+}
+
+// ---------------------------------------------------------------------------
+// /api/web/* JSON data layer (client-side SPA)
+// ---------------------------------------------------------------------------
+
+async fn web_json_response(
+    app: &Router,
+    uri: &str,
+) -> (StatusCode, serde_json::Value) {
+    let response = send(app, Method::GET, uri, Body::empty()).await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    (status, payload)
+}
+
+#[tokio::test]
+async fn web_home_api_reports_libraries_and_shelves() {
+    let fixture = fixture();
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/home").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["libraries"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["libraries"][0]["name"], "Movies");
+    assert_eq!(payload["libraries"][0]["kind"], "movie");
+    assert_eq!(payload["libraries"][0]["href"], "/?library=0");
+    assert!(payload["libraries"][0]["artwork"].is_object());
+    let recent = payload["recentlyAdded"].as_array().unwrap();
+    assert_eq!(recent.len(), 1, "fixture media missing from recently added: {payload}");
+    assert_eq!(recent[0]["title"], "Demo");
+    assert!(recent[0]["href"]
+        .as_str()
+        .unwrap()
+        .starts_with("/?id="));
+    assert!(recent[0]["cover"]
+        .as_str()
+        .unwrap()
+        .contains("/web/artwork/"));
+    assert!(recent[0]["progress"].is_number());
+    assert!(recent[0]["actions"]["info"].is_boolean());
+    assert!(payload["continueWatching"].is_array());
+    assert!(payload["search"].is_null());
+}
+
+#[tokio::test]
+async fn web_home_api_search_returns_matching_media() {
+    let fixture = fixture();
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let (status, payload) =
+        web_json_response(&fixture.app, "/api/web/home?search=Demo").await;
+    assert_eq!(status, StatusCode::OK);
+    let search = &payload["search"];
+    assert_eq!(search["query"], "Demo");
+    let results = search["results"].as_array().unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|result| result["title"] == "Demo" && result["kind"] == "media"),
+        "Demo missing from search results: {payload}"
+    );
+}
+
+#[tokio::test]
+async fn web_library_api_reports_grid_cards() {
+    let fixture = fixture();
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["view"], "grid");
+    assert_eq!(payload["library"]["name"], "Movies");
+    assert_eq!(payload["library"]["kind"], "movie");
+    let items = payload["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "fixture media missing from grid: {payload}");
+    assert_eq!(items[0]["title"], "Demo");
+    assert_eq!(items[0]["kind"], "media");
+    assert!(items[0]["href"].as_str().unwrap().starts_with("/?id="));
+    assert!(payload["nextOffset"].is_null());
+    assert!(payload["breadcrumbs"].is_array());
+}
+
+#[tokio::test]
+async fn web_library_api_watch_and_book_urls_fall_back() {
+    let fixture = fixture();
+    // Watch URLs, id URLs, and non-movie grids answer 404 so the client router
+    // falls back to the in-page HTML path.
+    for uri in [
+        "/api/web/library?library=0&play=Demo.mkv",
+        "/api/web/library?library=0&path=Demo.mkv",
+        "/api/web/library?library=0&id=1-1",
+        "/api/web/library?library=0&season=1",
+    ] {
+        let response = send(&fixture.app, Method::GET, uri, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn web_settings_api_reports_server_libraries_users() {
+    let fixture = fixture();
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/settings").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["server"]["metadataStorage"], "media");
+    assert!(payload["plex"]["authorized"].is_boolean());
+    assert!(payload["languages"]["bilingualSubtitles"].is_boolean());
+    assert_eq!(payload["skipping"]["intro"], "manual");
+    assert!(payload["logLevel"].is_string());
+    let libraries = payload["libraries"].as_array().unwrap();
+    assert_eq!(libraries.len(), 1);
+    assert_eq!(libraries[0]["name"], "Movies");
+    assert!(libraries[0]["folders"].as_array().unwrap().len() == 1);
+    assert!(libraries[0]["showRecentlyAdded"].as_bool().unwrap());
+    assert!(payload["users"].is_array());
+}
+
+#[tokio::test]
+async fn web_settings_api_reports_options_and_statuses() {
+    let fixture = fixture();
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/settings").await;
+    assert_eq!(status, StatusCode::OK);
+    // Plex account state for the "Server & Plex" section.
+    assert!(payload["plex"]["signedIn"].is_boolean());
+    assert!(payload["plex"]["claimed"].is_boolean());
+    assert!(payload["plex"]["lastError"].is_null());
+    assert!(payload["tmdbTokenSaved"].is_boolean());
+    let options = &payload["options"];
+    assert!(options["languages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|language| language["value"] == "en" && language["label"] == "English"));
+    assert_eq!(options["skipModes"].as_array().unwrap().len(), 3);
+    assert_eq!(options["logLevels"].as_array().unwrap().len(), 5);
+    assert_eq!(options["scanUnits"].as_array().unwrap().len(), 3);
+    assert!(options["libraryKinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|kind| kind["value"] == "movie" && kind["emoji"] == "🎬"));
+}
+
+#[tokio::test]
+async fn web_settings_forms_answer_204_for_async_requests() {
+    let fixture = fixture();
+    // Playback languages.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings",
+        "audio_language_primary=en&language_primary=en&language_secondary=vi&bilingual_enabled=true",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Skipping.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/skipping",
+        "skip_intro_mode=automatic&skip_credits_mode=off",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Server name.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/server-name",
+        "server_name=Harbinger%20Test",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Metadata storage (no token change, so no TMDB round trip).
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/preferences",
+        "metadata_storage=media",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Library save.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/libraries/0/save",
+        "name=Movies&scan_interval_value=5&scan_interval_unit=minutes",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Create a user, then update and re-password it.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/users",
+        "username=alice&password=12345678&user_type=guest",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/users/alice/update",
+        "username=alice&user_type=guest&is_active=true",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/users/alice/password",
+        "password=87654321&confirm_password=87654321",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Logs.
+    let response =
+        send_async_form(&fixture.app, Method::POST, "/settings/logs/level", "level=debug").await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response =
+        send_async_form(&fixture.app, Method::POST, "/settings/logs/clear", "").await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Plex disconnect while not connected is a plain async error, not a redirect.
+    let response = send_async_form(&fixture.app, Method::POST, "/settings/plex/disconnect", "").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("not connected to Plex.tv"));
+}
+
+#[tokio::test]
+async fn web_settings_async_errors_return_plain_text_not_redirects() {
+    let fixture = fixture();
+    let response =
+        send_async_form(&fixture.app, Method::POST, "/settings/server-name", "server_name=").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key(header::LOCATION));
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("Server name must be"));
+
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/users",
+        "username=bob&password=short&user_type=guest",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key(header::LOCATION));
+}
+
+#[tokio::test]
+async fn web_book_api_reports_404_for_missing_item() {
+    let fixture = fixture();
+    let response =
+        send(&fixture.app, Method::GET, "/api/web/books/0/does-not-exist", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn web_book_api_reports_overview_json_contract() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/books-contract");
+    write_test_epub(&books_dir.join("Author/Contract Book.epub"));
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    let book = crate::books::catalog::Catalog::load_async(&fixture.state)
+        .await
+        .find(1, "Author/Contract Book.epub")
+        .unwrap()
+        .clone();
+
+    let (status, payload) =
+        web_json_response(&fixture.app, &format!("/api/web/books/auto/{}", book.id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["id"].as_str().unwrap(), book.id.as_str());
+    assert_eq!(payload["library"].as_u64(), Some(1));
+    assert!(!payload["title"].as_str().unwrap().is_empty());
+    // The client overview always renders Read / info / Set cover from `href`.
+    assert!(payload["href"].is_string());
+    assert!(payload["overviewHref"].is_string());
+    assert!(payload["downloadHref"].is_string());
+    assert!(payload["progress"].is_object());
+    let editions = payload["editions"].as_array().unwrap();
+    assert!(!editions.is_empty());
+    for edition in editions {
+        assert!(edition["format"].is_string());
+        assert!(edition["detail"].is_string());
+        assert!(edition["sizeLabel"].is_string());
+        assert!(edition["readable"].is_boolean());
+        assert!(edition["library"].is_number());
+        assert!(edition["href"].is_string());
+        assert!(edition["downloadHref"].is_string());
+    }
+    assert!(payload["related"].is_array());
+    // `matched` is null until a provider match is applied; the client overview
+    // only renders the matched block when it is an object.
+    assert!(payload["matched"].is_null() || payload["matched"].is_object());
+}
+
+#[tokio::test]
+async fn web_view_modules_are_served_as_javascript() {
+    let fixture = fixture();
+    for path in [
+        "/web/views/cards.js",
+        "/web/views/home.js",
+        "/web/views/library.js",
+        "/web/views/books.js",
+        "/web/views/settings.js",
+    ] {
+        let response = send(&fixture.app, Method::GET, path, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript"), "{path}");
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        if path == "/web/views/cards.js" {
+            assert!(body.contains("export function renderItems"), "{path} lost the card API");
+        } else {
+            assert!(body.contains("__harbingerRegisterView"), "{path} did not register a view");
+        }
+    }
+}
+
+#[tokio::test]
+async fn web_styles_css_is_served_as_css() {
+    let fixture = fixture();
+    let response = send(&fixture.app, Method::GET, "/web/styles.css", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/css"));
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains(".media-card"), "styles.css lost the card styles");
+    assert!(body.contains(".global-topbar"), "styles.css lost the topbar styles");
+}
+
+#[tokio::test]
+async fn web_library_api_reports_sort_state() {
+    let fixture = fixture();
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["sort"]["current"], "title");
+    let options = payload["sort"]["options"].as_array().unwrap();
+    assert!(options.iter().any(|option| option == "added"));
+}
+
+#[tokio::test]
+async fn static_shell_serves_the_client_app() {
+    let fixture = fixture();
+    let app = build_web_listener_app(fixture.state.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::COOKIE, "harbinger_session=unit-test-session")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains(r#"href="/web/styles.css""#), "shell lost the stylesheet link");
+    assert!(body.contains(r#"<script type="module" src="/web/app.js">"#), "shell lost the module app");
+    assert!(body.contains(r#"id="sidebar-library-links""#), "shell lost the sidebar library slot");
+    assert!(body.contains(r#"id="global-media-search""#), "shell lost the global search");
+}
+
+#[tokio::test]
+async fn disabled_library_is_hidden_from_every_plex_surface() {
+    let fixture = fixture();
+
+    // Baseline: the section is published and listed.
+    let sections = send(&fixture.app, Method::GET, "/library/sections", Body::empty()).await;
+    assert_eq!(sections.status(), StatusCode::OK);
+    let sections: serde_json::Value =
+        serde_json::from_slice(&to_bytes(sections.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(sections["MediaContainer"]["size"], 1);
+
+    let set_enabled = |enabled: bool| {
+        let mut guard = fixture.config.lock().unwrap();
+        guard.libraries[0].enabled = enabled;
+    };
+
+    set_enabled(false);
+
+    // Disabled: the section list, section routes, /library/all, hubs, and
+    // search all answer as if the library does not exist.
+    let sections = send(&fixture.app, Method::GET, "/library/sections", Body::empty()).await;
+    let sections: serde_json::Value =
+        serde_json::from_slice(&to_bytes(sections.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(sections["MediaContainer"]["size"], 0);
+    assert!(sections["MediaContainer"]["Directory"].as_array().unwrap().is_empty());
+
+    assert_eq!(
+        send(&fixture.app, Method::GET, "/library/sections/1", Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&fixture.app, Method::GET, "/library/sections/1/all", Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let all = send(&fixture.app, Method::GET, "/library/all", Body::empty()).await;
+    assert_eq!(all.status(), StatusCode::OK);
+    let all: serde_json::Value =
+        serde_json::from_slice(&to_bytes(all.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(all["MediaContainer"]["size"], 0);
+
+    let hubs = send(&fixture.app, Method::GET, "/hubs", Body::empty()).await;
+    assert_eq!(hubs.status(), StatusCode::OK);
+    let hubs: serde_json::Value =
+        serde_json::from_slice(&to_bytes(hubs.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(hubs["MediaContainer"]["size"], 0);
+
+    let search = send(
+        &fixture.app,
+        Method::GET,
+        "/library/search?query=demo",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(search.status(), StatusCode::OK);
+    let search: serde_json::Value =
+        serde_json::from_slice(&to_bytes(search.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(search["MediaContainer"]["size"], 0);
+
+    // Re-enabling restores publication.
+    set_enabled(true);
+    let sections = send(&fixture.app, Method::GET, "/library/sections", Body::empty()).await;
+    let sections: serde_json::Value =
+        serde_json::from_slice(&to_bytes(sections.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(sections["MediaContainer"]["size"], 1);
+}
+
+fn book_grid_fixture(name: &str) -> Fixture {
+    let fixture = fixture();
+    let root = fixture.root.join(name);
+    let author_dir = root.join("Author One");
+    std::fs::create_dir_all(&author_dir).unwrap();
+    std::fs::write(author_dir.join("Book One.epub"), b"0123456789abcdef").unwrap();
+    std::fs::write(author_dir.join("Book Two.epub"), b"fedcba9876543210").unwrap();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].name = format!("{name} Books");
+        config.libraries[0].kind = "books".to_owned();
+        config.libraries[0].folders = vec![root];
+    }
+    crate::books::catalog::clear_cache();
+    fixture
+}
+
+#[tokio::test]
+async fn web_library_grid_answers_json_for_books_and_audiobooks() {
+    // Audiobook grid: JSON, id-addressed artwork, author sort offered.
+    let ab_fixture = audiobook_web_fixture("ab-json-grid");
+    let response = send(
+        &ab_fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let grid: serde_json::Value =
+        serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(grid["view"], "grid");
+    assert_eq!(grid["library"]["kind"], "audiobooks");
+    let items = grid["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["kind"], "audiobook");
+    let cover = items[0]["cover"].as_str().unwrap();
+    assert!(
+        cover.starts_with("/web/artwork/media/"),
+        "audiobook artwork must be id-addressed: {cover}"
+    );
+    let options = grid["sort"]["options"].as_array().unwrap();
+    assert!(options.iter().any(|option| option == "author"));
+
+    // The uniform artwork route resolves the audiobook cover by item id.
+    let item_id = items[0]["itemId"].as_str().unwrap().to_owned();
+    let cover_response = send(
+        &ab_fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{item_id}/cover"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(cover_response.status(), StatusCode::OK);
+
+    // Book grid: JSON work cards with id-addressed cover URLs.
+    let books = book_grid_fixture("book-json-grid");
+    let response = send(
+        &books.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let grid: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(grid["library"]["kind"], "books");
+    let items = grid["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["kind"], "book");
+    assert!(items[0]["cover"].is_null());
+    assert_eq!(grid["sort"]["current"], "title");
+    let author_grid = send(
+        &books.app,
+        Method::GET,
+        "/api/web/library?library=0&sort=author",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(author_grid.status(), StatusCode::OK);
+    let grid: serde_json::Value =
+        serde_json::from_str(&body_string(author_grid).await).unwrap();
+    assert_eq!(grid["sort"]["current"], "author");
+
+    // A disabled book library answers 404, like every other Plex/web surface.
+    {
+        let mut config = books.config.lock().unwrap();
+        config.libraries[0].enabled = false;
+    }
+    crate::books::catalog::clear_cache();
+    let disabled = send(&books.app, Method::GET, "/api/web/library?library=0", Body::empty()).await;
+    assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+
+    // Video media ids keep resolving through the same route.
+    let movie = fixture();
+    let media = crate::harbinger::media_snapshot(&movie.state)
+        .iter()
+        .find(|media| media.path.extension().is_some_and(|ext| ext == "mkv"))
+        .cloned()
+        .expect("fixture media");
+    let artwork = send(
+        &movie.app,
+        Method::GET,
+        &format!("/web/artwork/media/{}/cover", media.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(artwork.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn home_shelves_cap_continue_watching_and_recently_added() {
+    let fixture = fixture();
+    // Grow the media index to twelve movies so both shelves overflow.
+    let media_dir = fixture.config.lock().unwrap().libraries[0].folders[0].clone();
+    let mut media = crate::harbinger::media_snapshot(&fixture.state).to_vec();
+    for index in 0..11 {
+        let path = media_dir.join(format!("Shelf Movie {index}.mkv"));
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        media.push(Media {
+            id: format!("shelf-cap-{index}"),
+            title: format!("Shelf Movie {index}"),
+            path,
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+        });
+    }
+    *fixture.state.media.write().unwrap() = Arc::new(media.clone());
+    // Video progress rows key watch_progress by the library-relative path.
+    for (index, item) in media.iter().enumerate() {
+        let key = item
+            .path
+            .strip_prefix(&media_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        fixture.db.lock().unwrap().execute(
+            "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at)
+             VALUES ('admin', ?1, 120000, 60000, 0, 0, ?2)
+             ON CONFLICT(user_id, media_key) DO NOTHING",
+            rusqlite::params![key, index as i64],
+        )
+        .unwrap();
+    }
+    let response = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let home: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    // The client slides a responsive visible window through the items, so the
+    // server returns the whole bounded shelf (cap 40), not a truncated one.
+    let continue_shelf = home["continueWatching"].as_array().unwrap();
+    let recent_shelf = home["recentlyAdded"].as_array().unwrap();
+    assert_eq!(
+        continue_shelf.len(),
+        12,
+        "all unwatched items must reach the carousel"
+    );
+    assert_eq!(
+        recent_shelf.len(),
+        12,
+        "all recent items must reach the carousel"
+    );
+}
+
+#[tokio::test]
+async fn audiobook_detail_page_is_addressed_by_item_id() {
+    let fixture = audiobook_web_fixture("audiobooks-detail-id");
+    let item = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .clone();
+    // @rules.harbinger.media_artwork_ids — the item page is id-addressed.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", super::url_encode(&item.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("Book One"));
+    assert!(body.contains("Author One"));
+
+    // The nav id — the same id that names the stored object directory —
+    // addresses the same page.
+    let nav_response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id(&item.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(nav_response.status(), StatusCode::OK);
+
+    // The legacy path form still resolves for deep links.
+    let path_response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Author%20One%2FBook%20One",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(path_response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn audiobook_detail_page_rereads_stored_metadata_on_open() {
+    let fixture = audiobook_web_fixture("audiobooks-reread-metadata");
+    let book_dir = fixture
+        .root
+        .join("audiobooks-reread-metadata")
+        .join("Author One")
+        .join("Book One");
+    // The fixture already loaded the catalog (with no stored metadata), so
+    // the cached in-memory item still has the old description.
+    std::fs::write(
+        book_dir.join("metadata.json"),
+        serde_json::json!({
+            "title": "The Silent Harbor",
+            "description": "A freshly edited description.",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
+
+    // Opening the item page by its nav id re-reads the stored metadata: the
+    // edit is visible without a catalog rebuild or a server restart.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id(&item_id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("The Silent Harbor"));
+    assert!(body.contains("A freshly edited description."));
+}
+
+// ---------------------------------------------------------------------------
+// Images library: web browsing, photo view, EXIF, and infinite scroll
+// (`@rules.harbinger.library_infinite_scroll`).
+// ---------------------------------------------------------------------------
+
+/// Turn the default fixture into a one-photo `images` library and record the
+/// photo in the background index table as if indexing had already run.
+fn photo_fixture_with_exif(exif: serde_json::Value, taken_at: i64) -> (Fixture, Media) {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].name = "Photos".to_owned();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let media_dir = fixture.root.join("media");
+    let (path, bytes) = {
+        let path = media_dir.join("beach.jpg");
+        let bytes = b"fake-jpeg-bytes".to_vec();
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    };
+    let media = Media {
+        id: "1-1".to_owned(),
+        title: "beach.jpg".to_owned(),
+        path: path.clone(),
+        size: bytes.len() as u64,
+        container: "jpg".to_owned(),
+        mime: "image/jpeg".to_owned(),
+        metadata_revision: 0,
+    };
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+    let modified = std::fs::metadata(&path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    fixture.db.lock().unwrap().execute(
+        "INSERT OR REPLACE INTO image_info (media_key, width, height, taken_at, checksum, indexed_at, file_size, modified, exif)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        (
+            media.id.as_str(),
+            4000_i64,
+            3000_i64,
+            taken_at,
+            "test-checksum",
+            1_700_000_000_i64,
+            media.size as i64,
+            modified,
+            serde_json::to_string(&exif).unwrap(),
+        ),
+    )
+    .unwrap();
+    (fixture, media)
+}
+
+#[tokio::test]
+async fn photo_grid_serves_image_cards_without_progress() {
+    let (fixture, _media) = photo_fixture_with_exif(
+        serde_json::json!({
+            "camera": "Canon EOS R5",
+            "aperture": 1.8,
+            "shutterSeconds": 0.0166,
+            "iso": 200,
+            "focalLengthMm": 35.0,
+        }),
+        1_718_000_000,
+    );
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let items = payload["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let card = &items[0];
+    assert_eq!(card["kind"], "image");
+    assert_eq!(card["subtitle"], "2024-06-10");
+    assert!(card["href"].as_str().unwrap().starts_with("/?id="));
+    assert!(card["cover"]
+        .as_str()
+        .unwrap()
+        .contains("/web/artwork/media/"));
+    // Photos have no playback state: no watched action, empty related list.
+    assert_eq!(card["actions"]["watched"], false);
+    assert_eq!(card["actions"]["info"], true);
+    assert!(card["related"].as_array().unwrap().is_empty());
+    assert_eq!(payload["nextOffset"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn photo_library_paginates_with_infinite_scroll() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let media_dir = fixture.root.join("media");
+    let mut media = Vec::new();
+    for index in 0..61 {
+        let name = format!("photo_{index:03}.jpg");
+        let path = media_dir.join(&name);
+        std::fs::write(&path, format!("photo-{index}").as_bytes()).unwrap();
+        media.push(Media {
+            id: format!("1-{}", index + 1),
+            title: name,
+            path,
+            size: 10,
+            container: "jpg".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            metadata_revision: 0,
+        });
+    }
+    *fixture.state.media.write().unwrap() = Arc::new(media);
+
+    let (status, first) =
+        web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let first_items = first["items"].as_array().unwrap();
+    assert_eq!(first_items.len(), 60, "first page must be one bounded page");
+    assert!(first_items
+        .iter()
+        .all(|card| card["kind"] == "image"));
+    assert_eq!(first["nextOffset"], 60);
+
+    let (status, second) =
+        web_json_response(&fixture.app, "/api/web/library?library=0&offset=60").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["nextOffset"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn photo_library_sorts_by_taken_date_and_added() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let media_dir = fixture.root.join("media");
+    // Filenames sort a-b-c; taken dates are the reverse (c is newest).
+    let spec = [
+        ("a.jpg", 1_700_000_000, 1_600_i64),
+        ("b.jpg", 1_710_000_000, 1_400_i64),
+        ("c.jpg", 1_720_000_000, 1_500_i64),
+    ];
+    let mut media = Vec::new();
+    for (name, taken_at, indexed_at) in spec {
+        let path = media_dir.join(name);
+        std::fs::write(&path, b"photo").unwrap();
+        let media_id = format!("1-{}", name.as_bytes()[0] as i64 - b'a' as i64 + 1);
+        let m = Media {
+            id: media_id.clone(),
+            title: name.to_owned(),
+            path: path.clone(),
+            size: 5,
+            container: "jpg".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            metadata_revision: 0,
+        };
+        let modified = std::fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        fixture.db.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO image_info (media_key, width, height, taken_at, checksum, indexed_at, file_size, modified, exif)
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (
+                media_id.as_str(),
+                100_i64,
+                100_i64,
+                taken_at,
+                "checksum",
+                indexed_at,
+                m.size as i64,
+                modified,
+                "[]",
+            ),
+        )
+        .unwrap();
+        media.push(m);
+    }
+    *fixture.state.media.write().unwrap() = Arc::new(media);
+
+    let (status, payload) =
+        web_json_response(&fixture.app, "/api/web/library?library=0&sort=published").await;
+    assert_eq!(status, StatusCode::OK);
+    let titles: Vec<&str> = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["c.jpg", "b.jpg", "a.jpg"]);
+
+    let (status, payload) =
+        web_json_response(&fixture.app, "/api/web/library?library=0&sort=added").await;
+    assert_eq!(status, StatusCode::OK);
+    let titles: Vec<&str> = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["title"].as_str().unwrap())
+        .collect();
+    // Indexed dates: b(1400) < c(1500) < a(1600); newest first.
+    assert_eq!(titles, vec!["a.jpg", "c.jpg", "b.jpg"]);
+}
+
+#[tokio::test]
+async fn photo_folder_browse_lists_images_with_breadcrumbs() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let trips = fixture.root.join("media").join("Trips");
+    std::fs::create_dir_all(&trips).unwrap();
+    let mut media = Vec::new();
+    for (index, name) in ["one.jpg", "two.jpg"].into_iter().enumerate() {
+        let path = trips.join(name);
+        std::fs::write(&path, b"photo").unwrap();
+        media.push(Media {
+            id: format!("1-{}", index + 1),
+            title: name.to_owned(),
+            path,
+            size: 5,
+            container: "jpg".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            metadata_revision: 0,
+        });
+    }
+    *fixture.state.media.write().unwrap() = Arc::new(media);
+
+    let (status, payload) = web_json_response(
+        &fixture.app,
+        "/api/web/library?library=0&path=Trips",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = payload["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|card| card["kind"] == "image"));
+    let crumbs = payload["breadcrumbs"].as_array().unwrap();
+    assert_eq!(crumbs.len(), 1);
+    assert_eq!(crumbs[0]["label"], "Trips");
+    assert_eq!(crumbs[0]["href"], "/?library=0&path=Trips");
+    assert_eq!(payload["nextOffset"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn movie_folder_browse_keeps_breadcrumbs_for_up_navigation() {
+    let fixture = fixture();
+    let sub = fixture.root.join("media").join("Sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let path = sub.join("Demo.mkv");
+    std::fs::write(&path, b"0123456789abcdef").unwrap();
+    let media = fixture.state.media.read().unwrap().clone();
+    let mut items = (*media).clone();
+    items.push(Media {
+        id: "1-2".to_owned(),
+        title: "Demo".to_owned(),
+        path: path.clone(),
+        size: 16,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+    });
+    *fixture.state.media.write().unwrap() = Arc::new(items);
+
+    let (status, payload) =
+        web_json_response(&fixture.app, "/api/web/library?library=0&path=Sub").await;
+    assert_eq!(status, StatusCode::OK);
+    // The client renders these crumbs as the movie "Up" navigation header
+    // (web/views/library.js) — the server contract must stay intact.
+    let crumbs = payload["breadcrumbs"].as_array().unwrap();
+    assert_eq!(crumbs.len(), 1);
+    assert_eq!(crumbs[0]["label"], "Sub");
+    assert_eq!(payload["items"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn photo_view_page_renders_image_exif_and_map() {
+    let (fixture, media) = photo_fixture_with_exif(
+        serde_json::json!({
+            "camera": "Canon EOS R5",
+            "lens": "RF 35mm f/1.8",
+            "aperture": 1.8,
+            "shutterSeconds": 0.0166,
+            "iso": 200,
+            "focalLengthMm": 35.0,
+            "latitude": 45.4642,
+            "longitude": 12.3558,
+        }),
+        1_718_000_000,
+    );
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id(&media.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains(r#"id="photo-view""#), "photo view section missing");
+    assert!(body.contains(r#"id="photo-view-photo""#));
+    assert!(body.contains("/web/artwork/media/"));
+    assert!(body.contains("Canon EOS R5"));
+    assert!(body.contains("f/1.8"));
+    assert!(body.contains(r#"id="photo-exif-iso""#));
+    assert!(body.contains(">200</dd>"));
+    assert!(body.contains("45.4642"));
+    assert!(body.contains("https://www.google.com/maps?q=45.4642,12.3558"));
+}
+
+#[tokio::test]
+async fn photo_view_page_omits_map_without_gps() {
+    let (fixture, media) = photo_fixture_with_exif(
+        serde_json::json!({
+            "camera": "Nikon Z6",
+            "aperture": 2.8,
+        }),
+        1_718_000_000,
+    );
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id(&media.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains(r#"id="photo-view""#));
+    assert!(body.contains("Nikon Z6"));
+    assert!(!body.contains("google.com/maps"), "no map without GPS EXIF");
+}
+
+#[tokio::test]
+async fn photo_artwork_route_serves_original_bytes() {
+    let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{}/photo", media.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/jpeg"
+    );
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let expected: Vec<u8> = b"fake-jpeg-bytes".to_vec();
+    assert_eq!(bytes, expected);
+}
+
+#[tokio::test]
+async fn web_info_for_photo_reports_exif_and_location() {
+    let (fixture, media) = photo_fixture_with_exif(
+        serde_json::json!({
+            "camera": "Canon EOS R5",
+            "aperture": 1.8,
+            "shutterSeconds": 0.0166,
+            "iso": 200,
+            "latitude": 45.4642,
+            "longitude": 12.3558,
+        }),
+        1_718_000_000,
+    );
+    let (status, payload) = web_json_response(
+        &fixture.app,
+        "/web/info?library=0&path=beach.jpg",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["Title"], "beach.jpg");
+    let photo = &payload["Photo"];
+    assert_eq!(photo["Camera"], "Canon EOS R5");
+    assert_eq!(photo["Dimensions"], "4000 × 3000");
+    assert_eq!(photo["Aperture"], "f/1.8");
+    assert_eq!(photo["Shutter"], "1/60 s");
+    assert_eq!(photo["ISO"].as_f64(), Some(200.0));
+    assert_eq!(payload["Location"]["Latitude"], 45.4642);
+    assert_eq!(payload["Location"]["Longitude"], 12.3558);
+    assert_eq!(payload["Files"][0]["Format"], "jpg");
+    let _ = media;
 }

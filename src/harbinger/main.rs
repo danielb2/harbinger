@@ -4,6 +4,7 @@ mod api;
 pub(crate) mod cross_reference;
 #[path = "hb_api.rs"]
 mod hb_api;
+pub(crate) mod images;
 pub(crate) mod introdb;
 #[path = "library_sort.rs"]
 pub(crate) mod library_sort;
@@ -12,11 +13,11 @@ pub(crate) mod metrics;
 mod subtitles;
 
 pub(crate) use api::{
-    app_shell_script, app_shell_style, artwork_url_with_version, audiobook_description_html,
-    book_cover_dialog_markup, clean_relative_path, fix_match_dialog_markup, global_topbar_markup,
-    image_response, is_hidden_path, library_page_bounds, media_card_action_script, media_cover_url,
-    media_progress_markup, settings_error, sidebar_nav_for, spa_navigation_script, stream_for_id,
-    web_auth_gate, web_title_sort_key,
+    admin_password_valid, app_shell_script, app_shell_style, book_cover_dialog_markup,
+    clean_relative_path, description_html, fix_match_dialog_markup, global_topbar_markup,
+    image_response, is_hidden_path, item_artwork_url_with_version, library_page_bounds,
+    media_card_action_script, media_cover_url, media_progress_markup, settings_error,
+    sidebar_nav_for, spa_navigation_script, stream_for_id, web_auth_gate, web_title_sort_key,
 };
 #[cfg(test)]
 pub(crate) use api::{
@@ -126,8 +127,16 @@ use tracing_subscriber::{
 
 const POSTER_CARD_MIN_WIDTH: usize = 140;
 pub(crate) const WEB_LIBRARY_PAGE_SIZE: usize = 60;
+
+/// Per-shelf cap for /api/web/home. The client carousels the shelf in
+/// windows of 8 (continue watching) and 10 (recently added), so the server
+/// returns enough items to page through.
+pub(crate) const WEB_HOME_SHELF_LIMIT: usize = 40;
 const WEB_UI_PORT: u16 = 4826;
 const ABS_PORT: u16 = 13378;
+/// The Immich-compatible listener uses Immich's conventional port so an
+/// Immich phone client only needs the host address.
+const IMMICH_PORT: u16 = 2283;
 pub(crate) const USER_ID: &str = "admin";
 
 static MARKER_DETECTION_GROUPS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -249,24 +258,6 @@ fn parse_skip_mode(value: &str) -> Option<SkipMode> {
         "off" => Some(SkipMode::Off),
         _ => None,
     }
-}
-
-fn skip_mode_options(selected: SkipMode) -> String {
-    [
-        (SkipMode::Automatic, "Automatic"),
-        (SkipMode::Manual, "Manual"),
-        (SkipMode::Off, "Off"),
-    ]
-    .into_iter()
-    .map(|(mode, label)| {
-        format!(
-            "<option value=\"{}\"{}>{}</option>",
-            mode.as_str(),
-            if mode == selected { " selected" } else { "" },
-            label
-        )
-    })
-    .collect()
 }
 
 fn default_skip_mode() -> SkipMode {
@@ -605,7 +596,9 @@ pub(crate) fn load_cached_media(
             if !belongs_to_library {
                 continue;
             }
-            let Some((container, mime)) = media_type(&path) else {
+            let Some((container, mime)) =
+                crate::harbinger::images::library_item_type(&library.kind, &path)
+            else {
                 continue;
             };
             let Ok(file_metadata) = std::fs::metadata(&path) else {
@@ -931,14 +924,6 @@ pub(crate) fn clear_log_lines() {
     let _ = log_broadcast().send(LogEvent::Cleared(sequence));
 }
 
-fn recent_log_lines() -> Vec<String> {
-    LOG_BUFFER
-        .get_or_init(|| Mutex::new(VecDeque::new()))
-        .lock()
-        .map(|logs| logs.iter().cloned().collect())
-        .unwrap_or_default()
-}
-
 pub(crate) fn recent_log_history() -> Vec<String> {
     LOG_HISTORY
         .get_or_init(|| Mutex::new(VecDeque::new()))
@@ -1197,6 +1182,21 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     };
     let scan_state = state.clone();
     let inventory_scan_task = tokio::spawn(library_scan_scheduler(scan_state));
+    // Prewarm the book and audiobook catalogs in the background so the first
+    // click into a book or audiobook never blocks on a cold full-library
+    // scan (@rules.harbinger.interactive_priority).
+    let catalog_prewarm_state = state.clone();
+    let catalog_prewarm_task = tokio::spawn(async move {
+        tokio::time::sleep(AUTOMATIC_SCAN_STARTUP_GRACE).await;
+        let books_state = catalog_prewarm_state.clone();
+        tokio::spawn(async move {
+            let _ = crate::books::catalog::Catalog::load_async(&books_state).await;
+        });
+        let audiobooks_state = catalog_prewarm_state;
+        tokio::spawn(async move {
+            let _ = crate::audiobookshelf::catalog::Catalog::load_async(&audiobooks_state).await;
+        });
+    });
     let metrics_task = tokio::spawn(metrics::run_sampler(state.metrics.clone()));
     let remux_cleanup_state = state.clone();
     let remux_cleanup_task = tokio::spawn(async move {
@@ -1287,6 +1287,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let plex_app = build_plex_listener_app(state.clone());
     let web_app = build_web_listener_app(state.clone());
     let abs_app = crate::audiobookshelf::router(state.clone());
+    let immich_app = crate::immich::router(state.clone());
     let listener = tokio::net::TcpListener::bind(config.bind.parse::<SocketAddr>()?).await?;
     let address = listener.local_addr()?;
     let web_address = SocketAddr::new(address.ip(), WEB_UI_PORT);
@@ -1296,6 +1297,14 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         Ok(listener) => Some(listener),
         Err(error) => {
             warn!(%error, address = %abs_address, "could not bind Audiobookshelf compatibility listener");
+            None
+        }
+    };
+    let immich_address = SocketAddr::new(address.ip(), IMMICH_PORT);
+    let immich_listener = match tokio::net::TcpListener::bind(immich_address).await {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            warn!(%error, address = %immich_address, "could not bind Immich compatibility listener");
             None
         }
     };
@@ -1316,19 +1325,22 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     print!("\n");
     print_startup_banner();
     println!(
-        "harbinger Plex API: http://{}:{}/\nHarbinger web UI: http://{}:{}/\nHarbinger Audiobookshelf API: http://{}:{}/\n",
+        "harbinger Plex API: http://{}:{}/\nHarbinger web UI: http://{}:{}/\nHarbinger Audiobookshelf API: http://{}:{}/\nHarbinger Immich API: http://{}:{}/\n",
         host,
         address.port(),
         host,
         web_address.port(),
         host,
-        abs_address.port()
+        abs_address.port(),
+        host,
+        immich_address.port()
     );
     #[cfg(unix)]
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let (web_shutdown_tx, web_shutdown_rx) = tokio::sync::oneshot::channel();
     let (abs_shutdown_tx, abs_shutdown_rx) = tokio::sync::oneshot::channel();
+    let (immich_shutdown_tx, immich_shutdown_rx) = tokio::sync::oneshot::channel();
     let plex_server = server_tls.serve_until(listener, plex_app, async move {
         let _ = shutdown_rx.await;
     });
@@ -1351,9 +1363,22 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             None => Ok(()),
         }
     };
+    let immich_server = async move {
+        match immich_listener {
+            Some(listener) => {
+                axum::serve(listener, immich_app)
+                    .with_graceful_shutdown(async move {
+                        let _ = immich_shutdown_rx.await;
+                    })
+                    .await
+            }
+            None => Ok(()),
+        }
+    };
     tokio::pin!(plex_server);
     tokio::pin!(web_server);
     tokio::pin!(abs_server);
+    tokio::pin!(immich_server);
     #[cfg(unix)]
     let outcome = tokio::select! {
         result = &mut plex_server => {
@@ -1365,6 +1390,10 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             RunOutcome::Shutdown
         }
         result = &mut abs_server => {
+            result?;
+            RunOutcome::Shutdown
+        }
+        result = &mut immich_server => {
             result?;
             RunOutcome::Shutdown
         }
@@ -1391,6 +1420,10 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             result?;
             RunOutcome::Shutdown
         }
+        result = &mut immich_server => {
+            result?;
+            RunOutcome::Shutdown
+        }
         _ = tokio::signal::ctrl_c() => {
             info!("shutdown signal received");
             RunOutcome::Shutdown
@@ -1399,16 +1432,21 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let _ = shutdown_tx.send(());
     let _ = web_shutdown_tx.send(());
     let _ = abs_shutdown_tx.send(());
+    let _ = immich_shutdown_tx.send(());
     let plex_drain = tokio::time::timeout(Duration::from_secs(5), &mut plex_server);
     let web_drain = tokio::time::timeout(Duration::from_secs(5), &mut web_server);
     let abs_drain = tokio::time::timeout(Duration::from_secs(5), &mut abs_server);
-    let (plex_result, web_result, abs_result) = tokio::join!(plex_drain, web_drain, abs_drain);
-    if plex_result.is_err() || web_result.is_err() || abs_result.is_err() {
+    let immich_drain = tokio::time::timeout(Duration::from_secs(5), &mut immich_server);
+    let (plex_result, web_result, abs_result, immich_result) =
+        tokio::join!(plex_drain, web_drain, abs_drain, immich_drain);
+    if plex_result.is_err() || web_result.is_err() || abs_result.is_err() || immich_result.is_err()
+    {
         warn!("timed out waiting for active connections to close during shutdown");
     }
     gdm_task.abort();
     publication_task.abort();
     inventory_scan_task.abort();
+    catalog_prewarm_task.abort();
     metrics_task.abort();
     remux_cleanup_task.abort();
     Ok(outcome)
@@ -1719,7 +1757,7 @@ fn print_startup_banner() {
     println!("{}", startup_banner());
 }
 
-async fn scan_media(dir: &PathBuf) -> Result<Vec<Media>, Box<dyn std::error::Error>> {
+async fn scan_media(dir: &PathBuf, kind: &str) -> Result<Vec<Media>, Box<dyn std::error::Error>> {
     let mut directories = vec![dir.clone()];
     let mut paths = Vec::new();
     while let Some(directory) = directories.pop() {
@@ -1732,7 +1770,7 @@ async fn scan_media(dir: &PathBuf) -> Result<Vec<Media>, Box<dyn std::error::Err
             let file_type = entry.file_type().await?;
             if file_type.is_dir() {
                 directories.push(path);
-            } else if file_type.is_file() && media_type(&path).is_some() {
+            } else if file_type.is_file() && crate::harbinger::images::library_item_type(kind, &path).is_some() {
                 paths.push(path);
             }
         }
@@ -1746,7 +1784,8 @@ async fn scan_media(dir: &PathBuf) -> Result<Vec<Media>, Box<dyn std::error::Err
     let mut result = Vec::with_capacity(paths.len());
     for (index, path) in paths.into_iter().enumerate() {
         let metadata = tokio::fs::metadata(&path).await?;
-        let (container, mime) = media_type(&path).expect("media type was checked during scan");
+        let (container, mime) = crate::harbinger::images::library_item_type(kind, &path)
+            .expect("item type was checked during scan");
         let title = path
             .file_stem()
             .and_then(|name| name.to_str())
@@ -2000,6 +2039,12 @@ pub(crate) async fn scan_library_inventory(
                     0
                 });
         crate::books::catalog::invalidate_cache();
+        // Rebuild in the background so the cache stays warm: an on-demand request
+        // must never block on a cold catalog build (@rules.harbinger.no_request_storms).
+        let rebuild_state = state.clone();
+        tokio::spawn(async move {
+            let _ = crate::books::catalog::Catalog::load_async(&rebuild_state).await;
+        });
         let matched = if match_unmatched {
             if manual {
                 let _match_guard = metadata_match_lock().lock().await;
@@ -2074,7 +2119,7 @@ pub(crate) async fn scan_library_inventory(
     let mut scanned_roots = Vec::new();
     let mut newly_found = Vec::new();
     for (root_index, (configured_root, canonical_root)) in roots.iter().enumerate() {
-        let mut media = scan_media(canonical_root)
+        let mut media = scan_media(canonical_root, &library.kind)
             .await
             .map_err(|error| format!("Could not scan library folder: {error}"))?;
         for item in &mut media {
@@ -2156,7 +2201,8 @@ pub(crate) async fn scan_library_inventory(
             belongs_to_library(media)
                 && !scanned_ids.contains(media.id.as_str())
                 && media.path.is_file()
-                && media_type(&media.path).is_some()
+                && crate::harbinger::images::library_item_type(&library.kind, &media.path)
+                    .is_some()
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -2223,6 +2269,17 @@ pub(crate) async fn scan_library_inventory(
         *media = Arc::new(updated);
     }
     drop(_scan_guard);
+    if crate::harbinger::images::is_image_library(&library.kind) {
+        if let Err(error) = crate::harbinger::images::reconcile_sync_assets(&state) {
+            warn!(library = %library.name, %error, "image sync reconcile failed");
+        }
+        let index_items: Vec<Media> = media_snapshot(&state)
+            .iter()
+            .filter(|media| belongs_to_library(media))
+            .cloned()
+            .collect();
+        crate::harbinger::images::spawn_image_indexing(state.clone(), index_items);
+    }
     if !removed_media.is_empty() {
         let timeline_entries = removed_media
             .iter()
@@ -2828,9 +2885,61 @@ fn open_database(
              label TEXT NOT NULL DEFAULT '',
              created_at INTEGER NOT NULL,
              UNIQUE (user_id, book_key, chapter, offset_ratio)
+         );
+         CREATE TABLE IF NOT EXISTS image_info (
+             media_key TEXT PRIMARY KEY,
+             width INTEGER NOT NULL DEFAULT 0,
+             height INTEGER NOT NULL DEFAULT 0,
+             taken_at INTEGER NOT NULL DEFAULT 0,
+             checksum TEXT NOT NULL DEFAULT '',
+             indexed_at INTEGER NOT NULL DEFAULT 0,
+             file_size INTEGER NOT NULL DEFAULT 0,
+             modified INTEGER NOT NULL DEFAULT 0,
+             exif TEXT
+         );
+         CREATE TABLE IF NOT EXISTS sync_asset (
+             asset_id TEXT PRIMARY KEY,
+             update_id TEXT NOT NULL,
+             create_id TEXT NOT NULL,
+             media_key TEXT NOT NULL UNIQUE,
+             owner_id TEXT NOT NULL,
+             checksum TEXT NOT NULL DEFAULT '',
+             original_filename TEXT NOT NULL DEFAULT '',
+             width INTEGER NOT NULL DEFAULT 0,
+             height INTEGER NOT NULL DEFAULT 0,
+             file_created_at INTEGER NOT NULL DEFAULT 0,
+             file_modified_at INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL DEFAULT 0,
+             modified INTEGER NOT NULL DEFAULT 0,
+             file_size INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS idx_sync_asset_update ON sync_asset (update_id);
+         CREATE TABLE IF NOT EXISTS sync_asset_audit (
+             create_id TEXT NOT NULL,
+             asset_id TEXT NOT NULL PRIMARY KEY,
+             media_key TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS sync_checkpoint (
+             session_id TEXT NOT NULL,
+             entity_type TEXT NOT NULL,
+             ack TEXT NOT NULL,
+             PRIMARY KEY (session_id, entity_type)
+         );
+         CREATE TABLE IF NOT EXISTS immich_sessions (
+             session_id TEXT PRIMARY KEY,
+             token_hash TEXT NOT NULL UNIQUE,
+             email TEXT NOT NULL,
+             device_model TEXT,
+             device_type TEXT,
+             created_at INTEGER NOT NULL,
+             last_seen INTEGER NOT NULL
          );",
     )?;
     markers::ensure_marker_schema(&connection)?;
+    // Databases created before the EXIF column: `ALTER TABLE ... ADD COLUMN`
+    // errors on a fresh schema that already has the column, so the failure is
+    // expected and ignored there.
+    let _ = connection.execute("ALTER TABLE image_info ADD COLUMN exif TEXT", []);
 
     connection.execute(
         "INSERT OR IGNORE INTO library_catalog_state (id, updated_at) VALUES (1, strftime('%s', 'now'))",
@@ -2876,6 +2985,7 @@ fn library_kind_label(kind: &str) -> &str {
     match kind {
         "movie" => "Movies",
         "tv" => "TV Shows",
+        "images" => "Images",
         "audiobooks" => "Audiobooks",
         "books" => "Books",
         _ => "Other",
@@ -2885,6 +2995,7 @@ fn library_kind_label(kind: &str) -> &str {
 fn library_kind_emoji(kind: &str) -> &'static str {
     match kind {
         "tv" => "📺",
+        "images" => "🖼️",
         "audiobooks" => "🎧",
         "books" => "📚",
         _ => "🎬",
@@ -2895,6 +3006,9 @@ fn library_kind_glyph(kind: &str) -> &'static str {
     match kind {
         "tv" => {
             r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="15" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/></svg>"#
+        }
+        "images" => {
+            r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>"#
         }
         "audiobooks" => {
             r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>"#
@@ -2970,24 +3084,6 @@ pub(crate) struct PreferencesForm {
 #[derive(Deserialize)]
 pub(crate) struct ServerNameForm {
     pub(crate) server_name: String,
-}
-
-#[derive(Deserialize, Default)]
-pub(crate) struct SettingsQuery {
-    pub(crate) folder: Option<String>,
-    pub(crate) error: Option<String>,
-    pub(crate) metadata_matched: Option<usize>,
-    pub(crate) metadata_status: Option<String>,
-    pub(crate) server_name_saved: Option<bool>,
-    pub(crate) inventory_scan: Option<usize>,
-    pub(crate) inventory_error: Option<bool>,
-    pub(crate) force: Option<bool>,
-    pub(crate) tab: Option<String>,
-    pub(crate) library_renamed: Option<bool>,
-    pub(crate) library_saved: Option<bool>,
-    pub(crate) library_created: Option<bool>,
-    pub(crate) user_status: Option<String>,
-    pub(crate) user_error: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -4680,7 +4776,7 @@ pub(crate) async fn scan_library_metadata_locked(
     let scan_key = format!("library-{library_id}");
     state.metrics.set_scan_phase(&scan_key, "Matching metadata");
     for folder in &library.folders {
-        let mut files = match scan_media(folder).await {
+        let mut files = match scan_media(folder, &library.kind).await {
             Ok(files) => files,
             Err(error) => {
                 warn!(library = %library.name, folder = %folder.display(), error = %error, "metadata scan could not read a library folder");
@@ -7635,9 +7731,6 @@ pub(crate) struct WebPath {
     pub(crate) path: Option<String>,
     pub(crate) library: Option<usize>,
     pub(crate) folder: Option<usize>,
-    pub(crate) kind: Option<String>,
-    #[serde(alias = "v")]
-    pub(crate) version: Option<i64>,
     pub(crate) offset: Option<usize>,
     pub(crate) stream: Option<usize>,
     pub(crate) play: Option<String>,
@@ -9053,11 +9146,13 @@ pub(crate) fn media_card_with_options(
         )
     };
     let path = html(&media_path.to_string_lossy());
+    // Card ids use the 7-char media id (@rules.harbinger.media_id_format), not
+    // the internal `<library>-<sequence>` id or a filesystem path.
     let card_key = media_id
         .filter(|value| !value.is_empty())
         .or_else(|| item_id.filter(|value| !value.is_empty()))
-        .map(dom_id)
-        .unwrap_or_else(|| dom_id(&format!("{library}-{}", media_path.to_string_lossy())));
+        .map(|value| crate::media_store::short_id(value))
+        .unwrap_or_else(|| crate::media_store::short_id(&format!("{library}-{}", media_path.to_string_lossy())));
     let folder_index = href
         .split('&')
         .find_map(|part| part.strip_prefix("folder="))
@@ -9196,19 +9291,6 @@ pub(crate) fn media_card_with_options(
     } else {
         card.replace(&remove_action, "")
     }
-}
-
-fn dom_id(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect()
 }
 
 pub(crate) fn url_encode(value: &str) -> String {
