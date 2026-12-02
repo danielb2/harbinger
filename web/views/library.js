@@ -86,7 +86,11 @@ function attachInfiniteScroll(root, params, nextOffset) {
 window.__harbingerRegisterView(
   (url) => {
     if (url.pathname !== "/") return null;
-    const hasMedia = url.searchParams.has("library") || url.searchParams.has("path") || url.searchParams.has("id");
+    // Item pages address a single item by its `?id=` and are server-rendered;
+    // the library data route 404s for them, so only folder navigation
+    // (`?library=` / `?path=`) claims this view. Bare `?id=` falls through to
+    // the in-page HTML path with no 404 probe.
+    const hasMedia = url.searchParams.has("library") || url.searchParams.has("path");
     if (!hasMedia) return null;
     // Book overviews are handled by the books view.
     if (url.searchParams.get("view") === "overview" && url.searchParams.has("id")) return null;

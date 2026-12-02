@@ -12352,7 +12352,7 @@ fn media_card_json(
         serde_json::Value::Null
     };
     serde_json::json!({
-        "key": dom_id(&media.id),
+        "key": crate::media_store::short_id(&media.id),
         "kind": if tv { "tv" } else { "media" },
         "mediaId": media.id,
         "href": href,
@@ -12461,7 +12461,7 @@ fn show_card_json(
         ),
     );
     Some(serde_json::json!({
-        "key": dom_id(&representative.id),
+        "key": crate::media_store::short_id(&representative.id),
         "kind": "show",
         "mediaId": representative.id,
         "href": href,
@@ -12577,7 +12577,7 @@ fn audiobook_card_json(
         &crate::harbinger::cross_reference::audiobook_identity(library_index, item),
     );
     serde_json::json!({
-        "key": dom_id(&item.id),
+        "key": crate::media_store::short_id(&item.id),
         "kind": "audiobook",
         "itemId": item.id,
         "href": href,

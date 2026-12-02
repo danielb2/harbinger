@@ -9033,11 +9033,13 @@ pub(crate) fn media_card_with_options(
         )
     };
     let path = html(&media_path.to_string_lossy());
+    // Card ids use the 7-char media id (@rules.harbinger.media_id_format), not
+    // the internal `<library>-<sequence>` id or a filesystem path.
     let card_key = media_id
         .filter(|value| !value.is_empty())
         .or_else(|| item_id.filter(|value| !value.is_empty()))
-        .map(dom_id)
-        .unwrap_or_else(|| dom_id(&format!("{library}-{}", media_path.to_string_lossy())));
+        .map(|value| crate::media_store::short_id(value))
+        .unwrap_or_else(|| crate::media_store::short_id(&format!("{library}-{}", media_path.to_string_lossy())));
     let folder_index = href
         .split('&')
         .find_map(|part| part.strip_prefix("folder="))
@@ -9176,19 +9178,6 @@ pub(crate) fn media_card_with_options(
     } else {
         card.replace(&remove_action, "")
     }
-}
-
-fn dom_id(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect()
 }
 
 pub(crate) fn url_encode(value: &str) -> String {
