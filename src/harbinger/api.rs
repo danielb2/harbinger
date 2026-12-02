@@ -8306,7 +8306,10 @@ pub(crate) async fn web_media_artwork(
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     // Video media ids resolve through the shared Plex artwork source, which
-    // also covers show/season group sidecars.
+    // also covers show/season group sidecars. For image media this is the
+    // `cover.jpg` thumbnail route: one small generated AVIF per photo, which
+    // is what the web grid scrolls through. The click-through photo view uses
+    // the `photo` kind above and streams the original instead.
     if find_media(&state, &id).is_some() {
         return plex_artwork(&state, &id, filename).await;
     }
@@ -8327,11 +8330,13 @@ pub(crate) async fn web_media_artwork(
     StatusCode::NOT_FOUND.into_response()
 }
 
-/// Full-size photo for the web photo view. Browser-displayable formats
-/// (JPEG/PNG/WebP/GIF/AVIF) stream the original straight from the library
-/// folder; anything the browser cannot decode (HEIC, TIFF, ...) falls back
-/// to a large generated JPEG, then to the original bytes — no second copy is
-/// ever stored (`@rules.immich.immich_no_second_copy`).
+/// Photo original for the web client. Modern browsers (Chrome, Edge,
+/// Safari, Firefox) decode every format an images library indexes natively,
+/// so the web client always streams the original file straight from the
+/// library folder — never a transcoded copy
+/// (`@rules.immich.immich_no_second_copy`). Small generated AVIF
+/// thumbnails exist only for grid/cover routes (web grid, Plex `cover.jpg`,
+/// Immich thumbnails) — one format, one cache file per photo.
 pub(crate) async fn web_photo_original(
     state: &AppState,
     id: &str,
@@ -8345,30 +8350,14 @@ pub(crate) async fn web_photo_original(
     };
     if !crate::harbinger::images::is_image_library(&library.kind) {
         return StatusCode::NOT_FOUND.into_response();
-    }
-    let displayable = matches!(
-        media.mime.as_str(),
-        "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/avif"
-    );
-    let (content_type, bytes) = if displayable {
-        let Ok(bytes) = tokio::fs::read(&media.path).await else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let mime = crate::harbinger::images::image_media_type(&media.path)
-            .map(|(_, mime)| mime)
-            .unwrap_or("image/jpeg");
-        (mime, bytes)
-    } else if let Some(bytes) = crate::harbinger::images::image_thumb_jpeg(state, &media, 2048)
-        .await
-    {
-        ("image/jpeg", bytes)
-    } else {
-        let Ok(bytes) = tokio::fs::read(&media.path).await else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        ("image/jpeg", bytes)
     };
-    image_response(content_type, bytes, if versioned { 31_536_000 } else { 300 })
+    let Ok(bytes) = tokio::fs::read(&media.path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = crate::harbinger::images::image_media_type(&media.path)
+        .map(|(_, mime)| mime)
+        .unwrap_or("image/jpeg");
+    image_response(mime, bytes, if versioned { 31_536_000 } else { 300 })
 }
 
 /// Render a photo EXIF value the way a caption would: `f/1.8`, `1/60 s`,

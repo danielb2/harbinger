@@ -9105,8 +9105,11 @@ pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> 
 /// (`@rules.plex.photos_library`).
 pub(crate) async fn plex_photo_artwork(state: &AppState, media: &Media, filename: &str) -> Response {
     if filename == "cover.jpg" {
-        if let Some(bytes) = crate::harbinger::images::image_thumb_jpeg(state, media, 640).await {
-            return image_response("image/jpeg", bytes, 300);
+        if let Some(bytes) =
+            crate::harbinger::images::image_thumb(state, media, crate::harbinger::images::IMAGE_GRID_THUMB)
+                .await
+        {
+            return image_response("image/avif", bytes, 300);
         }
     }
     match tokio::fs::read(&media.path).await {
@@ -9171,7 +9174,9 @@ pub(crate) fn plex_frame_cover_cache_path(state: &AppState, media: &Media) -> Pa
         .config_path
         .parent()
         .unwrap_or(std::path::Path::new("config"));
-    let cache_key = format!(
+    // 7-char short id style, matching the media ids used in URLs — the
+    // per-media folder keeps collisions impossible at this scale.
+    let cache_key = crate::media_store::short_id(&format!(
         "{:x}",
         Sha256::digest(format!(
             "frame:v2:{}:{}:{}",
@@ -9179,9 +9184,9 @@ pub(crate) fn plex_frame_cover_cache_path(state: &AppState, media: &Media) -> Pa
             media.size,
             media_modified_at(media)
         ))
-    );
+    ));
     crate::media_store::object_dir(config_dir, "config", std::path::Path::new(""), &media.id)
-        .join("derived")
+        .join("thumbnail")
         .join(format!("{cache_key}.jpg"))
 }
 
@@ -9193,6 +9198,29 @@ static FRAME_COVER_LOCKS: OnceLock<
 pub(crate) async fn plex_frame_cover(state: &AppState, media: &Media) -> Option<Vec<u8>> {
     let ffmpeg = std::env::var("HARBINGER_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
     plex_frame_cover_with_ffmpeg(state, media, &ffmpeg).await
+}
+
+/// Background warm-up after a scan: make sure every video has its frame
+/// cover generated, so artwork requests are served from cache instead of
+/// paying for extraction on the request path
+/// (`@rules.harbinger.no_request_storms`). Cache-aware and bounded by
+/// FRAME_COVER_LIMIT, so repeat scans are cheap metadata reads.
+pub(crate) fn spawn_frame_cover_warmup(state: AppState, items: Vec<Media>) {
+    if items.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for media in items {
+            let state = state.clone();
+            if tokio::fs::metadata(plex_frame_cover_cache_path(&state, &media))
+                .await
+                .is_ok()
+            {
+                continue;
+            }
+            let _ = plex_frame_cover(&state, &media).await;
+        }
+    });
 }
 
 /// Generate or read a cached video-frame thumbnail using the given FFmpeg

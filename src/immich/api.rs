@@ -922,9 +922,9 @@ async fn asset_thumbnail(
         }
         return response;
     }
-    if let Some(bytes) = images::image_thumb_jpeg(&state, &media, 1024).await {
+    if let Some(bytes) = images::image_thumb(&state, &media, 1024).await {
         let mut response =
-            (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response();
+            (StatusCode::OK, [(header::CONTENT_TYPE, "image/avif")], bytes).into_response();
         set_image_cache_headers(response.headers_mut());
         return response;
     }

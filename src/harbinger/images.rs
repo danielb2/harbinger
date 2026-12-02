@@ -1,6 +1,6 @@
 //! Shared `images` library support: file-type detection, background indexing
 //! (dimensions, EXIF taken-date, SHA-1 checksum), maintenance of the sync
-//! asset tables used by the Immich listener, and JPEG thumbnail generation.
+//! asset tables used by the Immich listener, and AVIF thumbnail generation.
 //!
 //! Originals are always served directly from the library folder; derived
 //! thumbnails are cached in the central data tree and never written into the
@@ -486,6 +486,12 @@ pub(crate) fn spawn_image_indexing(state: AppState, items: Vec<Media>) {
                         ],
                     );
                 }
+                // Pre-generate the grid thumbnail while we already have the
+                // file open, so the first browse renders from cache instead
+                // of paying for the ffmpeg fan-out on the request path
+                // (@rules.harbinger.no_request_storms). Generation is cached
+                // and bounded by IMAGE_THUMBNAIL_LIMIT.
+                let _ = image_thumb(&state, &media, IMAGE_GRID_THUMB).await;
             }));
         }
         for handle in handles {
@@ -500,30 +506,46 @@ static IMAGE_THUMBNAIL_LOCKS: std::sync::OnceLock<
     std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 > = std::sync::OnceLock::new();
 
+/// Generated thumbnails are AVIF: one format for every consumer (web grid,
+/// Plex cover, Immich), so each photo caches to exactly one file per size.
+/// Every modern browser and the supported clients decode AVIF natively.
 fn image_thumb_cache_path(state: &AppState, media: &Media, max_dimension: u32) -> PathBuf {
     let config_dir = state
         .config_path
         .parent()
         .unwrap_or_else(|| Path::new("config"));
-    let cache_key = format!(
-        "{:x}",
-        sha2::Sha256::digest(format!(
-            "photo:v1:{}:{}:{}:{}",
-            media.id,
-            media.size,
-            media_modified_at(media),
-            max_dimension
-        ))
-    );
+    // The digest is the invalidation key (source size/mtime/dimension); the
+    // file name uses the usual 7-char short id style — the per-media
+    // thumbnail folder holds at most a handful of files, so 7 base62 chars
+    // cannot realistically collide.
+    let digest = sha2::Sha256::digest(format!(
+        // v3: thumbnails are center-cropped to a square to match the
+        // 1:1 photo tiles (v2 files were full-aspect and half-discarded).
+        "photo:v3:{}:{}:{}:{}",
+        media.id,
+        media.size,
+        media_modified_at(media),
+        max_dimension
+    ));
+    let cache_key = crate::media_store::short_id(&format!("{:x}", digest));
     crate::media_store::object_dir(config_dir, "config", Path::new(""), &media.id)
-        .join("derived")
-        .join(format!("{cache_key}.jpg"))
+        .join("thumbnail")
+        .join(format!("{cache_key}.avif"))
 }
 
-/// Generate or read a cached JPEG thumbnail (scaled into `max_dimension`)
-/// for an image. Returns `None` when the source cannot be processed (for
-/// example HEIC without FFmpeg support); callers then serve the original.
-pub(crate) async fn image_thumb_jpeg(
+/// Grid thumbnail size: one shared dimension so the web grid, the Plex
+/// cover route, and the background pre-generation all share one cache file
+/// per photo instead of one per consumer. Photo tiles render at ~300 CSS
+/// px, so 360 keeps files small while staying sharp on 1x displays
+/// (slightly soft on 2x; bump to 512–640 if that matters).
+pub(crate) const IMAGE_GRID_THUMB: u32 = 360;
+
+/// Generate or read a cached AVIF thumbnail (scaled into `max_dimension`)
+/// for an image. AVIF is the one thumbnail format for every consumer; at
+/// grid dimensions it is the same size as JPEG. Returns `None` when the
+/// source cannot be processed (for example HEIC without FFmpeg support);
+/// callers then serve the original.
+pub(crate) async fn image_thumb(
     state: &AppState,
     media: &Media,
     max_dimension: u32,
@@ -549,8 +571,19 @@ pub(crate) async fn image_thumb_jpeg(
     let result = async {
         let _permit = IMAGE_THUMBNAIL_LIMIT.acquire().await.ok()?;
         let ffmpeg = std::env::var("HARBINGER_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
-        let temporary = cache_path
-            .with_extension(format!("jpg.{}", std::process::id()));
+        // FFmpeg cannot create directories, so a missing thumbnail folder
+        // would make every generation fail with "No such file or directory".
+        if let Some(parent) = cache_path.parent() {
+            tokio::fs::create_dir_all(parent).await.ok()?;
+        }
+        // The temporary file must keep a real `.avif` extension: FFmpeg
+        // selects the output format from the extension, so any other suffix
+        // (for example ".avif.12345") fails with "Unable to choose an output
+        // format" even when the directory exists.
+        let temporary = cache_path.with_file_name(format!(
+            "tmp-{}.avif",
+            std::process::id()
+        ));
         let mut command = tokio::process::Command::new(&ffmpeg);
         command
             .arg("-nostdin")
@@ -561,14 +594,22 @@ pub(crate) async fn image_thumb_jpeg(
             .arg("1")
             .arg("-i")
             .arg(&media.path)
+            // Photo tiles are 1:1 squares (object-fit: cover), so center-
+            // crop to a square before scaling: the encoder only spends bits
+            // on pixels the grid actually displays, and a 640px square
+            // resolves the ~300px tile at 2x without upscaling.
             .arg("-vf")
             .arg(format!(
-                "scale='min({max_dimension},iw)':'min({max_dimension},ih)':force_original_aspect_ratio=decrease"
+                "crop='min(iw,ih)':'min(iw,ih)',scale='min({max_dimension},iw)':'min({max_dimension},ih)':force_original_aspect_ratio=decrease"
             ))
-            .arg("-q:v")
-            .arg("4")
             .arg("-frames:v")
             .arg("1")
+            .arg("-c:v")
+            .arg("libsvtav1")
+            .arg("-preset")
+            .arg("10")
+            .arg("-crf")
+            .arg("32")
             .arg(&temporary);
         let output = command.output().await.ok()?;
         if !output.status.success() {

@@ -2279,6 +2279,15 @@ pub(crate) async fn scan_library_inventory(
             .cloned()
             .collect();
         crate::harbinger::images::spawn_image_indexing(state.clone(), index_items);
+    } else {
+        // Video libraries: pre-generate the small frame covers used as
+        // cover-art fallback, so the first browse never triggers ffmpeg.
+        let thumb_items: Vec<Media> = media_snapshot(&state)
+            .iter()
+            .filter(|media| belongs_to_library(media) && media_type(&media.path).is_some())
+            .cloned()
+            .collect();
+        crate::plex::api::spawn_frame_cover_warmup(state.clone(), thumb_items);
     }
     if !removed_media.is_empty() {
         let timeline_entries = removed_media

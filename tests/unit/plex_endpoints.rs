@@ -15870,6 +15870,80 @@ async fn photo_view_page_omits_map_without_gps() {
 }
 
 #[tokio::test]
+async fn web_photo_view_streams_original_without_transcoding() {
+    let (fixture, _media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    // Swap in a HEIC photo: browsers decode HEIC natively, so the photo view
+    // streams the original file — never a generated JPEG.
+    let path = fixture.root.join("media").join("sunset.heic");
+    let bytes = b"fake-heic-bytes".to_vec();
+    std::fs::write(&path, &bytes).unwrap();
+    let heic = Media {
+        id: "1-1".to_owned(),
+        title: "sunset.heic".to_owned(),
+        path,
+        size: bytes.len() as u64,
+        container: "heic".to_owned(),
+        mime: "image/heif".to_owned(),
+        metadata_revision: 0,
+    };
+    *fixture.state.media.write().unwrap() = Arc::new(vec![heic.clone()]);
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{}/photo", heic.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/heif"
+    );
+    let got = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let expected: Vec<u8> = b"fake-heic-bytes".to_vec();
+    assert_eq!(got, expected);
+}
+
+#[tokio::test]
+async fn web_photo_cover_falls_back_to_original_when_undecodable() {
+    let (fixture, _media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    // The grid card cover is a generated small JPEG thumbnail; when the
+    // source cannot be decoded (fake bytes here) it falls back to serving
+    // the original so the card still renders.
+    let path = fixture.root.join("media").join("sunset.heic");
+    let bytes = b"fake-heic-bytes".to_vec();
+    std::fs::write(&path, &bytes).unwrap();
+    let heic = Media {
+        id: "1-1".to_owned(),
+        title: "sunset.heic".to_owned(),
+        path,
+        size: bytes.len() as u64,
+        container: "heic".to_owned(),
+        mime: "image/heif".to_owned(),
+        metadata_revision: 0,
+    };
+    *fixture.state.media.write().unwrap() = Arc::new(vec![heic.clone()]);
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{}/cover", heic.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let got = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let expected: Vec<u8> = b"fake-heic-bytes".to_vec();
+    assert_eq!(got, expected);
+}
+
+#[tokio::test]
 async fn photo_artwork_route_serves_original_bytes() {
     let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
     let response = send(
