@@ -1,5 +1,5 @@
 // Home view — rendered client-side from GET /api/web/home.
-import { cardElement, renderItems, bindCardActions, esc } from "./cards.js";
+import { renderItems, bindCardActions, esc } from "./cards.js";
 
 function libraryCard(library) {
   const card = document.createElement("a");

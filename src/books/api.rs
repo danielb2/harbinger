@@ -30,7 +30,7 @@ pub(crate) async fn books_web_client(state: AppState, query: WebPath, user_id: S
         let Some(library) = library else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        return book_response(&state, &catalog, &user_id, &book, &library.name, &query).await;
+        return book_response(&state, &user_id, &book, &library.name, &query).await;
     }
     let Some(library_index) = query.library else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -47,7 +47,7 @@ pub(crate) async fn books_web_client(state: AppState, query: WebPath, user_id: S
     if let Some(relative) = relative.as_ref() {
         let rel_path = relative.to_string_lossy().replace('\\', "/");
         if let Some(book) = catalog.find(library_index, &rel_path).cloned() {
-            return book_response(&state, &catalog, &user_id, &book, &library.name, &query).await;
+            return book_response(&state, &user_id, &book, &library.name, &query).await;
         }
         let exists = library
             .folders
@@ -77,14 +77,16 @@ pub(crate) async fn books_web_client(state: AppState, query: WebPath, user_id: S
 
 async fn book_response(
     state: &AppState,
-    catalog: &Catalog,
     user_id: &str,
     book: &super::catalog::Book,
     library_name: &str,
     query: &WebPath,
 ) -> Response {
+    // The overview renders client-side from /api/web/books; the in-page HTML
+    // overview was retired in Phase 4, so answer 404 and let the client route
+    // handle it (books view registers without an HTML fallback).
     if query.view.as_deref() == Some("overview") {
-        return overview_response(state, catalog, user_id, book, library_name).await;
+        return StatusCode::NOT_FOUND.into_response();
     }
     if !super::catalog::is_readable_format(&book.format) {
         return (
@@ -234,52 +236,6 @@ pub(crate) fn search_cards(
                         .is_some_and(|author| author.to_lowercase().contains(&needle))
             })
         })
-        .map(|editions| {
-            let book = display_edition(&editions);
-            let reading = work_progress(&progress, &editions);
-            book_card(state, book, reading.as_ref(), editions.len())
-        })
-        .collect()
-}
-
-pub(crate) fn recent_cards(state: &AppState, user_id: &str, limit: usize) -> String {
-    if limit == 0 {
-        return String::new();
-    }
-    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
-        return String::new();
-    };
-    let show_flags = config
-        .libraries
-        .iter()
-        .map(|library| library.kind == "books" && library.show_recently_added)
-        .collect::<Vec<_>>();
-    if !show_flags.iter().any(|show| *show) {
-        return String::new();
-    }
-    let Some(catalog) = Catalog::cached(state) else {
-        return String::new();
-    };
-    let progress = progress::progress_map(state, user_id);
-    let mut works = catalog
-        .works(catalog.books.iter())
-        .into_iter()
-        .filter(|editions| {
-            editions
-                .iter()
-                .any(|book| show_flags.get(book.library_index).copied().unwrap_or(false))
-        })
-        .collect::<Vec<_>>();
-    works.sort_by(|left, right| {
-        let left_newest = left.iter().map(|book| book.modified).max().unwrap_or(0);
-        let right_newest = right.iter().map(|book| book.modified).max().unwrap_or(0);
-        right_newest
-            .cmp(&left_newest)
-            .then_with(|| left[0].title.cmp(&right[0].title))
-    });
-    works
-        .into_iter()
-        .take(limit)
         .map(|editions| {
             let book = display_edition(&editions);
             let reading = work_progress(&progress, &editions);
@@ -502,212 +458,6 @@ pub(crate) fn book_overview_json(
     })
 }
 
-async fn overview_response(
-    state: &AppState,
-    catalog: &Catalog,
-    user_id: &str,
-    book: &super::catalog::Book,
-    library_name: &str,
-) -> Response {
-    let library_index = book.library_index;
-    let mut editions = catalog.editions_of(book);
-    editions.sort_by(|left, right| {
-        let left_epub = left.format.eq_ignore_ascii_case("EPUB") && left.error.is_none();
-        let right_epub = right.format.eq_ignore_ascii_case("EPUB") && right.error.is_none();
-        right_epub
-            .cmp(&left_epub)
-            .then_with(|| left.format.cmp(&right.format))
-            .then_with(|| left.rel_path.cmp(&right.rel_path))
-    });
-    let progress = progress_for_book(state, user_id, book);
-    let read_label = if progress.as_ref().is_some_and(|progress| progress.finished) {
-        "Read again"
-    } else if progress.is_some() {
-        "Continue reading"
-    } else {
-        "Read"
-    };
-    let read_action = book
-        .can_read()
-        .then(|| {
-            format!(
-                r#"<a class="button-link overview-read" data-spa-link href="{}">{read_label}</a>"#,
-                html(&book.href(None))
-            )
-        })
-        .unwrap_or_default();
-    let cover = book.cover_url();
-    let cover_markup = match cover {
-        Some(url) => format!(
-            r#"<img src="{}" alt="Cover for {}">"#,
-            html(&url),
-            html(&book.title)
-        ),
-        None => format!(
-            r#"<span class="overview-cover-placeholder" role="img" aria-label="Cover unavailable for {}">No cover available</span>"#,
-            html(&book.title)
-        ),
-    };
-    let series = book
-        .series
-        .as_deref()
-        .map(|series| {
-            let (name, sequence) = crate::audiobookshelf::scanner::split_series_label(series);
-            let label = match sequence {
-                Some(sequence) => format!("Book {sequence} in "),
-                None => String::new(),
-            };
-            format!(
-                r#"<p class="overview-series">{}<a data-spa-link href="/?library={}&series={}">{}</a></p>"#,
-                html(&label),
-                library_index,
-                html(&crate::harbinger::url_encode(&series_base(series))),
-                html(name)
-            )
-        })
-        .unwrap_or_default();
-    let matched_markup = matched_source_markup(book);
-    let author_markup = book
-        .author
-        .as_deref()
-        .map(|author| {
-            format!(
-                r#"<a data-spa-link href="/?library={}&author={}">{}</a>"#,
-                library_index,
-                html(&crate::harbinger::url_encode(author)),
-                html(author)
-            )
-        })
-        .unwrap_or_else(|| "Unknown author".to_owned());
-    let rating = book.rating.map(|rating| {
-        let count = book
-            .ratings_count
-            .map(|count| format!(" · {count} ratings"))
-            .unwrap_or_default();
-        let provider = book
-            .provider
-            .as_deref()
-            .map(provider_label)
-            .map(|provider| format!(" · {provider}"))
-            .unwrap_or_default();
-        format!(
-            r#"<p class="overview-rating" aria-label="{rating:.1} out of 5 from {provider_label}">★ {rating:.1}{count}{provider}</p>"#,
-            provider_label = html(book.provider.as_deref().map(provider_label).unwrap_or("")),
-        )
-    });
-    let meta = [
-        book.published_year.clone(),
-        book.publisher.clone(),
-        book.isbn.clone().map(|isbn| format!("ISBN {isbn}")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ");
-    let meta_markup = (!meta.is_empty())
-        .then(|| format!(r#"<p class="overview-meta">{}</p>"#, html(&meta)))
-        .unwrap_or_default();
-    let mut tags = book.genres.clone();
-    for tag in &book.tags {
-        if !tags
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(tag))
-        {
-            tags.push(tag.clone());
-        }
-    }
-    let tags_markup = (!tags.is_empty()).then(|| {
-        let chips = tags
-            .iter()
-            .take(16)
-            .map(|tag| {
-                format!(
-                    r#"<a class="overview-tag" data-spa-link href="/?library={}&genre={}">{}</a>"#,
-                    library_index,
-                    html(&crate::harbinger::url_encode(tag)),
-                    html(tag)
-                )
-            })
-            .collect::<String>();
-        format!(r#"<div class="overview-tags">{chips}</div>"#)
-    });
-    let description = book
-        .description
-        .as_deref()
-        .map(crate::harbinger::audiobook_description_html)
-        .filter(|description| !description.trim().is_empty())
-        .unwrap_or_else(|| {
-            r#"<p class="note">No description yet. Use Match book to fetch metadata.</p>"#
-                .to_owned()
-        });
-    let formats = editions
-        .iter()
-        .map(|edition| {
-            let read = edition
-                .can_read()
-                .then(|| {
-                    format!(
-                        r#"<a class="button-link button-secondary" data-spa-link href="{}">Read</a>"#,
-                        html(&edition.href(None))
-                    )
-                })
-                .unwrap_or_default();
-            let library = (edition.library_index != library_index).then(|| {
-                format!(r#"<span class="format-library">{}</span>"#, html(&edition.library_name))
-            });
-            format!(
-                r#"<li><span class="format-name">{}</span><span class="format-detail">{} · {}</span>{}<span class="format-actions">{} <a class="button-link button-secondary" href="{}" download>Download</a></span></li>"#,
-                html(&edition.format),
-                html(&format_detail(edition)),
-                html(&format_size(edition.size)),
-                library.unwrap_or_default(),
-                read,
-                html(&edition.download_href())
-            )
-        })
-        .collect::<String>();
-    let related = crate::harbinger::cross_reference::detail_section(
-        &crate::harbinger::cross_reference::links_for(
-            state,
-            &crate::harbinger::cross_reference::book_identity(book),
-        ),
-    );
-    let actions = format!(
-        "{}{}{}",
-        crate::harbinger::fix_match_dialog_markup(),
-        crate::harbinger::book_cover_dialog_markup(),
-        crate::harbinger::media_card_action_script()
-    );
-    let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · {name} · harbinger</title><style>{style}</style>{app_shell_style}</head><body><div class="app-shell">{global_topbar}{sidebar}<main class="books-page overview-page" data-item-id="{item_id}" data-library="{library}" data-path="{path}" data-author="{author_name}"><div class="overview-grid"><div class="overview-cover">{cover}</div><div class="overview-info"><h1>{title}</h1><p class="overview-author">by {author}</p>{series}{rating}{matched}{meta}{tags}<div class="overview-actions">{read_action}<button type="button" class="button-secondary" data-media-info data-item-id="{item_id}" data-library="{library}" data-path="{path}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button><button type="button" class="button-secondary" data-set-cover>Set cover</button><button type="button" class="button-secondary" data-ebook-match data-library="{library}" data-path="{path}">Match book</button></div></div></div><section class="overview-section"><h2>About this book</h2><div class="book-description">{description}</div></section><section class="overview-section"><h2>Formats</h2><ul class="format-list">{formats}</ul></section>{related}</main></div>{shell}{actions}{spa}</body></html>"#,
-        title = html(&book.title),
-        name = html(library_name),
-        style = format!("{}{}", books_style(), overview_style()),
-        app_shell_style = crate::harbinger::app_shell_style(),
-        global_topbar = crate::harbinger::global_topbar_markup(),
-        sidebar = crate::harbinger::sidebar_nav_for(state, Path::new(""), Some(library_index)),
-        shell = crate::harbinger::app_shell_script(),
-        library = library_index,
-        cover = cover_markup,
-        author = author_markup,
-        author_name = html(book.author.as_deref().unwrap_or("")),
-        series = series,
-        rating = rating.unwrap_or_default(),
-        matched = matched_markup,
-        meta = meta_markup,
-        tags = tags_markup.unwrap_or_default(),
-        read_action = read_action,
-        item_id = html(&book.id),
-        path = html(&book.rel_path),
-        description = description,
-        formats = formats,
-        related = related,
-        actions = actions,
-        spa = crate::harbinger::spa_navigation_script(),
-    );
-    Html(body).into_response()
-}
-
 fn provider_label(provider: &str) -> &'static str {
     match provider {
         "google" => "Google Books",
@@ -717,46 +467,6 @@ fn provider_label(provider: &str) -> &'static str {
         "fantlab" => "FantLab",
         _ => "Metadata provider",
     }
-}
-
-fn matched_source_markup(book: &super::catalog::Book) -> String {
-    let Some(provider) = book
-        .provider
-        .as_deref()
-        .map(str::trim)
-        .filter(|provider| !provider.is_empty())
-    else {
-        return String::new();
-    };
-    let provider_name = provider_label(provider);
-    let provider_id = book
-        .provider_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|provider_id| !provider_id.is_empty())
-        .map(|provider_id| {
-            format!(
-                r#"<div><dt>Provider ID</dt><dd>{}</dd></div>"#,
-                html(provider_id)
-            )
-        })
-        .unwrap_or_default();
-    let mode = if book.manual_match {
-        "Manual match"
-    } else {
-        "Automatic match"
-    };
-    let cover = if book.cover_kept {
-        "Kept current cover"
-    } else {
-        "Replaced with matched cover"
-    };
-    let title = book.matched_title.as_deref().unwrap_or(&book.title);
-    format!(
-        r#"<details class="book-matched"><summary title="Matched from {provider_name}"><span class="book-matched-check" aria-hidden="true">✓</span><span>Matched from {provider_name}</span></summary><div class="book-match-detail"><dl><div><dt>Provider</dt><dd>{provider_name}</dd></div>{provider_id}<div><dt>Matched title</dt><dd>{title}</dd></div><div><dt>Match</dt><dd>{mode}</dd></div><div><dt>Cover</dt><dd>{cover}</dd></div></dl></div></details>"#,
-        provider_name = html(provider_name),
-        title = html(title),
-    )
 }
 
 fn format_detail(edition: &super::catalog::Book) -> String {
@@ -780,10 +490,6 @@ pub(crate) use super::catalog::related_title;
 
 pub(crate) fn related_author(left: Option<&str>, right: Option<&str>) -> bool {
     super::catalog::authors_compatible(left, right)
-}
-
-fn overview_style() -> &'static str {
-    r#".overview-page{max-width:1080px}.overview-grid{display:grid;grid-template-columns:minmax(180px,260px) minmax(0,1fr);gap:2rem;margin-top:1.2rem;align-items:start}.overview-cover img,.overview-cover-placeholder{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:.6rem;background:#111827}.overview-cover-placeholder{display:grid;place-items:center;padding:1rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);text-align:center}.overview-info h1{margin:.1rem 0 .3rem;font-size:2rem;line-height:1.2}.overview-author{margin:0 0 .6rem;color:#cbd5e1;font-size:1.05rem}.overview-series{margin:.15rem 0 .8rem;color:#bfdbfe;font-size:1.05rem;font-weight:650}.overview-series a{color:#93c5fd;text-decoration:none}.overview-rating,.overview-meta{margin:.45rem 0;color:#cbd5e1}.overview-rating{color:#fbbf24;font-weight:600}.overview-meta{color:#9ca3af;font-size:.9rem}.overview-tags{display:flex;flex-wrap:wrap;gap:.35rem;margin:.8rem 0}.overview-tag{text-decoration:none;padding:.25rem .55rem;border:1px solid #374151;border-radius:999px;color:#cbd5e1;background:#111827;font-size:.75rem}.overview-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}.overview-read{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 1.1rem;border-radius:.5rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:700}.overview-section{margin-top:2rem}.overview-section h2{margin:0 0 .7rem;font-size:1.15rem}.book-description{max-width:70ch;color:#cbd5e1;line-height:1.7}.book-description p{margin:0 0 1em}.format-list{display:grid;gap:.5rem;margin:0;padding:0;list-style:none}.format-list li{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;padding:.65rem .75rem;border:1px solid #263244;border-radius:.45rem;background:rgba(31,41,55,.25)}.format-name{min-width:3.2rem;font-weight:700}.format-detail,.format-library{color:#9ca3af;font-size:.85rem}.format-actions{display:flex;gap:.4rem;margin-left:auto}.button-secondary{display:inline-flex;align-items:center;min-height:2.65rem;padding:0 .9rem;border:1px solid #374151;border-radius:.5rem;background:#111827;color:#e5e7eb;text-decoration:none;cursor:pointer}.button-link{text-decoration:none}.book-matched{display:inline-flex;flex-wrap:wrap;margin:.2rem 0 .6rem}.book-matched summary{display:inline-flex;align-items:center;gap:.35rem;padding:.4rem .6rem;border:1px solid rgba(34,197,94,.45);border-radius:999px;color:#86efac;background:rgba(22,101,52,.25);cursor:pointer;list-style:none;font-size:.8rem}.book-matched summary::-webkit-details-marker{display:none}.book-matched-check{color:#4ade80;font-weight:700}.book-match-detail{flex-basis:100%;margin-top:.6rem;padding:.75rem .9rem;border:1px solid rgba(34,197,94,.3);border-radius:.6rem;background:rgba(22,101,52,.12)}.book-match-detail dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:.5rem .9rem;margin:0}.book-match-detail dt{color:#9ca3af;font-size:.7rem;letter-spacing:.06em;text-transform:uppercase}.book-match-detail dd{margin:.15rem 0 0;overflow-wrap:anywhere}@media(max-width:700px){.overview-grid{grid-template-columns:1fr}.overview-cover{max-width:240px}.overview-info h1{font-size:1.6rem}}"#
 }
 
 fn series_sequence(editions: &[&super::catalog::Book], series: &str) -> Option<f64> {

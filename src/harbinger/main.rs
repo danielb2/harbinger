@@ -12,7 +12,7 @@ pub(crate) mod metrics;
 mod subtitles;
 
 pub(crate) use api::{
-    app_shell_script, app_shell_style, artwork_url_with_version, audiobook_description_html,
+    app_shell_script, app_shell_style, artwork_url_with_version,
     book_cover_dialog_markup, clean_relative_path, fix_match_dialog_markup, global_topbar_markup,
     image_response, is_hidden_path, library_page_bounds, media_card_action_script, media_cover_url,
     media_progress_markup, settings_error, sidebar_nav_for, spa_navigation_script, stream_for_id,
@@ -249,24 +249,6 @@ fn parse_skip_mode(value: &str) -> Option<SkipMode> {
         "off" => Some(SkipMode::Off),
         _ => None,
     }
-}
-
-fn skip_mode_options(selected: SkipMode) -> String {
-    [
-        (SkipMode::Automatic, "Automatic"),
-        (SkipMode::Manual, "Manual"),
-        (SkipMode::Off, "Off"),
-    ]
-    .into_iter()
-    .map(|(mode, label)| {
-        format!(
-            "<option value=\"{}\"{}>{}</option>",
-            mode.as_str(),
-            if mode == selected { " selected" } else { "" },
-            label
-        )
-    })
-    .collect()
 }
 
 fn default_skip_mode() -> SkipMode {
@@ -929,14 +911,6 @@ pub(crate) fn clear_log_lines() {
     }
     let sequence = LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let _ = log_broadcast().send(LogEvent::Cleared(sequence));
-}
-
-fn recent_log_lines() -> Vec<String> {
-    LOG_BUFFER
-        .get_or_init(|| Mutex::new(VecDeque::new()))
-        .lock()
-        .map(|logs| logs.iter().cloned().collect())
-        .unwrap_or_default()
 }
 
 pub(crate) fn recent_log_history() -> Vec<String> {
@@ -2000,6 +1974,12 @@ pub(crate) async fn scan_library_inventory(
                     0
                 });
         crate::books::catalog::invalidate_cache();
+        // Rebuild in the background so the cache stays warm: an on-demand request
+        // must never block on a cold catalog build (@rules.harbinger.no_request_storms).
+        let rebuild_state = state.clone();
+        tokio::spawn(async move {
+            let _ = crate::books::catalog::Catalog::load_async(&rebuild_state).await;
+        });
         let matched = if match_unmatched {
             if manual {
                 let _match_guard = metadata_match_lock().lock().await;
@@ -2970,24 +2950,6 @@ pub(crate) struct PreferencesForm {
 #[derive(Deserialize)]
 pub(crate) struct ServerNameForm {
     pub(crate) server_name: String,
-}
-
-#[derive(Deserialize, Default)]
-pub(crate) struct SettingsQuery {
-    pub(crate) folder: Option<String>,
-    pub(crate) error: Option<String>,
-    pub(crate) metadata_matched: Option<usize>,
-    pub(crate) metadata_status: Option<String>,
-    pub(crate) server_name_saved: Option<bool>,
-    pub(crate) inventory_scan: Option<usize>,
-    pub(crate) inventory_error: Option<bool>,
-    pub(crate) force: Option<bool>,
-    pub(crate) tab: Option<String>,
-    pub(crate) library_renamed: Option<bool>,
-    pub(crate) library_saved: Option<bool>,
-    pub(crate) library_created: Option<bool>,
-    pub(crate) user_status: Option<String>,
-    pub(crate) user_error: Option<String>,
 }
 
 #[derive(Deserialize, Default)]

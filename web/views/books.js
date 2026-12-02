@@ -16,8 +16,7 @@ window.__harbingerRegisterView(
     const id = url.searchParams.get("id");
     if (!id || url.searchParams.get("view") !== "overview") return null;
     return `/api/web/books/auto/${encodeURIComponent(id)}`;
-  },
-  (json, url, root) => {
+  },  (json, url, root) => {
     root.replaceChildren();
     bindCardActions();
 
@@ -313,5 +312,4 @@ window.__harbingerRegisterView(
     root.append(page);
     document.title = `${json.title} · harbinger`;
   },
-  { fallbackHtml: true },
 );
