@@ -4,6 +4,31 @@
 // Sorting lives in the top navbar (@rules.harbinger.library_sort_topbar).
 import { renderItems, bindCardActions } from "./cards.js";
 
+// Movies browse without breadcrumbs: a single up-navigation plus the
+// current folder name. `crumbs` is the breadcrumb chain from the server;
+// the last crumb is the current folder, the one before it the parent.
+function movieFolderHeader(json) {
+  const crumbs = json.breadcrumbs || [];
+  const header = document.createElement("header");
+  header.className = "library-folder-header";
+  header.id = "library-folder-header";
+  const up = document.createElement("a");
+  up.className = "library-folder-up";
+  up.id = "library-folder-up";
+  up.setAttribute("data-spa-link", "");
+  up.href =
+    crumbs.length > 1 ? crumbs[crumbs.length - 2].href : `/?library=${json.library.id}`;
+  up.setAttribute("aria-label", "Up to parent folder");
+  up.title = "Up to parent folder";
+  up.textContent = "‹";
+  const title = document.createElement("h1");
+  title.className = "library-folder-title";
+  title.id = "library-folder-title";
+  title.textContent = crumbs[crumbs.length - 1]?.label || "";
+  header.append(up, title);
+  return header;
+}
+
 function breadcrumbNav(crumbs) {
   const nav = document.createElement("nav");
   nav.className = "breadcrumb";
@@ -105,7 +130,10 @@ window.__harbingerRegisterView(
     layout.className = "standard-layout";
     layout.id = "library-view";
     const topLevel = (json.breadcrumbs || []).length === 0;
-    if (!topLevel) layout.append(breadcrumbNav(json.breadcrumbs));
+    if (!topLevel) {
+      if (json.library?.kind === "movie") layout.append(movieFolderHeader(json));
+      else layout.append(breadcrumbNav(json.breadcrumbs));
+    }
     const grid = document.createElement("section");
     grid.className = "library";
     grid.id = "library-grid";

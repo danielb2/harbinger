@@ -15529,3 +15529,399 @@ async fn audiobook_detail_page_rereads_stored_metadata_on_open() {
     assert!(body.contains("The Silent Harbor"));
     assert!(body.contains("A freshly edited description."));
 }
+
+// ---------------------------------------------------------------------------
+// Images library: web browsing, photo view, EXIF, and infinite scroll
+// (`@rules.harbinger.library_infinite_scroll`).
+// ---------------------------------------------------------------------------
+
+/// Turn the default fixture into a one-photo `images` library and record the
+/// photo in the background index table as if indexing had already run.
+fn photo_fixture_with_exif(exif: serde_json::Value, taken_at: i64) -> (Fixture, Media) {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].name = "Photos".to_owned();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let media_dir = fixture.root.join("media");
+    let (path, bytes) = {
+        let path = media_dir.join("beach.jpg");
+        let bytes = b"fake-jpeg-bytes".to_vec();
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    };
+    let media = Media {
+        id: "1-1".to_owned(),
+        title: "beach.jpg".to_owned(),
+        path: path.clone(),
+        size: bytes.len() as u64,
+        container: "jpg".to_owned(),
+        mime: "image/jpeg".to_owned(),
+        metadata_revision: 0,
+    };
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+    let modified = std::fs::metadata(&path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    fixture.db.lock().unwrap().execute(
+        "INSERT OR REPLACE INTO image_info (media_key, width, height, taken_at, checksum, indexed_at, file_size, modified, exif)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        (
+            media.id.as_str(),
+            4000_i64,
+            3000_i64,
+            taken_at,
+            "test-checksum",
+            1_700_000_000_i64,
+            media.size as i64,
+            modified,
+            serde_json::to_string(&exif).unwrap(),
+        ),
+    )
+    .unwrap();
+    (fixture, media)
+}
+
+#[tokio::test]
+async fn photo_grid_serves_image_cards_without_progress() {
+    let (fixture, _media) = photo_fixture_with_exif(
+        serde_json::json!({
+            "camera": "Canon EOS R5",
+            "aperture": 1.8,
+            "shutterSeconds": 0.0166,
+            "iso": 200,
+            "focalLengthMm": 35.0,
+        }),
+        1_718_000_000,
+    );
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let items = payload["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let card = &items[0];
+    assert_eq!(card["kind"], "image");
+    assert_eq!(card["subtitle"], "2024-06-10");
+    assert!(card["href"].as_str().unwrap().starts_with("/?id="));
+    assert!(card["cover"]
+        .as_str()
+        .unwrap()
+        .contains("/web/artwork/media/"));
+    // Photos have no playback state: no watched action, empty related list.
+    assert_eq!(card["actions"]["watched"], false);
+    assert_eq!(card["actions"]["info"], true);
+    assert!(card["related"].as_array().unwrap().is_empty());
+    assert_eq!(payload["nextOffset"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn photo_library_paginates_with_infinite_scroll() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let media_dir = fixture.root.join("media");
+    let mut media = Vec::new();
+    for index in 0..61 {
+        let name = format!("photo_{index:03}.jpg");
+        let path = media_dir.join(&name);
+        std::fs::write(&path, format!("photo-{index}").as_bytes()).unwrap();
+        media.push(Media {
+            id: format!("1-{}", index + 1),
+            title: name,
+            path,
+            size: 10,
+            container: "jpg".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            metadata_revision: 0,
+        });
+    }
+    *fixture.state.media.write().unwrap() = Arc::new(media);
+
+    let (status, first) =
+        web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let first_items = first["items"].as_array().unwrap();
+    assert_eq!(first_items.len(), 60, "first page must be one bounded page");
+    assert!(first_items
+        .iter()
+        .all(|card| card["kind"] == "image"));
+    assert_eq!(first["nextOffset"], 60);
+
+    let (status, second) =
+        web_json_response(&fixture.app, "/api/web/library?library=0&offset=60").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["nextOffset"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn photo_library_sorts_by_taken_date_and_added() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let media_dir = fixture.root.join("media");
+    // Filenames sort a-b-c; taken dates are the reverse (c is newest).
+    let spec = [
+        ("a.jpg", 1_700_000_000, 1_600_i64),
+        ("b.jpg", 1_710_000_000, 1_400_i64),
+        ("c.jpg", 1_720_000_000, 1_500_i64),
+    ];
+    let mut media = Vec::new();
+    for (name, taken_at, indexed_at) in spec {
+        let path = media_dir.join(name);
+        std::fs::write(&path, b"photo").unwrap();
+        let media_id = format!("1-{}", name.as_bytes()[0] as i64 - b'a' as i64 + 1);
+        let m = Media {
+            id: media_id.clone(),
+            title: name.to_owned(),
+            path: path.clone(),
+            size: 5,
+            container: "jpg".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            metadata_revision: 0,
+        };
+        let modified = std::fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        fixture.db.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO image_info (media_key, width, height, taken_at, checksum, indexed_at, file_size, modified, exif)
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (
+                media_id.as_str(),
+                100_i64,
+                100_i64,
+                taken_at,
+                "checksum",
+                indexed_at,
+                m.size as i64,
+                modified,
+                "[]",
+            ),
+        )
+        .unwrap();
+        media.push(m);
+    }
+    *fixture.state.media.write().unwrap() = Arc::new(media);
+
+    let (status, payload) =
+        web_json_response(&fixture.app, "/api/web/library?library=0&sort=published").await;
+    assert_eq!(status, StatusCode::OK);
+    let titles: Vec<&str> = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["c.jpg", "b.jpg", "a.jpg"]);
+
+    let (status, payload) =
+        web_json_response(&fixture.app, "/api/web/library?library=0&sort=added").await;
+    assert_eq!(status, StatusCode::OK);
+    let titles: Vec<&str> = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["title"].as_str().unwrap())
+        .collect();
+    // Indexed dates: b(1400) < c(1500) < a(1600); newest first.
+    assert_eq!(titles, vec!["a.jpg", "c.jpg", "b.jpg"]);
+}
+
+#[tokio::test]
+async fn photo_folder_browse_lists_images_with_breadcrumbs() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let trips = fixture.root.join("media").join("Trips");
+    std::fs::create_dir_all(&trips).unwrap();
+    let mut media = Vec::new();
+    for (index, name) in ["one.jpg", "two.jpg"].into_iter().enumerate() {
+        let path = trips.join(name);
+        std::fs::write(&path, b"photo").unwrap();
+        media.push(Media {
+            id: format!("1-{}", index + 1),
+            title: name.to_owned(),
+            path,
+            size: 5,
+            container: "jpg".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            metadata_revision: 0,
+        });
+    }
+    *fixture.state.media.write().unwrap() = Arc::new(media);
+
+    let (status, payload) = web_json_response(
+        &fixture.app,
+        "/api/web/library?library=0&path=Trips",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = payload["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|card| card["kind"] == "image"));
+    let crumbs = payload["breadcrumbs"].as_array().unwrap();
+    assert_eq!(crumbs.len(), 1);
+    assert_eq!(crumbs[0]["label"], "Trips");
+    assert_eq!(crumbs[0]["href"], "/?library=0&path=Trips");
+    assert_eq!(payload["nextOffset"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn movie_folder_browse_keeps_breadcrumbs_for_up_navigation() {
+    let fixture = fixture();
+    let sub = fixture.root.join("media").join("Sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let path = sub.join("Demo.mkv");
+    std::fs::write(&path, b"0123456789abcdef").unwrap();
+    let media = fixture.state.media.read().unwrap().clone();
+    let mut items = (*media).clone();
+    items.push(Media {
+        id: "1-2".to_owned(),
+        title: "Demo".to_owned(),
+        path: path.clone(),
+        size: 16,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+    });
+    *fixture.state.media.write().unwrap() = Arc::new(items);
+
+    let (status, payload) =
+        web_json_response(&fixture.app, "/api/web/library?library=0&path=Sub").await;
+    assert_eq!(status, StatusCode::OK);
+    // The client renders these crumbs as the movie "Up" navigation header
+    // (web/views/library.js) — the server contract must stay intact.
+    let crumbs = payload["breadcrumbs"].as_array().unwrap();
+    assert_eq!(crumbs.len(), 1);
+    assert_eq!(crumbs[0]["label"], "Sub");
+    assert_eq!(payload["items"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn photo_view_page_renders_image_exif_and_map() {
+    let (fixture, media) = photo_fixture_with_exif(
+        serde_json::json!({
+            "camera": "Canon EOS R5",
+            "lens": "RF 35mm f/1.8",
+            "aperture": 1.8,
+            "shutterSeconds": 0.0166,
+            "iso": 200,
+            "focalLengthMm": 35.0,
+            "latitude": 45.4642,
+            "longitude": 12.3558,
+        }),
+        1_718_000_000,
+    );
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id(&media.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains(r#"id="photo-view""#), "photo view section missing");
+    assert!(body.contains(r#"id="photo-view-photo""#));
+    assert!(body.contains("/web/artwork/media/"));
+    assert!(body.contains("Canon EOS R5"));
+    assert!(body.contains("f/1.8"));
+    assert!(body.contains(r#"id="photo-exif-iso""#));
+    assert!(body.contains(">200</dd>"));
+    assert!(body.contains("45.4642"));
+    assert!(body.contains("https://www.google.com/maps?q=45.4642,12.3558"));
+}
+
+#[tokio::test]
+async fn photo_view_page_omits_map_without_gps() {
+    let (fixture, media) = photo_fixture_with_exif(
+        serde_json::json!({
+            "camera": "Nikon Z6",
+            "aperture": 2.8,
+        }),
+        1_718_000_000,
+    );
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id(&media.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains(r#"id="photo-view""#));
+    assert!(body.contains("Nikon Z6"));
+    assert!(!body.contains("google.com/maps"), "no map without GPS EXIF");
+}
+
+#[tokio::test]
+async fn photo_artwork_route_serves_original_bytes() {
+    let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{}/photo", media.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/jpeg"
+    );
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let expected: Vec<u8> = b"fake-jpeg-bytes".to_vec();
+    assert_eq!(bytes, expected);
+}
+
+#[tokio::test]
+async fn web_info_for_photo_reports_exif_and_location() {
+    let (fixture, media) = photo_fixture_with_exif(
+        serde_json::json!({
+            "camera": "Canon EOS R5",
+            "aperture": 1.8,
+            "shutterSeconds": 0.0166,
+            "iso": 200,
+            "latitude": 45.4642,
+            "longitude": 12.3558,
+        }),
+        1_718_000_000,
+    );
+    let (status, payload) = web_json_response(
+        &fixture.app,
+        "/web/info?library=0&path=beach.jpg",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["Title"], "beach.jpg");
+    let photo = &payload["Photo"];
+    assert_eq!(photo["Camera"], "Canon EOS R5");
+    assert_eq!(photo["Dimensions"], "4000 × 3000");
+    assert_eq!(photo["Aperture"], "f/1.8");
+    assert_eq!(photo["Shutter"], "1/60 s");
+    assert_eq!(photo["ISO"].as_f64(), Some(200.0));
+    assert_eq!(payload["Location"]["Latitude"], 45.4642);
+    assert_eq!(payload["Location"]["Longitude"], 12.3558);
+    assert_eq!(payload["Files"][0]["Format"], "jpg");
+    let _ = media;
+}

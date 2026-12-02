@@ -9,7 +9,7 @@ Harbinger is an alternative, independent implementation of Plex Media Server. It
 - Watch movies and TV with [Plezy](https://github.com/edde746/plezy), the only supported Plex client.
 - Read EPUB ebooks in the built-in paginated reader, with chapter navigation, bookmarks, adjustable fonts, and saved reading progress.
 - Listen to audiobooks with an Audiobookshelf app or the built-in web player, including chapters, playback speed, and saved progress.
-- Create movie, TV, audiobook, ebook, and other libraries from folders on your server.
+- Create movie, TV, audiobook, ebook, image, and other libraries from folders on your server.
 - Browse cover artwork and folders in the built-in web client.
 - Sort any library by title, recently added, publication date, or read/watched state.
 - Scan libraries manually or on a schedule.
@@ -120,6 +120,14 @@ EPUB embedded metadata and cover art take precedence over automatic matches. Unm
 Selecting a book opens an overview with its description, series, tags, formats, and per-format downloads. **Read** opens the built-in reader, which paginates reflowable EPUBs into fixed pages with chapter navigation, bookmarks, adjustable font family and size, and per-user reading progress restored across browsers and restarts. Reading progress and bookmarks are stored under the book's content identity, so renaming the file keeps them.
 
 Ebook libraries appear only in the built-in web client. Plezy and Audiobookshelf apps cannot browse them.
+
+## Image libraries
+
+Create a library with the **Images** content type. Harbinger indexes JPEG, PNG, WebP, GIF, BMP, TIFF, HEIC, and AVIF files and shows them as a photo grid in the built-in web client. Photo cards show the image itself with its taken date, and the grid loads as you scroll. Sort a photo library by title, taken date, added date, or file size.
+
+Open a photo to view it at full size. Photos with camera data show their EXIF details (camera, lens, aperture, shutter, ISO, focal length, and dimensions) alongside the image, and photos tagged with a location show an embedded map of where they were taken. The photo's **File information** menu lists the same EXIF and location data.
+
+Image libraries are browse-only for now: the web client and the Plex-compatible API can display and serve photos, but uploading or editing them is not supported yet.
 
 ## Metadata and files
 

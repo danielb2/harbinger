@@ -136,6 +136,8 @@ function cardClass(card) {
       return "media-card media-card-book media-card-ebook";
     case "audiobook":
       return "media-card media-card-book";
+    case "image":
+      return "media-card media-card-image";
     default:
       return "media-card";
   }
@@ -228,11 +230,15 @@ function cardElement(card) {
   info.className = "media-card-info";
   info.setAttribute("data-spa-link", "");
   info.href = card.href || "#";
-  info.style.cssText = "box-sizing:border-box;height:4rem;padding:0;gap:0;grid-template-rows:1rem 1rem 1rem 1rem";
+  const isImage = card.kind === "image";
+  // Photos have no playback progress: the card shows title + taken date only.
+  info.style.cssText = isImage
+    ? "box-sizing:border-box;height:2rem;padding:0;gap:0;grid-template-rows:1rem 1rem"
+    : "box-sizing:border-box;height:4rem;padding:0;gap:0;grid-template-rows:1rem 1rem 1rem 1rem";
   let infoHtml = `<span class="media-card-title" title="${esc(card.title)}" style="height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis" id="media-card-title-${card.key}">${esc(card.title)}</span>`;
   if (card.subtitle) infoHtml += `<span class="media-card-subtitle">${esc(card.subtitle)}</span>`;
   if (card.details) infoHtml += `<span class="media-card-details" title="${esc(card.details)}">${esc(card.details)}</span>`;
-  infoHtml += progressMarkup(card.progress ?? 0);
+  if (!isImage) infoHtml += progressMarkup(card.progress ?? 0);
   info.innerHTML = infoHtml;
 
   wrapper.append(artwork, info);

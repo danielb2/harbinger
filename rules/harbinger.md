@@ -33,6 +33,11 @@
 - home_shelf_limits: the home "Continue watching" and "Recently added" shelves render one horizontal row of cards — as many as fit the shelf width, with no wrapping; when items overflow that width, a `<`/`>` button pair slides the row through one visible window at a time with a smooth animation, the overflow is clipped to the shelf (screen) width, the arrows are hidden when the shelf fits in one window, and they disable at the ends. `/api/web/home` caps each shelf at 40 items so the carousel has bounded data.
   - Verify: a shelf with more items than fit its width shows a single unwrapped row and the arrows slide one visible window at a time with an animation; a shelf that fits in one window shows no arrows; the home JSON returns at most 40 items per shelf.
 
+## pagination
+
+- library_infinite_scroll: every library grid — top-level and folder browse, for every media kind (movies, TV, books, audiobooks, images) — paginates with infinite scroll: the first response carries one bounded page of items, a sentinel at the end of the grid loads the next offset when it scrolls into view, and the server exposes a next offset only while items remain. A grid never renders the whole item list in one response and never offers numbered or "next page" navigation.
+  - Verify: a library with more items than one page answers its first grid request with exactly one page and a next offset; scrolling to the grid bottom fetches the next offset without a full-page reload; the last page answers with no next offset and the client removes the sentinel; the same endpoint shape is exercised for every kind, including images folder browse.
+
 ## responsiveness
 
 - interactive_priority: web and Plex requests must never wait on library scans, metadata or artwork refresh, marker detection, or other background work. Missing artwork or metadata returns a fallback immediately, while refresh work is scheduled, coalesced, and bounded. Background jobs must not hold the shared SQLite connection or configuration lock across filesystem, process, or network I/O.

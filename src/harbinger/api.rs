@@ -235,6 +235,32 @@ input[type="range"].volume-slider::-webkit-slider-thumb { -webkit-appearance: no
 .up-next-title { display: -webkit-box; overflow: hidden; color: var(--hb-text); font-size: 12.5px; font-weight: 600; line-height: 1.3; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .up-next-sub { color: var(--hb-text-secondary); font-size: 11px; }
 
+/* Photo detail view (images library): large image, EXIF facts, location map. */
+.photo-view { display: flex; flex-direction: column; gap: 18px; width: 100%; max-width: 1100px; margin: 0 auto; grid-column: 1 / -1; }
+.photo-view-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.photo-view-header-main { min-width: 0; }
+.photo-view-back { display: inline-block; margin-bottom: 8px; color: var(--hb-text-secondary); font-size: 13px; font-weight: 600; text-decoration: none; }
+.photo-view-back:hover { color: var(--hb-text); }
+.photo-view-heading h1 { margin: 0; color: var(--hb-text); font-size: 20px; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; }
+.photo-view-stage { display: grid; place-items: center; width: 100%; margin: 0; padding: 12px; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: radial-gradient(ellipse at 50% 0%, rgba(37, 99, 235, .1), transparent 60%), #0a0d14; }
+.photo-view-stage img { display: block; max-width: 100%; max-height: 72vh; object-fit: contain; border-radius: 4px; box-shadow: 0 18px 44px rgba(0, 0, 0, .5); }
+.photo-view-details { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.photo-exif { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 0; padding: 14px 16px; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: var(--hb-bg-surface); }
+.photo-exif-row { display: grid; gap: 2px; min-width: 0; }
+.photo-exif-row dt { color: var(--hb-text-muted); font-size: 10.5px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
+.photo-exif-row dd { margin: 0; color: var(--hb-text); font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.photo-map { position: relative; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); overflow: hidden; background: var(--hb-bg-elevated); }
+.photo-map-title { position: absolute; top: 8px; left: 8px; z-index: 1; padding: 3px 9px; border-radius: 999px; color: var(--hb-text); background: rgba(8, 11, 18, .78); font-size: 11px; font-weight: 600; }
+.photo-map iframe { display: block; width: 100%; height: 100%; min-height: 240px; border: 0; filter: grayscale(.15) contrast(1.02); }
+@media (max-width: 820px) {
+  .photo-view-details { grid-template-columns: minmax(0, 1fr); }
+  .photo-exif { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .photo-view-stage img { max-height: 52vh; }
+}
+@media (max-width: 560px) {
+  .photo-exif { grid-template-columns: 1fr; }
+}
+
 dialog.media-info-dialog { position: fixed; width: min(480px, calc(100vw - 24px)); margin: auto; padding: 0; border: 1px solid var(--hb-border-strong); border-radius: var(--hb-radius-md); color: var(--hb-text); background: #111622; box-shadow: 0 24px 60px rgba(0, 0, 0, .8); }
 dialog.media-info-dialog::backdrop { background: rgba(2, 6, 15, .78); }
 dialog.media-info-dialog > form { position: absolute; top: 8px; right: 8px; margin: 0; }
@@ -4814,7 +4840,11 @@ pub(crate) async fn web_client(
         .or_else(|| direct_media_selection.then_some(requested_relative));
     if let Some(selected_relative) = selected_relative.as_deref() {
         match web_path(&s, &library_root, selected_relative).await {
-            Ok(path) if path.is_file() && web_media_type(&path).is_some() => {}
+            Ok(path)
+                if path.is_file()
+                    && (web_media_type(&path).is_some()
+                        || (library_kind.as_deref() == Some("images")
+                            && crate::harbinger::images::image_media_type(&path).is_some())) => {}
             _ => return StatusCode::NOT_FOUND.into_response(),
         }
     }
@@ -4823,6 +4853,16 @@ pub(crate) async fn web_client(
         && library_kind
             .as_deref()
             .is_some_and(|kind| kind == "movie" || kind == "tv");
+    // Photos get their own detail view (large image, EXIF, map) instead of a
+    // watch page or a folder listing.
+    let image_photo_item = (library_kind.as_deref() == Some("images"))
+        .then(|| selected_relative.as_ref())
+        .flatten()
+        .and_then(|selected| {
+            let path = library_root.join(selected);
+            media_index.iter().find(|media| media.path == path)
+        })
+        .cloned();
     let mut player_article = String::new();
     let mut watch_audio_summary = TrackSummary::default();
     let mut watch_subtitle_summary = TrackSummary::default();
@@ -5126,7 +5166,11 @@ pub(crate) async fn web_client(
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if audiobook_detail_item.is_none() && !library_top_level && !virtual_tv_view {
+    if audiobook_detail_item.is_none()
+        && image_photo_item.is_none()
+        && !library_top_level
+        && !virtual_tv_view
+    {
         let mut entries = match tokio::fs::read_dir(&directory).await {
             Ok(entries) => entries,
             Err(_) => return StatusCode::NOT_FOUND.into_response(),
@@ -5217,6 +5261,19 @@ pub(crate) async fn web_client(
             ),
         ));
         has_content = true;
+    }
+    if let Some(media) = image_photo_item.as_ref() {
+        if let Some(selected) = selected_relative.as_deref() {
+            items.push_str(&photo_view_page(
+                &s,
+                query.library,
+                query.folder,
+                media,
+                selected,
+            )
+            .await);
+            has_content = true;
+        }
     }
     let section_metadata = query
         .library
@@ -5765,9 +5822,10 @@ pub(crate) async fn web_client(
             }
         }
         let include_audio = library_kind.as_deref() == Some("audiobooks");
-        let media_count = media_file_count(&directory, include_audio).await;
+        let media_count = media_file_count(&directory, include_audio, library_kind.as_deref())
+            .await;
         if media_count > 0 {
-            let preview = first_media_file(&directory, include_audio)
+            let preview = first_media_file(&directory, include_audio, library_kind.as_deref())
                 .await
                 .and_then(|path| path.strip_prefix(&library_root).ok().map(PathBuf::from));
             let cover_id = (sidecar_mode
@@ -6573,7 +6631,9 @@ pub(crate) async fn web_client(
     document.querySelectorAll(".info-button").forEach(button => {{
       button.addEventListener("click", async () => {{
         infoContent.replaceChildren();
-        renderMarkerInfo(button);
+        // Only video watch pages carry skip markers; photo/file info
+        // buttons omit the Markers section.
+        if (button.hasAttribute("data-skip-markers")) renderMarkerInfo(button);
         const loadingRow = addInfoRow(infoContent, "Technical details", "Loading…");
         infoModal.showModal();
         try {{
@@ -8235,6 +8295,11 @@ pub(crate) async fn web_media_artwork(
     Query(query): Query<ArtworkQuery>,
 ) -> Response {
     let versioned = query.version.is_some();
+    // The photo kind serves the image itself (original or a large generated
+    // JPEG), not stored artwork, so it resolves before the filename switch.
+    if kind == "photo" {
+        return web_photo_original(&state, &id, versioned).await;
+    }
     let filename = match kind.as_str() {
         "cover" => "cover.jpg",
         "banner" => "banner.jpg",
@@ -8260,6 +8325,228 @@ pub(crate) async fn web_media_artwork(
         }
     }
     StatusCode::NOT_FOUND.into_response()
+}
+
+/// Full-size photo for the web photo view. Browser-displayable formats
+/// (JPEG/PNG/WebP/GIF/AVIF) stream the original straight from the library
+/// folder; anything the browser cannot decode (HEIC, TIFF, ...) falls back
+/// to a large generated JPEG, then to the original bytes — no second copy is
+/// ever stored (`@rules.immich.immich_no_second_copy`).
+pub(crate) async fn web_photo_original(
+    state: &AppState,
+    id: &str,
+    versioned: bool,
+) -> Response {
+    let Some(media) = find_media(state, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some((_, library)) = media_library(state, &media) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !crate::harbinger::images::is_image_library(&library.kind) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let displayable = matches!(
+        media.mime.as_str(),
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/avif"
+    );
+    let (content_type, bytes) = if displayable {
+        let Ok(bytes) = tokio::fs::read(&media.path).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let mime = crate::harbinger::images::image_media_type(&media.path)
+            .map(|(_, mime)| mime)
+            .unwrap_or("image/jpeg");
+        (mime, bytes)
+    } else if let Some(bytes) = crate::harbinger::images::image_thumb_jpeg(state, &media, 2048)
+        .await
+    {
+        ("image/jpeg", bytes)
+    } else {
+        let Ok(bytes) = tokio::fs::read(&media.path).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        ("image/jpeg", bytes)
+    };
+    image_response(content_type, bytes, if versioned { 31_536_000 } else { 300 })
+}
+
+/// Render a photo EXIF value the way a caption would: `f/1.8`, `1/60 s`,
+/// `35 mm`. Whole numbers drop the decimal; sub-second exposures use the
+/// 1/N form.
+fn photo_exif_label(value: f64, unit: &str, inverse: bool) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return String::new();
+    }
+    if inverse && value < 1.0 {
+        return format!("1/{} {}", (1.0 / value).round(), unit);
+    }
+    if (value - value.round()).abs() < 0.05 {
+        format!("{} {}", value.round(), unit)
+    } else {
+        format!("{:.1} {}", value, unit)
+    }
+}
+
+/// Stable element id fragment for a label: "Focal length" → "focal-length".
+fn slugify_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .map(|word| word.to_lowercase())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Photo detail page for `?id=` on `images` libraries: the full-size image,
+/// an EXIF summary, and — when the photo carries GPS EXIF — an embedded
+/// Google map of where it was taken.
+async fn photo_view_page(
+    state: &AppState,
+    library_index: Option<usize>,
+    folder: Option<usize>,
+    media: &Media,
+    selected: &std::path::Path,
+) -> String {
+    let library_name = library_index
+        .and_then(|index| {
+            state
+                .config
+                .lock()
+                .ok()
+                .and_then(|config| config.libraries.get(index).map(|library| library.name.clone()))
+        })
+        .unwrap_or_else(|| "Photos".to_owned());
+    let info = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| crate::harbinger::images::image_info_read(&db, media));
+    let exif = info.as_ref().map(|info| &info.exif);
+    let exif_str = |key: &str| -> Option<String> {
+        exif.and_then(|exif| exif.get(key)).and_then(serde_json::Value::as_str).map(str::to_owned)
+    };
+    let exif_num = |key: &str| -> Option<f64> {
+        exif.and_then(|exif| exif.get(key)).and_then(serde_json::Value::as_f64)
+    };
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    if let Some(info) = info.as_ref() {
+        if info.taken_at > 0 {
+            if let Some(date) = chrono::DateTime::from_timestamp(info.taken_at, 0) {
+                rows.push(("Taken", date.format("%Y-%m-%d %H:%M").to_string()));
+            }
+        }
+    }
+    if let Some(value) = exif_str("camera") {
+        rows.push(("Camera", value));
+    }
+    if let Some(value) = exif_str("lens") {
+        rows.push(("Lens", value));
+    }
+    if let Some(value) = exif_num("aperture") {
+        rows.push(("Aperture", format!("f/{value:.1}")));
+    }
+    if let Some(value) = exif_num("shutterSeconds") {
+        let label = photo_exif_label(value, "s", true);
+        if !label.is_empty() {
+            rows.push(("Shutter", label));
+        }
+    }
+    if let Some(value) = exif_num("iso") {
+        if value > 0.0 {
+            rows.push(("ISO", format!("{}", value.round())));
+        }
+    }
+    if let Some(value) = exif_num("focalLengthMm") {
+        rows.push(("Focal length", photo_exif_label(value, "mm", false)));
+    }
+    if let Some(info) = info.as_ref() {
+        if info.width > 0 && info.height > 0 {
+            rows.push(("Dimensions", format!("{} × {}", info.width, info.height)));
+        }
+    }
+    rows.push(("File size", format_file_size(media.size)));
+    if !media.container.is_empty() {
+        rows.push(("Format", media.container.to_ascii_uppercase()));
+    }
+
+    let exif_rows = rows
+        .iter()
+        .map(|(label, value)| {
+            format!(
+                r#"<div class="photo-exif-row" id="photo-exif-{slug}"><dt>{label}</dt><dd>{value}</dd></div>"#,
+                slug = slugify_label(label),
+                label = html(label),
+                value = html(value),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+
+    // Embedded Google map when the photo's EXIF carries a GPS position.
+    let map_markup = match (exif_num("latitude"), exif_num("longitude")) {
+        (Some(latitude), Some(longitude))
+            if latitude.abs() <= 90.0 && longitude.abs() <= 180.0 =>
+        {
+            format!(
+                r#"<div class="photo-map" id="photo-view-map"><div class="photo-map-title" id="photo-view-map-title">Taken here</div><iframe id="photo-view-map-frame" title="Photo location" loading="lazy" referrerpolicy="no-referrer-when-downgrade" src="https://www.google.com/maps?q={},{}&z=15&amp;output=embed"></iframe></div>"#,
+                latitude, longitude
+            )
+        }
+        _ => String::new(),
+    };
+
+    let chips: Vec<String> = rows
+        .iter()
+        .filter(|(label, _)| matches!(*label, "Taken" | "Dimensions" | "File size"))
+        .take(3)
+        .map(|(label, value)| {
+            format!(
+                r#"<span id="photo-chip-{}" class="meta-chip tabular-nums">{}</span>"#,
+                slugify_label(label),
+                html(value)
+            )
+        })
+        .collect();
+    let chips = chips.join("");
+
+    let info_url = format!(
+        "/web/info?{}{}path={}",
+        library_index.map(|index| format!("library={index}&")).unwrap_or_default(),
+        folder.map(|index| format!("folder={index}&")).unwrap_or_default(),
+        url_encode(&selected.to_string_lossy().replace('\\', "/"))
+    );
+    let photo_url = item_artwork_url(&media.id, "photo");
+    let title = media.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| media.title.clone());
+    format!(
+        r#"<section class="photo-view" id="photo-view" data-media-id="{media_id}">
+  <header class="photo-view-header" id="photo-view-header">
+    <div class="photo-view-header-main">
+      <a class="photo-view-back" id="photo-view-back" data-spa-link href="{back_href}">‹ {library_name}</a>
+      <div class="photo-view-heading">
+        <h1 id="photo-view-title">{title}</h1>
+        <div class="meta-badges-row">{chips}</div>
+      </div>
+    </div>
+    <button type="button" id="photo-view-info" class="action-chip-btn info-button" data-info-url="{info_url}" aria-label="File information" title="File information"><span>File information</span></button>
+  </header>
+  <figure class="photo-view-stage" id="photo-view-stage">
+    <img id="photo-view-photo" src="{photo_url}" alt="{title}" decoding="async">
+  </figure>
+  <div class="photo-view-details" id="photo-view-details">
+    <dl class="photo-exif" id="photo-exif">{exif_rows}</dl>
+    {map_markup}
+  </div>
+</section>"#,
+        media_id = html(&media.id),
+        back_href = html(&format!("/?library={}", library_index.unwrap_or_default())),
+        library_name = html(&library_name),
+        title = html(&title),
+        chips = chips,
+        info_url = html(&info_url),
+        photo_url = html(&photo_url),
+        exif_rows = exif_rows,
+        map_markup = map_markup,
+    )
 }
 
 /// Stored cover for an audiobook item: sidecar cover first, then a cover
@@ -8406,6 +8693,109 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
                         object.insert("File".to_owned(), serde_json::json!(first.rel_path));
                     }
                     info["Technical"] = summary;
+                }
+            }
+        }
+    } else if library
+        .as_ref()
+        .is_some_and(|library| library.kind == "images")
+        && crate::harbinger::images::image_media_type(&path).is_some()
+    {
+        // Photo file info: dimensions, taken date, EXIF camera/exposure
+        // data, and the GPS location — no ffprobe involved.
+        let media = media_snapshot(&s)
+            .iter()
+            .find(|media| {
+                media.path == path
+                    || media
+                        .path
+                        .strip_prefix(&root)
+                        .is_ok_and(|media_relative| media_relative == relative)
+            })
+            .cloned();
+        info["Title"] = serde_json::json!(path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| relative.to_string_lossy().into_owned()));
+        info["Files"] = serde_json::json!([{
+            "Path": path.to_string_lossy(),
+            "Size": media.as_ref().map(|media| media.size),
+            "Format": media.as_ref().map(|media| media.container.clone()),
+        }]);
+        if let Some(media) = media.as_ref() {
+            if let Some(image_info) = s
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| crate::harbinger::images::image_info_read(&db, media))
+            {
+                let exif = &image_info.exif;
+                let exif_str = |key: &str| -> Option<String> {
+                    exif.get(key).and_then(serde_json::Value::as_str).map(str::to_owned)
+                };
+                let exif_num = |key: &str| -> Option<f64> {
+                    exif.get(key).and_then(serde_json::Value::as_f64)
+                };
+                let mut photo = serde_json::Map::new();
+                if image_info.width > 0 && image_info.height > 0 {
+                    photo.insert(
+                        "Dimensions".to_owned(),
+                        serde_json::json!(format!(
+                            "{} × {}",
+                            image_info.width, image_info.height
+                        )),
+                    );
+                }
+                if image_info.taken_at > 0 {
+                    if let Some(taken) =
+                        chrono::DateTime::from_timestamp(image_info.taken_at, 0)
+                    {
+                        photo.insert(
+                            "Taken".to_owned(),
+                            serde_json::json!(taken.format("%Y-%m-%d %H:%M").to_string()),
+                        );
+                    }
+                }
+                if let Some(value) = exif_str("camera") {
+                    photo.insert("Camera".to_owned(), serde_json::json!(value));
+                }
+                if let Some(value) = exif_str("lens") {
+                    photo.insert("Lens".to_owned(), serde_json::json!(value));
+                }
+                if let Some(value) = exif_num("aperture") {
+                    photo.insert("Aperture".to_owned(), serde_json::json!(format!("f/{value:.1}")));
+                }
+                if let Some(value) = exif_num("shutterSeconds") {
+                    photo.insert(
+                        "Shutter".to_owned(),
+                        serde_json::json!(photo_exif_label(value, "s", true)),
+                    );
+                }
+                if let Some(value) = exif_num("iso").filter(|value| *value > 0.0) {
+                    photo.insert("ISO".to_owned(), serde_json::json!(value.round()));
+                }
+                if let Some(value) = exif_num("focalLengthMm") {
+                    photo.insert(
+                        "Focal length".to_owned(),
+                        serde_json::json!(photo_exif_label(value, "mm", false)),
+                    );
+                }
+                if !photo.is_empty() {
+                    info["Photo"] = serde_json::Value::Object(photo);
+                }
+                let location = match (exif_num("latitude"), exif_num("longitude")) {
+                    (Some(latitude), Some(longitude))
+                        if latitude.abs() <= 90.0 && longitude.abs() <= 180.0 =>
+                    {
+                        Some((latitude, longitude))
+                    }
+                    _ => None,
+                };
+                if let Some((latitude, longitude)) = location {
+                    info["Location"] = serde_json::json!({
+                        "Latitude": latitude,
+                        "Longitude": longitude,
+                    });
                 }
             }
         }
@@ -11638,9 +12028,23 @@ fn web_media_type(path: &std::path::Path) -> Option<(&'static str, &'static str)
         .or_else(|| crate::audiobookshelf::catalog::audio_mime(path).map(|mime| ("audio", mime)))
 }
 
+/// Whether `path` is a browsable media file for a library of `kind`: image
+/// files for `images` libraries, video (plus audio for audiobook libraries)
+/// otherwise.
+fn web_library_media_type(kind: Option<&str>, include_audio: bool, path: &std::path::Path) -> bool {
+    match kind {
+        Some(kind) if crate::harbinger::images::is_image_library(kind) => {
+            crate::harbinger::images::image_media_type(path).is_some()
+        }
+        _ => web_media_type(path).is_some()
+            && (include_audio || media_type(path).is_some()),
+    }
+}
+
 pub(crate) async fn first_media_file(
     directory: &std::path::Path,
     include_audio: bool,
+    kind: Option<&str>,
 ) -> Option<PathBuf> {
     let mut pending = vec![directory.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -11654,9 +12058,7 @@ pub(crate) async fn first_media_file(
             let path = entry.path();
             let file_type = entry.file_type().await.ok()?;
             if file_type.is_file()
-                && (media_type(&path).is_some()
-                    || (include_audio
-                        && crate::audiobookshelf::catalog::audio_mime(&path).is_some()))
+                && web_library_media_type(kind, include_audio, &path)
             {
                 return Some(path);
             }
@@ -11670,7 +12072,11 @@ pub(crate) async fn first_media_file(
     None
 }
 
-pub(crate) async fn media_file_count(directory: &std::path::Path, include_audio: bool) -> usize {
+pub(crate) async fn media_file_count(
+    directory: &std::path::Path,
+    include_audio: bool,
+    kind: Option<&str>,
+) -> usize {
     let mut pending = vec![directory.to_path_buf()];
     let mut count = 0;
     while let Some(directory) = pending.pop() {
@@ -11688,9 +12094,7 @@ pub(crate) async fn media_file_count(directory: &std::path::Path, include_audio:
             if file_type.is_dir() {
                 pending.push(path);
             } else if file_type.is_file()
-                && (media_type(&path).is_some()
-                    || (include_audio
-                        && crate::audiobookshelf::catalog::audio_mime(&path).is_some()))
+                && web_library_media_type(kind, include_audio, &path)
             {
                 count += 1;
             }
@@ -11719,7 +12123,11 @@ pub(crate) async fn web_stream(
     let Ok(metadata) = tokio::fs::metadata(&path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((container, mime)) = web_media_type(&path) else {
+    // Image files stream their original bytes straight through (photo
+    // browsing); everything else stays a video/audio container.
+    let Some((container, mime)) =
+        web_media_type(&path).or_else(|| crate::harbinger::images::image_media_type(&path))
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if !metadata.is_file() {
@@ -12242,6 +12650,19 @@ pub(crate) async fn stream_for_id(
 // client router falls back.
 // ============================================================================
 
+/// A photo's card subtitle: its EXIF taken date (date only — EXIF dates are
+/// camera-local and carry no timezone), or nothing when the file has not
+/// been indexed yet.
+fn photo_card_date(taken_at: i64) -> Option<String> {
+    (taken_at > 0)
+        .then(|| {
+            chrono::DateTime::from_timestamp(taken_at, 0)
+                .map(|date| date.format("%Y-%m-%d").to_string())
+                .unwrap_or_default()
+        })
+        .filter(|date| !date.is_empty())
+}
+
 /// Card JSON for a media item (movie/TV/episode) — the client-side counterpart
 /// of `media_card_render`.
 fn media_card_json(
@@ -12249,6 +12670,7 @@ fn media_card_json(
     media: &Media,
     library: &ConfigLibrary,
     metadata: Option<&serde_json::Value>,
+    image: Option<&crate::harbinger::images::ImageInfo>,
     root: &std::path::Path,
     library_index: usize,
     show_remove_from_continue: bool,
@@ -12309,14 +12731,22 @@ fn media_card_json(
         })
         .or_else(|| title_year(&title))
         .or_else(|| title_year(&media.title));
+    let is_image = crate::harbinger::images::is_image_library(&library.kind);
     let (subtitle, details) = if tv {
         tv_episode_card_labels(root, &media.path, metadata)
+    } else if is_image {
+        // Photos have no release metadata: the EXIF taken date is their
+        // human-readable "when" on the card.
+        (image.and_then(|info| photo_card_date(info.taken_at)), None)
     } else {
         year.map(|year| year.to_string())
             .map(|year| (Some(year), None))
             .unwrap_or_default()
     };
-    let related = {
+    let related = if is_image {
+        // Photos are not video works: they never cross-reference movies.
+        Vec::new()
+    } else {
         let identity = if tv {
             let show_path = media
                 .path
@@ -12380,7 +12810,7 @@ fn media_card_json(
     };
     serde_json::json!({
         "key": crate::media_store::short_id(&media.id),
-        "kind": if tv { "tv" } else { "media" },
+        "kind": if tv { "tv" } else if is_image { "image" } else { "media" },
         "mediaId": media.id,
         "href": href,
         "title": title,
@@ -12397,7 +12827,7 @@ fn media_card_json(
         "watchKey": watch_key,
         "actions": {
             "info": true,
-            "watched": true,
+            "watched": !is_image,
             "removeFromContinue": show_remove_from_continue,
             "setCover": allow_cover_upload,
             "match": null,
@@ -12703,6 +13133,7 @@ async fn web_api_search_results(
             media,
             library,
             metadata,
+            None,
             root,
             library_index,
             false,
@@ -12797,6 +13228,15 @@ pub(crate) async fn api_web_home(
 
     let (continue_items, recent_items) =
         home_shelves_data(&state, &config, &media_index[..]).await;
+    // Photos can surface on the home shelves; batch their EXIF taken dates
+    // once so the card subtitles don't fan out per item.
+    let home_image_ids: Vec<String> = continue_items
+        .iter()
+        .chain(recent_items.iter())
+        .filter(|item| config.libraries[item.library_index].kind == "images")
+        .map(|item| item.media.id.clone())
+        .collect();
+    let home_image_infos = crate::harbinger::images::image_info_batch(&state, &home_image_ids);
     let continue_cards: Vec<serde_json::Value> = continue_items
         .iter()
         .map(|item| {
@@ -12807,6 +13247,7 @@ pub(crate) async fn api_web_home(
                 metadata_by_library
                     .get(item.library_index)
                     .and_then(|items| items.get(&item.media.id)),
+                home_image_infos.get(&item.media.id),
                 &item.root,
                 item.library_index,
                 true,
@@ -12823,6 +13264,7 @@ pub(crate) async fn api_web_home(
                 metadata_by_library
                     .get(item.library_index)
                     .and_then(|items| items.get(&item.media.id)),
+                home_image_infos.get(&item.media.id),
                 &item.root,
                 item.library_index,
                 false,
@@ -12968,7 +13410,7 @@ pub(crate) async fn api_web_library(
         .is_ok_and(|config| config.metadata_storage == "media");
 
     let mut items: Vec<serde_json::Value> = Vec::new();
-    let mut has_more = false;
+    let has_more: bool;
 
     let media_sort_key = |item: &Media| {
         let metadata = section_metadata.get(&item.id);
@@ -13059,7 +13501,39 @@ pub(crate) async fn api_web_library(
             .collect();
         let mut seen_paths = std::collections::HashSet::new();
         media.retain(|item| seen_paths.insert(item.path.clone()));
-        crate::harbinger::library_sort::sort_items(&mut media, sort_mode, &media_sort_key);
+        let is_images = crate::harbinger::images::is_image_library(&library.kind);
+        // Photos: batch the library's EXIF index once so the sort keys (taken
+        // date, indexed date) and card subtitles don't fan out per item.
+        let image_infos: std::collections::HashMap<
+            String,
+            crate::harbinger::images::ImageInfo,
+        > = if is_images {
+            let ids: Vec<String> = media.iter().map(|item| item.id.clone()).collect();
+            crate::harbinger::images::image_info_batch(&s, &ids)
+        } else {
+            std::collections::HashMap::new()
+        };
+        if is_images {
+            crate::harbinger::library_sort::sort_items(&mut media, sort_mode, |item| {
+                let info = image_infos.get(&item.id);
+                let mut key = crate::harbinger::library_sort::LibrarySortKey::new(
+                    &item.title,
+                    None,
+                    info.map(|info| info.indexed_at).unwrap_or_default(),
+                    None,
+                    false,
+                )
+                .with_size(item.size);
+                // A photo's "publication" is its EXIF taken date (full
+                // timestamp, not a coarse year).
+                if let Some(taken_at) = info.filter(|info| info.taken_at > 0) {
+                    key.published = taken_at.taken_at;
+                }
+                key
+            });
+        } else {
+            crate::harbinger::library_sort::sort_items(&mut media, sort_mode, &media_sort_key);
+        }
         let (range, more) = library_page_bounds(media.len(), offset);
         has_more = more;
         for media_item in &media[range] {
@@ -13075,6 +13549,7 @@ pub(crate) async fn api_web_library(
                 media_item,
                 &library,
                 section_metadata.get(&media_item.id),
+                image_infos.get(&media_item.id),
                 source_root,
                 library_index,
                 false,
@@ -13100,19 +13575,32 @@ pub(crate) async fn api_web_library(
             let child_relative = relative.join(&name);
             if file_type.is_dir() {
                 directories.push((name, child_relative));
-            } else if file_type.is_file() && web_media_type(&path).is_some() {
+            } else if file_type.is_file()
+                && web_library_media_type(Some(library.kind.as_str()), false, &path)
+            {
                 files.push((child_relative, path));
             }
         }
         directories.sort_by_key(|(name, _)| name.to_ascii_lowercase());
         files.sort_by_key(|(relative, _)| relative.to_string_lossy().to_lowercase());
-        for (name, child_relative) in directories {
-            let folder_path = directory.join(&name);
-            let media_count = media_file_count(&folder_path, false).await;
+        // Folders list first, then files, paginated one window at a time
+        // (`@rules.harbinger.library_infinite_scroll`).
+        let total = directories.len() + files.len();
+        let (range, more) = library_page_bounds(total, offset);
+        has_more = more;
+        let dir_total = directories.len();
+        let dir_end = range.end.min(dir_total);
+        let dir_range = range.start..dir_end;
+        let file_range = range.start.saturating_sub(dir_total)
+            ..range.end.saturating_sub(dir_total);
+        for (name, child_relative) in &directories[dir_range.clone()] {
+            let folder_path = directory.join(name);
+            let media_count =
+                media_file_count(&folder_path, false, Some(library.kind.as_str())).await;
             if media_count == 0 {
                 continue;
             }
-            let preview = first_media_file(&folder_path, false)
+            let preview = first_media_file(&folder_path, false, Some(library.kind.as_str()))
                 .await
                 .and_then(|path| path.strip_prefix(&library_root).ok().map(PathBuf::from));
             let cover_id = (sidecar_mode
@@ -13128,8 +13616,8 @@ pub(crate) async fn api_web_library(
             .then(|| representative_media_id(&media_index, &folder_path))
             .flatten();
             items.push(folder_card_json(
-                &name,
-                &child_relative,
+                name,
+                child_relative,
                 Some(library_index),
                 query.folder,
                 preview.as_deref(),
@@ -13138,9 +13626,9 @@ pub(crate) async fn api_web_library(
                 media_count,
             ));
         }
-        for (child_relative, _path) in files {
+        for (child_relative, _path) in &files[file_range.clone()] {
             if let Some(media) =
-                web_media_for_relative(&s, &library_root, &child_relative).await
+                web_media_for_relative(&s, &library_root, child_relative).await
             {
                 let source_root = library
                     .folders
@@ -13152,6 +13640,7 @@ pub(crate) async fn api_web_library(
                     &media,
                     &library,
                     section_metadata.get(&media.id),
+                    None,
                     source_root,
                     library_index,
                     false,

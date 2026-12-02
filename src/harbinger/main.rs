@@ -2894,7 +2894,8 @@ fn open_database(
              checksum TEXT NOT NULL DEFAULT '',
              indexed_at INTEGER NOT NULL DEFAULT 0,
              file_size INTEGER NOT NULL DEFAULT 0,
-             modified INTEGER NOT NULL DEFAULT 0
+             modified INTEGER NOT NULL DEFAULT 0,
+             exif TEXT
          );
          CREATE TABLE IF NOT EXISTS sync_asset (
              asset_id TEXT PRIMARY KEY,
@@ -2935,6 +2936,10 @@ fn open_database(
          );",
     )?;
     markers::ensure_marker_schema(&connection)?;
+    // Databases created before the EXIF column: `ALTER TABLE ... ADD COLUMN`
+    // errors on a fresh schema that already has the column, so the failure is
+    // expected and ignored there.
+    let _ = connection.execute("ALTER TABLE image_info ADD COLUMN exif TEXT", []);
 
     connection.execute(
         "INSERT OR IGNORE INTO library_catalog_state (id, updated_at) VALUES (1, strftime('%s', 'now'))",

@@ -79,6 +79,10 @@ pub(crate) struct ImageInfo {
     pub(crate) height: i64,
     pub(crate) taken_at: i64,
     pub(crate) checksum: String,
+    /// EXIF camera/lens/exposure/GPS data as stored JSON (`{}` when the file
+    /// carries no readable EXIF).
+    pub(crate) exif: serde_json::Value,
+    pub(crate) indexed_at: i64,
 }
 
 /// Read the cached index for a file when it is still valid (same size and
@@ -86,7 +90,8 @@ pub(crate) struct ImageInfo {
 pub(crate) fn image_info_read(connection: &Connection, media: &Media) -> Option<ImageInfo> {
     let row = connection
         .query_row(
-            "SELECT width, height, taken_at, checksum, file_size, modified FROM image_info WHERE media_key = ?1",
+            "SELECT width, height, taken_at, checksum, file_size, modified, exif, indexed_at
+              FROM image_info WHERE media_key = ?1",
             [media.id.as_str()],
             |row| {
                 Ok((
@@ -96,11 +101,13 @@ pub(crate) fn image_info_read(connection: &Connection, media: &Media) -> Option<
                     row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, i64>(7)?,
                 ))
             },
         )
         .ok()?;
-    let (width, height, taken_at, checksum, file_size, stored_modified) = row;
+    let (width, height, taken_at, checksum, file_size, stored_modified, exif, indexed_at) = row;
     if width <= 0 || checksum.is_empty() {
         return None;
     }
@@ -112,7 +119,69 @@ pub(crate) fn image_info_read(connection: &Connection, media: &Media) -> Option<
         height,
         taken_at,
         checksum,
+        exif: exif
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or(serde_json::json!({})),
+        indexed_at,
     })
+}
+
+/// Batch the image index rows for a page of media items — one bounded query
+/// so grid renders sort and label photos without per-item file or database
+/// round trips (`@rules.harbinger.no_request_storms`).
+pub(crate) fn image_info_batch(state: &AppState, media_ids: &[String]) -> HashMap<String, ImageInfo> {
+    let mut result = HashMap::new();
+    if media_ids.is_empty() {
+        return result;
+    }
+    let Some(connection) = state.db.lock().ok() else {
+        return result;
+    };
+    let placeholders = media_ids
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(", ");
+    let Ok(mut statement) = connection.prepare(&format!(
+        "SELECT media_key, width, height, taken_at, checksum, exif, indexed_at
+          FROM image_info WHERE media_key IN ({placeholders})"
+    )) else {
+        return result;
+    };
+    let id_refs: Vec<&str> = media_ids.iter().map(|id| id.as_str()).collect();
+    let Ok(rows) = statement
+        .query_map(rusqlite::params_from_iter(id_refs.iter()), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, i64>(6)?,
+        ))
+    }) else {
+        return result;
+    };
+    for row in rows.filter_map(std::result::Result::ok) {
+        let (key, width, height, taken_at, checksum, exif, indexed_at) = row;
+        result.insert(
+            key,
+            ImageInfo {
+                width,
+                height,
+                taken_at,
+                checksum,
+                exif: exif
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or(serde_json::json!({})),
+                indexed_at,
+            },
+        );
+    }
+    result
 }
 
 fn exif_ascii(value: &exif::Value) -> Option<String> {
@@ -128,40 +197,177 @@ fn exif_ascii(value: &exif::Value) -> Option<String> {
     }
 }
 
-/// Best-effort EXIF taken date (EXIF DateTimeOriginal, falling back to the
-/// TIFF DateTime), then to the file modification time. Never fails: photos
-/// without readable EXIF still need a timeline date.
-fn image_taken_at(path: &Path, fallback: i64) -> i64 {
+/// Parse one EXIF date field ("YYYY:MM:DD HH:MM:SS", camera local time with
+/// no offset) into Unix seconds.
+fn exif_datetime_value(value: &exif::Value) -> Option<i64> {
+    let text = exif_ascii(value)?;
+    let text = text.trim();
+    if let Ok(parsed) = chrono::NaiveDateTime::parse_from_str(text, "%Y:%m:%d %H:%M:%S") {
+        return Some(parsed.and_utc().timestamp());
+    }
+    None
+}
+
+fn exif_rational_first(value: &exif::Value) -> Option<f64> {
+    match value {
+        exif::Value::Rational(entries) if !entries.is_empty() => {
+            let first = &entries[0];
+            (first.denom > 0)
+                .then(|| first.num as f64 / first.denom as f64)
+        }
+        _ => None,
+    }
+}
+
+/// Degree-minute-second EXIF GPS rational triplet to signed degrees.
+fn exif_gps_dms(value: &exif::Value) -> Option<f64> {
+    let entries = match value {
+        exif::Value::Rational(entries) if entries.len() >= 3 => entries,
+        _ => return None,
+    };
+    let to_degrees = |index: usize| -> Option<f64> {
+        let entry = &entries[index];
+        (entry.denom > 0)
+            .then(|| entry.num as f64 / entry.denom as f64)
+    };
+    Some(to_degrees(0)? + to_degrees(1)? / 60.0 + to_degrees(2)? / 3600.0)
+}
+
+/// Read one photo's EXIF in a single pass: taken date, camera, lens,
+/// exposure, and GPS position. The taken date falls back to
+/// `fallback_taken_at` (usually the file modification time) so photos without
+/// readable EXIF still get a timeline date. The returned JSON carries display
+/// data for the web photo view (`camera`, `lens`, `aperture`,
+/// `shutterSeconds`, `iso`, `focalLengthMm`, `latitude`/`longitude`/
+/// `altitudeMeters`); an empty object means no EXIF was readable.
+fn image_exif_read(path: &Path, fallback_taken_at: i64) -> (i64, serde_json::Value) {
     let Ok(file) = std::fs::File::open(path) else {
-        return fallback;
+        return (fallback_taken_at, serde_json::json!({}));
     };
     let mut reader = std::io::BufReader::new(file);
     let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
-        return fallback;
+        return (fallback_taken_at, serde_json::json!({}));
     };
-    let mut original = None;
-    let mut plain = None;
+    let mut taken_at: Option<i64> = None;
+    let mut make = String::new();
+    let mut model = String::new();
+    let mut lens = String::new();
+    let mut aperture: Option<f64> = None;
+    let mut shutter: Option<f64> = None;
+    let mut iso: Option<u32> = None;
+    let mut focal_length: Option<f64> = None;
+    let mut gps_latitude: Option<f64> = None;
+    let mut gps_longitude: Option<f64> = None;
+    let mut gps_altitude: Option<f64> = None;
     for field in exif.fields() {
         match field.tag {
-            exif::Tag::DateTimeOriginal if original.is_none() => {
-                original = exif_ascii(&field.value);
+            exif::Tag::DateTimeOriginal => {
+                if taken_at.is_none() {
+                    taken_at = exif_datetime_value(&field.value);
+                }
             }
-            exif::Tag::DateTime if plain.is_none() => {
-                plain = exif_ascii(&field.value);
+            exif::Tag::DateTime => {
+                if taken_at.is_none() {
+                    taken_at = exif_datetime_value(&field.value);
+                }
+            }
+            exif::Tag::Make => make = exif_ascii(&field.value).unwrap_or_default(),
+            exif::Tag::Model => model = exif_ascii(&field.value).unwrap_or_default(),
+            exif::Tag::LensMake if lens.is_empty() => {
+                lens = exif_ascii(&field.value).unwrap_or_default();
+            }
+            exif::Tag::LensModel if lens.is_empty() => {
+                lens = exif_ascii(&field.value).unwrap_or_default();
+            }
+            exif::Tag::FNumber => {
+                if aperture.is_none() {
+                    aperture = exif_rational_first(&field.value);
+                }
+            }
+            exif::Tag::ExposureTime => {
+                if shutter.is_none() {
+                    shutter = exif_rational_first(&field.value);
+                }
+            }
+            exif::Tag::ISOSpeed => {
+                if iso.is_none() {
+                    iso = match &field.value {
+                        exif::Value::Short(entries) if !entries.is_empty() => {
+                            Some(u32::from(entries[0]))
+                        }
+                        _ => None,
+                    };
+                }
+            }
+            exif::Tag::FocalLength => {
+                if focal_length.is_none() {
+                    focal_length = exif_rational_first(&field.value);
+                }
+            }
+            exif::Tag::GPSLatitude => gps_latitude = exif_gps_dms(&field.value),
+            exif::Tag::GPSLatitudeRef => {
+                if let Some(value) = exif_ascii(&field.value) {
+                    if value.trim_start().eq_ignore_ascii_case("s") {
+                        gps_latitude = gps_latitude.map(|degrees| -degrees);
+                    }
+                }
+            }
+            exif::Tag::GPSLongitude => gps_longitude = exif_gps_dms(&field.value),
+            exif::Tag::GPSLongitudeRef => {
+                if let Some(value) = exif_ascii(&field.value) {
+                    if value.trim_start().eq_ignore_ascii_case("w") {
+                        gps_longitude = gps_longitude.map(|degrees| -degrees);
+                    }
+                }
+            }
+            exif::Tag::GPSAltitude => gps_altitude = exif_rational_first(&field.value),
+            exif::Tag::GPSAltitudeRef => {
+                if let exif::Value::Byte(entries) = &field.value {
+                    if entries.first() == Some(&1) {
+                        gps_altitude = gps_altitude.map(|altitude| -altitude);
+                    }
+                }
             }
             _ => {}
         }
     }
-    let Some(text) = original.or(plain) else {
-        return fallback;
-    };
-    let text = text.trim();
-    // EXIF stores "YYYY:MM:DD HH:MM:SS" in the camera timezone (no offset).
-    if let Ok(parsed) = chrono::NaiveDateTime::parse_from_str(text, "%Y:%m:%d %H:%M:%S") {
-        let seconds = parsed.and_utc().timestamp();
-        return seconds;
+    let taken_at = taken_at.unwrap_or(fallback_taken_at);
+    let mut exif_json = serde_json::Map::new();
+    let camera = [make.trim(), model.trim()]
+        .iter()
+        .filter(|part| !part.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !camera.is_empty() {
+        exif_json.insert("camera".into(), serde_json::json!(camera));
     }
-    fallback
+    if !lens.trim().is_empty() {
+        exif_json.insert("lens".into(), serde_json::json!(lens.trim()));
+    }
+    if let Some(value) = aperture {
+        exif_json.insert("aperture".into(), serde_json::json!(value));
+    }
+    if let Some(value) = shutter {
+        exif_json.insert("shutterSeconds".into(), serde_json::json!(value));
+    }
+    if let Some(value) = iso {
+        exif_json.insert("iso".into(), serde_json::json!(value));
+    }
+    if let Some(value) = focal_length {
+        exif_json.insert("focalLengthMm".into(), serde_json::json!(value));
+    }
+    exif_json.insert("takenAt".into(), serde_json::json!(taken_at));
+    if let Some(latitude) = gps_latitude {
+        exif_json.insert("latitude".into(), serde_json::json!(latitude));
+    }
+    if let Some(longitude) = gps_longitude {
+        exif_json.insert("longitude".into(), serde_json::json!(longitude));
+    }
+    if let Some(altitude) = gps_altitude {
+        exif_json.insert("altitudeMeters".into(), serde_json::json!(altitude));
+    }
+    (taken_at, exif_json.into())
 }
 
 fn file_sha1_base64(path: &Path) -> Option<String> {
@@ -189,9 +395,9 @@ fn image_dimensions(path: &Path) -> Option<(i64, i64)> {
 fn image_info_store(connection: &Connection, media: &Media, info: &ImageInfo) {
     let modified = media_modified_at(media) as i64;
     let _ = connection.execute(
-        "INSERT INTO image_info (media_key, width, height, taken_at, checksum, indexed_at, file_size, modified)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT(media_key) DO UPDATE SET width = excluded.width, height = excluded.height, taken_at = excluded.taken_at, checksum = excluded.checksum, indexed_at = excluded.indexed_at, file_size = excluded.file_size, modified = excluded.modified",
+        "INSERT INTO image_info (media_key, width, height, taken_at, checksum, indexed_at, file_size, modified, exif)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(media_key) DO UPDATE SET width = excluded.width, height = excluded.height, taken_at = excluded.taken_at, checksum = excluded.checksum, indexed_at = excluded.indexed_at, file_size = excluded.file_size, modified = excluded.modified, exif = excluded.exif",
         params![
             media.id,
             info.width,
@@ -200,7 +406,8 @@ fn image_info_store(connection: &Connection, media: &Media, info: &ImageInfo) {
             info.checksum,
             Utc::now().timestamp(),
             media.size as i64,
-            modified
+            modified,
+            serde_json::to_string(&info.exif).unwrap_or_else(|_| "{}".to_owned())
         ],
     );
 }
@@ -236,14 +443,14 @@ pub(crate) fn spawn_image_indexing(state: AppState, items: Vec<Media>) {
                         .unwrap_or_default();
                     let checksum = file_sha1_base64(&blocking_path)?;
                     let (width, height) = image_dimensions(&blocking_path)?;
-                    let taken_at = image_taken_at(&blocking_path, modified);
-                    Some((checksum, width, height, taken_at, modified))
+                    let (taken_at, exif) = image_exif_read(&blocking_path, modified);
+                    Some((checksum, width, height, taken_at, modified, exif))
                 })
                 .await
                 else {
                     return;
                 };
-                let Some((checksum, width, height, taken_at, modified)) = result else {
+                let Some((checksum, width, height, taken_at, modified, exif)) = result else {
                     return;
                 };
                 let info = ImageInfo {
@@ -251,6 +458,8 @@ pub(crate) fn spawn_image_indexing(state: AppState, items: Vec<Media>) {
                     height,
                     taken_at,
                     checksum,
+                    exif,
+                    indexed_at: Utc::now().timestamp(),
                 };
                 let media = Media {
                     id,

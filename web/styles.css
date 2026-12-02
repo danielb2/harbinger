@@ -362,6 +362,8 @@ a { color: #93c5fd; }
 .media-card-cover img { display: block; width: 100%; aspect-ratio: 2 / 3; border-radius: .35rem; object-fit: cover; background: #111827; }
 .media-card-episode .media-card-cover img { aspect-ratio: 16 / 9; }
 .media-card-book .media-card-cover img, .media-card-ebook .media-card-cover img { aspect-ratio: 2 / 3; }
+/* Photos tile like a photo grid: square previews, no poster ratio. */
+.media-card-image .media-card-cover img { aspect-ratio: 1 / 1; }
 .media-cover-placeholder { display: grid; place-items: center; width: 100%; aspect-ratio: 2 / 3; padding: .5rem; border-radius: .35rem; color: #bfdbfe; font-size: .8rem; line-height: 1.25; text-align: center; background: linear-gradient(135deg, #1e3a8a, #312e81); }
 .media-card-unwatched { position: absolute; right: 0; top: 0; z-index: 2; min-width: 1.5rem; padding: .2rem .4rem; border-radius: 0 0 0 .35rem; color: #fff; background: rgba(17, 24, 39, .8); font-size: .85rem; font-weight: 700; line-height: 1; text-align: center; }
 .media-card-menu { position: absolute; right: 0; bottom: 0; z-index: 4; }
@@ -400,6 +402,12 @@ a { color: #93c5fd; }
 .breadcrumb a { padding: .35rem .55rem; border-radius: .35rem; text-decoration: none; }
 .breadcrumb a:hover { background: #24344d; }
 .breadcrumb-separator { color: #6b7280; }
+
+/* Movies browse without breadcrumbs: a single up-control plus the folder name. */
+.library-folder-header { display: flex; align-items: center; gap: .25rem; margin-bottom: 1rem; }
+.library-folder-up { display: inline-grid; place-items: center; width: 2.1rem; height: 2.1rem; border-radius: .45rem; color: #d1d5db; background: transparent; text-decoration: none; font-size: 1.4rem; line-height: 1; }
+.library-folder-up:hover { color: #fff; background: #24344d; }
+.library-folder-title { margin: 0; font-size: 1.3rem; letter-spacing: -.01em; }
 
 /* Fix Match dialog */
 #tv-fix-match-dialog { position: fixed; inset: 0; width: min(760px, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); margin: auto; padding: 1.25rem; overflow: auto; color: #f9fafb; border: 1px solid #4b5563; border-radius: .75rem; background: #111827; }
