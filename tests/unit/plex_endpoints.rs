@@ -1244,6 +1244,50 @@ async fn settings_indicates_saved_tmdb_token_without_disclosing_it() {
 }
 
 #[tokio::test]
+async fn settings_folder_browse_lists_directories_for_the_picker() {
+    let fixture = fixture();
+    // An existing directory returns its path, its parent, and its subdirectories.
+    let web_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/web");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/browse?path={}", web_dir),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
+            .unwrap();
+    assert_eq!(value["path"], web_dir);
+    assert!(value["parent"].is_string());
+    let folders = value["folders"].as_array().unwrap();
+    assert_eq!(folders[0]["name"], "views");
+    assert!(folders.iter().all(|f| f["path"].as_str().unwrap().starts_with(web_dir)));
+
+    // A nonexistent directory is 404; a path that is a file is 400.
+    let missing = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/browse?path=/does-not-exist-harbinger-browse-test",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let file = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/api/web/browse?path={}",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css")
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(file.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn settings_logs_tab_displays_recent_events() {
     let _log_guard = LOG_TEST_LOCK.lock().await;
     let mut log_updates = super::log_broadcast().subscribe();
@@ -2217,6 +2261,12 @@ async fn settings_saves_and_validates_per_library_scan_schedule() {
         "Store metadata in config folder",
         "X-Mplex-Async",
         "window.scrollTo(0, scrollTop)",
+        // The master-detail render must query the (possibly detached) stack
+        // element it is handed, not the live document — otherwise the rail
+        // and detail pane render empty until a later re-render.
+        "root.querySelector(\"#libraries-list-container\")",
+        "root.querySelector(\"#library-detail-pane\")",
+        "renderLibraryRail(stack, json)",
     ] {
         assert!(view_js.contains(needle), "settings view is missing {needle}");
     }
@@ -8899,8 +8949,10 @@ async fn library_creation_keeps_settings_open_and_publishes_stable_scan_metadata
     assert!(view_js.contains("id=\"add-library-dialog\""));
     assert!(view_js.contains("id=\"folder-picker\""));
     assert!(view_js.contains("url_param(\"add_library\")"));
-    assert!(view_js.contains("mplex-folder-selected"));
-    assert!(view_js.contains("mplex-folder-picker-close"));
+    // The folder picker is a native modal backed by the JSON listing endpoint
+    // (the legacy /settings/browse iframe picker was replaced by the redesign).
+    assert!(view_js.contains("/api/web/browse"));
+    assert!(view_js.contains("browser-dir-list"));
     let browser = send(&fixture.app, Method::GET, "/settings/browse", Body::empty()).await;
     let browser_body = to_bytes(browser.into_body(), usize::MAX).await.unwrap();
     let browser_body = String::from_utf8(browser_body.to_vec()).unwrap();
@@ -15606,7 +15658,9 @@ async fn photo_grid_serves_image_cards_without_progress() {
     let card = &items[0];
     assert_eq!(card["kind"], "image");
     assert_eq!(card["subtitle"], "2024-06-10");
-    assert!(card["href"].as_str().unwrap().starts_with("/?id="));
+    // Photo item URLs carry their library so the page chrome keeps the image
+    // library active in the sidebar instead of falling back to Home.
+    assert!(card["href"].as_str().unwrap().starts_with("/?library=0&id="));
     assert!(card["cover"]
         .as_str()
         .unwrap()
@@ -15998,4 +16052,65 @@ async fn web_info_for_photo_reports_exif_and_location() {
     assert_eq!(payload["Location"]["Longitude"], 12.3558);
     assert_eq!(payload["Files"][0]["Format"], "jpg");
     let _ = media;
+}
+
+#[tokio::test]
+async fn movie_watch_page_uses_up_header_instead_of_breadcrumbs() {
+    let fixture = fixture();
+    // A movie inside a folder so the up-target is the containing folder.
+    let folder = fixture.root.join("media").join("Trips");
+    std::fs::create_dir_all(&folder).unwrap();
+    let beach_path = folder.join("Beach.mkv");
+    std::fs::write(&beach_path, b"0123456789abcdef").unwrap();
+    let beach = Media {
+        id: "1-2".to_owned(),
+        title: "Beach".to_owned(),
+        path: beach_path,
+        size: 16,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+    };
+    let mut list = fixture.state.media.read().unwrap().as_ref().clone();
+    list.push(beach);
+    *fixture.state.media.write().unwrap() = Arc::new(list);
+
+    // The movie watch page is server-rendered; it carries no breadcrumb
+    // chain and no replacement header — the title/info strip is enough.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Trips%2FBeach.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(
+        !body.contains("\"breadcrumb\""),
+        "movie watch page must not render the breadcrumb chain"
+    );
+    assert!(
+        !body.contains("library-folder-header"),
+        "movie watch page must not render a replacement header"
+    );
+}
+
+#[tokio::test]
+async fn tv_episode_page_keeps_breadcrumb_navigation() {
+    let fixture = tv_fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show%2FSeason%2001&episode=Example%20Show%2FSeason%2001%2FExample.Show.S01E01.Pilot.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(
+        body.contains("\"breadcrumb\""),
+        "TV keeps the breadcrumb chain (season crumbs are real navigation)"
+    );
+    assert!(!body.contains("library-folder-header"));
 }

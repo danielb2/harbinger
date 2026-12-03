@@ -4,31 +4,6 @@
 // Sorting lives in the top navbar (@rules.harbinger.library_sort_topbar).
 import { renderItems, bindCardActions } from "./cards.js";
 
-// Movies browse without breadcrumbs: a single up-navigation plus the
-// current folder name. `crumbs` is the breadcrumb chain from the server;
-// the last crumb is the current folder, the one before it the parent.
-function movieFolderHeader(json) {
-  const crumbs = json.breadcrumbs || [];
-  const header = document.createElement("header");
-  header.className = "library-folder-header";
-  header.id = "library-folder-header";
-  const up = document.createElement("a");
-  up.className = "library-folder-up";
-  up.id = "library-folder-up";
-  up.setAttribute("data-spa-link", "");
-  up.href =
-    crumbs.length > 1 ? crumbs[crumbs.length - 2].href : `/?library=${json.library.id}`;
-  up.setAttribute("aria-label", "Up to parent folder");
-  up.title = "Up to parent folder";
-  up.textContent = "‹";
-  const title = document.createElement("h1");
-  title.className = "library-folder-title";
-  title.id = "library-folder-title";
-  title.textContent = crumbs[crumbs.length - 1]?.label || "";
-  header.append(up, title);
-  return header;
-}
-
 function breadcrumbNav(crumbs) {
   const nav = document.createElement("nav");
   nav.className = "breadcrumb";
@@ -111,14 +86,14 @@ function attachInfiniteScroll(root, params, nextOffset) {
 window.__harbingerRegisterView(
   (url) => {
     if (url.pathname !== "/") return null;
-    // Item pages address a single item by its `?id=` and are server-rendered;
-    // the library data route 404s for them, so only folder navigation
-    // (`?library=` / `?path=`) claims this view. Bare `?id=` falls through to
-    // the in-page HTML path with no 404 probe.
+    // Item pages address a single item by its `?id=` (watch page, photo view,
+    // book overview) and are server-rendered; the library data route 404s for
+    // them. Only folder navigation (`?library=` / `?path=`) claims this view,
+    // so item pages — even when they carry `?library=` for the page chrome —
+    // fall through to the in-page HTML path with no 404 probe.
+    if (url.searchParams.has("id")) return null;
     const hasMedia = url.searchParams.has("library") || url.searchParams.has("path");
     if (!hasMedia) return null;
-    // Book overviews are handled by the books view.
-    if (url.searchParams.get("view") === "overview" && url.searchParams.has("id")) return null;
     const search = new URLSearchParams(url.search);
     search.delete("view");
     return "/api/web/library?" + search.toString();
@@ -129,10 +104,11 @@ window.__harbingerRegisterView(
     const layout = document.createElement("div");
     layout.className = "standard-layout";
     layout.id = "library-view";
-    const topLevel = (json.breadcrumbs || []).length === 0;
-    if (!topLevel) {
-      if (json.library?.kind === "movie") layout.append(movieFolderHeader(json));
-      else layout.append(breadcrumbNav(json.breadcrumbs));
+    // Movies render bare: no breadcrumb chain and no replacement folder
+    // header — the grid plus the sidebar is the whole navigation.
+    const crumbs = json.breadcrumbs || [];
+    if (crumbs.length > 0 && json.library?.kind !== "movie") {
+      layout.append(breadcrumbNav(crumbs));
     }
     const grid = document.createElement("section");
     grid.className = "library";

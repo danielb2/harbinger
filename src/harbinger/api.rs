@@ -431,6 +431,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/api/web/library", get(api_web_library))
         .route("/api/web/books/:library/:item", get(api_web_book))
         .route("/api/web/settings", get(api_web_settings))
+        .route("/api/web/browse", get(api_web_browse))
         .route("/auth", get(auth_page))
         .route("/auth/setup", post(auth_setup))
         .route("/auth/login", post(auth_login))
@@ -5202,12 +5203,18 @@ pub(crate) async fn web_client(
 
     let mut items = String::new();
     let breadcrumb_markup = if audiobook_detail_item.is_none() {
-        breadcrumb_nav(
-            &relative,
-            &query,
-            selected_relative.as_deref(),
-            library_kind.as_deref(),
-        )
+        if library_kind.as_deref() == Some("movie") {
+            // Movies have no breadcrumb chain: the page's own title and
+            // info strip already carry the context.
+            String::new()
+        } else {
+            breadcrumb_nav(
+                &relative,
+                &query,
+                selected_relative.as_deref(),
+                library_kind.as_deref(),
+            )
+        }
     } else {
         String::new()
     };
@@ -12673,9 +12680,19 @@ fn media_card_json(
         .then(|| format!("folder={folder_index}&"))
         .unwrap_or_default();
     let tv = library.kind == "tv";
+    // Photos carry their library in the URL so the page chrome (active
+    // sidebar library) resolves the image library instead of falling back to
+    // Home. Item pages are server-rendered, so the library view does not
+    // claim them.
+    let images = crate::harbinger::images::is_image_library(&library.kind);
     let href = if tv {
         format!(
             "/?{folder_query}id={}&view=show",
+            url_encode(&crate::media_store::short_id(&media.id))
+        )
+    } else if images {
+        format!(
+            "/?library={library_index}&id={}",
             url_encode(&crate::media_store::short_id(&media.id))
         )
     } else {
@@ -13907,6 +13924,49 @@ pub(crate) async fn api_web_book(
     let user_id = crate::books::progress::web_user_id(&state, &headers);
     Json(crate::books::api::book_overview_json(&state, &catalog, &user_id, &book))
         .into_response()
+}
+
+/// `GET /api/web/browse?path=...` — directory listing for the settings
+/// folder-browser modal. Returns the current path, its parent (if any), and the
+/// subdirectories to enter. Mirrors the read logic of `settings_browse` but
+/// returns JSON so the modal can navigate client-side.
+pub(crate) async fn api_web_browse(Query(query): Query<BrowseQuery>) -> Response {
+    let directory = query
+        .path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+    let Ok(metadata) = tokio::fs::metadata(&directory).await else {
+        return (StatusCode::NOT_FOUND, "Directory does not exist").into_response();
+    };
+    if !metadata.is_dir() {
+        return (StatusCode::BAD_REQUEST, "Path is not a directory").into_response();
+    }
+    let mut entries = match tokio::fs::read_dir(&directory).await {
+        Ok(entries) => entries,
+        Err(_) => return StatusCode::FORBIDDEN.into_response(),
+    };
+    let mut folders = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+            folders.push((name, path.to_string_lossy().into_owned()));
+        }
+    }
+    folders.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    let parent = directory.parent().map(|p| p.to_string_lossy().into_owned());
+    Json(serde_json::json!({
+        "path": directory.to_string_lossy(),
+        "parent": parent,
+        "folders": folders
+            .iter()
+            .map(|(name, path)| serde_json::json!({ "name": name, "path": path }))
+            .collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 /// `GET /api/web/settings` — everything the tabbed settings views render.

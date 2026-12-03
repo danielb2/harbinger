@@ -10,9 +10,18 @@ import { esc } from "./cards.js";
 
 const SETTINGS_URL = "/api/web/settings";
 
-// The folder picker dialog is recreated on every re-render; the postMessage
-// listener is registered once and always targets the current picker.
-let currentFolderPicker = null;
+// Inline icon set matching the redesign's heroicons (24px stroke icons).
+const ICONS = {
+  bolt: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>',
+  database: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4"/></svg>',
+  language: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 5h12M9 3v2m1.048 9.5A18.022 18.022 0 016.412 9m6.088 9h7M11 21l5-10 5 10M12.751 5C11.783 10.77 8.07 15.61 3 18.129"/></svg>',
+  skip: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 4l10 8-10 8V4zM19 5v14"/></svg>',
+  scan: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>',
+  plus: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4"/></svg>',
+  chevron: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/></svg>',
+  folder: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>',
+  gear: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"/></svg>',
+};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -132,19 +141,181 @@ function withBusy(button, promise) {
 // General tab
 // ---------------------------------------------------------------------------
 
-function sectionFilter(stack) {
-  const tabs = stack.querySelector("#settings-section-tabs");
-  tabs?.addEventListener("click", (event) => {
-    const tab = event.target.closest("[data-settings-tab]");
-    if (!tab) return;
-    const section = tab.dataset.settingsTab;
-    tabs.querySelectorAll("[data-settings-tab]").forEach((button) => {
-      const active = button === tab;
-      button.classList.toggle("is-active", active);
-      button.setAttribute("aria-selected", active ? "true" : "false");
+// Client-side selection/filter state for the library master-detail. It is
+// module-scoped so an in-place settings save (refreshTab) keeps the same
+// library open and the same filter active instead of resetting to the top.
+const settingsState = {
+  selectedLibrary: 0,
+  kindFilter: "all",
+  search: "",
+  json: null,
+  // Inline folder editor state inside the selected library's detail pane:
+  // which folder row is being edited ("id:index" or null) and which library
+  // is showing its "+ Add folder" input row.
+  editingFolderKey: null,
+  addingFolderLibId: null,
+  // The #settings-stack element. Render helpers query it (not the document),
+  // because generalTab builds the stack detached and the caller appends it to
+  // the DOM only after the render functions have run.
+  root: null,
+};
+
+function kindLabel(json, kind) {
+  return json.options.libraryKinds.find((k) => k.value === kind)?.label || kind;
+}
+
+function filteredLibraries(json) {
+  const query = settingsState.search.trim().toLowerCase();
+  return json.libraries.filter((library) => {
+    if (settingsState.kindFilter !== "all" && library.kind !== settingsState.kindFilter) {
+      return false;
+    }
+    if (!query) return true;
+    const haystack = [library.name, kindLabel(json, library.kind), ...library.folders]
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(query);
+  });
+}
+
+/** Content-type filter pills in the library rail (All + kinds in use). */
+function renderLibraryPills(root, json) {
+  const pills = root.querySelector("#library-kind-pills");
+  if (!pills) return;
+  const counts = {};
+  for (const library of json.libraries) counts[library.kind] = (counts[library.kind] || 0) + 1;
+  const inUse = json.options.libraryKinds.filter((kind) => counts[kind.value]);
+  const pill = (value, label, count) =>
+    `<button type="button" class="library-kind-pill${
+      settingsState.kindFilter === value ? " is-active" : ""
+    }" data-kind="${esc(value)}" aria-pressed="${settingsState.kindFilter === value}">${esc(
+      label,
+    )}<span class="library-kind-count">${count}</span></button>`;
+  pills.innerHTML =
+    pill("all", "All", json.libraries.length) +
+    inUse.map((kind) => pill(kind.value, kind.label, counts[kind.value])).join("");
+  pills.querySelectorAll(".library-kind-pill").forEach((p) => {
+    p.addEventListener("click", () => {
+      settingsState.kindFilter = p.dataset.kind;
+      renderLibraryRail(root, json);
     });
-    stack.querySelectorAll("[data-section]").forEach((element) => {
-      element.hidden = section !== "all" && element.dataset.section !== section;
+  });
+}
+
+/** Left rail: kind pills, search, and the selectable library list. */
+function renderLibraryRail(root, json) {
+  renderLibraryPills(root, json);
+  const container = root.querySelector("#libraries-list-container");
+  if (!container) return;
+  const filtered = filteredLibraries(json);
+  const badge = root.querySelector("#libraries-total-badge");
+  if (badge) {
+    const filtering = settingsState.search.trim() || settingsState.kindFilter !== "all";
+    const totalFolders = json.libraries.reduce((sum, library) => sum + library.folders.length, 0);
+    badge.textContent = filtering
+      ? `${filtered.length} of ${json.libraries.length} libraries`
+      : `${json.libraries.length} libraries · ${totalFolders} folders`;
+  }
+  if (!json.libraries[settingsState.selectedLibrary]) settingsState.selectedLibrary = 0;
+  container.innerHTML = filtered.length
+    ? filtered
+        .map((library) => {
+          const selected = library.id === settingsState.selectedLibrary;
+          return `<button type="button" class="library-rail-item${selected ? " is-selected" : ""}" data-library-id="${library.id}" aria-selected="${selected}" title="${library.enabled ? "Enabled" : "Disabled"}">
+            <span class="library-rail-status ${library.enabled ? "is-enabled" : "is-disabled"}"></span>
+            <span class="library-rail-name">${esc(library.name)}</span>
+            <span class="type-pill library-rail-kind ${kindBadgeClass(library.kind)}">${esc(kindLabel(json, library.kind))}</span>
+            <span class="library-rail-count">${library.folders.length}</span>
+          </button>`;
+        })
+        .join("")
+    : `<div class="library-empty-state"><p>No matching libraries.</p></div>`;
+  container.querySelectorAll(".library-rail-item").forEach((item) => {
+    item.addEventListener("click", () => selectLibrary(Number(item.dataset.libraryId)));
+  });
+}
+
+function selectLibrary(id) {
+  settingsState.selectedLibrary = id;
+  settingsState.editingFolderKey = null;
+  settingsState.addingFolderLibId = null;
+  renderLibraryRail(settingsState.root, settingsState.json);
+  renderLibraryDetail(settingsState.root, settingsState.json);
+}
+
+/**
+ * Right inspector pane: the focused detail for the selected library only.
+ * Also (re)renders the per-library settings modal for that library so its
+ * fields always match the pane it was opened from.
+ */
+function renderLibraryDetail(root, json) {
+  const pane = root.querySelector("#library-detail-pane");
+  if (!pane) return;
+  const library =
+    json.libraries.find((item) => item.id === settingsState.selectedLibrary) || json.libraries[0];
+  const modalSlot = root.querySelector("#library-settings-modal-slot");
+  if (!library) {
+    pane.innerHTML = `<div class="library-empty-state"><p>No library selected.</p></div>`;
+    if (modalSlot) modalSlot.innerHTML = "";
+    return;
+  }
+  pane.innerHTML = libraryDetail(json, library);
+  wireLibraryDetail(pane, json, library);
+  if (modalSlot) {
+    modalSlot.innerHTML = librarySettingsModal(json, library);
+    wireLibraryModal(root, json, library);
+  }
+  bindModalEscape();
+}
+
+/** Show a fixed-overlay modal (.hb-modal.is-open) and focus its first field. */
+function openModal(modal) {
+  modal.classList.add("is-open");
+  (modal.querySelector("input:not([type=hidden]):not([type=radio]):not([type=checkbox])") || modal)?.focus?.();
+}
+
+function closeModal(modal) {
+  modal.classList.remove("is-open");
+}
+
+// Escape closes the topmost open modal (the folder browser sits above the rest).
+let escapeBound = false;
+function bindModalEscape() {
+  if (escapeBound) return;
+  escapeBound = true;
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !settingsState.root) return;
+    for (const id of ["folder-picker", "add-library-dialog", "library-settings-modal"]) {
+      const modal = settingsState.root.querySelector(`#${id}`);
+      if (modal?.classList.contains("is-open")) {
+        closeModal(modal);
+        return;
+      }
+    }
+  });
+}
+
+// Clicks outside a scan segmented control collapse any open scan menu.
+let scanMenuOutsideBound = false;
+function bindScanMenuOutsideClick() {
+  if (scanMenuOutsideBound) return;
+  scanMenuOutsideBound = true;
+  document.addEventListener("click", (event) => {
+    if (event.target.closest?.(".scan-segment") || event.target.closest?.(".scan-menu")) return;
+    document.querySelectorAll(".scan-menu.is-open").forEach((menu) => {
+      menu.classList.remove("is-open");
+      menu.previousElementSibling?.querySelector?.(".scan-toggle")?.setAttribute("aria-expanded", "false");
+    });
+  });
+}
+
+/** Quick-jump pills in the page header scroll to their section. */
+function wireJumpPills(stack) {
+  stack.querySelectorAll(".settings-jump-pill").forEach((pill) => {
+    pill.addEventListener("click", (event) => {
+      event.preventDefault();
+      const target = stack.querySelector(`#${pill.dataset.jump}`) || document.getElementById(pill.dataset.jump);
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   });
 }
@@ -155,35 +326,35 @@ function plexSection(json) {
   if (plex.claimed) {
     status = plex.lastError
       ? `<p class="flash-error" role="status" id="plex-status-error">Signed in, but secure Plex client publication failed: ${esc(plex.lastError)}. HTTP access remains published.</p>`
-      : `<p class="status-line" id="plex-status-line"><span class="status-dot" id="plex-status-dot"></span>Connected to Plex.tv and published for Plex clients.</p>`;
+      : `<p class="status-line" id="plex-status-line"><span class="status-dot" id="plex-status-dot"></span>Signed in and published to Plex.tv.</p>`;
   } else if (plex.signedIn) {
-    status = `<p class="flash-error" role="status" id="plex-status-error">${plex.lastError ? "harbinger is signed in to Plex.tv, but server claiming or resource publication failed: " + esc(plex.lastError) + "." : "harbinger has an older Plex.tv account token but has not completed server claiming or resource publication."}</p>`;
+    status = `<p class="flash-error" role="status" id="plex-status-error">${plex.lastError ? "Signed in, but server claiming or resource publication failed: " + esc(plex.lastError) + "." : "Signed in with an older Plex.tv token, but server claiming or resource publication is not complete."}</p>`;
   } else {
     status = `<p class="note" id="plex-status-note">Connect harbinger to your Plex account so Plex clients can discover and authenticate with this server.</p>`;
   }
   const badgeClass = plex.claimed ? "is-connected" : plex.signedIn ? "is-pending" : "is-offline";
   const badgeText = plex.claimed ? "Connected" : plex.signedIn ? "Needs attention" : "Not connected";
   const actions = [
-    `<form method="get" action="/settings/plex/start" id="plex-start-form"><button type="submit" id="plex-start-button">${plex.signedIn ? "Reconnect to Plex.tv" : "Connect to Plex.tv"}</button></form>`,
+    `<form method="get" action="/settings/plex/start" id="plex-start-form"><button type="submit" id="plex-start-button" class="settings-primary-button">${plex.signedIn ? "Reconnect" : "Connect to Plex.tv"}</button></form>`,
   ];
   if (plex.signedIn) {
-    actions.push(`<button type="button" class="button-secondary" id="plex-disconnect-button">Disconnect and revoke</button>`);
+    actions.push(`<button type="button" class="button-secondary" id="plex-disconnect-button">Disconnect</button>`);
   }
   return `
-    <details id="sec-server" data-section="server" class="settings-accordion">
-      <summary class="settings-accordion-summary" id="server-summary">
-        <span class="settings-accordion-icon settings-accordion-icon-blue" id="server-summary-icon" aria-hidden="true">⚙</span>
-        <span class="settings-accordion-copy" id="server-summary-copy"><span class="settings-accordion-title-row" id="server-summary-title-row"><strong id="plex-heading">Plex Account &amp; Server</strong><span class="settings-status-badge ${badgeClass}" id="plex-status-badge"><span class="settings-status-dot" id="plex-badge-dot"></span>${badgeText}</span></span><small id="server-summary-subtitle"></small></span>
-        <span class="settings-accordion-chevron" id="server-summary-chevron" aria-hidden="true">⌄</span>
+    <details id="sec-server" data-section="server" class="hb-accordion">
+      <summary class="hb-accordion-summary" id="server-summary">
+        <span class="hb-accordion-icon hb-accordion-icon-amber" id="server-summary-icon" aria-hidden="true">${ICONS.bolt}</span>
+        <span class="hb-accordion-copy" id="server-summary-copy"><span class="hb-accordion-title-row" id="server-summary-title-row"><span class="hb-accordion-title" id="plex-heading">Plex account &amp; discovery</span><span class="hb-badge hb-badge-status ${badgeClass}" id="plex-status-badge"><span class="hb-badge-dot" id="plex-badge-dot"></span>${badgeText}</span><span class="hb-mono hb-accordion-server-name" id="summary-server-name" title="Server display name">${esc(server.name)}</span></span><small class="hb-accordion-subtitle" id="server-summary-subtitle">Publish this server on Plex.tv so compatible clients can authenticate and stream.</small></span>
+        <span class="hb-chevron" id="server-summary-chevron" aria-hidden="true">${ICONS.chevron}</span>
       </summary>
-      <div class="settings-accordion-body" id="server-body">
-        <p class="settings-note" id="server-description">Connect harbinger to Plex so compatible clients can discover and authenticate with this server.</p>
-        <div class="section-content" id="plex-section-content">${status}
-          <div class="action-row" id="plex-actions">${actions.join("")}</div>
+      <div class="hb-accordion-body" id="server-body">
+        <div class="plex-status-card" id="plex-section-content">
+          <div class="plex-status-copy" id="plex-status-copy">${status}</div>
+          <div class="plex-status-actions" id="plex-actions">${actions.join("")}</div>
         </div>
-        <form method="post" action="/settings/server-name" class="settings-form server-name-form" id="server-name-form" data-spa-native>
-          <label class="field" id="server-name-field"><span id="server-name-label">Server name</span><input id="server-name-input" name="server_name" type="text" value="${esc(server.name)}" maxlength="64" required><small class="note" id="server-name-note">This is the name Plex clients see. It defaults to harbinger.</small></label>
-          <div><button class="button-secondary" id="server-name-save" type="submit">Save server name</button></div>
+        <form method="post" action="/settings/server-name" class="hb-field-row" id="server-name-form" data-spa-native>
+          <label class="field" id="server-name-field"><span id="server-name-label">Server display name</span><input id="server-name-input" name="server_name" type="text" value="${esc(server.name)}" maxlength="64" required><small class="note" id="server-name-note">This is the name Plex clients see. It defaults to harbinger.</small></label>
+          <div><button class="button-secondary" id="server-name-save" type="submit">Save name</button></div>
         </form>
       </div>
     </details>`;
@@ -191,29 +362,29 @@ function plexSection(json) {
 
 function metadataSection(json) {
   const current = json.server.metadataStorage;
+  const modeLabel = current === "config" ? "Config folder (.hbgr)" : "With media (.hbgr)";
   const option = (value, title, note) => `
-    <label class="metadata-option" id="metadata-option-${value}">
+    <label class="metadata-option${current === value ? " is-selected" : ""}" id="metadata-option-${value}">
       <input id="metadata-storage-${value}" type="radio" name="metadata_storage" value="${value}" ${current === value ? "checked" : ""}>
-      <span class="option-copy" id="metadata-${value}-copy"><strong id="metadata-${value}-title">${title} ${current === value ? "(current)" : ""}</strong><span class="note" id="metadata-${value}-note">${note}</span></span>
+      <span class="metadata-option-copy" id="metadata-${value}-copy"><span class="metadata-option-title" id="metadata-${value}-title">${title}</span><span class="note" id="metadata-${value}-note">${note}</span></span>
     </label>`;
   const tokenStatus = json.tmdbTokenSaved
     ? `<p class="credential-status is-saved" id="tmdb-token-status"><span class="status-dot" id="tmdb-token-dot"></span>TMDB token is saved. Leave the field blank to keep it, or enter a new token to replace it.</p>`
     : `<p class="credential-status" id="tmdb-token-status">No TMDB token is saved. Add one to scan libraries for metadata.</p>`;
   return `
-    <details id="sec-metadata" data-section="metadata" class="settings-accordion">
-      <summary class="settings-accordion-summary" id="metadata-summary">
-        <span class="settings-accordion-icon settings-accordion-icon-sky" id="metadata-summary-icon" aria-hidden="true">▤</span>
-        <span class="settings-accordion-copy" id="metadata-summary-copy"><span class="settings-accordion-title-row" id="metadata-summary-title-row"><strong id="metadata-heading">Metadata Storage</strong></span><small id="metadata-summary-subtitle">Choose where .hbgr metadata, artwork, and skip markers are stored.</small></span>
-        <span class="settings-accordion-chevron" id="metadata-summary-chevron" aria-hidden="true">⌄</span>
+    <details id="sec-metadata" data-section="metadata" class="hb-accordion">
+      <summary class="hb-accordion-summary" id="metadata-summary">
+        <span class="hb-accordion-icon hb-accordion-icon-sky" id="metadata-summary-icon" aria-hidden="true">${ICONS.database}</span>
+        <span class="hb-accordion-copy" id="metadata-summary-copy"><span class="hb-accordion-title-row" id="metadata-summary-title-row"><span class="hb-accordion-title" id="metadata-heading">Metadata storage &amp; TMDB</span><span class="hb-badge hb-badge-mode" id="summary-metadata-mode">${modeLabel}</span>${json.tmdbTokenSaved ? `<span class="hb-token-hint"><span class="hb-badge-dot is-ok" id="metadata-token-hint-dot"></span>Token saved</span>` : ""}</span><small class="hb-accordion-subtitle" id="metadata-summary-subtitle">Choose where .hbgr sidecars, artwork, and skip markers are stored.</small></span>
+        <span class="hb-chevron" id="metadata-summary-chevron" aria-hidden="true">${ICONS.chevron}</span>
       </summary>
-      <div class="settings-accordion-body" id="metadata-body">
-        <p class="settings-note" id="metadata-description">Both options use the same .hbgr sidecar format. Reads prefer the selected location and fall back to the other. New metadata, artwork, and skip markers are written only to the selected location. Config mode never writes to media folders.</p>
-        <form method="post" action="/settings/preferences" class="settings-form" id="metadata-storage-form" data-spa-native>
+      <div class="hb-accordion-body" id="metadata-body">
+        <form method="post" action="/settings/preferences" class="hb-accordion-form" id="metadata-storage-form" data-spa-native>
           <div class="metadata-options" id="metadata-storage-options">
-            ${option("config", "Store metadata in config folder", "Files are stored under the server config folder.")}
-            ${option("media", "Store metadata with media", "Files are stored in each media folder’s <code id=\"metadata-media-code\">.hbgr</code> directory.")}
+            ${option("config", "Store metadata in config folder", "Stores all .hbgr sidecars under the server config path; media folders stay untouched.")}
+            ${option("media", "Store metadata with media", "Writes a local <code id=\"metadata-media-code\">.hbgr</code> folder inside each library directory.")}
           </div>
-          <div class="settings-form-row" id="metadata-token-row"><label class="field" id="metadata-token-field"><span id="metadata-token-label">TMDB bearer token</span><input id="tmdb-token-input" name="tmdb_bearer_token" type="password" autocomplete="new-password" placeholder="Enter a token to save or replace it"></label><button type="submit" class="settings-primary-button" id="metadata-save"><span id="metadata-save-icon" aria-hidden="true">✓</span>Save metadata settings</button></div>
+          <div class="hb-field-row" id="metadata-token-row"><label class="field" id="metadata-token-field"><span id="metadata-token-label">TMDB bearer token</span><input id="tmdb-token-input" name="tmdb_bearer_token" type="password" autocomplete="new-password" placeholder="Leave the field blank to keep it"></label><button type="submit" class="settings-primary-button" id="metadata-save">Save metadata</button></div>
           ${tokenStatus}
         </form>
         <dialog id="metadata-storage-dialog" aria-labelledby="metadata-storage-dialog-title">
@@ -226,30 +397,44 @@ function metadataSection(json) {
     </details>`;
 }
 
+/** Keeps the selected metadata-option card highlighted as the radio changes. */
+function syncMetadataOptionStyles(stack) {
+  const selected = stack.querySelector('#metadata-storage-form input[name="metadata_storage"]:checked')?.value;
+  stack.querySelectorAll("#metadata-storage-options .metadata-option").forEach((card) => {
+    const value = card.querySelector("input")?.value;
+    card.classList.toggle("is-selected", value === selected);
+  });
+}
+
 function languageSection(json) {
   const options = (base, withOff, selected) =>
     base
       .map((language) => `<option value="${language.value}" ${selected === language.value ? "selected" : ""}>${esc(language.label)}</option>`)
       .join("");
-  const voice = (id, name, selected) => `
-    <label class="field" id="${id}-field"><span id="${id}-label">${name}</span><select id="${id}" name="${name === "Secondary voice" ? "audio_language_secondary" : "audio_language_primary"}">${options(json.options.languages, true, selected)}</select></label>`;
+  const labelOf = (value) => json.options.languages.find((l) => l.value === value)?.label || value || "—";
+  const audioSummary =
+    labelOf(json.languages.audioPrimary) +
+    (json.languages.audioSecondary ? ` / ${labelOf(json.languages.audioSecondary)}` : "");
+  const subsSummary = json.languages.bilingualSubtitles
+    ? `${labelOf(json.languages.subtitlePrimary)} + ${labelOf(json.languages.subtitleSecondary)}`
+    : labelOf(json.languages.subtitlePrimary);
   return `
-    <details class="settings-accordion settings-section" id="language-settings" data-section="playback">
-      <summary class="settings-accordion-summary" id="language-settings-summary">
-        <span class="settings-accordion-icon settings-accordion-icon-indigo" id="language-settings-summary-icon" aria-hidden="true">文</span>
-        <span class="settings-accordion-copy" id="language-settings-summary-copy"><span class="settings-accordion-title-row" id="language-settings-title-row"><strong id="language-settings-title">Playback Languages</strong></span><small id="language-settings-subtitle">Preferred voice and subtitle tracks, including bilingual subtitles.</small></span>
-        <span class="settings-accordion-chevron" id="language-settings-chevron" aria-hidden="true">⌄</span>
+    <details class="hb-accordion" id="language-settings" data-section="playback">
+      <summary class="hb-accordion-summary" id="language-settings-summary">
+        <span class="hb-accordion-icon hb-accordion-icon-indigo" id="language-settings-summary-icon" aria-hidden="true">${ICONS.language}</span>
+        <span class="hb-accordion-copy" id="language-settings-summary-copy"><span class="hb-accordion-title-row" id="language-settings-title-row"><span class="hb-accordion-title" id="language-settings-title">Playback &amp; bilingual subtitles</span><span class="hb-mono hb-accordion-summary-value" id="summary-languages">Audio: ${esc(audioSummary)} · Subs: ${esc(subsSummary)}</span></span><small class="hb-accordion-subtitle" id="language-settings-subtitle">Preferred audio tracks and dual-language subtitle pairing.</small></span>
+        <span class="hb-chevron" id="language-settings-chevron" aria-hidden="true">${ICONS.chevron}</span>
       </summary>
-      <div class="settings-accordion-body" id="language-settings-body">
+      <div class="hb-accordion-body" id="language-settings-body">
         <p class="settings-note" id="language-settings-description">Primary and secondary voice languages set the preferred audio tracks shown to Plex clients and the built-in player. Bilingual subtitles combine the selected subtitle languages. No API key is required. Subtitle text is sent to Google for translation. Generated subtitle files use the selected metadata location.</p>
-        <form method="post" action="/settings" class="settings-form settings-section-content" id="language-settings-form" data-spa-native>
-          <div class="form-grid" id="language-settings-grid">
+        <form method="post" action="/settings" class="hb-accordion-form" id="language-settings-form" data-spa-native>
+          <div class="form-grid form-grid-4" id="language-settings-grid">
             <label class="field" id="audio-language-primary-field"><span id="audio-language-primary-label">Primary voice</span><select id="audio-language-primary-select" name="audio_language_primary">${options(json.options.languages, false, json.languages.audioPrimary)}</select></label>
             <label class="field" id="audio-language-secondary-field"><span id="audio-language-secondary-label">Secondary voice</span><select id="audio-language-secondary-select" name="audio_language_secondary"><option value="none" ${json.languages.audioSecondary == null ? "selected" : ""}>None</option>${options(json.options.languages, false, json.languages.audioSecondary || "")}</select></label>
             <label class="field" id="language-primary-field"><span id="language-primary-label">Primary subtitles</span><select id="language-primary-select" name="language_primary"><option value="off" ${json.languages.subtitlePrimary === "off" ? "selected" : ""}>Off</option>${options(json.options.languages, false, json.languages.subtitlePrimary)}</select></label>
             <label class="field" id="language-secondary-field"><span id="language-secondary-label">Secondary subtitles</span><select id="language-secondary-select" name="language_secondary"><option value="off" ${json.languages.subtitleSecondary === "off" ? "selected" : ""}>Off</option>${options(json.options.languages, false, json.languages.subtitleSecondary)}</select></label>
           </div>
-          <div class="settings-form-footer" id="language-settings-footer"><label class="settings-switch" id="bilingual-enabled-field"><input class="switch-input" id="bilingual-enabled-input" type="checkbox" name="bilingual_enabled" value="true" ${json.languages.bilingualSubtitles ? "checked" : ""}><span class="switch-track" id="bilingual-enabled-track" aria-hidden="true"></span><span class="switch-label" id="bilingual-enabled-label">Enable bilingual subtitles</span></label><button class="settings-primary-button" id="language-settings-save" type="submit">Save languages</button></div>
+          <div class="hb-accordion-footer" id="language-settings-footer"><label class="hb-checkbox" id="bilingual-enabled-field"><input id="bilingual-enabled-input" type="checkbox" name="bilingual_enabled" value="true" ${json.languages.bilingualSubtitles ? "checked" : ""}><span id="bilingual-enabled-label">Enable bilingual subtitles</span></label><button class="settings-primary-button" id="language-settings-save" type="submit">Save languages</button></div>
         </form>
       </div>
     </details>`;
@@ -260,175 +445,505 @@ function skipSection(json) {
     json.options.skipModes
       .map((mode) => `<option value="${mode.value}" ${selected === mode.value ? "selected" : ""}>${esc(mode.label)}</option>`)
       .join("");
+  const labelOf = (value) => json.options.skipModes.find((m) => m.value === value)?.label || value;
+  const summary = `Intro: ${esc(labelOf(json.skipping.intro))} · Credits: ${esc(labelOf(json.skipping.credits))} · Auto-detect: ${json.skipping.markerDetection ? "On" : "Off"}`;
   return `
-    <details class="settings-accordion settings-section" id="skip-settings" data-section="playback">
-      <summary class="settings-accordion-summary" id="skip-settings-summary">
-        <span class="settings-accordion-icon settings-accordion-icon-amber" id="skip-settings-summary-icon" aria-hidden="true">⏭</span>
-        <span class="settings-accordion-copy" id="skip-settings-summary-copy"><span class="settings-accordion-title-row" id="skip-settings-title-row"><strong id="skip-settings-title">Intro &amp; Credits Skipping</strong></span><small id="skip-settings-subtitle">Choose how Harbinger's player reacts to detected markers.</small></span>
-        <span class="settings-accordion-chevron" id="skip-settings-chevron" aria-hidden="true">⌄</span>
+    <details class="hb-accordion" id="skip-settings" data-section="playback">
+      <summary class="hb-accordion-summary" id="skip-settings-summary">
+        <span class="hb-accordion-icon hb-accordion-icon-emerald" id="skip-settings-summary-icon" aria-hidden="true">${ICONS.skip}</span>
+        <span class="hb-accordion-copy" id="skip-settings-summary-copy"><span class="hb-accordion-title-row" id="skip-settings-title-row"><span class="hb-accordion-title" id="skip-settings-title">Intro &amp; credits skipping</span><span class="hb-mono hb-accordion-summary-value" id="summary-skipping">${summary}</span></span><small class="hb-accordion-subtitle" id="skip-settings-subtitle">Control player skip buttons, automatic jump behavior, and audio fingerprinting.</small></span>
+        <span class="hb-chevron" id="skip-settings-chevron" aria-hidden="true">${ICONS.chevron}</span>
       </summary>
-      <div class="settings-accordion-body" id="skip-settings-body">
+      <div class="hb-accordion-body" id="skip-settings-body">
         <p class="settings-note" id="skip-settings-description">Automatic seeks to two seconds before a marker ends. Manual shows a Skip Intro or Skip Credits button while playback is inside the marker. Off hides skip controls and disables automatic skipping.</p>
-        <form method="post" action="/settings/skipping" class="settings-form settings-section-content" id="skip-settings-form" data-spa-native>
-          <div class="form-grid" id="skip-settings-grid"><label class="field" id="skip-intro-mode-field"><span id="skip-intro-mode-label">Intro skipping</span><select id="skip-intro-mode-select" name="skip_intro_mode">${modeOptions(json.skipping.intro)}</select></label><label class="field" id="skip-credits-mode-field"><span id="skip-credits-mode-label">Credits skipping</span><select id="skip-credits-mode-select" name="skip_credits_mode">${modeOptions(json.skipping.credits)}</select></label></div>
-          <div class="settings-form-footer" id="skip-settings-footer"><label class="settings-switch" id="marker-detection-disabled-field"><input class="switch-input" id="marker-detection-disabled-input" type="checkbox" name="marker_detection_disabled" value="true" ${json.skipping.markerDetection ? "" : "checked"}><span class="switch-track" id="marker-detection-disabled-track" aria-hidden="true"></span><span class="switch-label" id="marker-detection-disabled-label">Disable automatic intro/credit detection</span></label><button class="settings-primary-button" id="skip-settings-save" type="submit">Save skipping</button></div>
+        <form method="post" action="/settings/skipping" class="hb-accordion-form" id="skip-settings-form" data-spa-native>
+          <div class="form-grid form-grid-2" id="skip-settings-grid"><label class="field" id="skip-intro-mode-field"><span id="skip-intro-mode-label">Intro behavior</span><select id="skip-intro-mode-select" name="skip_intro_mode">${modeOptions(json.skipping.intro)}</select></label><label class="field" id="skip-credits-mode-field"><span id="skip-credits-mode-label">Credits behavior</span><select id="skip-credits-mode-select" name="skip_credits_mode">${modeOptions(json.skipping.credits)}</select></label></div>
+          <div class="hb-accordion-footer" id="skip-settings-footer"><label class="hb-checkbox" id="marker-detection-disabled-field"><input id="marker-detection-disabled-input" type="checkbox" name="marker_detection_disabled" value="true" ${json.skipping.markerDetection ? "" : "checked"}><span id="marker-detection-disabled-label">Disable background audio &amp; TheIntroDB marker detection</span></label><button class="settings-primary-button" id="skip-settings-save" type="submit">Save skipping</button></div>
         </form>
         <p class="settings-note" id="skip-settings-note">Automatic detection matches shared episode audio after library scans and uses TheIntroDB for single episodes and movies. Turning it off keeps existing markers and manual detection available.</p>
       </div>
     </details>`;
 }
 
-function libraryCard(json, library) {
+/** Color class for a library kind badge (rail, detail pane, and modal pills). */
+function kindBadgeClass(kind) {
+  switch (kind) {
+    case "movie": return "is-blue";
+    case "tv": return "is-indigo";
+    case "images": return "is-sky";
+    case "audiobooks": return "is-amber";
+    case "books": return "is-emerald";
+    default: return "is-slate";
+  }
+}
+
+// Right-hand inspector for the selected library: identity header with a scan
+// menu, the monitored-folder list (inline edit + add), and a compact status
+// footer. Editable settings live in the librarySettingsModal so the pane
+// stays uncluttered. All per-library ids are template-generated (${i}) and
+// reused by wireLibraryDetail/wireLibraryModal and the contract tests.
+function libraryDetail(json, library) {
   const i = library.id;
-  const unitOptions = json.options.scanUnits
-    .map((unit) => `<option value="${unit.value}" ${unit.value === library.scanIntervalUnit ? "selected" : ""}>${unit.label}</option>`)
-    .join("");
-  const folderRows = library.folders
-    .map((path, index) => `
-      <li class="library-folder-row" id="library-folder-row-${i}-${index}">
+  const folderCountLabel = `${library.folders.length} ${library.folders.length === 1 ? "folder" : "folders"}`;
+  const autoScan = library.scanEnabled
+    ? `Auto-scan every ${library.scanIntervalValue} ${library.scanIntervalUnit}`
+    : "Auto-scan off";
+  const shelves =
+    [library.showRecentlyAdded && "Recently Added", library.showContinueWatching && "Continue Watching"]
+      .filter(Boolean)
+      .join(", ") || "Hidden";
+  const rows =
+    library.folders.length === 0
+      ? `<li class="library-folder-empty" id="library-folder-empty-${i}">No monitored folders yet. Click “+ Add folder” above to index media.</li>`
+      : library.folders
+          .map((path, index) => {
+            const editing = settingsState.editingFolderKey === `${i}:${index}`;
+            if (editing) {
+              return `
+      <li class="library-folder-row is-editing" id="library-folder-row-${i}-${index}">
         <form method="post" action="/settings/folders/edit" class="inline-form library-folder-edit" id="library-folder-edit-form-${i}-${index}" data-spa-native>
           <input type="hidden" name="library_id" value="${i}"><input type="hidden" name="folder_index" value="${index}"><input type="hidden" name="old_path" value="${esc(path)}">
           <label class="sr-only" id="library-folder-path-label-${i}-${index}" for="folder-path-${i}-${index}">Folder path</label>
           <input id="folder-path-${i}-${index}" name="new_path" type="text" value="${esc(path)}" required>
-          <button class="button-secondary" id="library-folder-save-${i}-${index}" type="submit">Save path</button>
+          <button type="button" class="library-browse-button" data-browse-target="folder-path-${i}-${index}" data-browse-start="${esc(path)}">Browse</button>
+          <button class="button-secondary" id="library-folder-save-${i}-${index}" type="submit">Save</button>
+          <button type="button" class="button-quiet" id="library-folder-edit-cancel-${i}-${index}">Cancel</button>
         </form>
-        <form method="post" action="/settings/folders/remove" class="inline-form library-folder-remove" id="library-folder-remove-form-${i}-${index}">
-          <input type="hidden" name="library_id" value="${i}"><input type="hidden" name="folder_index" value="${index}"><input type="hidden" name="path" value="${esc(path)}">
-          <button class="button-danger-quiet" id="library-folder-remove-${i}-${index}" type="button">Remove folder</button>
-        </form>
-      </li>`)
-    .join("");
-  const folderCountLabel = `${library.folders.length} folder${library.folders.length === 1 ? "" : "s"}`;
-  return `
-    <details class="library-card" id="library-card-${i}" data-library-id="${i}">
-      <summary class="library-summary" id="library-summary-${i}">
-        <span class="library-summary-main" id="library-summary-main-${i}">
-          <span class="library-chevron" id="library-chevron-${i}" aria-hidden="true">›</span>
-          <span class="library-status-dot ${library.enabled ? "is-enabled" : "is-disabled"}" id="library-status-${i}" title="${library.enabled ? "Enabled" : "Disabled"}"></span>
-          <strong class="library-summary-name" id="library-title-${i}">${esc(library.name)}</strong>
-          <span class="type-pill" id="library-kind-${i}">${esc(json.options.libraryKinds.find((k) => k.value === library.kind)?.label || library.kind)}</span>
-          <span class="folder-count" id="library-folder-count-${i}">${folderCountLabel}</span>
+      </li>`;
+            }
+            return `
+      <li class="library-folder-row" id="library-folder-row-${i}-${index}">
+        <span class="library-folder-icon" aria-hidden="true">${ICONS.folder}</span>
+        <code class="library-folder-path" id="library-folder-path-${i}-${index}" title="${esc(path)}">${esc(path)}</code>
+        <span class="library-folder-actions">
+          <button type="button" class="button-quiet" id="library-folder-edit-${i}-${index}">Edit</button>
+          <form method="post" action="/settings/folders/remove" class="inline-form library-folder-remove" id="library-folder-remove-form-${i}-${index}">
+            <input type="hidden" name="library_id" value="${i}"><input type="hidden" name="folder_index" value="${index}"><input type="hidden" name="path" value="${esc(path)}">
+            <button class="button-danger-quiet" id="library-folder-remove-${i}-${index}" type="button">Remove folder</button>
+          </form>
         </span>
-        <span class="library-summary-state" id="library-summary-state-${i}">Automatic scan ${library.scanEnabled ? "on" : "off"}</span>
-      </summary>
-      <div class="library-content" id="library-content-${i}">
-        <form id="library-settings-${i}" class="library-settings-form" data-spa-native aria-label="Library settings"></form>
-        <div class="library-settings-grid" id="library-settings-grid-${i}">
-          <div class="library-panel" id="library-general-panel-${i}"><span class="library-panel-label" id="library-general-label-${i}">General</span><div class="library-general-row" id="library-general-row-${i}"><label class="field library-name-field" id="library-name-field-${i}"><span id="library-name-label-${i}">Library name</span><input id="library-name-${i}" name="name" type="text" form="library-settings-${i}" value="${esc(library.name)}" maxlength="64" required></label><label class="settings-switch library-enabled" id="library-enabled-${i}" title="Enable or disable this library"><input class="switch-input" id="library-enabled-input-${i}" type="checkbox" name="enabled" value="true" form="library-settings-${i}" ${library.enabled ? "checked" : ""}><span class="switch-track" id="library-enabled-track-${i}" aria-hidden="true"></span><span class="switch-label" id="library-enabled-label-${i}">${library.enabled ? "Enabled" : "Disabled"}</span></label></div></div>
-          <div class="library-panel library-scan-settings" id="library-scan-settings-${i}"><div class="library-panel-heading" id="library-scan-heading-row-${i}"><span class="library-panel-label" id="library-scan-label-${i}">Automatic scan</span><label class="settings-switch" id="library-scan-enabled-label-${i}"><input class="switch-input" id="library-scan-enabled-${i}" type="checkbox" name="scan_enabled" value="true" form="library-settings-${i}" ${library.scanEnabled ? "checked" : ""}><span class="switch-track" id="library-scan-track-${i}" aria-hidden="true"></span><span class="switch-label" id="library-scan-enabled-text-${i}">Enabled</span></label></div><div class="library-scan-interval" id="library-scan-interval-${i}"><span id="library-scan-interval-label-${i}">Scan folders every</span><input id="library-scan-interval-input-${i}" type="number" name="scan_interval_value" min="1" value="${library.scanIntervalValue}" required form="library-settings-${i}"><select id="library-scan-unit-${i}" name="scan_interval_unit" form="library-settings-${i}">${unitOptions}</select></div></div>
-          <fieldset class="library-panel library-display" id="library-display-${i}"><legend class="library-panel-label" id="library-display-legend-${i}">Home screen visibility</legend><div class="library-display-options" id="library-display-options-${i}"><label class="settings-switch" id="library-recently-added-label-${i}"><input class="switch-input" id="library-recently-added-${i}" type="checkbox" name="show_recently_added" value="true" form="library-settings-${i}" ${library.showRecentlyAdded ? "checked" : ""}><span class="switch-track" id="library-recently-added-track-${i}" aria-hidden="true"></span><span class="switch-label" id="library-recently-added-text-${i}">Show Recently Added</span></label><label class="settings-switch" id="library-continue-watching-label-${i}"><input class="switch-input" id="library-continue-watching-${i}" type="checkbox" name="show_continue_watching" value="true" form="library-settings-${i}" ${library.showContinueWatching ? "checked" : ""}><span class="switch-track" id="library-continue-watching-track-${i}" aria-hidden="true"></span><span class="switch-label" id="library-continue-watching-text-${i}">Show Continue Watching</span></label></div></fieldset>
-          <div class="library-panel library-scan-actions" id="library-scan-actions-${i}"><span class="library-panel-label" id="library-scan-actions-label-${i}">Manual scan actions</span><div class="library-scan-action-buttons" id="library-scan-action-buttons-${i}"><button id="library-scan-metadata-${i}" type="button">Scan metadata</button><button id="library-scan-files-${i}" type="button">Scan files</button><button class="button-secondary" id="library-scan-files-force-${i}" type="button">Force scan &amp; detect</button><button class="button-secondary" id="library-scan-metadata-force-${i}" type="button">Force metadata</button></div></div>
+      </li>`;
+          })
+          .join("");
+  const adding = settingsState.addingFolderLibId === i;
+  const addRow = adding
+    ? `
+      <form method="post" action="/settings/folders" class="library-folder-add" id="library-add-folder-form-${i}" data-spa-native>
+        <input type="hidden" name="library_id" value="${i}">
+        <label class="sr-only" id="library-add-folder-label-${i}" for="folder-${i}">Folder path</label>
+        <input id="folder-${i}" name="path" type="text" placeholder="/path/to/folder" required>
+        <button type="button" class="library-browse-button" id="library-add-folder-browse-${i}" data-browse-target="folder-${i}" data-browse-start="">Browse</button>
+        <button type="submit" id="library-add-folder-submit-${i}">Add folder</button>
+        <button type="button" class="button-quiet" id="library-add-folder-cancel-${i}">Cancel</button>
+      </form>`
+    : "";
+  return `
+    <div class="library-detail" id="library-detail-${i}" data-library-id="${i}">
+      <header class="library-detail-header" id="library-detail-header-${i}">
+        <div class="library-detail-identity" id="library-detail-identity-${i}">
+          <div class="library-detail-title-row">
+            <span class="library-status-dot ${library.enabled ? "is-enabled" : "is-disabled"}" id="library-status-${i}" title="${library.enabled ? "Enabled" : "Disabled"}"></span>
+            <h3 class="library-detail-name" id="library-title-${i}">${esc(library.name)}</h3>
+            <span class="type-pill ${kindBadgeClass(library.kind)}" id="library-kind-${i}">${esc(kindLabel(json, library.kind))}</span>
+            ${library.enabled ? "" : '<span class="library-disabled-pill" id="library-disabled-pill-${i}">Disabled</span>'}
+          </div>
+          <p class="library-detail-meta" id="library-detail-meta-${i}">ID #${i} · ${folderCountLabel} · ${autoScan}</p>
         </div>
-        <section class="library-folders" id="library-folders-${i}" aria-label="Folders">
-          <div class="library-folders-header" id="library-folders-header-${i}"><span class="library-panel-label" id="library-folders-label-${i}">Monitored folders (${folderCountLabel})</span><details class="library-add-folder" id="library-add-folder-${i}"><summary id="library-add-folder-summary-${i}">Add folder</summary><form method="post" action="/settings/folders" class="inline-form" id="library-add-folder-form-${i}" data-spa-native><input type="hidden" name="library_id" value="${i}"><label class="sr-only" id="library-add-folder-label-${i}" for="folder-${i}">Folder path</label><input id="folder-${i}" name="path" type="text" placeholder="/another/folder" required><a id="folder-${i}-browse" class="button-link button-secondary" href="/settings/browse">Browse</a><button type="submit" id="library-add-folder-submit-${i}">Add folder</button><button class="button-secondary" id="library-add-folder-cancel-${i}" type="button">Cancel</button></form></details></div>
-          <ul class="library-folder-list" id="library-folder-list-${i}">${folderRows || `<li class="empty-state" id="library-folder-empty-${i}">No folders yet.</li>`}</ul>
-        </section>
-        <div class="library-footer" id="library-footer-${i}"><form method="post" action="/settings/libraries/${i}/delete" class="library-delete" id="library-delete-form-${i}"><button class="button-danger" id="library-delete-${i}" type="button">Delete library</button></form><button class="settings-primary-button" id="library-save-${i}" type="button">Save changes</button></div>
+        <div class="library-detail-actions" id="library-scan-actions-${i}">
+          <div class="scan-segment" id="library-scan-segment-${i}">
+            <button type="button" class="scan-primary" id="library-scan-${i}">${ICONS.scan}<span>Scan</span></button>
+            <button type="button" class="scan-toggle" id="library-scan-toggle-${i}" aria-label="Scan options" aria-expanded="false" aria-controls="library-scan-menu-${i}">${ICONS.chevron}</button>
+          </div>
+          <div class="scan-menu" id="library-scan-menu-${i}" role="menu">
+            <button type="button" id="library-scan-metadata-${i}" role="menuitem">Scan metadata</button>
+            <button type="button" id="library-scan-files-${i}" role="menuitem">Scan files</button>
+            <button type="button" id="library-scan-files-force-${i}" role="menuitem">Force scan &amp; detect</button>
+            <button type="button" id="library-scan-metadata-force-${i}" role="menuitem">Force metadata</button>
+          </div>
+          <button type="button" class="library-settings-open" id="library-settings-open-${i}">${ICONS.gear}<span>Settings</span></button>
+        </div>
+      </header>
+      <section class="library-folders" id="library-folders-${i}" aria-label="Folders">
+        <div class="library-folders-header" id="library-folders-header-${i}">
+          <span class="library-folders-label" id="library-folders-label-${i}">Monitored folders (${folderCountLabel})</span>
+          ${adding ? "" : `<button type="button" class="library-add-folder-toggle" id="library-add-folder-toggle-${i}">+ Add folder</button>`}
+        </div>
+        <ul class="library-folder-list" id="library-folder-list-${i}">${rows}</ul>
+        ${addRow}
+      </section>
+      <footer class="library-detail-footer" id="library-footer-${i}">
+        <span class="library-footer-shelves">Home shelves: <strong id="library-shelves-${i}">${esc(shelves)}</strong></span>
+        <span class="library-footer-status">Status: <strong class="${library.enabled ? "is-active" : "is-inactive"}" id="library-status-text-${i}">${library.enabled ? "Active" : "Disabled"}</strong></span>
+      </footer>
+    </div>`;
+}
+
+/** Wires the actions inside the selected library's detail pane. */
+function wireLibraryDetail(pane, json, library) {
+  const i = library.id;
+  const refresh = () => run(refreshTab().then(() => ({ ok: true })));
+  const rerender = () => renderLibraryDetail(settingsState.root, settingsState.json);
+
+  // Default scan plus the scan options menu.
+  const scan = (id, url) => {
+    pane.querySelector(`#${id}`)?.addEventListener("click", (event) => {
+      withBusy(event.currentTarget, run(postAsync(url, {}).then(() => refresh())));
+    });
+  };
+  scan(`library-scan-${i}`, `/settings/libraries/${i}/scan`);
+  scan(`library-scan-metadata-${i}`, `/settings/libraries/${i}/scan`);
+  scan(`library-scan-files-${i}`, `/settings/libraries/${i}/scan-files`);
+  scan(`library-scan-files-force-${i}`, `/settings/libraries/${i}/scan-files?force=true`);
+  scan(`library-scan-metadata-force-${i}`, `/settings/libraries/${i}/scan?force=true`);
+  pane.querySelector(`#library-scan-toggle-${i}`)?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const menu = pane.querySelector(`#library-scan-menu-${i}`);
+    const open = menu.classList.toggle("is-open");
+    event.currentTarget.setAttribute("aria-expanded", String(open));
+  });
+
+  // Open the settings modal for this library.
+  pane.querySelector(`#library-settings-open-${i}`)?.addEventListener("click", () => {
+    const modal = settingsState.root?.querySelector("#library-settings-modal");
+    if (modal) openModal(modal);
+  });
+
+  // Folder rows: Edit toggles inline edit mode; Remove confirms and POSTs.
+  for (let index = 0; index < library.folders.length; index += 1) {
+    pane.querySelector(`#library-folder-edit-${i}-${index}`)?.addEventListener("click", () => {
+      settingsState.editingFolderKey = `${i}:${index}`;
+      settingsState.addingFolderLibId = null;
+      rerender();
+      settingsState.root?.querySelector(`#folder-path-${i}-${index}`)?.focus();
+    });
+    pane.querySelector(`#library-folder-edit-cancel-${i}-${index}`)?.addEventListener("click", () => {
+      settingsState.editingFolderKey = null;
+      rerender();
+    });
+    pane.querySelector(`#library-folder-edit-form-${i}-${index}`)?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const form = event.target;
+      if (!window.confirm("Update this folder path?")) return;
+      run(
+        postAsync("/settings/folders/edit", {
+          library_id: String(i),
+          folder_index: String(index),
+          old_path: form.elements.old_path.value,
+          new_path: form.elements.new_path.value.trim(),
+        }).then(() => {
+          settingsState.editingFolderKey = null;
+          return refresh();
+        }),
+      );
+    });
+    pane.querySelector(`#library-folder-remove-${i}-${index}`)?.addEventListener("click", () => {
+      if (!window.confirm("Remove this folder from the library? Media files will not be deleted.")) return;
+      const hidden = pane.querySelectorAll(`#library-folder-remove-form-${i}-${index} input`);
+      const params = {};
+      hidden.forEach((input) => (params[input.name] = input.value));
+      run(postAsync("/settings/folders/remove", params).then(() => refresh()));
+    });
+  }
+
+  // "+ Add folder" inline row.
+  pane.querySelector(`#library-add-folder-toggle-${i}`)?.addEventListener("click", () => {
+    settingsState.addingFolderLibId = i;
+    settingsState.editingFolderKey = null;
+    rerender();
+    settingsState.root?.querySelector(`#folder-${i}`)?.focus();
+  });
+  pane.querySelector(`#library-add-folder-cancel-${i}`)?.addEventListener("click", () => {
+    settingsState.addingFolderLibId = null;
+    rerender();
+  });
+  pane.querySelector(`#library-add-folder-form-${i}`)?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.target;
+    const path = form.elements.path.value.trim();
+    if (!path) return;
+    run(
+      postAsync("/settings/folders", { library_id: String(i), path }).then(() => {
+        settingsState.addingFolderLibId = null;
+        return refresh();
+      }),
+    );
+  });
+
+  bindScanMenuOutsideClick();
+}
+
+// Per-library settings modal (design modal 1): the only place the editable
+// library fields live. Rendered fresh for the selected library on every
+// detail render so its fields always match the pane it was opened from.
+function librarySettingsModal(json, library) {
+  const i = library.id;
+  const unitOptions = json.options.scanUnits
+    .map((unit) => `<option value="${unit.value}" ${unit.value === library.scanIntervalUnit ? "selected" : ""}>${unit.label}</option>`)
+    .join("");
+  const folderCountLabel = `${library.folders.length} ${library.folders.length === 1 ? "folder" : "folders"}`;
+  return `
+    <div class="hb-modal" id="library-settings-modal" role="dialog" aria-modal="true" aria-labelledby="lib-modal-title">
+      <div class="hb-modal-card" id="library-settings-card-${i}">
+        <header class="hb-modal-header" id="library-settings-header-${i}">
+          <div class="hb-modal-heading">
+            <div class="hb-modal-title-row"><h3 id="lib-modal-title">${esc(library.name)} Settings</h3><span class="type-pill ${kindBadgeClass(library.kind)}" id="lib-modal-type-pill">${esc(kindLabel(json, library.kind))}</span></div>
+            <p class="hb-modal-subtitle" id="lib-modal-subtitle">ID #${i} · ${folderCountLabel}</p>
+          </div>
+          <button type="button" class="hb-modal-close" data-close-modal aria-label="Close modal" title="Close">×</button>
+        </header>
+        <form id="library-settings-${i}" class="hb-modal-form" data-spa-native aria-label="Library settings">
+          <div class="hb-modal-panel" id="lib-modal-general">
+            <div class="hb-modal-panel-label">General</div>
+            <div class="hb-modal-general-row">
+              <label class="field" id="library-name-field-${i}"><span>Display name</span><input id="library-name-${i}" name="name" type="text" value="${esc(library.name)}" maxlength="64" required></label>
+              <label class="hb-checkbox" id="library-enabled-${i}"><input id="library-enabled-input-${i}" type="checkbox" name="enabled" value="true" ${library.enabled ? "checked" : ""}><span>Enabled</span></label>
+            </div>
+          </div>
+          <div class="hb-modal-panel" id="lib-modal-scan">
+            <div class="hb-modal-panel-heading"><span class="hb-modal-panel-label">Automatic Scan</span><label class="hb-checkbox"><input id="library-scan-enabled-${i}" type="checkbox" name="scan_enabled" value="true" ${library.scanEnabled ? "checked" : ""}><span>Active</span></label></div>
+            <div class="hb-modal-scan-row"><span>Check every</span><input id="library-scan-interval-input-${i}" type="number" name="scan_interval_value" min="1" value="${library.scanIntervalValue}" required><select id="library-scan-unit-${i}" name="scan_interval_unit">${unitOptions}</select></div>
+          </div>
+          <div class="hb-modal-panel" id="lib-modal-shelves">
+            <div class="hb-modal-panel-label">Home Screen Shelves</div>
+            <div class="hb-modal-shelves-row">
+              <label class="hb-checkbox" id="library-recently-added-${i}"><input id="library-recently-added-input-${i}" type="checkbox" name="show_recently_added" value="true" ${library.showRecentlyAdded ? "checked" : ""}><span>Recently Added</span></label>
+              <label class="hb-checkbox" id="library-continue-watching-${i}"><input id="library-continue-watching-input-${i}" type="checkbox" name="show_continue_watching" value="true" ${library.showContinueWatching ? "checked" : ""}><span>Continue Watching</span></label>
+            </div>
+          </div>
+          <div class="hb-modal-panel" id="lib-modal-tasks">
+            <div class="hb-modal-panel-label">Manual Scan Tasks</div>
+            <div class="hb-modal-scan-tasks">
+              <button type="button" id="modal-scan-metadata-${i}">Scan metadata</button>
+              <button type="button" id="modal-scan-files-${i}">Scan files</button>
+              <button type="button" class="is-subtle" id="modal-scan-files-force-${i}">Force scan &amp; detect</button>
+              <button type="button" class="is-subtle" id="modal-scan-metadata-force-${i}">Force metadata</button>
+            </div>
+          </div>
+          <div class="hb-modal-danger" id="lib-modal-danger">
+            <div class="hb-modal-danger-copy"><div class="hb-modal-danger-title">Delete library</div><div class="hb-modal-danger-note">Files on disk remain untouched.</div></div>
+            <span class="library-delete" id="library-delete-form-${i}" data-delete-target="/settings/libraries/${i}/delete"><button type="button" class="button-danger" id="library-delete-${i}">Delete</button></span>
+          </div>
+        </form>
+        <footer class="hb-modal-footer" id="library-settings-footer-${i}">
+          <button type="button" class="button-secondary" data-close-modal>Cancel</button>
+          <button type="submit" form="library-settings-${i}" class="settings-primary-button" id="library-save-${i}">Save changes</button>
+        </footer>
       </div>
-    </details>`;
+    </div>`;
+}
+
+/** Wires the per-library settings modal (opened from the detail pane). */
+function wireLibraryModal(root, json, library) {
+  const i = library.id;
+  const refresh = () => run(refreshTab().then(() => ({ ok: true })));
+  const modal = root.querySelector("#library-settings-modal");
+  if (!modal) return;
+  const form = root.querySelector(`#library-settings-${i}`);
+  modal.querySelectorAll("[data-close-modal]").forEach((button) => {
+    button.addEventListener("click", () => closeModal(modal));
+  });
+  form?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    run(
+      postAsync(`/settings/libraries/${i}/save`, libraryFormFields(form)).then(() => {
+        closeModal(modal);
+        return refresh();
+      }),
+    );
+  });
+  root.querySelector(`#library-save-${i}`)?.addEventListener("click", () => form?.requestSubmit());
+  const scan = (id, url) => {
+    root.querySelector(`#${id}`)?.addEventListener("click", (event) => {
+      withBusy(event.currentTarget, run(postAsync(url, {}).then(() => refresh())));
+    });
+  };
+  scan(`modal-scan-metadata-${i}`, `/settings/libraries/${i}/scan`);
+  scan(`modal-scan-files-${i}`, `/settings/libraries/${i}/scan-files`);
+  scan(`modal-scan-files-force-${i}`, `/settings/libraries/${i}/scan-files?force=true`);
+  scan(`modal-scan-metadata-force-${i}`, `/settings/libraries/${i}/scan?force=true`);
+  root.querySelector(`#library-delete-${i}`)?.addEventListener("click", () => {
+    if (!window.confirm(`Delete this library from Harbinger? Media files will not be deleted.`)) return;
+    run(
+      postAsync(`/settings/libraries/${i}/delete`, {}).then(() => {
+        closeModal(modal);
+        window.__mplexShellRefresh?.(); // sidebar links track the library list
+        return refresh();
+      }),
+    );
+  });
 }
 
 function addLibraryDialog(json, initialFolder) {
-  const kindCards = json.options.libraryKinds
-    .map((kind, index) => `
-      <label class="library-type-card" id="new-library-kind-${kind.value}-card"><input class="library-type-input" id="new-library-kind-${kind.value}" type="radio" name="kind" value="${kind.value}" ${index === 0 ? "checked" : ""}><span class="library-type-copy" id="new-library-kind-${kind.value}-copy"><span class="library-type-emoji" id="new-library-kind-${kind.value}-emoji" aria-hidden="true">${kind.emoji}</span><span id="new-library-kind-${kind.value}-label">${esc(kind.label)}</span></span></label>`)
+  const kindOptions = json.options.libraryKinds
+    .map((kind) => `<option value="${kind.value}">${esc(kind.label)}</option>`)
     .join("");
   return `
-    <dialog class="settings-modal" id="add-library-dialog" aria-labelledby="add-library-title" aria-describedby="add-library-subtitle">
-      <div class="settings-modal-card" id="add-library-card">
-        <header class="settings-modal-header" id="add-library-header">
-          <div class="settings-modal-heading" id="add-library-heading"><h3 id="add-library-title">Create New Library</h3><p id="add-library-subtitle">Choose a media type, name your library, and attach one or more folders.</p></div>
-          <button type="button" class="settings-modal-close" id="add-library-close" data-close-add-library aria-label="Close Add Library" title="Close Add Library">×</button>
+    <div class="hb-modal" id="add-library-dialog" role="dialog" aria-modal="true" aria-labelledby="add-library-title" aria-describedby="add-library-subtitle">
+      <div class="hb-modal-card" id="add-library-card">
+        <header class="hb-modal-header" id="add-library-header">
+          <div class="hb-modal-heading">
+            <h3 id="add-library-title">Add Media Library</h3>
+            <p class="hb-modal-subtitle" id="add-library-subtitle">Select a content type and one or more folders to index.</p>
+          </div>
+          <button type="button" class="hb-modal-close" id="add-library-close" data-close-add-library aria-label="Close Add Library" title="Close Add Library">×</button>
         </header>
-        <form method="post" action="/settings/libraries" class="settings-modal-form" id="add-library-form" data-spa-native>
-          <fieldset class="library-create-step" id="add-library-type-step"><legend class="library-step-label" id="add-library-type-legend">1. Content type</legend><div class="library-type-cards" id="add-library-type-cards">${kindCards}</div></fieldset>
-          <label class="field" id="new-library-name-field"><span id="new-library-name-label">2. Library name</span><input id="new-library-name" name="name" type="text" placeholder="e.g. documentaries" maxlength="64" required></label>
-          <div class="library-create-step" id="add-library-folders-step">
-            <div class="library-step-heading" id="add-library-folders-heading"><span class="library-step-label" id="add-library-folders-legend">3. Media folders</span><button type="button" class="settings-link-button" id="add-path" aria-label="Add another folder path" title="Add another folder path">+ Add another folder</button></div>
-            <p class="settings-field-help" id="add-library-folders-help">Add every folder that holds this library's media. Browse opens a folder picker.</p>
-            <div class="path-list" id="new-library-paths"><div class="path-row" id="new-path-row-0"><label class="sr-only" id="new-path-label-0" for="new-path-0">Folder path</label><input id="new-path-0" name="path[]" type="text" placeholder="/path/to/folder" value="${esc(initialFolder || "")}" required><a class="button-link button-secondary" id="new-path-0-browse" href="/settings/browse">Browse</a><button type="button" class="button-quiet remove-path" id="new-path-0-remove" aria-label="Remove folder path 1" title="Remove folder path 1" disabled>−</button></div></div>
+        <form method="post" action="/settings/libraries" class="hb-modal-form" id="add-library-form" data-spa-native>
+          <div class="add-library-grid">
+            <label class="field" id="new-library-name-field"><span id="new-library-name-label">Library name</span><input id="new-library-name" name="name" type="text" placeholder="e.g. anime" maxlength="64" required></label>
+            <label class="field" id="new-library-kind-field"><span>Content type</span><select id="new-library-kind" name="kind">${kindOptions}</select></label>
+          </div>
+          <div class="add-library-folders">
+            <div class="add-library-folders-header">
+              <span class="add-library-folders-label">Monitored folders</span>
+              <button type="button" class="settings-link-button" id="add-path" aria-label="Add another folder path" title="Add another folder path">+ Add folder path</button>
+            </div>
+            <div class="new-lib-folders-list" id="new-library-paths">
+              <div class="path-row" id="new-path-row-0">
+                <label class="sr-only" id="new-path-label-0" for="new-path-0">Folder path</label>
+                <input id="new-path-0" name="path[]" type="text" placeholder="/path/to/media/folder" value="${esc(initialFolder || "")}" required>
+                <button type="button" class="library-browse-button" data-browse-target="new-path-0" data-browse-start="${esc(initialFolder || "")}">Browse</button>
+                <button type="button" class="path-remove" id="new-path-0-remove" aria-label="Remove folder path 1" title="Remove folder path 1" disabled>−</button>
+              </div>
+            </div>
           </div>
         </form>
-        <div class="settings-modal-footer" id="add-library-footer">
-          <button type="button" class="settings-action-button" id="add-library-cancel" data-close-add-library>Cancel</button>
-          <button type="submit" form="add-library-form" class="settings-primary-button" id="create-library">Create Library</button>
-        </div>
+        <footer class="hb-modal-footer" id="add-library-footer">
+          <button type="button" class="button-secondary" id="add-library-cancel" data-close-add-library>Cancel</button>
+          <button type="submit" form="add-library-form" class="settings-primary-button" id="create-library">Create library</button>
+        </footer>
       </div>
-    </dialog>`;
+    </div>`;
 }
 
+// Native folder browser (design modal 3), backed by GET /api/web/browse.
+// Replaces the legacy /settings/browse iframe: the same picker, driven by a
+// directory-listing JSON endpoint so it navigates inside the modal.
 function folderPickerDialog() {
   return `
-    <dialog id="folder-picker" aria-labelledby="folder-picker-title" style="position:relative;width:min(48rem,calc(100vw - 2rem));height:min(38rem,calc(100vh - 2rem));padding:3.5rem 0 0;border:1px solid #394a63;border-radius:1rem;color:#e5eaf4;background:#101a2b">
-      <header style="position:absolute;top:.65rem;left:1rem;right:1rem;display:flex;align-items:center;justify-content:space-between"><h2 id="folder-picker-title">Choose a media folder</h2><button id="folder-picker-close" type="button" aria-label="Close folder picker" title="Close folder picker">×</button></header>
-      <iframe id="folder-picker-frame" title="Media folder browser" style="width:100%;height:calc(100% - 1rem);border:0;border-radius:0 0 1rem 1rem"></iframe>
-    </dialog>`;
+    <div class="hb-modal" id="folder-picker" role="dialog" aria-modal="true" aria-labelledby="folder-picker-title">
+      <div class="hb-modal-card hb-modal-card-narrow" id="folder-picker-card">
+        <header class="hb-modal-header">
+          <div class="hb-modal-heading">
+            <h3 id="folder-picker-title">Browse Server Folders</h3>
+            <p class="hb-modal-path" id="browser-current-path">/</p>
+          </div>
+          <button type="button" class="hb-modal-close" id="folder-picker-close" data-close-picker aria-label="Close folder browser" title="Close">×</button>
+        </header>
+        <div class="hb-browser-toolbar" id="hb-browser-toolbar">
+          <button type="button" class="button-secondary" id="browser-up-btn">↑ Parent folder</button>
+          <span class="hb-browser-hint">Click a folder to enter</span>
+        </div>
+        <div class="hb-browser-list" id="browser-dir-list" role="listbox" aria-label="Folders"></div>
+        <footer class="hb-modal-footer">
+          <button type="button" class="button-secondary" data-close-picker>Cancel</button>
+          <button type="button" class="settings-primary-button" id="browser-select-btn">Select folder</button>
+        </footer>
+      </div>
+    </div>`;
 }
 
 function generalTab(json, { url }) {
-  const count = json.libraries.length;
+  settingsState.json = json;
+  if (!json.libraries[settingsState.selectedLibrary]) settingsState.selectedLibrary = 0;
+  // A deep link (?library_open=N) selects that library in the inspector.
+  const openLibrary = Number(url.searchParams.get("library_open"));
+  if (Number.isInteger(openLibrary) && json.libraries[openLibrary]) {
+    settingsState.selectedLibrary = openLibrary;
+  }
   const head = `
     <header class="settings-page-header" id="settings-page-header">
       <div class="settings-page-heading" id="settings-page-heading">
-        <p class="settings-eyebrow" id="settings-eyebrow">Administration</p>
-        <h1 class="settings-page-title" id="settings-page-title">Server Settings</h1>
-        <p class="settings-page-subtitle" id="settings-page-subtitle">Manage your media libraries, monitored folders, Plex integration, and playback defaults.</p>
+        <h1 class="settings-page-title" id="settings-page-title">Settings</h1>
+        <p class="settings-page-subtitle" id="settings-page-subtitle">Manage media libraries, monitored folders, Plex discovery, metadata storage, and playback defaults.</p>
       </div>
-      <div class="settings-section-tabs" id="settings-section-tabs" role="tablist" aria-label="Settings sections">
-        <button type="button" class="settings-tab is-active" id="settings-tab-all" data-settings-tab="all" role="tab" aria-selected="true">All</button>
-        <button type="button" class="settings-tab" id="settings-tab-libraries" data-settings-tab="libraries" role="tab" aria-selected="false">Libraries <span class="settings-tab-count" id="settings-tab-library-count">${count}</span></button>
-        <button type="button" class="settings-tab" id="settings-tab-server" data-settings-tab="server" role="tab" aria-selected="false">Server &amp; Plex</button>
-        <button type="button" class="settings-tab" id="settings-tab-metadata" data-settings-tab="metadata" role="tab" aria-selected="false">Metadata</button>
-        <button type="button" class="settings-tab" id="settings-tab-playback" data-settings-tab="playback" role="tab" aria-selected="false">Playback</button>
-      </div>
+      <nav class="settings-jump-pills" id="settings-jump-pills" aria-label="Settings sections">
+        <a href="#libraries-section" class="settings-jump-pill is-active" data-jump="libraries-section" aria-current="true">Libraries <span class="settings-jump-count" id="settings-tab-library-count">${json.libraries.length}</span></a>
+        <a href="#system-section" class="settings-jump-pill" data-jump="system-section">Plex &amp; Metadata</a>
+        <a href="#playback-section" class="settings-jump-pill" data-jump="playback-section">Playback</a>
+      </nav>
     </header>
-    <section class="settings-libraries-section" id="sec-libraries" data-section="libraries" aria-labelledby="libraries-heading">
+    <section class="settings-libraries-section" id="libraries-section" data-section="libraries" aria-labelledby="libraries-heading">
       <div class="settings-section-header" id="libraries-section-header">
         <div class="settings-section-heading" id="libraries-section-heading">
-          <h2 id="libraries-heading">Libraries &amp; Folders</h2>
-          <p class="settings-section-description" id="libraries-section-description">A library groups media of one type from one or more monitored folders. Add a folder to an existing library when the same collection spans multiple locations.</p>
+          <div class="settings-section-title-row">
+            <h2 id="libraries-heading">Media Libraries</h2>
+            <span class="settings-count-badge" id="libraries-total-badge">${json.libraries.length} libraries</span>
+          </div>
+          <p class="settings-section-description" id="libraries-total-note">Select a library on the left to inspect folders, scan status, and settings.</p>
         </div>
         <div class="settings-library-actions" id="settings-library-actions">
-          <button type="button" class="settings-action-button" id="toggle-expand-all" aria-pressed="false"><span class="settings-action-icon" id="toggle-expand-all-icon" aria-hidden="true">⌄</span><span class="settings-action-label" id="toggle-expand-all-label">Expand all</span></button>
           <form method="post" action="/settings/scan" class="settings-scan-all-form" id="settings-scan-all-form" data-spa-native>
-            <button type="submit" class="settings-action-button" id="scan-all-libraries"><span class="settings-action-icon" id="scan-all-libraries-icon" aria-hidden="true">↻</span>Scan All</button>
-            <button type="submit" class="settings-action-button settings-action-subtle" id="force-scan-all-libraries" formaction="/settings/scan?force=true"><span class="settings-action-icon" id="force-scan-all-libraries-icon" aria-hidden="true">⚡</span>Force scan &amp; detect</button>
+            <div class="scan-segment" id="scan-all-segment">
+              <button type="submit" class="scan-primary" id="scan-all-libraries">${ICONS.scan}<span>Scan all</span></button>
+              <button type="button" class="scan-toggle" id="scan-all-toggle" aria-label="Scan all options" aria-expanded="false" aria-controls="scan-all-menu">${ICONS.chevron}</button>
+            </div>
+            <div class="scan-menu" id="scan-all-menu" role="menu">
+              <button type="submit" id="scan-all-plain">Scan all</button>
+              <button type="submit" formaction="/settings/scan?force=true" id="force-scan-all-libraries">Force scan &amp; detect</button>
+            </div>
           </form>
-          <button type="button" class="settings-primary-button" id="open-add-library"><span class="settings-action-icon" id="open-add-library-icon" aria-hidden="true">+</span>Add Library</button>
+          <button type="button" class="settings-primary-button" id="open-add-library">${ICONS.plus}<span>Add library</span></button>
         </div>
       </div>
-      <div class="library-list" id="settings-library-list">${
-        count
-          ? json.libraries.map((library) => libraryCard(json, library)).join("")
-          : `<div class="library-empty-state" id="settings-library-empty"><p id="settings-library-empty-title">No libraries yet.</p><p id="settings-library-empty-copy">Add a library to start organizing your media.</p></div>`
-      }</div>
-    </section>`;
+      <div class="library-master-detail" id="library-master-detail">
+        <div class="library-rail" id="library-rail">
+          <div class="library-rail-filter">
+            <input id="library-rail-filter" type="search" placeholder="Find library or path…" aria-label="Find library or path">
+            <div id="library-kind-pills" class="library-kind-pills"></div>
+          </div>
+          <div id="libraries-list-container" class="library-rail-list" role="listbox" aria-label="Libraries"></div>
+        </div>
+        <div id="library-detail-pane" class="library-detail-pane" aria-live="polite"></div>
+      </div>
+    </section>
+    <div id="system-section" data-section="server">
+      <div class="settings-group-label" id="system-section-label">Server &amp; Metadata</div>
+      ${plexSection(json)}
+      ${metadataSection(json)}
+    </div>
+    <div id="playback-section" data-section="playback">
+      <div class="settings-group-label" id="playback-section-label">Playback &amp; Automation</div>
+      ${languageSection(json)}
+      ${skipSection(json)}
+    </div>
+    <div id="library-settings-modal-slot"></div>
+    ${addLibraryDialog(json, url.searchParams.get("folder"))}${folderPickerDialog()}`;
   const stack = document.createElement("div");
   stack.className = "settings-stack";
   stack.id = "settings-stack";
-  stack.innerHTML = `${head}${plexSection(json)}${metadataSection(json)}${languageSection(json)}${skipSection(json)}${addLibraryDialog(json, url.searchParams.get("folder"))}${folderPickerDialog()}`;
+  stack.innerHTML = head;
+  settingsState.root = stack;
+  renderLibraryRail(stack, json);
+  renderLibraryDetail(stack, json);
   wireGeneral(stack, json);
-  sectionFilter(stack);
+  wireJumpPills(stack);
   return stack;
 }
 
-function libraryFormFields(stack, i) {
-  const value = (name) => stack.querySelector(`[form="library-settings-${i}"][name="${name}"]`)?.value;
-  const checked = (name) => stack.querySelector(`[form="library-settings-${i}"][name="${name}"]`)?.checked;
+/** Collect the editable library fields from the settings modal form. */
+
+function libraryFormFields(form) {
   const fields = {
-    name: value("name") || "",
-    scan_interval_value: String(value("scan_interval_value") || "0"),
-    scan_interval_unit: value("scan_interval_unit") || "minutes",
+    name: form.elements.name.value || "",
+    scan_interval_value: String(form.elements.scan_interval_value.value || "0"),
+    scan_interval_unit: form.elements.scan_interval_unit.value || "minutes",
   };
-  if (checked("enabled")) fields.enabled = "true";
-  if (checked("scan_enabled")) fields.scan_enabled = "true";
-  if (checked("show_recently_added")) fields.show_recently_added = "true";
-  if (checked("show_continue_watching")) fields.show_continue_watching = "true";
+  if (form.elements.enabled.checked) fields.enabled = "true";
+  if (form.elements.scan_enabled.checked) fields.scan_enabled = "true";
+  if (form.elements.show_recently_added.checked) fields.show_recently_added = "true";
+  if (form.elements.show_continue_watching.checked) fields.show_continue_watching = "true";
   return fields;
 }
 
 function wireGeneral(stack, json) {
   const refresh = () => run(refreshTab().then(() => ({ ok: true })));
+
+  // Library rail search: filters the list in place, keeping the detail stable.
+  const railFilter = stack.querySelector("#library-rail-filter");
+  railFilter?.addEventListener("input", () => {
+    settingsState.search = railFilter.value;
+    renderLibraryRail(stack, settingsState.json);
+  });
 
   // Plex
   stack.querySelector("#server-name-form")?.addEventListener("submit", (event) => {
@@ -445,7 +960,9 @@ function wireGeneral(stack, json) {
   let storageConfirmed = false;
   const storageForm = stack.querySelector("#metadata-storage-form");
   const storageDialog = stack.querySelector("#metadata-storage-dialog");
-  storageDialog.style.cssText = "position:fixed;inset:0;width:min(34rem,calc(100vw - 2rem));max-height:calc(100vh - 2rem);margin:auto;padding:1.5rem;color:#f1f5fb;border:1px solid #394a63;border-radius:.85rem;background:#101a2b";
+  storageForm?.querySelectorAll('input[name="metadata_storage"]').forEach((radio) => {
+    radio.addEventListener("change", () => syncMetadataOptionStyles(stack));
+  });
   storageForm?.addEventListener("submit", (event) => {
     const selected = storageForm.querySelector('input[name="metadata_storage"]:checked')?.value;
     const current = json.server.metadataStorage;
@@ -498,94 +1015,6 @@ function wireGeneral(stack, json) {
     run(postAsync("/settings/skipping", params).then(() => refresh()));
   });
 
-  // Libraries
-  const cards = () => [...stack.querySelectorAll(".library-list details.library-card")];
-  const updateExpandButton = () => {
-    const all = cards();
-    const expanded = all.length > 0 && all.every((card) => card.open);
-    const button = stack.querySelector("#toggle-expand-all");
-    button?.classList.toggle("is-expanded", expanded);
-    button?.setAttribute("aria-pressed", expanded ? "true" : "false");
-    const label = button?.querySelector(".settings-action-label");
-    if (label) label.textContent = expanded ? "Collapse all" : "Expand all";
-  };
-  stack.querySelector("#toggle-expand-all")?.addEventListener("click", () => {
-    const all = cards();
-    const open = !(all.length > 0 && all.every((card) => card.open));
-    all.forEach((card) => (card.open = open));
-    updateExpandButton();
-  });
-  cards().forEach((card) => card.addEventListener("toggle", updateExpandButton));
-  updateExpandButton();
-
-  for (const library of json.libraries) {
-    const i = library.id;
-    const settingsForm = stack.querySelector(`#library-settings-${i}`);
-    settingsForm?.addEventListener("submit", (event) => {
-      event.preventDefault();
-      run(postAsync(`/settings/libraries/${i}/save`, libraryFormFields(stack, i)).then(() => refresh()));
-    });
-    stack.querySelector(`#library-save-${i}`)?.addEventListener("click", () => settingsForm?.requestSubmit());
-    stack.querySelector(`#library-enabled-input-${i}`)?.addEventListener("change", () => {
-      const label = stack.querySelector(`#library-enabled-label-${i}`);
-      label.textContent = settingsForm.querySelector('input[name="enabled"]').checked ? "Enabled" : "Disabled";
-      settingsForm.requestSubmit();
-    });
-    // Manual scan actions (the scan endpoints read `force` from the query string)
-    const scanAction = (id, url) => {
-      stack.querySelector(`#${id}`)?.addEventListener("click", (event) => {
-        withBusy(event.currentTarget, run(postAsync(url, {}).then(() => refresh())));
-      });
-    };
-    scanAction(`library-scan-metadata-${i}`, `/settings/libraries/${i}/scan`);
-    scanAction(`library-scan-files-${i}`, `/settings/libraries/${i}/scan-files`);
-    scanAction(`library-scan-files-force-${i}`, `/settings/libraries/${i}/scan-files?force=true`);
-    scanAction(`library-scan-metadata-force-${i}`, `/settings/libraries/${i}/scan?force=true`);
-    // Folders
-    stack.querySelector(`#library-add-folder-form-${i}`)?.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const form = event.target;
-      if (!form.elements.path.value.trim()) return;
-      run(postAsync("/settings/folders", { library_id: String(i), path: form.elements.path.value.trim() }).then(() => refresh()));
-    });
-    stack.querySelector(`#library-add-folder-cancel-${i}`)?.addEventListener("click", () => {
-      const details = stack.querySelector(`#library-add-folder-${i}`);
-      details.querySelector('input[name="path"]').value = "";
-      details.open = false;
-    });
-    for (let index = 0; index < library.folders.length; index += 1) {
-      stack.querySelector(`#library-folder-edit-form-${i}-${index}`)?.addEventListener("submit", (event) => {
-        event.preventDefault();
-        const form = event.target;
-        if (!window.confirm("Update this folder path?")) {
-          event.stopPropagation();
-          return;
-        }
-        run(postAsync("/settings/folders/edit", {
-          library_id: String(i),
-          folder_index: String(index),
-          old_path: form.elements.old_path.value,
-          new_path: form.elements.new_path.value,
-        }).then(() => refresh()));
-      });
-      stack.querySelector(`#library-folder-remove-${i}-${index}`)?.addEventListener("click", () => {
-        if (!window.confirm("Remove this folder from the library? Media files will not be deleted.")) return;
-        const hidden = stack.querySelectorAll(`#library-folder-remove-form-${i}-${index} input`);
-        const params = {};
-        hidden.forEach((input) => (params[input.name] = input.value));
-        run(postAsync("/settings/folders/remove", params).then(() => refresh()));
-      });
-    }
-    // Delete
-    stack.querySelector(`#library-delete-${i}`)?.addEventListener("click", () => {
-      if (!window.confirm(`Delete this library from Harbinger? Media files will not be deleted.`)) return;
-      run(postAsync(`/settings/libraries/${i}/delete`, {}).then(() => {
-        window.__mplexShellRefresh?.(); // sidebar links track the library list
-        return refresh();
-      }));
-    });
-  }
-
   // Scan all
   const scanAllForm = stack.querySelector("#settings-scan-all-form");
   scanAllForm?.addEventListener("submit", (event) => {
@@ -593,29 +1022,33 @@ function wireGeneral(stack, json) {
     const force = event.submitter?.id === "force-scan-all-libraries";
     run(postAsync("/settings/scan" + (force ? "?force=true" : ""), {}).then(() => refresh()));
   });
+  stack.querySelector("#scan-all-toggle")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const menu = stack.querySelector("#scan-all-menu");
+    const open = menu.classList.toggle("is-open");
+    event.currentTarget.setAttribute("aria-expanded", String(open));
+  });
+  bindScanMenuOutsideClick();
 
-  // Add-library dialog
+  // Add-library modal
   const dialog = stack.querySelector("#add-library-dialog");
   const openDialog = () => {
-    if (!dialog?.open) dialog.showModal();
+    openModal(dialog);
     stack.querySelector("#new-library-name")?.focus();
   };
   stack.querySelector("#open-add-library")?.addEventListener("click", openDialog);
   stack.querySelectorAll("[data-close-add-library]").forEach((button) =>
-    button.addEventListener("click", () => dialog?.close()));
-  dialog?.addEventListener("click", (event) => {
-    if (event.target === dialog) dialog.close();
-  });
+    button.addEventListener("click", () => closeModal(dialog)),
+  );
   if (url_param("add_library") === "true") openDialog();
-  const openLibrary = Number(url_param("library_open"));
-  if (Number.isInteger(openLibrary) && openLibrary >= 0) {
-    cards()[openLibrary]?.setAttribute("open", "");
-  }
   const paths = stack.querySelector("#new-library-paths");
   const updatePathButtons = () => {
     const rows = [...paths.querySelectorAll(".path-row")];
     rows.forEach((row, index) => {
-      row.querySelector(".remove-path").disabled = rows.length === 1;
+      const remove = row.querySelector(".path-remove");
+      remove.disabled = rows.length === 1;
+      remove.setAttribute("aria-label", `Remove folder path ${index + 1}`);
+      remove.setAttribute("title", `Remove folder path ${index + 1}`);
     });
   };
   stack.querySelector("#add-path")?.addEventListener("click", () => {
@@ -623,8 +1056,8 @@ function wireGeneral(stack, json) {
     const row = document.createElement("div");
     row.className = "path-row";
     row.id = `new-path-row-${index}`;
-    row.innerHTML = `<label class="sr-only" id="new-path-label-${index}" for="new-path-${index}">Folder path</label><input id="new-path-${index}" name="path[]" type="text" placeholder="/path/to/folder" required><a class="button-link button-secondary" id="new-path-${index}-browse" href="/settings/browse">Browse</a><button type="button" class="button-quiet remove-path" id="new-path-${index}-remove" aria-label="Remove folder path ${index + 1}" title="Remove folder path ${index + 1}">−</button>`;
-    row.querySelector(".remove-path").addEventListener("click", () => {
+    row.innerHTML = `<label class="sr-only" id="new-path-label-${index}" for="new-path-${index}">Folder path</label><input id="new-path-${index}" name="path[]" type="text" placeholder="/path/to/media/folder" required><button type="button" class="library-browse-button" data-browse-target="new-path-${index}" data-browse-start="">Browse</button><button type="button" class="path-remove" id="new-path-${index}-remove" aria-label="Remove folder path ${index + 1}" title="Remove folder path ${index + 1}">−</button>`;
+    row.querySelector(".path-remove").addEventListener("click", () => {
       row.remove();
       updatePathButtons();
     });
@@ -635,60 +1068,104 @@ function wireGeneral(stack, json) {
   stack.querySelector("#add-library-form")?.addEventListener("submit", (event) => {
     event.preventDefault();
     const form = event.target;
-    const params = {
-      kind: form.querySelector('input[name="kind"]:checked')?.value || "movie",
-      name: form.elements.name.value.trim(),
-    };
-    const pathsList = [...form.querySelectorAll('input[name="path[]"]')].map((input) => input.value.trim()).filter(Boolean);
+    const name = form.elements.name.value.trim();
+    const kind = form.elements.kind.value;
+    const pathsList = [...form.querySelectorAll('input[name="path[]"]')]
+      .map((input) => input.value.trim())
+      .filter(Boolean);
     if (!pathsList.length) {
       actionStatus("Add at least one folder path.", true);
       return;
     }
     const body = new URLSearchParams();
-    body.append("kind", params.kind);
-    body.append("name", params.name);
+    body.append("kind", kind);
+    body.append("name", name);
     pathsList.forEach((path) => body.append("path[]", path));
-    run(postForm("/settings/libraries", body).then(() => {
-      dialog?.close();
-      window.__mplexShellRefresh?.();
-      return refresh();
-    }));
+    run(
+      postForm("/settings/libraries", body).then(() => {
+        closeModal(dialog);
+        window.__mplexShellRefresh?.();
+        return refresh();
+      }),
+    );
   });
 
-  // Folder picker (iframe + postMessage, mirrors the legacy behavior)
+  // Folder browser modal (GET /api/web/browse).
+  const folderBrowser = { path: "/", parent: null, target: null };
   const picker = stack.querySelector("#folder-picker");
-  const pickerFrame = stack.querySelector("#folder-picker-frame");
-  const openPicker = (input) => {
-    picker.dataset.target = input.id;
-    const url = new URL("/settings/browse", location.origin);
-    if (input.value.trim()) url.searchParams.set("path", input.value.trim());
-    pickerFrame.src = url.pathname + url.search;
-    picker.showModal();
-  };
-  stack.querySelectorAll('a[href="/settings/browse"]').forEach((link) => {
-    link.addEventListener("click", (event) => {
-      event.preventDefault();
-      const input = link.closest(".path-row")?.querySelector("input") || link.previousElementSibling;
-      if (input) openPicker(input);
-    });
-  });
-  stack.querySelector("#folder-picker-close")?.addEventListener("click", () => picker?.close());
-  currentFolderPicker = picker;
-  if (currentFolderPicker === stack.querySelector("#folder-picker") && !window.__mplexFolderPickerBound) {
-    window.__mplexFolderPickerBound = true;
-    window.addEventListener("message", (event) => {
-      const dialog = currentFolderPicker;
-      if (event.origin !== location.origin || !dialog) return;
-      if (event.data?.type === "mplex-folder-picker-close") {
-        dialog.close();
+  const browseList = stack.querySelector("#browser-dir-list");
+  const browsePath = stack.querySelector("#browser-current-path");
+  const browseUp = stack.querySelector("#browser-up-btn");
+  const loadBrowse = async (path) => {
+    let data;
+    try {
+      const response = await fetch(`/api/web/browse?path=${encodeURIComponent(path)}`, {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (response.status === 401) {
+        window.location.assign("/auth");
         return;
       }
-      if (event.data?.type !== "mplex-folder-selected") return;
-      const input = document.getElementById(dialog.dataset.target || "");
-      if (input) input.value = event.data.path;
-      dialog.close();
-    });
-  }
+      if (!response.ok) {
+        window.__mplexShowConnectionLost?.("Could not list folders.");
+        return;
+      }
+      data = await response.json();
+    } catch (_) {
+      window.__mplexShowConnectionLost?.("Could not list folders.");
+      return;
+    }
+    folderBrowser.path = data.path;
+    folderBrowser.parent = data.parent;
+    browsePath.textContent = data.path;
+    browseUp.disabled = !data.parent;
+    browseList.innerHTML = data.folders.length
+      ? data.folders
+          .map(
+            (folder) => `
+        <button type="button" class="hb-browser-item" role="option" data-browse-path="${esc(folder.path)}">
+          <span class="hb-browser-item-icon" aria-hidden="true">${ICONS.folder}</span>
+          <span class="hb-browser-item-name">${esc(folder.name)}</span>
+          <code class="hb-browser-item-path">${esc(folder.path)}</code>
+        </button>`,
+          )
+          .join("")
+      : `<div class="hb-browser-empty">No subfolders in ${esc(data.path)}.</div>`;
+  };
+  const openBrowse = (targetId, startPath) => {
+    folderBrowser.target = targetId;
+    openModal(picker);
+    loadBrowse(startPath?.trim() || "/");
+  };
+  browseList.addEventListener("click", (event) => {
+    const item = event.target.closest("[data-browse-path]");
+    if (item) loadBrowse(item.dataset.browsePath);
+  });
+  browseUp.addEventListener("click", () => {
+    if (folderBrowser.parent) loadBrowse(folderBrowser.parent);
+  });
+  stack.querySelector("#browser-select-btn")?.addEventListener("click", () => {
+    const input = stack.querySelector(`#${folderBrowser.target}`);
+    if (input) {
+      input.value = folderBrowser.path;
+      input.focus();
+    }
+    closeModal(picker);
+  });
+  stack.querySelectorAll("[data-close-picker]").forEach((button) =>
+    button.addEventListener("click", () => closeModal(picker)),
+  );
+  // Every Browse button in the stack targets the path input next to it
+  // (detail-pane folder rows and the add-library path rows, static or dynamic).
+  stack.addEventListener("click", (event) => {
+    const button = event.target.closest(".library-browse-button[data-browse-target]");
+    if (!button) return;
+    event.preventDefault();
+    openBrowse(button.dataset.browseTarget, button.dataset.browseStart);
+  });
+
+  bindModalEscape();
 }
 
 function url_param(name) {
