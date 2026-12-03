@@ -94,9 +94,14 @@ const clearStatus = () => {
   }
 };
 
-const showStatus = (message, retry) => {
+// connection: the banner reports that Harbinger itself is unreachable.
+// Request-level failures (an HTTP 500 from a running server) stay request
+// banners: they are not dismissed by connection recovery and their message
+// must not claim the server is down.
+const showStatus = (message, retry, connection = false) => {
   const element = statusElement();
   element.replaceChildren();
+  element.classList.toggle("is-connection", connection);
   const text = document.createElement("span");
   text.className = "spa-status-text";
   text.textContent = message;
@@ -257,6 +262,28 @@ const sortLabel = (value, kind) => {
   return SORT_LABELS[value] || value;
 };
 
+// Per-library sort memory: a grid opened without an explicit `sort` param
+// reuses the sort the user last chose for that library (localStorage — the
+// URL is the source of truth once a sort is chosen in a session).
+const rememberedSort = (library, kind) => {
+  const options = kind && SORT_OPTIONS[kind];
+  if (library === null || !options) return null;
+  let saved = null;
+  try {
+    saved = localStorage.getItem(`hb-sort:${library}`);
+  } catch (_) {}
+  return saved && options.includes(saved) ? saved : null;
+};
+const applyRememberedSort = (url) => {
+  if (url.searchParams.has("sort") || !isTopLevelGrid(url)) return;
+  const library = activeLibrary(url);
+  if (library === null) return;
+  const kind =
+    (shellData?.libraries || []).find((item) => item.id === library)?.kind || null;
+  const saved = rememberedSort(library, kind);
+  if (saved) url.searchParams.set("sort", saved);
+};
+
 // A top-level library grid: a bare `/?library=N` selection, no item/path/play
 // parameters.
 const isTopLevelGrid = (url) => {
@@ -305,6 +332,12 @@ const bindTopbarSort = () => {
     const url = new URL(location.href);
     url.searchParams.set("sort", select.value);
     url.searchParams.delete("offset");
+    const library = activeLibrary(new URL(location.href));
+    if (library !== null) {
+      try {
+        localStorage.setItem(`hb-sort:${library}`, select.value);
+      } catch (_) {}
+    }
     window.__mplexNavigate?.(url.pathname + url.search);
   });
 };
@@ -509,7 +542,13 @@ const fetchJson = async (url, signal, silentNotFound = false) => {
     if (!silentNotFound) renderNotFound(response.url || String(url), false);
     throw notFoundError;
   }
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  if (!response.ok) {
+    // Carry the status so callers can tell a running server that errored
+    // (HTTP 500) from a real network failure.
+    const error = new Error(`HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
 };
 
@@ -525,6 +564,7 @@ const navigate = async (
   document.documentElement.classList.add("spa-loading");
   try {
     const pageUrl = new URL(url, location.href);
+    applyRememberedSort(pageUrl);
     const view = method === "GET" ? viewFor(pageUrl) : null;
     let json = null;
     if (view) {
@@ -618,12 +658,22 @@ const navigate = async (
     }
   } catch (error) {
     if (error?.name === "AbortError" || error?.name === "NotFound") return;
-    const message = error?.viewError
-      ? error.message
-      : "Lost connection to Harbinger. Check that the server is running.";
-    showStatus(message, () =>
-      navigate(url, { push, restoreScroll, scrollY, keepScroll, method, body }),
-    );
+    if (error?.viewError) {
+      showStatus(error.message, () =>
+        navigate(url, { push, restoreScroll, scrollY, keepScroll, method, body }),
+      );
+    } else if (typeof error?.status === "number") {
+      // The server answered — it is running, this request just failed.
+      showStatus(`Harbinger could not complete that request (HTTP ${error.status}).`, () =>
+        navigate(url, { push, restoreScroll, scrollY, keepScroll, method, body }),
+      );
+    } else {
+      showStatus(
+        "Lost connection to Harbinger. Check that the server is running.",
+        () => navigate(url, { push, restoreScroll, scrollY, keepScroll, method, body }),
+        true,
+      );
+    }
   } finally {
     if (sequence === navigationSequence) {
       document.documentElement.classList.remove("spa-loading");
@@ -637,10 +687,18 @@ const options_scrollTop = (restoreScroll, keepScroll, scrollY) =>
 window.__mplexNavigate = (url) => navigate(url, { push: true });
 window.__mplexRefresh = () => navigate(location.href, { push: false, keepScroll: true });
 window.__mplexShowConnectionLost = (message) =>
-  showStatus(message || "Lost connection to Harbinger.", () =>
-    navigate(location.href, { push: false, keepScroll: true }),
+  showStatus(
+    message || "Lost connection to Harbinger.",
+    () => navigate(location.href, { push: false, keepScroll: true }),
+    true,
   );
-window.__mplexShowConnected = () => clearStatus();
+// Connection recovery only dismisses a connection-lost banner. A request
+// banner (HTTP error, render failure) stays until its Retry succeeds, so a
+// healthy /web/ping never swallows an actionable failure.
+window.__mplexShowConnected = () => {
+  const element = document.getElementById("spa-status");
+  if (element?.classList.contains("is-connection")) clearStatus();
+};
 
 window.addEventListener("click", (event) => {
   if (

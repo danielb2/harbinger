@@ -146,6 +146,11 @@ function cardClass(card) {
 function cardElement(card) {
   const wrapper = document.createElement("div");
   wrapper.className = cardClass(card);
+  // A video living in an images library shares the photo's card geometry
+  // (square thumbnail, photo-sized info block). Its playback progress is
+  // overlaid on the thumbnail bottom instead of a separate progress row, so
+  // it never changes the card's size.
+  if (card.videoBadge) wrapper.classList.add("media-card-image");
   wrapper.style.cssText = "align-self:start;background:rgba(31,41,55,.3);padding:.7rem";
   wrapper.id = `media-card-${card.key}`;
   wrapper.dataset.mediaId = card.mediaId || "";
@@ -197,6 +202,26 @@ function cardElement(card) {
     playBadge.append(playIcon);
     artwork.append(playBadge);
   }
+  if (card.videoBadge) {
+    // Overlay the playback progress on the thumbnail bottom (the card keeps
+    // the photo's layout). Hidden until there is real progress, so an
+    // unplayed video looks exactly like a photo.
+    const videoProgress = Math.min(1, Math.max(0, Number(card.progress) || 0));
+    if (videoProgress > 0) {
+      const bar = document.createElement("div");
+      bar.className = "media-card-thumb-progress";
+      bar.id = `media-card-thumb-progress-${card.key}`;
+      bar.setAttribute("role", "progressbar");
+      bar.setAttribute("aria-label", "Playback progress");
+      bar.setAttribute("aria-valuemin", "0");
+      bar.setAttribute("aria-valuemax", "100");
+      bar.setAttribute("aria-valuenow", String(Math.round(videoProgress * 100)));
+      const fill = document.createElement("span");
+      fill.style.width = `${(videoProgress * 100).toFixed(2)}%`;
+      bar.append(fill);
+      artwork.append(bar);
+    }
+  }
 
   const actions = card.actions || {};
   const isBook = card.watchScope === "audiobook" || card.watchScope === "book" || card.watchScope === "ebook";
@@ -242,8 +267,10 @@ function cardElement(card) {
   info.className = "media-card-info";
   info.setAttribute("data-spa-link", "");
   info.href = card.href || "#";
-  const isImage = card.kind === "image";
-  // Photos have no playback progress: the card shows title + taken date only.
+  // Photos — and videos living in an images library — tile like photos:
+  // title + date only, no progress row (a video's progress overlays its
+  // thumbnail instead).
+  const isImage = card.kind === "image" || Boolean(card.videoBadge);
   info.style.cssText = isImage
     ? "box-sizing:border-box;height:2rem;padding:0;gap:0;grid-template-rows:1rem 1rem"
     : "box-sizing:border-box;height:4rem;padding:0;gap:0;grid-template-rows:1rem 1rem 1rem 1rem";

@@ -76,12 +76,16 @@ fn record_object_id(dir: &Path, id: &str) {
     }
 }
 
+/// True when an automatic match was attempted within the last 24 hours.
+/// Failed lookups are retried once a day, not on every scan interval — a
+/// library of books the providers never resolve must not re-search (and
+/// throttle-burn) the providers hourly. Manual scans bypass this cooldown.
 pub(crate) fn recently_attempted(dir: &Path) -> bool {
     std::fs::metadata(dir.join("match.json"))
         .and_then(|metadata| metadata.modified())
         .ok()
         .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|elapsed| elapsed < std::time::Duration::from_secs(60 * 60))
+        .is_some_and(|elapsed| elapsed < std::time::Duration::from_secs(24 * 60 * 60))
 }
 
 pub(crate) fn record_attempt(dir: &Path) {

@@ -1898,8 +1898,19 @@ async fn other_library_tile_falls_back_to_first_item_cover() {
             .unwrap(),
     )
     .unwrap();
-    let cover = &payload["libraries"][0]["artwork"]["cover"];
-    assert!(cover.to_string().contains("/web/artwork/media/1-1/cover"));
+    // The home card layers up to three thumbnails; a one-item "other"
+    // library fans a single cover.
+    let covers = &payload["libraries"][0]["artwork"]["covers"];
+    let covers = covers.as_array().unwrap();
+    assert_eq!(covers.len(), 1);
+    assert!(covers[0]
+        .as_str()
+        .unwrap()
+        .contains("/web/artwork/media/1-1/cover"));
+    assert_eq!(
+        payload["libraries"][0]["artwork"]["banner"],
+        covers[0].clone()
+    );
 }
 
 #[tokio::test]
@@ -15737,6 +15748,233 @@ fn photo_fixture_with_exif(exif: serde_json::Value, taken_at: i64) -> (Fixture, 
     )
     .unwrap();
     (fixture, media)
+}
+
+/// An images library with several photos, each carrying an EXIF taken date
+/// in the image index.
+fn photo_grid_fixture(names: &[&str], taken_at: &[i64]) -> Fixture {
+    assert_eq!(names.len(), taken_at.len());
+    let mut fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].name = "Photos".to_owned();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let media_dir = fixture.root.join("media");
+    let mut media = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        let path = media_dir.join(name);
+        std::fs::write(&path, b"fake-jpeg-bytes").unwrap();
+        let item = Media {
+            id: format!("1-{}", index + 1),
+            title: (*name).to_owned(),
+            path: path.clone(),
+            size: 15,
+            container: "jpg".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            metadata_revision: 0,
+        };
+        media.push(item);
+    }
+    *fixture.state.media.write().unwrap() = Arc::new(media.clone());
+    for (index, item) in media.iter().enumerate() {
+        let modified = std::fs::metadata(&item.path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        fixture.db.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO image_info (media_key, width, height, taken_at, checksum, indexed_at, file_size, modified, exif)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (
+                item.id.as_str(),
+                4000_i64,
+                3000_i64,
+                taken_at[index],
+                "test-checksum",
+                1_700_000_000_i64 + index as i64,
+                item.size as i64,
+                modified,
+                "{}",
+            ),
+        )
+        .unwrap();
+    }
+    fixture
+}
+
+#[tokio::test]
+async fn photo_view_prev_next_follows_the_grid_sort_order() {
+    let fixture = photo_grid_fixture(
+        &["alpha.jpg", "beta.jpg", "gamma.jpg"],
+        &[1_704_067_200, 1_709_251_200, 1_714_521_600], // Jan/Mar/May 2024
+    );
+    // Title order (the default): alpha → beta → gamma.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id("1-2")),
+        Body::empty(),
+    )
+    .await;
+    let body = body_string(response).await;
+    assert!(body.contains(r#"id="photo-view""#));
+    let prev_href = format!(r#"data-photo-nav="/?id={}"#, crate::media_store::short_id("1-1"));
+    let next_href = format!(r#"data-photo-nav="/?id={}"#, crate::media_store::short_id("1-3"));
+    assert!(body.contains(&prev_href), "prev is not the title-order neighbor: {body}");
+    assert!(body.contains(&next_href), "next is not the title-order neighbor: {body}");
+    assert!(body.contains("requestFullscreen"), "f-key fullscreen binding missing");
+
+    // Same photo, date sort (newest first): gamma → beta → alpha — the
+    // neighbors must swap, so the buttons track the active sort, not file order.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/?id={}&sort=published",
+            crate::media_store::short_id("1-2")
+        ),
+        Body::empty(),
+    )
+    .await;
+    let body = body_string(response).await;
+    let prev_href = format!(r#"data-photo-nav="/?id={}"#, crate::media_store::short_id("1-3"));
+    let next_href = format!(r#"data-photo-nav="/?id={}"#, crate::media_store::short_id("1-1"));
+    assert!(body.contains(&prev_href), "date-sort prev neighbor missing: {body}");
+    assert!(body.contains(&next_href), "date-sort next neighbor missing: {body}");
+
+    // At the start of the sorted list the previous arrow is absent entirely.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id("1-1")),
+        Body::empty(),
+    )
+    .await;
+    let body = body_string(response).await;
+    assert!(!body.contains(r#"id="photo-view-prev""#), "first item must have no prev arrow");
+    assert!(body.contains(r#"id="photo-view-next""#));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id("1-3")),
+        Body::empty(),
+    )
+    .await;
+    let body = body_string(response).await;
+    assert!(body.contains(r#"id="photo-view-prev""#));
+    assert!(!body.contains(r#"id="photo-view-next""#), "last item must have no next arrow");
+}
+
+#[tokio::test]
+async fn image_grid_timeline_lists_months_for_date_sort() {
+    let fixture = photo_grid_fixture(
+        &["alpha.jpg", "beta.jpg", "gamma.jpg"],
+        &[1_704_067_200, 1_709_251_200, 1_714_521_600],
+    );
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0&sort=published").await;
+    assert_eq!(status, StatusCode::OK);
+    let timeline = payload["timeline"].as_array().unwrap();
+    assert_eq!(timeline.len(), 3, "one point per month of material: {payload}");
+    // Newest first, matching the date-sorted grid.
+    assert_eq!(timeline[0]["offset"], 0);
+    assert_eq!(timeline[0]["label"], "May 2024");
+    assert_eq!(timeline[1]["offset"], 1);
+    assert_eq!(timeline[1]["label"], "Mar 2024");
+    assert_eq!(timeline[2]["offset"], 2);
+    // January months are the major ticks and label the year.
+    assert_eq!(timeline[2]["major"], true);
+    assert_eq!(timeline[2]["label"], "2024");
+    assert_eq!(timeline[1]["major"], false);
+
+    // Any other sort (or kind) answers a null timeline.
+    let (_, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert!(payload["timeline"].is_null());
+    let (_, payload) =
+        web_json_response(&fixture.app, "/api/web/library?library=0&sort=size").await;
+    assert!(payload["timeline"].is_null());
+}
+
+#[tokio::test]
+async fn home_library_card_layers_up_to_three_covers() {
+    let fixture = photo_grid_fixture(
+        &["a.jpg", "b.jpg", "c.jpg", "d.jpg"],
+        &[1_704_067_200, 1_709_251_200, 1_714_521_600, 1_717_000_000],
+    );
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/home").await;
+    assert_eq!(status, StatusCode::OK);
+    let artwork = &payload["libraries"][0]["artwork"];
+    let covers = artwork["covers"].as_array().unwrap();
+    // Capped at three even when the library holds more photos.
+    assert_eq!(covers.len(), 3);
+    for cover in covers {
+        assert!(cover
+            .as_str()
+            .unwrap()
+            .contains("/web/artwork/media/"));
+    }
+    assert_eq!(artwork["banner"], covers[0].clone());
+}
+
+#[tokio::test]
+async fn book_matching_phase_skips_already_matched_books() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    crate::books::catalog::clear_cache();
+    let fixture = fixture();
+    let books_dir = fixture.root.join("books");
+    std::fs::create_dir_all(&books_dir).unwrap();
+    // .cbr is a cataloged book file but not a readable format, so the
+    // catalog entry carries no parse error.
+    let book_path = books_dir.join("Book.cbr");
+    std::fs::write(&book_path, b"fake-comic-bytes").unwrap();
+    // Sidecar metadata marking this book as already matched.
+    let content_hash = crate::books::catalog::file_content_hash(&book_path).unwrap();
+    let id = crate::books::catalog::content_book_id(1, &content_hash);
+    let config_dir = fixture.root.join("config");
+    let sidecar = crate::media_store::object_dir(&config_dir, "media", &book_path, &id);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(
+        sidecar.join("metadata.json"),
+        r#"{"title":"Book","matchProvider":"google"}"#,
+    )
+    .unwrap();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries.push(ConfigLibrary {
+            name: "Books".to_owned(),
+            kind: "books".to_owned(),
+            enabled: true,
+            folders: vec![books_dir],
+            show_recently_added: true,
+            show_continue_watching: true,
+            scan_enabled: true,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        });
+    }
+    let library = fixture
+        .config
+        .lock()
+        .unwrap()
+        .libraries
+        .last()
+        .unwrap()
+        .clone();
+    let matched =
+        crate::books::matching::match_library(&fixture.state, 1, &library, false).await;
+    assert_eq!(matched, 0);
+    assert!(
+        !sidecar.join("match.json").exists(),
+        "an already-matched book must not be re-matched (no attempt marker may be written)"
+    );
+    crate::books::catalog::clear_cache();
 }
 
 #[tokio::test]

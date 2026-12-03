@@ -4543,18 +4543,30 @@ fn web_search_results_markup(
     }
 }
 
+/// The number of thumbnails a home library card layers "like a hand of
+/// cards". Bounded on purpose: the home page must never fan out per-item
+/// work (`@rules.harbinger.no_request_storms`).
+pub(crate) const HOME_LIBRARY_COVERS: usize = 3;
+
 pub(crate) async fn library_artwork(
     state: &AppState,
     library: &ConfigLibrary,
     index: usize,
-) -> Option<(String, String)> {
+) -> Option<Vec<String>> {
     let media_index = media_snapshot(state);
-    if library.kind == "other" {
-        let media = media_index
-            .iter()
-            .find(|media| media_in_library(media, library))?;
-        let cover = media_cover_url(&media.id);
-        return Some((cover.clone(), cover));
+    let in_library = |media: &Media| media_in_library(media, library);
+    if crate::harbinger::images::is_image_library(&library.kind) || library.kind == "other" {
+        // Photos have no sidecar covers: their generated per-item
+        // thumbnails (the same route the grid scrolls through) are the
+        // library's art. "Other" libraries carry no metadata at all.
+        return Some(
+            media_index
+                .iter()
+                .filter(|media| in_library(media))
+                .take(HOME_LIBRARY_COVERS)
+                .map(|media| media_cover_url(&media.id))
+                .collect(),
+        );
     }
     let root = library.folders.first()?;
     let config_mode = state
@@ -4562,10 +4574,11 @@ pub(crate) async fn library_artwork(
         .lock()
         .ok()
         .is_some_and(|config| config.metadata_storage == "config");
-    for media in media_index
-        .iter()
-        .filter(|media| media_in_library(media, library))
-    {
+    let mut covers = Vec::new();
+    for media in media_index.iter().filter(|media| in_library(media)) {
+        if covers.len() >= HOME_LIBRARY_COVERS {
+            break;
+        }
         let group_path = metadata_group_path(root, &media.path, &library.kind);
         let parent = if group_path.is_file() {
             group_path.parent().unwrap_or(root)
@@ -4586,16 +4599,10 @@ pub(crate) async fn library_artwork(
         };
         // The item id resolves the same group sidecar through
         // /web/artwork/media/:id/:kind (@rules.harbinger.media_artwork_ids).
-        let cover = media_cover_url(&media.id);
-        let banner_path = cover_path.parent()?.join("banner.jpg");
-        let banner = if banner_path.is_file() {
-            item_artwork_url(&media.id, "banner")
-        } else {
-            cover.clone()
-        };
-        return Some((cover, banner));
+        covers.push(media_cover_url(&media.id));
+        let _ = cover_path;
     }
-    None
+    Some(covers)
 }
 
 pub(crate) fn library_page_bounds(total: usize, offset: usize) -> (std::ops::Range<usize>, bool) {
@@ -5303,6 +5310,7 @@ pub(crate) async fn web_client(
                 query.folder,
                 media,
                 selected,
+                crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref()),
             )
             .await);
             has_content = true;
@@ -7684,6 +7692,13 @@ pub(crate) async fn web_client(
           cards.forEach(card => currentLibrary.insertBefore(card, infiniteSentinel));
           if (nextSentinel && nextSentinel.dataset.nextOffset) {{
             infiniteSentinel.dataset.nextOffset = nextSentinel.dataset.nextOffset;
+            // Re-evaluate the intersection: a page that does not push the
+            // sentinel out of the pre-fetch margin leaves the observer in
+            // its "still intersecting" state, so it would never fire again
+            // until a manual scroll. Unobserve + observe forces a fresh
+            // evaluation and keeps the load chain going.
+            observer.unobserve(infiniteSentinel);
+            observer.observe(infiniteSentinel);
           }} else {{
             infiniteSentinel.remove();
             observer.disconnect();
@@ -8421,8 +8436,143 @@ fn slugify_label(label: &str) -> String {
         .join("-")
 }
 
+/// The single ordering implementation for an images library's items: the
+/// same comparator the top-level grid sorts with, over the whole library
+/// (path-deduped). Returns the sorted items and the batched EXIF index.
+/// The grid, the photo view's prev/next, and the date timeline all share it,
+/// so "the next item in the sorted results" can never disagree between them.
+fn sort_image_media(
+    media: &mut [Media],
+    image_infos: &std::collections::HashMap<String, crate::harbinger::images::ImageInfo>,
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
+) {
+    crate::harbinger::library_sort::sort_items(media, sort_mode, |item| {
+        let info = image_infos.get(&item.id);
+        let mut key = crate::harbinger::library_sort::LibrarySortKey::new(
+            &item.title,
+            None,
+            info.map(|info| info.indexed_at).unwrap_or_default(),
+            None,
+            false,
+        )
+        .with_size(item.size);
+        // A photo's "publication" is its EXIF taken date (full
+        // timestamp, not a coarse year).
+        if let Some(taken_at) = info.filter(|info| info.taken_at > 0) {
+            key.published = taken_at.taken_at;
+        }
+        key
+    });
+}
+
+fn sorted_image_library_media(
+    state: &AppState,
+    library: &ConfigLibrary,
+    media_index: &[Media],
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
+) -> (
+    Vec<Media>,
+    std::collections::HashMap<String, crate::harbinger::images::ImageInfo>,
+) {
+    let mut media: Vec<Media> = media_index
+        .iter()
+        .filter(|item| media_in_library(item, library))
+        .cloned()
+        .collect();
+    let mut seen_paths = std::collections::HashSet::new();
+    media.retain(|item| seen_paths.insert(item.path.clone()));
+    let ids: Vec<String> = media.iter().map(|item| item.id.clone()).collect();
+    let image_infos = crate::harbinger::images::image_info_batch(state, &ids);
+    sort_image_media(&mut media, &image_infos, sort_mode);
+    (media, image_infos)
+}
+
+/// The photo view's neighbors: the items directly before/after the current
+/// one in the library's active grid sort order. Each neighbor's item href
+/// (`/?id=…`) — the SPA link handler adds the library context
+/// (@rules.harbinger.library_context_nav).
+fn photo_view_neighbors(
+    state: &AppState,
+    library: &ConfigLibrary,
+    media_index: &[Media],
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
+    current_id: &str,
+) -> (Option<String>, Option<String>) {
+    let (media, _) = sorted_image_library_media(state, library, media_index, sort_mode);
+    let href = |item: &Media| {
+        format!("/?id={}", crate::media_store::short_id(&item.id))
+    };
+    let position = media.iter().position(|item| item.id == current_id);
+    let prev = position
+        .and_then(|index| index.checked_sub(1))
+        .and_then(|index| media.get(index))
+        .map(&href);
+    let next = position
+        .and_then(|index| media.get(index + 1))
+        .map(&href);
+    (prev, next)
+}
+
+/// One point per calendar month of material, newest first (the Published
+/// grid order), each carrying the grid offset of that month's first item so
+/// the client's timeline rail can jump the grid to a date. January months
+/// are "major" ticks (year labels).
+fn image_timeline_points(
+    media: &[Media],
+    image_infos: &std::collections::HashMap<String, crate::harbinger::images::ImageInfo>,
+) -> Option<serde_json::Value> {
+    use chrono::Datelike;
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // (year, month, first item index) — the grid is sorted newest-first, so
+    // months are first encountered newest-first.
+    let mut months: Vec<(i32, u32, usize)> = Vec::new();
+    for (index, item) in media.iter().enumerate() {
+        let Some(taken_at) = image_infos
+            .get(&item.id)
+            .filter(|info| info.taken_at > 0)
+            .map(|info| info.taken_at)
+        else {
+            continue;
+        };
+        let Some(date) = chrono::DateTime::from_timestamp(taken_at, 0) else {
+            continue;
+        };
+        let (year, month) = (date.year(), date.month0());
+        if months
+            .last()
+            .is_some_and(|(last_year, last_month, _)| *last_year == year && *last_month == month)
+        {
+            continue;
+        }
+        months.push((year, month, index));
+    }
+    // Keep the rail usable across long histories: never more than ~48 ticks.
+    let step = months.len().div_ceil(48);
+    let points: Vec<serde_json::Value> = months
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| *position % step == 0)
+        .map(|(_, (year, month, offset))| {
+            serde_json::json!({
+                "offset": offset,
+                "major": *month == 0,
+                "label": if *month == 0 {
+                    format!("{year}")
+                } else {
+                    format!("{} {}", MONTHS[*month as usize], year)
+                },
+            })
+        })
+        .collect();
+    (points.len() >= 2).then(|| serde_json::json!(points))
+}
+
 /// Photo detail page for `?id=` on `images` libraries: the full-size image,
-/// an EXIF summary, and — when the photo carries GPS EXIF — an embedded
+/// an EXIF summary, prev/next navigation following the library's current
+/// sort order, and — when the photo carries GPS EXIF — an embedded
 /// Google map of where it was taken.
 async fn photo_view_page(
     state: &AppState,
@@ -8430,6 +8580,7 @@ async fn photo_view_page(
     folder: Option<usize>,
     media: &Media,
     selected: &std::path::Path,
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
 ) -> String {
     let library_name = library_index
         .and_then(|index| {
@@ -8541,6 +8692,27 @@ async fn photo_view_page(
     );
     let photo_url = item_artwork_url(&media.id, "photo");
     let title = media.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| media.title.clone());
+    // Prev/next follow the grid's active sort order — the same items the
+    // neighboring cards show (DRY with the grid through
+    // sorted_image_library_media). The page URL carries the library
+    // (`?library=N`) for the sidebar chrome; when it does not, resolve the
+    // library from the item itself.
+    let (prev_href, next_href) = match library_index
+        .and_then(|index| {
+            state
+                .config
+                .lock()
+                .ok()
+                .and_then(|config| config.libraries.get(index).cloned())
+        })
+        .or_else(|| media_library(state, media).map(|(_, library)| library))
+    {
+        Some(library) => {
+            let media_index = media_snapshot(state);
+            photo_view_neighbors(state, &library, &media_index, sort_mode, &media.id)
+        }
+        None => (None, None),
+    };
     format!(
         r#"<section class="photo-view" id="photo-view" data-media-id="{media_id}">
   <header class="photo-view-header" id="photo-view-header">
@@ -8553,13 +8725,18 @@ async fn photo_view_page(
     </div>
     <button type="button" id="photo-view-info" class="action-chip-btn info-button" data-info-url="{info_url}" aria-label="File information" title="File information"><span>File information</span></button>
   </header>
-  <figure class="photo-view-stage" id="photo-view-stage">
-    <img id="photo-view-photo" src="{photo_url}" alt="{title}" decoding="async">
-  </figure>
+  <div class="photo-view-stage-row" id="photo-view-stage-row">
+    {prev_button}
+    <figure class="photo-view-stage" id="photo-view-stage">
+      <img id="photo-view-photo" src="{photo_url}" alt="{title}" decoding="async">
+    </figure>
+    {next_button}
+  </div>
   <div class="photo-view-details" id="photo-view-details">
     <dl class="photo-exif" id="photo-exif">{exif_rows}</dl>
     {map_markup}
   </div>
+  <script>{photo_view_script}</script>
 </section>"#,
         media_id = html(&media.id),
         back_href = html(&format!("/?library={}", library_index.unwrap_or_default())),
@@ -8570,8 +8747,75 @@ async fn photo_view_page(
         photo_url = html(&photo_url),
         exif_rows = exif_rows,
         map_markup = map_markup,
+        prev_button = photo_nav_button("prev", prev_href.as_deref()),
+        next_button = photo_nav_button("next", next_href.as_deref()),
+        photo_view_script = PHOTO_VIEW_SCRIPT,
     )
 }
+
+/// One flanking navigation arrow for the photo view stage. Absent (not just
+/// disabled) at the ends of the sorted list, so the stage never leaves a
+/// dead gap.
+fn photo_nav_button(direction: &str, href: Option<&str>) -> String {
+    const PREV: (&str, &str, char) = ("photo-view-prev", "Previous in this library", '‹');
+    const NEXT: (&str, &str, char) = ("photo-view-next", "Next in this library", '›');
+    let (id, aria, glyph) = match direction {
+        "prev" => PREV,
+        _ => NEXT,
+    };
+    let keys = if direction == "prev" { "← / &lt;" } else { "→ / &gt;" };
+    href.map_or_else(String::new, |href| {
+        format!(
+            r#"<button type="button" class="photo-view-arrow" id="{id}" data-photo-nav="{href}" aria-label="{aria}" title="{aria} ({keys})">{glyph}</button>"#
+        )
+    })
+}
+
+/// Photo view behavior: ‹/› buttons, ←/→ and </> keys move to the
+/// neighbors rendered into the page (the grid's sort order), and `f`
+/// toggles fullscreen — the same convention as the video player. The
+/// cleanup slot keeps one document-level keydown listener at a time
+/// across in-page swaps.
+const PHOTO_VIEW_SCRIPT: &str = r#"
+(() => {
+  window.__harbingerViewCleanup?.();
+  const view = document.getElementById("photo-view");
+  if (!view) {
+    window.__harbingerViewCleanup = null;
+    return;
+  }
+  const stage = document.getElementById("photo-view-stage");
+  const prevButton = document.getElementById("photo-view-prev");
+  const nextButton = document.getElementById("photo-view-next");
+  const goto = (button) => {
+    const href = button?.getAttribute("data-photo-nav");
+    if (!href) return;
+    if (window.__mplexNavigate) window.__mplexNavigate(href);
+    else window.location.assign(href);
+  };
+  prevButton?.addEventListener("click", () => goto(prevButton));
+  nextButton?.addEventListener("click", () => goto(nextButton));
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+    else stage?.requestFullscreen?.().catch(() => {});
+  };
+  const onKey = (event) => {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const target = event.target;
+    if (target instanceof Element && target.closest("input, textarea, select, [contenteditable='true']")) return;
+    if (event.key === "ArrowLeft" || event.key === "<") goto(prevButton);
+    else if (event.key === "ArrowRight" || event.key === ">") goto(nextButton);
+    else if (event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      toggleFullscreen();
+    }
+  };
+  document.addEventListener("keydown", onKey);
+  window.__harbingerViewCleanup = () => {
+    document.removeEventListener("keydown", onKey);
+  };
+})();
+"#;
 
 /// Stored cover for an audiobook item: sidecar cover first, then a cover
 /// extracted from the embedded audio metadata. Missing covers spawn the
@@ -10719,26 +10963,10 @@ const fixMatchSearchButton = document.querySelector("#tv-fix-match-search");
 const fixMatchStatus = document.querySelector("#tv-fix-match-status");
 const fixMatchResults = document.querySelector("#tv-fix-match-results");
 let matchSearchPending = false;
-window.__mplexShowConnectionLost = message => {
-  clearTimeout(window.__mplexConnectionNoticeTimer);
-  let notice = document.querySelector("#harbinger-connection-status");
-  if (!notice) {
-    notice = document.createElement("div");
-    notice.id = "harbinger-connection-status";
-    document.body.append(notice);
-  }
-  notice.setAttribute("role", "alert");
-  notice.textContent = message || "Lost connection to Harbinger.";
-  notice.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:9999;display:flex;justify-content:center;padding:.8rem 1rem;border:1px solid #ef4444;color:#fff;background:#7f1d1d;box-shadow:0 8px 24px #0008";
-};
-window.__mplexShowConnected = () => {
-  const notice = document.querySelector("#harbinger-connection-status");
-  if (!notice) return;
-  notice.setAttribute("role", "status");
-  notice.textContent = "Connected";
-  notice.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:9999;display:flex;justify-content:center;padding:.8rem 1rem;border:1px solid #22c55e;color:#dcfce7;background:#166534;box-shadow:0 8px 24px #0008";
-  window.__mplexConnectionNoticeTimer = window.setTimeout(() => notice.remove(), 2500);
-};
+// Connection status is owned by the app shell (web/app.js): one banner with
+// a working Retry, Escape to dismiss, and recovery-only clearing. These
+// pages no longer install their own copies (which had no Retry and never
+// went away) — every view routes through the shell implementation.
 const searchTvMatches = async () => {
   if (matchSearchPending) return;
   fixMatchResults.replaceChildren();
@@ -11231,7 +11459,12 @@ bindCardAction(document, "click", async event => {
   }
 });
 window.__mplexCardActionsCleanup = () => cardActionListeners.splice(0).forEach(remove => remove());
+// Connection probe: only reports transitions. A lost banner appears on the
+// first failed ping and is cleared (by the shell's recovery-only
+// __mplexShowConnected) when a ping succeeds again — a steady stream of
+// healthy pings never touches an actionable request banner.
 let checkingConnection = false;
+let connectionLost = false;
 if (window.__mplexConnectionCheckTimer) clearInterval(window.__mplexConnectionCheckTimer);
 window.__mplexConnectionCheckTimer = window.setInterval(async () => {
   if (checkingConnection) return;
@@ -11243,9 +11476,15 @@ window.__mplexConnectionCheckTimer = window.setInterval(async () => {
       window.__mplexConnectionCheckTimer = null;
     }
     await response.body?.cancel();
-    window.__mplexShowConnected();
+    if (connectionLost) {
+      connectionLost = false;
+      window.__mplexShowConnected?.();
+    }
   } catch (_) {
-    window.__mplexShowConnectionLost("Lost connection to Harbinger.");
+    if (!connectionLost) {
+      connectionLost = true;
+      window.__mplexShowConnectionLost?.("Lost connection to Harbinger.");
+    }
   } finally {
     checkingConnection = false;
   }
@@ -13280,7 +13519,10 @@ pub(crate) async fn api_web_home(
         }
         let artwork = library_artwork(&state, library, index)
             .await
-            .map(|(cover, banner)| serde_json::json!({ "cover": cover, "banner": banner }))
+            .map(|covers| {
+                let banner = covers.first().cloned();
+                serde_json::json!({ "covers": covers, "banner": banner })
+            })
             .unwrap_or(serde_json::Value::Null);
         libraries.push(serde_json::json!({
             "id": index,
@@ -13479,6 +13721,7 @@ pub(crate) async fn api_web_library(
 
     let mut items: Vec<serde_json::Value> = Vec::new();
     let has_more: bool;
+    let mut timeline: Option<serde_json::Value> = None;
 
     let media_sort_key = |item: &Media| {
         let metadata = section_metadata.get(&item.id);
@@ -13582,25 +13825,24 @@ pub(crate) async fn api_web_library(
             std::collections::HashMap::new()
         };
         if is_images {
-            crate::harbinger::library_sort::sort_items(&mut media, sort_mode, |item| {
-                let info = image_infos.get(&item.id);
-                let mut key = crate::harbinger::library_sort::LibrarySortKey::new(
-                    &item.title,
-                    None,
-                    info.map(|info| info.indexed_at).unwrap_or_default(),
-                    None,
-                    false,
-                )
-                .with_size(item.size);
-                // A photo's "publication" is its EXIF taken date (full
-                // timestamp, not a coarse year).
-                if let Some(taken_at) = info.filter(|info| info.taken_at > 0) {
-                    key.published = taken_at.taken_at;
-                }
-                key
-            });
+            sort_image_media(&mut media, &image_infos, sort_mode);
         } else {
             crate::harbinger::library_sort::sort_items(&mut media, sort_mode, &media_sort_key);
+        }
+        // Date-sorted image grids carry the month timeline for the client's
+        // right-edge rail; every other grid answers null.
+        if is_images && sort_mode == crate::harbinger::library_sort::LibrarySort::Published {
+            timeline = image_timeline_points(&media, &image_infos);
+            tracing::info!(
+                tag = "hb",
+                library = %library.name,
+                items = media.len(),
+                points = timeline
+                    .as_ref()
+                    .and_then(|value| value.as_array())
+                    .map_or(0, |points| points.len()),
+                "image grid date timeline computed"
+            );
         }
         let (range, more) = library_page_bounds(media.len(), offset);
         has_more = more;
@@ -13730,10 +13972,21 @@ pub(crate) async fn api_web_library(
         }
     }
 
-    library_grid_response(&library, library_index, breadcrumbs, items, sort_mode, has_more, offset)
+    library_grid_response(
+        &library,
+        library_index,
+        breadcrumbs,
+        items,
+        sort_mode,
+        has_more,
+        offset,
+        timeline,
+    )
 }
 
 /// Shared JSON shape for every kind of /api/web/library grid answer.
+/// `timeline` is only answered for date-sorted image grids (the client's
+/// right-edge rail); every other grid carries null.
 fn library_grid_response(
     library: &ConfigLibrary,
     library_index: usize,
@@ -13742,6 +13995,7 @@ fn library_grid_response(
     sort_mode: crate::harbinger::library_sort::LibrarySort,
     has_more: bool,
     offset: usize,
+    timeline: Option<serde_json::Value>,
 ) -> Response {
     let options = crate::harbinger::library_sort::LibrarySort::options(&library.kind)
         .iter()
@@ -13757,6 +14011,7 @@ fn library_grid_response(
             "options": options,
         },
         "nextOffset": has_more.then(|| offset + crate::harbinger::WEB_LIBRARY_PAGE_SIZE),
+        "timeline": timeline,
     }))
     .into_response()
 }
@@ -13851,6 +14106,7 @@ async fn api_web_book_grid(
         sort_mode,
         more,
         offset,
+        None,
     )
 }
 
@@ -13963,6 +14219,7 @@ async fn api_web_audiobook_grid(
         sort_mode,
         more,
         offset,
+        None,
     )
 }
 

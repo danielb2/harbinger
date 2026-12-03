@@ -334,14 +334,23 @@ a { color: #93c5fd; }
 .note { color: #9ca3af; }
 .section { margin: 2rem 0; }
 .library, .library-grid, .recent-grid, .continue-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); align-items: start; gap: 1rem; }
-.library-card { display: flex; flex-direction: column; gap: .4rem; padding: 1rem; border: 1px solid #374151; border-radius: .7rem; background: #1f2937; color: inherit; text-decoration: none; overflow: hidden; }
+.library-card { display: flex; flex-direction: column; gap: .4rem; height: 208px; padding: 1rem; border: 1px solid #374151; border-radius: .7rem; background: #1f2937; color: inherit; text-decoration: none; overflow: hidden; }
 .library-card:hover { border-color: #60a5fa; }
-.library-art { display: grid; place-items: center; min-height: 120px; background-size: cover; background-position: center; }
-.library-art img { width: 100%; height: 100%; object-fit: cover; }
+.library-art { position: relative; display: grid; place-items: center; height: 126px; flex: 0 0 auto; }
+/* The library's thumbnails layered like a hand of cards: up to three
+   covers fanned behind a front cover, fixed size so every card tiles
+   uniformly. */
+.library-art-fan { background: radial-gradient(ellipse at 50% 0%, rgba(37, 99, 235, .14), transparent 70%); }
+.library-art-fan img { position: absolute; width: 82px; height: 123px; object-fit: cover; border-radius: .4rem; box-shadow: 0 10px 22px rgba(0, 0, 0, .5); background: #111827; }
+.library-art-fan[data-fan="2"] img:first-child { transform: translateX(-30px) rotate(-6deg); }
+.library-art-fan[data-fan="2"] img:last-child { z-index: 1; transform: translateX(30px) rotate(6deg); }
+.library-art-fan[data-fan="3"] img:nth-child(1) { transform: translateX(-38px) rotate(-8deg); }
+.library-art-fan[data-fan="3"] img:nth-child(2) { z-index: 1; }
+.library-art-fan[data-fan="3"] img:nth-child(3) { transform: translateX(38px) rotate(8deg); }
 .library-art-fallback { font-size: 2.5rem; background: linear-gradient(135deg, #1e3a8a, #312e81); }
-.library-card-info { display: flex; flex-direction: column; gap: .25rem; padding: .85rem 1rem 1rem; }
-.library-card-info strong { color: #f1f5fb; }
-.library-card-info .note { font-size: .78rem; }
+.library-card-info { display: flex; flex-direction: column; gap: .25rem; flex: 1 1 auto; min-height: 0; padding: 0 .5rem .25rem; overflow: hidden; }
+.library-card-info strong { color: #f1f5fb; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.library-card-info .note { font-size: .78rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .library-icon { font-size: 2rem; }
 .empty-state { padding: 1.5rem; border: 1px dashed #4b5563; border-radius: .7rem; }
 .continue-grid > .empty-state { grid-column: 1 / -1; }
@@ -372,8 +381,14 @@ a { color: #93c5fd; }
 .media-card-cover img { display: block; width: 100%; aspect-ratio: 2 / 3; border-radius: .35rem; object-fit: cover; background: #111827; }
 .media-card-episode .media-card-cover img { aspect-ratio: 16 / 9; }
 .media-card-book .media-card-cover img, .media-card-ebook .media-card-cover img { aspect-ratio: 2 / 3; }
-/* Photos tile like a photo grid: square previews, no poster ratio. */
+/* Photos tile like a photo grid: square previews, no poster ratio. Videos
+   living in an images library share this geometry (the client adds the
+   media-card-image class) so their cards are photo-sized; playback progress
+   overlays the thumbnail bottom instead of a separate row. */
 .media-card-image .media-card-cover img { aspect-ratio: 1 / 1; }
+.media-card-image .media-cover-placeholder { aspect-ratio: 1 / 1; }
+.media-card-thumb-progress { position: absolute; left: 0; right: 0; bottom: 0; z-index: 1; height: 4px; overflow: hidden; background: rgba(17, 24, 39, .8); border-radius: 0 0 .35rem .35rem; }
+.media-card-thumb-progress span { display: block; height: 100%; background: linear-gradient(90deg, #2563eb, #22c55e); }
 .media-cover-placeholder { display: grid; place-items: center; width: 100%; aspect-ratio: 2 / 3; padding: .5rem; border-radius: .35rem; color: #bfdbfe; font-size: .8rem; line-height: 1.25; text-align: center; background: linear-gradient(135deg, #1e3a8a, #312e81); }
 .media-card-unwatched { position: absolute; right: 0; top: 0; z-index: 2; min-width: 1.5rem; padding: .2rem .4rem; border-radius: 0 0 0 .35rem; color: #fff; background: rgba(17, 24, 39, .8); font-size: .85rem; font-weight: 700; line-height: 1; text-align: center; }
 /* Videos living in an images library get a small play badge over the
@@ -494,7 +509,11 @@ a { color: #93c5fd; }
 .format-name { min-width: 3.2rem; font-weight: 700; }
 .format-detail, .format-library { color: #9ca3af; font-size: .85rem; }
 .format-actions { display: flex; gap: .4rem; margin-left: auto; }
-.button-secondary { display: inline-flex; align-items: center; min-height: 2.65rem; padding: 0 .9rem; border: 1px solid #4b5563; border-radius: .5rem; background: #111827; color: #e5e7eb; cursor: pointer; font: inherit; }
+/* Button-style links (a.button-link …): never render as a raw link. */
+.button-link { text-decoration: none; color: inherit; }
+.button-secondary { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2.65rem; padding: .65rem .95rem; border: 1px solid #3a4961; border-radius: .5rem; background: #182337; color: #d4deec; cursor: pointer; font: inherit; font-size: .87rem; font-weight: 600; text-decoration: none; transition: background .15s, border-color .15s, transform .15s; }
+.button-secondary:hover { border-color: #53647e; background: #22314a; }
+.button-secondary:active { transform: translateY(1px); }
 .book-matched { display: inline-flex; flex-wrap: wrap; margin: .2rem 0 .6rem; }
 .book-matched summary { display: inline-flex; align-items: center; gap: .35rem; padding: .4rem .6rem; border: 1px solid rgba(34, 197, 94, .45); border-radius: 999px; color: #86efac; background: rgba(22, 101, 52, .25); cursor: pointer; list-style: none; font-size: .8rem; }
 .book-matched summary::-webkit-details-marker { display: none; }
@@ -912,3 +931,27 @@ a { color: #93c5fd; }
 @media (max-width: 700px) { .settings-page .app-shell { display: block; } .settings-page main { padding: 1.35rem 1rem; } }
 @media (max-width: 620px) { .settings-page .settings-page-header { align-items: flex-start; } .settings-page .settings-library-actions { width: 100%; } .settings-page .hb-modal-general-row { grid-template-columns: 1fr; } }
 @media (max-width: 560px) { .settings-page .metadata-options, .settings-page .form-grid, .settings-page .form-grid-2 { grid-template-columns: 1fr; } .settings-page .add-library-grid, .settings-page .hb-modal-scan-tasks { grid-template-columns: 1fr; } .settings-page .section-heading { display: block; } .settings-page .user-summary { grid-template-columns: auto minmax(0,1fr); } .settings-page .user-summary-action { grid-column: 2; justify-self: start; } .settings-page .action-row > form, .settings-page .action-row button { width: 100%; } .settings-page .action-row > form { flex: 1 1 100%; } }
+
+/* Photo view: prev/next navigation flanking the stage, following the
+   library's current sort order. */
+.photo-view-stage-row { display: flex; align-items: center; gap: 10px; width: 100%; }
+.photo-view-stage-row .photo-view-stage { flex: 1 1 auto; min-width: 0; margin: 0; }
+.photo-view-arrow { flex: 0 0 auto; width: 44px; height: 44px; display: grid; place-items: center; border: 1px solid #374151; border-radius: 999px; color: #e5e7eb; background: rgba(17, 24, 39, .8); font-size: 1.6rem; line-height: 1; cursor: pointer; transition: border-color .15s, background .15s; }
+.photo-view-arrow:hover { border-color: #60a5fa; background: #1f2937; }
+.photo-view-arrow:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+
+/* Image grid (sorted by taken date): a column of date marks on the right
+   edge — like the marks on a wall. Every month of material has a visible,
+   labeled, clickable mark, evenly spaced, newest first; January marks are
+   the bold year lines. The month the grid is currently showing is lit. */
+.image-timeline { position: fixed; top: 50%; right: 12px; z-index: 80; transform: translateY(-50%); }
+.image-timeline-list { display: flex; flex-direction: column; justify-content: space-between; height: min(60vh, 420px); }
+.image-timeline-mark { display: flex; align-items: center; justify-content: flex-end; gap: 6px; border: 0; padding: 2px 0; background: transparent; color: #8fa3bd; font: inherit; font-size: 11px; line-height: 1; cursor: pointer; text-align: right; }
+.image-timeline-mark .image-timeline-tick { flex: 0 0 auto; width: 10px; height: 1px; background: #4b5f7d; }
+.image-timeline-mark.major { color: #dbe7f5; font-size: 12px; font-weight: 700; }
+.image-timeline-mark.major .image-timeline-tick { width: 14px; height: 2px; background: #7d94b5; }
+.image-timeline-mark:hover, .image-timeline-mark:focus-visible { color: #93c5fd; outline: none; }
+.image-timeline-mark:hover .image-timeline-tick { background: #93c5fd; }
+.image-timeline-mark.is-active { color: #60a5fa; font-weight: 700; }
+.image-timeline-mark.is-active .image-timeline-tick { width: 18px; height: 2px; background: #60a5fa; }
+@media (max-width: 700px) { .image-timeline { display: none; } }

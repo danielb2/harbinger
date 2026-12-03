@@ -1,12 +1,11 @@
 // Home view — rendered client-side from GET /api/web/home.
-import { renderItems, bindCardActions, esc } from "./cards.js";
+import { renderItems, bindCardActions } from "./cards.js";
 
 function libraryCard(library) {
   const card = document.createElement("a");
   card.className = "library-card";
   card.id = `home-library-card-${library.id}`;
   card.setAttribute("data-spa-link", "");
-  card.style.cssText = "overflow:hidden;padding:0";
   card.href = library.href;
   const art = document.createElement("span");
   art.className = "library-art";
@@ -14,28 +13,29 @@ function libraryCard(library) {
   const label = document.createElement("span");
   label.className = "library-card-info";
   label.id = `home-library-info-${library.id}`;
-  label.style.cssText = "display:flex;flex-direction:column;gap:.25rem;padding:.85rem 1rem 1rem";
   const title = document.createElement("strong");
   title.textContent = library.name;
   const note = document.createElement("span");
   note.className = "note";
   note.textContent = `${library.label} · ${library.folders} folder${library.folders === 1 ? "" : "s"}`;
   label.append(title, note);
-  if (library.artwork && (library.artwork.banner || library.artwork.cover)) {
-    art.style.cssText =
-      "display:grid;place-items:center;min-height:120px;background-size:cover;background-position:center;background-image:linear-gradient(90deg,rgba(17,24,39,.2),rgba(17,24,39,.8)),url('" +
-      esc(library.artwork.banner || library.artwork.cover) +
-      "')";
-    const img = document.createElement("img");
-    img.src = library.artwork.cover;
-    img.alt = `Cover art for ${library.name}`;
-    img.loading = "lazy";
-    img.style.cssText = "width:100%;height:100%;object-fit:cover";
-    art.append(img);
+  const covers = (library.artwork && library.artwork.covers) || [];
+  if (covers.length) {
+    // Up to three thumbnails layered like a hand of cards (the middle/front
+    // cover on top), fixed size so every library card tiles uniformly.
+    art.className += " library-art-fan";
+    art.dataset.fan = String(covers.length);
+    covers.forEach((src, index) => {
+      const img = document.createElement("img");
+      img.className = "library-fan-img";
+      img.id = `home-library-art-${library.id}-${index}`;
+      img.src = src;
+      img.alt = index === 0 ? `Cover art for ${library.name}` : "";
+      img.loading = "lazy";
+      art.append(img);
+    });
   } else {
     art.className += " library-art-fallback";
-    art.style.cssText =
-      "display:grid;place-items:center;min-height:120px;font-size:2.5rem;background:linear-gradient(135deg,#1e3a8a,#312e81)";
     art.textContent = library.emoji;
   }
   card.append(art, label);

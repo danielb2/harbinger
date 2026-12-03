@@ -20,31 +20,44 @@ pub(crate) async fn match_library(
     };
     let mut matched_count = 0usize;
     let books = catalog.for_library(library_index).collect::<Vec<_>>();
-    let total = books.len() as u64;
+    // Pre-filter from the catalog (it already carries the sidecar's stored
+    // title/provider): already-matched books and recently attempted failures
+    // need no work. The "Matching books" phase is started — and the progress
+    // bar sized — only for the books that will actually be matched, so a
+    // fully matched library finishes this phase instantly instead of looking
+    // like it is re-scanning (and re-matching) every book.
+    let pending: Vec<&Book> = books
+        .iter()
+        .copied()
+        .filter(|book| book.error.is_none())
+        .filter(|book| book.matched_title.is_none() && book.provider.is_none())
+        .filter(|book| {
+            manual || !metadata::recently_attempted(&metadata::sidecar_dir(state, book))
+        })
+        .collect();
+    let total = pending.len() as u64;
+    if total == 0 {
+        return 0;
+    }
     let scan_key = format!("library-{library_index}");
     state
         .metrics
         .begin_scan(&scan_key, &library.name, "Matching books", total);
-    for (index, book) in books.iter().enumerate() {
+    for (index, book) in pending.iter().enumerate() {
         state
             .metrics
             .update_scan(&scan_key, "Matching books", index as u64, total);
-        if book.error.is_some() {
-            continue;
-        }
         let dir = metadata::sidecar_dir(state, book);
+        // A fresh sidecar read guards against a concurrent manual match that
+        // landed after this scan's catalog snapshot.
         let stored = metadata::read(&dir);
-        let already_matched = stored.as_ref().is_some_and(|metadata| {
+        if stored.as_ref().is_some_and(|metadata| {
             metadata
                 .get("title")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|title| !title.trim().is_empty())
                 || metadata.get("matchProvider").is_some()
-        });
-        if already_matched {
-            continue;
-        }
-        if !manual && metadata::recently_attempted(&dir) {
+        }) {
             continue;
         }
         let matched = match_book(&client, book).await;
