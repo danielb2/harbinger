@@ -2259,8 +2259,8 @@ async fn settings_saves_and_validates_per_library_scan_schedule() {
     )
     .await;
     for needle in [
-        "library-scan-metadata-",
-        "library-scan-files-force-",
+        "library-scan-refresh-metadata-",
+        "library-scan-force-",
         "/settings/libraries/${i}/scan",
         "library-add-folder-form-",
         "action=\"/settings/folders/remove\"",

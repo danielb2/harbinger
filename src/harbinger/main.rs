@@ -2124,7 +2124,7 @@ pub(crate) async fn scan_library_inventory(
         if matched > 0 {
             crate::audiobookshelf::catalog::invalidate_cache();
         }
-        info!(library = %library.name, count, matched, "audiobook file scan completed");
+        info!(library = %library.name, count, matched, manual, "audiobook file scan completed");
         state
             .metrics
             .update_scan(&scan_key, "Scanning files", count as u64, count as u64);
@@ -2180,7 +2180,7 @@ pub(crate) async fn scan_library_inventory(
         if let Ok(connection) = state.db.lock() {
             let _ = mark_library_updated(&connection, &library.name, true);
         }
-        info!(library = %library.name, count, matched, "book file scan completed");
+        info!(library = %library.name, count, matched, manual, "book file scan completed");
         state
             .metrics
             .update_scan(&scan_key, "Scanning files", count as u64, count as u64);
@@ -2328,6 +2328,7 @@ pub(crate) async fn scan_library_inventory(
         scanned_count,
         retained_count = retained_media.len(),
         removed_count = removed_media.len(),
+        manual,
         "library inventory scan completed"
     );
     let insertion_index = current
@@ -5324,7 +5325,7 @@ pub(crate) async fn scan_library_metadata_locked(
                 .update_scan(&scan_key, "Reading media details", index as u64 + 1, total);
         }
     }
-    info!(tag = "match", library = %library.name, matched, "metadata scan finished");
+    info!(tag = "match", library = %library.name, matched, manual, "metadata scan finished");
     let suffix = if forced { "&metadata_forced=true" } else { "" };
     Redirect::to(&format!("/settings?metadata_matched={matched}{suffix}")).into_response()
 }

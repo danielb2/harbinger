@@ -555,10 +555,8 @@ function libraryDetail(json, library) {
             <button type="button" class="scan-toggle" id="library-scan-toggle-${i}" aria-label="Scan options" aria-expanded="false" aria-controls="library-scan-menu-${i}">${ICONS.chevron}</button>
           </div>
           <div class="scan-menu" id="library-scan-menu-${i}" role="menu">
-            <button type="button" id="library-scan-metadata-${i}" role="menuitem">Scan metadata</button>
-            <button type="button" id="library-scan-files-${i}" role="menuitem">Scan files</button>
-            <button type="button" id="library-scan-files-force-${i}" role="menuitem">Force scan &amp; detect</button>
-            <button type="button" id="library-scan-metadata-force-${i}" role="menuitem">Force metadata</button>
+            <button type="button" id="library-scan-refresh-metadata-${i}" role="menuitem">Refresh metadata</button>
+            <button type="button" id="library-scan-force-${i}" role="menuitem">Force refresh</button>
           </div>
           <button type="button" class="library-settings-open" id="library-settings-open-${i}">${ICONS.gear}<span>Settings</span></button>
         </div>
@@ -590,11 +588,12 @@ function wireLibraryDetail(pane, json, library) {
       withBusy(event.currentTarget, run(postAsync(url, {}).then(() => refresh())));
     });
   };
-  scan(`library-scan-${i}`, `/settings/libraries/${i}/scan`);
-  scan(`library-scan-metadata-${i}`, `/settings/libraries/${i}/scan`);
-  scan(`library-scan-files-${i}`, `/settings/libraries/${i}/scan-files`);
-  scan(`library-scan-files-force-${i}`, `/settings/libraries/${i}/scan-files?force=true`);
-  scan(`library-scan-metadata-force-${i}`, `/settings/libraries/${i}/scan?force=true`);
+  // Scan (primary) runs the full pipeline: file diff → metadata match →
+  // marker detection. "Refresh metadata" re-scrapes without a file walk;
+  // "Force refresh" re-pulls seasons and re-runs detection from the sources.
+  scan(`library-scan-${i}`, `/settings/libraries/${i}/scan-files`);
+  scan(`library-scan-refresh-metadata-${i}`, `/settings/libraries/${i}/scan`);
+  scan(`library-scan-force-${i}`, `/settings/libraries/${i}/scan-files?force=true`);
   pane.querySelector(`#library-scan-toggle-${i}`)?.addEventListener("click", (event) => {
     event.stopPropagation();
     const menu = pane.querySelector(`#library-scan-menu-${i}`);
@@ -713,10 +712,9 @@ function librarySettingsModal(json, library) {
           <div class="hb-modal-panel" id="lib-modal-tasks">
             <div class="hb-modal-panel-label">Manual Scan Tasks</div>
             <div class="hb-modal-scan-tasks">
-              <button type="button" id="modal-scan-metadata-${i}">Scan metadata</button>
-              <button type="button" id="modal-scan-files-${i}">Scan files</button>
-              <button type="button" class="is-subtle" id="modal-scan-files-force-${i}">Force scan &amp; detect</button>
-              <button type="button" class="is-subtle" id="modal-scan-metadata-force-${i}">Force metadata</button>
+              <button type="button" id="modal-scan-${i}">Scan</button>
+              <button type="button" id="modal-scan-refresh-metadata-${i}">Refresh metadata</button>
+              <button type="button" class="is-subtle" id="modal-scan-force-${i}">Force refresh</button>
             </div>
           </div>
           <div class="hb-modal-danger" id="lib-modal-danger">
@@ -757,10 +755,9 @@ function wireLibraryModal(root, json, library) {
       withBusy(event.currentTarget, run(postAsync(url, {}).then(() => refresh())));
     });
   };
-  scan(`modal-scan-metadata-${i}`, `/settings/libraries/${i}/scan`);
-  scan(`modal-scan-files-${i}`, `/settings/libraries/${i}/scan-files`);
-  scan(`modal-scan-files-force-${i}`, `/settings/libraries/${i}/scan-files?force=true`);
-  scan(`modal-scan-metadata-force-${i}`, `/settings/libraries/${i}/scan?force=true`);
+  scan(`modal-scan-${i}`, `/settings/libraries/${i}/scan-files`);
+  scan(`modal-scan-refresh-metadata-${i}`, `/settings/libraries/${i}/scan`);
+  scan(`modal-scan-force-${i}`, `/settings/libraries/${i}/scan-files?force=true`);
   root.querySelector(`#library-delete-${i}`)?.addEventListener("click", () => {
     if (!window.confirm(`Delete this library from Harbinger? Media files will not be deleted.`)) return;
     run(
@@ -878,8 +875,7 @@ function generalTab(json, { url }) {
               <button type="button" class="scan-toggle" id="scan-all-toggle" aria-label="Scan all options" aria-expanded="false" aria-controls="scan-all-menu">${ICONS.chevron}</button>
             </div>
             <div class="scan-menu" id="scan-all-menu" role="menu">
-              <button type="submit" id="scan-all-plain">Scan all</button>
-              <button type="submit" formaction="/settings/scan?force=true" id="force-scan-all-libraries">Force scan &amp; detect</button>
+              <button type="submit" formaction="/settings/scan?force=true" id="force-scan-all-libraries">Force refresh all</button>
             </div>
           </form>
           <button type="button" class="settings-primary-button" id="open-add-library">${ICONS.plus}<span>Add library</span></button>

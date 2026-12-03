@@ -1123,7 +1123,7 @@ export function bindCardActions() {
     }
     if (!response.ok) {
       loading.querySelector(".info-value").textContent =
-        "No cached technical analysis found. Run Scan metadata or Force rescan in Settings.";
+        "No cached technical analysis found. Run Scan or Force refresh in Settings.";
       return;
     }
     try {

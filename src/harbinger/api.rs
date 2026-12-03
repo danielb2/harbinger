@@ -11729,7 +11729,7 @@ const openMediaInfo = async button => {
     return;
   }
   if (!response.ok) {
-    loading.querySelector(".info-value").textContent = "No cached technical analysis found. Run Scan metadata or Force rescan in Settings.";
+    loading.querySelector(".info-value").textContent = "No cached technical analysis found. Run Scan or Force refresh in Settings.";
     return;
   }
   try {
