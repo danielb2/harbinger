@@ -106,13 +106,16 @@ function attachInfiniteScroll(root, params, nextOffset) {
 // Image grids sorted by taken date get a Google Photos-style year rail on
 // the right edge (the server only answers `timeline` for that combination):
 // a thin, full-height line mapping the entire photo history, newest on top.
-// Year labels fade in on hover/focus at content-proportional positions, a
-// small handle shows the month the grid is currently displaying, and a date
-// bubble slides along the line with the pointer — click, drag, or the arrow
-// keys jump the grid to that month. (Ref: Google Photos year navigation on
-// photos.google.com — a full-height 24px slider column at the right edge whose
-// hover-revealed labels sit at content-proportional offsets and whose sliding
-// date bubble carries a blue underline.)
+// The rail is hidden at rest and fades in while the page scrolls (hovering
+// or focusing the right-edge column reveals it too); while shown it carries
+// a year label plus a rail-side dot per year at content-proportional
+// positions, and the month the grid is currently displaying as a bold white
+// label with a blue underline running to the rail. A date bubble slides with
+// the pointer; click, drag, or the arrow keys jump the grid to that month.
+// (Ref: Google Photos year navigation on photos.google.com, verified
+// against a live screenshot — the rail appears on scroll, years are marked
+// with labels and dots, and the current position shows "Jun 2021" in bold
+// with a blue underline.)
 function attachImageTimeline(timeline) {
   // timeline: [{year, month, offset, count, label}] newest first.
   const total = timeline.reduce((sum, month) => sum + month.count, 0);
@@ -139,7 +142,7 @@ function attachImageTimeline(timeline) {
   }
   const intoMonth =
     (currentOffset - timeline[currentIndex].offset) / Math.max(1, timeline[currentIndex].count);
-  const handleTop =
+  const currentTop =
     (spans[currentIndex].top + Math.min(1, Math.max(0, intoMonth)) * spans[currentIndex].height) * 100;
 
   const rail = document.createElement("aside");
@@ -171,19 +174,34 @@ function attachImageTimeline(timeline) {
   timeline.forEach((month, index) => {
     if (month.year === lastYear) return; // one label per year, at its newest month
     lastYear = month.year;
+    const labelTop = spans[index].top * 100;
+    // The bold current-month marker sits in this spot instead of the plain
+    // year label (Google shows "Jun 2021", not both "2021" and "Jun 2021").
+    if (Math.abs(labelTop - currentTop) < 2) return;
     const label = document.createElement("span");
     label.className = "image-timeline-year";
     label.id = `image-timeline-year-${index}`;
-    label.style.top = `${spans[index].top * 100}%`;
+    label.style.top = `${labelTop}%`;
     label.textContent = String(month.year);
     labels.append(label);
   });
 
-  const handle = document.createElement("div");
-  handle.className = "image-timeline-handle";
-  handle.id = "image-timeline-handle";
-  handle.setAttribute("aria-hidden", "true");
-  handle.style.top = `${handleTop}%`;
+  // The month the grid is currently displaying: a bold white label with a
+  // blue underline running to the rail, at the scrolled fraction inside that
+  // month's slice — Google shows e.g. "Jun 2021" exactly this way.
+  const current = document.createElement("div");
+  current.className = "image-timeline-current";
+  current.id = "image-timeline-current";
+  current.setAttribute("aria-hidden", "true");
+  current.style.top = `${currentTop}%`;
+  const currentLabel = document.createElement("span");
+  currentLabel.className = "image-timeline-current-label";
+  currentLabel.id = "image-timeline-current-label";
+  currentLabel.textContent = timeline[currentIndex].label;
+  const currentLine = document.createElement("span");
+  currentLine.className = "image-timeline-current-line";
+  currentLine.id = "image-timeline-current-line";
+  current.append(currentLabel, currentLine);
 
   const bubble = document.createElement("div");
   bubble.className = "image-timeline-bubble";
@@ -191,7 +209,7 @@ function attachImageTimeline(timeline) {
   bubble.setAttribute("aria-hidden", "true");
   bubble.hidden = true;
 
-  track.append(line, labels, handle);
+  track.append(line, labels, current);
   rail.append(track, bubble);
   document.body.append(rail);
 
@@ -254,9 +272,31 @@ function attachImageTimeline(timeline) {
     jump(target);
   });
 
+  // Google reveals the rail while the timeline scrolls and lets it fade when
+  // idle; hovering or focusing the right-edge column also keeps it up.
+  let hideTimer = null;
+  const showRail = () => {
+    rail.classList.add("is-shown");
+    if (hideTimer) clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => {
+      if (!rail.matches(":hover") && !rail.matches(":focus-within")) {
+        rail.classList.remove("is-shown");
+      }
+    }, 2500);
+  };
+  window.addEventListener("wheel", showRail, { passive: true });
+  window.addEventListener("touchmove", showRail, { passive: true });
+  window.addEventListener("scroll", showRail, { passive: true });
+
   // The rail lives outside <main>; the renderer hands this cleanup to the
   // navigation core so the next in-page navigation removes it.
-  return () => rail.remove();
+  return () => {
+    if (hideTimer) clearTimeout(hideTimer);
+    window.removeEventListener("wheel", showRail);
+    window.removeEventListener("touchmove", showRail);
+    window.removeEventListener("scroll", showRail);
+    rail.remove();
+  };
 }
 
 window.__harbingerRegisterView(

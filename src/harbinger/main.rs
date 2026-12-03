@@ -777,6 +777,59 @@ where
     }
 }
 
+/// Raw logfmt wire format for stdout — `ts=... level=... tag=...`. This is
+/// the machine-oriented form the terminal pipeline (`hl`) and `output.log`
+/// are written for; the human-readable `YYYY-MM-DD HH:MM:SS +ZZZZ [LVL]`
+/// display form (above) exists only in the web log view, its live socket,
+/// and the download.
+struct RawLogfmtFormat<T> {
+    timer: T,
+}
+
+impl<S, N, T> FormatEvent<S, N> for RawLogfmtFormat<T>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+    T: FormatTime,
+{
+    fn format_event(
+        &self,
+        _ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> std::fmt::Result {
+        let mut timestamp = String::new();
+        self.timer.format_time(&mut Writer::new(&mut timestamp))?;
+        write!(writer, "ts={}", logfmt_value(&timestamp))?;
+
+        let mut recorded = LogfmtFields::default();
+        event.record(&mut recorded);
+        let mut source_tag = None;
+        let mut message = None;
+        let mut fields = Vec::new();
+        for (name, value) in recorded.values {
+            match name.as_str() {
+                "tag" => source_tag = Some(value),
+                "message" => message = Some(value),
+                _ => fields.push((name, value)),
+            }
+        }
+
+        let level = event.metadata().level().as_str().to_ascii_lowercase();
+        let source =
+            source_tag.unwrap_or_else(|| default_log_tag(event.metadata().target()).to_owned());
+        write!(writer, " level={}", logfmt_value(&level))?;
+        write!(writer, " tag={}", logfmt_value(&source))?;
+        for (name, value) in fields {
+            write!(writer, " {}={}", name, logfmt_value(&value))?;
+        }
+        if let Some(message) = message {
+            write!(writer, " message={}", logfmt_value(&message))?;
+        }
+        writeln!(writer)
+    }
+}
+
 const MAX_LOG_LINES: usize = 1000;
 /// The UI keeps a short live buffer; downloads retain a much longer history so
 /// a slow startup is still available after the live buffer has rolled over.
@@ -823,9 +876,12 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBufferMakeWriter {
     }
 }
 
+// The buffer writer feeds only the in-memory log store that backs the web
+// log view, the live socket, and the download — stdout gets its own
+// raw-format layer (see `RawLogfmtFormat`), so the terminal pipeline and
+// output.log keep the machine-oriented wire format.
 impl Write for LogBufferWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        io::stdout().lock().write_all(bytes)?;
         self.pending.extend_from_slice(bytes);
         while let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
             let line = self.pending.drain(..=newline).collect::<Vec<_>>();
@@ -835,7 +891,6 @@ impl Write for LogBufferWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        io::stdout().flush()?;
         if !self.pending.is_empty() {
             push_log_line(String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned());
         }
@@ -1053,6 +1108,19 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::registry()
         .with(filter)
         .with(
+            // stdout: the raw `ts=`/`level=` wire format for the terminal
+            // pipeline (`hl`) and output.log — deliberately not the display
+            // form, which belongs to the web log surfaces.
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(io::stdout)
+                .event_format(RawLogfmtFormat {
+                    timer: LocalSecondTimer,
+                }),
+        )
+        .with(
+            // In-memory buffer for the web log view, its live socket, and
+            // the download: the human-readable display form.
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_writer(LogBufferMakeWriter)
