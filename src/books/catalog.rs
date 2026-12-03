@@ -55,6 +55,8 @@ impl Book {
     }
 
     pub(crate) fn href(&self, chapter: Option<usize>) -> String {
+        // @rules.harbinger.library_context_nav — item links are id-only; the
+        // SPA preserves the clicked-from library context in the URL.
         let mut href = format!("/?id={}", self.id);
         if let Some(chapter) = chapter {
             href.push_str(&format!("&chapter={chapter}"));
@@ -109,6 +111,13 @@ struct CacheEntry {
     key: String,
     created: Instant,
     catalog: Arc<Catalog>,
+    /// Set by `invalidate_cache`: the catalog is known-stale (a scan, match,
+    /// or edit changed the library) but is still served immediately while a
+    /// background rebuild runs. Wiping the entry instead would leave a
+    /// window where every request blocks on the in-flight build — exactly
+    /// what stalled the books grid for ~6 s against a 17 s scan
+    /// (@rules.harbinger.interactive_priority).
+    stale: bool,
 }
 
 static CATALOG_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
@@ -116,6 +125,7 @@ static BUILD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static CATALOG_REFRESH_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
 pub(crate) fn clear_cache() {
     if let Ok(mut cache) = CATALOG_CACHE.get_or_init(Default::default).lock() {
         *cache = None;
@@ -123,7 +133,13 @@ pub(crate) fn clear_cache() {
 }
 
 pub(crate) fn invalidate_cache() {
-    clear_cache();
+    // Keep the last built catalog as a stale-while-revalidate fallback; only
+    // expire it, never drop it.
+    if let Ok(mut cache) = CATALOG_CACHE.get_or_init(Default::default).lock() {
+        if let Some(entry) = cache.as_mut() {
+            entry.stale = true;
+        }
+    }
 }
 
 fn cached_catalog(state: &AppState) -> Option<Arc<Catalog>> {
@@ -137,8 +153,10 @@ pub(crate) async fn load_async_catalog(state: &AppState) -> Arc<Catalog> {
 }
 
 /// Rebuild the catalog off the request path so the next request hits a fresh
-/// cache. At most one refresh runs at a time.
-fn refresh_in_background(state: AppState) {
+/// cache. At most one refresh runs at a time. Call this right after a
+/// user-initiated change (cover upload, match save, scan) invalidates the
+/// cache, so follow-up requests aren't still serving the stale catalog.
+pub(crate) fn refresh_in_background(state: AppState) {
     use std::sync::atomic::Ordering;
     if CATALOG_REFRESH_RUNNING.swap(true, Ordering::AcqRel) {
         return;
@@ -192,6 +210,7 @@ async fn load_inner(state: &AppState, background: bool) -> Arc<Catalog> {
             key,
             created: Instant::now(),
             catalog: catalog.clone(),
+            stale: false,
         });
     }
     catalog
@@ -200,14 +219,16 @@ async fn load_inner(state: &AppState, background: bool) -> Arc<Catalog> {
 fn stale_entry_for(key: &str) -> Option<Arc<Catalog>> {
     let guard = CATALOG_CACHE.get_or_init(Default::default).lock().ok()?;
     guard.as_ref().and_then(|entry| {
-        (entry.key == key && entry.created.elapsed() >= CATALOG_TTL).then(|| entry.catalog.clone())
+        (entry.key == key && (entry.stale || entry.created.elapsed() >= CATALOG_TTL))
+            .then(|| entry.catalog.clone())
     })
 }
 
 fn cached_for(key: &str) -> Option<Arc<Catalog>> {
     let guard = CATALOG_CACHE.get_or_init(Default::default).lock().ok()?;
     guard.as_ref().and_then(|entry| {
-        (entry.key == key && entry.created.elapsed() < CATALOG_TTL).then(|| entry.catalog.clone())
+        (entry.key == key && !entry.stale && entry.created.elapsed() < CATALOG_TTL)
+            .then(|| entry.catalog.clone())
     })
 }
 

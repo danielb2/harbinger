@@ -215,9 +215,8 @@ input[type="range"].volume-slider::-webkit-slider-thumb { -webkit-appearance: no
 .action-chip-btn:hover { border-color: var(--hb-border-strong); background: var(--hb-bg-hover); }
 .compact-synopsis { margin: 0; padding: 8px 10px; border: 1px solid rgba(148, 163, 184, .08); border-radius: var(--hb-radius-sm); color: #cbd5e1; background: rgba(15, 20, 31, .7); font-size: 13px; line-height: 1.5; }
 /* Bulk text marked [data-expandable] is truncated by web/app.js to a few
-   hundred characters; this button (inserted next to the element) expands it. */
-.read-more-btn { margin-top: .35rem; padding: 0; border: 0; background: none; color: var(--hb-accent); font: inherit; font-size: .78rem; font-weight: 600; cursor: pointer; }
-.read-more-btn:hover { text-decoration: underline; }
+   hundred characters; the toggle button it inserts is styled in
+   web/styles.css (.read-more-btn) so every surface shares one look. */
 .collapsible-drawer { display: none; padding-top: 8px; gap: 12px; flex-wrap: wrap; align-items: flex-end; border-top: 1px solid var(--hb-border); }
 .collapsible-drawer.is-open { display: flex; }
 .drawer-field { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 180px; }
@@ -1397,6 +1396,7 @@ pub(crate) async fn set_audiobook_cover(
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
         }
         crate::books::catalog::invalidate_cache();
+        crate::books::catalog::refresh_in_background(state.clone());
         return StatusCode::NO_CONTENT.into_response();
     }
     if !crate::harbinger::is_audiobook_library(&kind) {
@@ -1422,6 +1422,7 @@ pub(crate) async fn set_audiobook_cover(
     };
     crate::audiobookshelf::catalog::store_cover_reference(&store, &cover);
     crate::audiobookshelf::catalog::invalidate_cache();
+    crate::audiobookshelf::catalog::refresh_catalog_in_background(state.clone());
     info!(
         path = %relative.display(),
         library = library_index,
@@ -1863,6 +1864,7 @@ pub(crate) async fn select_audiobook_cover(
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
         }
         crate::books::catalog::invalidate_cache();
+        crate::books::catalog::refresh_in_background(state.clone());
         return StatusCode::NO_CONTENT.into_response();
     }
     let Some(item) =
@@ -1944,6 +1946,7 @@ pub(crate) async fn set_audiobook_cover_url(
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
         }
         crate::books::catalog::invalidate_cache();
+        crate::books::catalog::refresh_in_background(state.clone());
         return StatusCode::NO_CONTENT.into_response();
     }
     if !crate::harbinger::is_audiobook_library(&kind) {
@@ -3009,6 +3012,7 @@ pub(crate) async fn book_match_select(
                 .into_response();
         }
         crate::books::catalog::invalidate_cache();
+        crate::books::catalog::refresh_in_background(state.clone());
         info!(
             library = library_index,
             title = %matched.title,
@@ -12012,7 +12016,10 @@ fn audiobook_detail(
   <section class="audiobook-info">
     <h3 id="audiobook-about-heading">About this book</h3>
     {taxonomy}
-    <div class="audiobook-description">{description}</div>
+    <!-- @rules.harbinger.visual_element_ids — id-addressed; [data-expandable]
+         truncates long descriptions with the shared More/Less toggle
+         (web/app.js), like movie synopses and book overviews. -->
+    <div class="audiobook-description" id="audiobook-description" data-expandable>{description}</div>
     <dl class="audiobook-facts">{fact_markup}</dl>
     <div class="audiobook-actions">
       <button type="button" class="button-secondary audiobook-match" data-book-match>Match audiobook</button>
@@ -12738,19 +12745,13 @@ fn media_card_json(
     // card *kind* and its photo-specific fields.
     let is_photo = crate::harbinger::images::is_image_library(&library.kind)
         && crate::harbinger::images::is_image_item(&media.path);
-    // The item *href* carries its library for anything in an `images` library
-    // (photo or video) so the page chrome resolves the image library in the
-    // sidebar instead of falling back to Home. Item pages are server-rendered,
+    // Item hrefs stay id-only: the SPA preserves the clicked-from library
+    // context in the URL on navigation
+    // (@rules.harbinger.library_context_nav). Item pages are server-rendered,
     // so the library view does not claim them.
-    let images = crate::harbinger::images::is_image_library(&library.kind);
     let href = if tv {
         format!(
             "/?{folder_query}id={}&view=show",
-            url_encode(&crate::media_store::short_id(&media.id))
-        )
-    } else if images {
-        format!(
-            "/?library={library_index}&id={}",
             url_encode(&crate::media_store::short_id(&media.id))
         )
     } else {
@@ -12875,6 +12876,9 @@ fn media_card_json(
     serde_json::json!({
         "key": crate::media_store::short_id(&media.id),
         "kind": if tv { "tv" } else if is_image { "image" } else { "media" },
+        // A video living in an images library is marked so the client can
+        // badge its thumbnail with a play button (photos never get one).
+        "videoBadge": crate::harbinger::images::is_image_library(&library.kind) && !is_image,
         "mediaId": media.id,
         "href": href,
         "title": title,

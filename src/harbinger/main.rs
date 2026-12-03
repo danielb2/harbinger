@@ -1999,6 +1999,10 @@ pub(crate) async fn scan_library_inventory(
             0
         });
         crate::audiobookshelf::catalog::invalidate_cache();
+        // Rebuild in the background so the cache stays warm: an on-demand
+        // request must never block on a cold catalog build
+        // (@rules.harbinger.no_request_storms).
+        crate::audiobookshelf::catalog::refresh_catalog_in_background(state.clone());
         let matched = if match_unmatched {
             if manual {
                 let _match_guard = metadata_match_lock().lock().await;
@@ -2052,10 +2056,7 @@ pub(crate) async fn scan_library_inventory(
         crate::books::catalog::invalidate_cache();
         // Rebuild in the background so the cache stays warm: an on-demand request
         // must never block on a cold catalog build (@rules.harbinger.no_request_storms).
-        let rebuild_state = state.clone();
-        tokio::spawn(async move {
-            let _ = crate::books::catalog::Catalog::load_async(&rebuild_state).await;
-        });
+        crate::books::catalog::refresh_in_background(state.clone());
         let matched = if match_unmatched {
             if manual {
                 let _match_guard = metadata_match_lock().lock().await;

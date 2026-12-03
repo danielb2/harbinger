@@ -35,26 +35,29 @@ impl LibrarySort {
     }
 
     /// Sort options offered for a media kind. Author ordering only makes
-    /// sense for authored media (books, audiobooks); every kind supports
-    /// title, added date, publication date, status, and file size.
+    /// sense for authored media (books, audiobooks); movies and TV carry a
+    /// watched status. Images have no read/watch status — a photo is not
+    /// something you "read" — so they sort by filename, EXIF taken date
+    /// (the `Published` slot), added date, and file size.
+    /// (@rules.harbinger.library_sort_topbar)
     pub(crate) fn options(kind: &str) -> &'static [Self] {
-        if kind == "books" || kind == "audiobooks" {
-            &[
+        match kind {
+            "books" | "audiobooks" => &[
                 Self::Title,
                 Self::Author,
                 Self::Added,
                 Self::Published,
                 Self::Status,
                 Self::Size,
-            ]
-        } else {
-            &[
+            ],
+            "images" => &[Self::Title, Self::Added, Self::Published, Self::Size],
+            _ => &[
                 Self::Title,
                 Self::Added,
                 Self::Published,
                 Self::Status,
                 Self::Size,
-            ]
+            ],
         }
     }
 

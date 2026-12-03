@@ -145,6 +145,10 @@ struct CacheEntry {
     key: String,
     created: Instant,
     catalog: Arc<Catalog>,
+    /// `invalidate_cache` sets this instead of wiping the entry, so a
+    /// request arriving mid-rebuild still gets the last built catalog
+    /// immediately (@rules.harbinger.interactive_priority).
+    stale: bool,
 }
 
 static CATALOG_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
@@ -310,8 +314,12 @@ impl Catalog {
         let cache = CATALOG_CACHE.get_or_init(Default::default);
         let cached = cache.lock().ok().and_then(|guard| {
             guard.as_ref().and_then(|entry| {
-                (entry.key == key)
-                    .then(|| (entry.catalog.clone(), entry.created.elapsed() < CATALOG_TTL))
+                (entry.key == key).then(|| {
+                    (
+                        entry.catalog.clone(),
+                        !entry.stale && entry.created.elapsed() < CATALOG_TTL,
+                    )
+                })
             })
         });
         if let Some((catalog, fresh)) = cached {
@@ -340,7 +348,10 @@ impl Catalog {
         let cache = CATALOG_CACHE.get_or_init(Default::default);
         if let Ok(guard) = cache.lock() {
             if let Some(entry) = guard.as_ref() {
-                if entry.key == key && entry.created.elapsed() < CATALOG_TTL {
+                if entry.key == key
+                    && !entry.stale
+                    && entry.created.elapsed() < CATALOG_TTL
+                {
                     return entry.catalog.clone();
                 }
             }
@@ -352,7 +363,10 @@ impl Catalog {
         };
         if let Ok(guard) = cache.lock() {
             if let Some(entry) = guard.as_ref() {
-                if entry.key == key && entry.created.elapsed() < CATALOG_TTL {
+                if entry.key == key
+                    && !entry.stale
+                    && entry.created.elapsed() < CATALOG_TTL
+                {
                     return entry.catalog.clone();
                 }
             }
@@ -373,6 +387,7 @@ impl Catalog {
                 key,
                 created: Instant::now(),
                 catalog: catalog.clone(),
+                stale: false,
             });
         }
         catalog
@@ -423,8 +438,13 @@ impl Catalog {
 }
 
 pub(crate) fn invalidate_cache() {
+    // Keep the last built catalog as a stale-while-revalidate fallback;
+    // only expire it, never drop it, so requests never block on the
+    // in-flight rebuild (@rules.harbinger.interactive_priority).
     if let Ok(mut guard) = CATALOG_CACHE.get_or_init(Default::default).lock() {
-        *guard = None;
+        if let Some(entry) = guard.as_mut() {
+            entry.stale = true;
+        }
     }
 }
 

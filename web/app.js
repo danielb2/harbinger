@@ -233,7 +233,8 @@ const activeLibrary = (url) => {
 const SORT_OPTIONS = {
   movie: ["title", "added", "published", "status", "size"],
   tv: ["title", "added", "published", "status", "size"],
-  images: ["title", "added", "published", "status", "size"],
+  // Photos have no read status; their "published" slot is the EXIF taken date.
+  images: ["title", "added", "published", "size"],
   books: ["title", "author", "added", "published", "status", "size"],
   audiobooks: ["title", "author", "added", "published", "status", "size"],
 };
@@ -245,12 +246,16 @@ const SORT_LABELS = {
   status: "Status",
   size: "File size",
 };
-const sortLabel = (value, kind) =>
-  value === "status"
-    ? kind === "movie" || kind === "tv"
-      ? "Watched / unwatched"
-      : "Read / unread"
-    : SORT_LABELS[value] || value;
+const sortLabel = (value, kind) => {
+  if (kind === "images") {
+    if (value === "title") return "Filename A–Z";
+    if (value === "published") return "Taken date";
+  }
+  if (value === "status") {
+    return kind === "movie" || kind === "tv" ? "Watched / unwatched" : "Read / unread";
+  }
+  return SORT_LABELS[value] || value;
+};
 
 // A top-level library grid: a bare `/?library=N` selection, no item/path/play
 // parameters.
@@ -659,6 +664,16 @@ window.addEventListener("click", (event) => {
   }
   if (url.hash && url.pathname === location.pathname && url.search === location.search) return;
   if (!isUiUrl(url)) return;
+  // @rules.harbinger.library_context_nav — opening an item never moves the
+  // navigation chrome: an id-addressed item link (no library of its own)
+  // inherits the library context of the page it was clicked from. From a
+  // library grid the item page keeps that library active; from Home it
+  // stays on Home. Links that already carry a library (cross-references,
+  // folder views) are left untouched.
+  if (url.pathname === "/" && !url.searchParams.has("library") && url.searchParams.has("id")) {
+    const currentLibrary = new URLSearchParams(location.search).get("library");
+    if (currentLibrary !== null) url.searchParams.set("library", currentLibrary);
+  }
   event.preventDefault();
   navigate(url.href, { push: true });
 });
@@ -822,8 +837,9 @@ window.addEventListener("keydown", (event) => {
       const card =
         event.target.closest("[data-fullscreen]").closest(".player-card") ||
         document.querySelector(".player-card");
-      if (document.fullscreenElement) document.exitFullscreen?.();
-      else card?.requestFullscreen?.().catch(() => {});
+      // A container cannot rotate the screen on mobile — only the <video>
+      // element can — so route through the mobile-aware toggle.
+      togglePlayerFullscreen(card);
       return;
     }
     if (event.target.closest?.("[data-toggle-match]")) {
@@ -956,14 +972,15 @@ window.addEventListener("keydown", (event) => {
 
 // Expandable bulk text: any element marked [data-expandable] (a movie
 // synopsis, a book description, or any long text) is truncated to a few
-// hundred characters with a "More"/"Less" toggle so it never takes over the
-// screen. One implementation covers every such element; a MutationObserver
-// wires them as SPA views render them.
+// hundred characters with an inline chevron toggle at the end of the line so
+// it never takes over the screen. One implementation covers every such
+// element; a MutationObserver wires them as SPA views render them.
 (() => {
   if (window.__mplexExpandableBound) return;
   window.__mplexExpandableBound = true;
-  const LIMIT = 280; // characters before the "More" toggle appears
+  const LIMIT = 280; // characters before the chevron toggle appears
   const wired = new WeakSet();
+  let fallbackId = 0; // @rules.harbinger.visual_element_ids — unique button ids
   const truncate = (text, max) => {
     if (text.length <= max) return text;
     let cut = text.slice(0, max);
@@ -980,17 +997,29 @@ window.addEventListener("keydown", (event) => {
     el.dataset.expandText = text; // flattened text for the collapsed view
     const button = document.createElement("button");
     button.type = "button";
+    // @rules.harbinger.visual_element_ids — stable id from the expandable
+    // element it belongs to (its id carries the item context), with a
+    // per-page counter fallback when the element is unaddressed.
+    button.id = el.id ? `${el.id}-read-more` : `read-more-btn-${++fallbackId}`;
     button.className = "read-more-btn";
     button.setAttribute("aria-expanded", "false");
+    // A proper inline chevron icon (same SVG language as the rest of the
+    // UI); the button stays text-free and announces state via label/tooltip.
+    button.innerHTML =
+      '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+    button.setAttribute("aria-label", "Expand text");
+    button.title = "Expand";
     const render = (expanded) => {
-      button.textContent = expanded ? "Less" : "More";
+      button.setAttribute("aria-label", expanded ? "Collapse text" : "Expand text");
+      button.title = expanded ? "Collapse" : "Expand";
       button.setAttribute("aria-expanded", String(expanded));
       el.classList.toggle("is-collapsed", !expanded);
       if (expanded) el.innerHTML = el.dataset.expandFull;
       else el.textContent = truncate(text, LIMIT);
+      // The toggle sits at the end of the (truncated or full) text line.
+      el.append(button);
     };
     button.addEventListener("click", () => render(el.classList.contains("is-collapsed")));
-    el.after(button);
     render(false); // start collapsed
   };
   const wireAll = (root) => (root || document).querySelectorAll("[data-expandable]").forEach(wire);

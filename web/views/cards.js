@@ -185,6 +185,18 @@ function cardElement(card) {
   const artwork = document.createElement("div");
   artwork.className = "media-card-artwork";
   artwork.append(cover);
+  if (card.videoBadge) {
+    // Videos living in an images library: a small play button over the
+    // thumbnail marks the item as video, not photo.
+    const playBadge = document.createElement("span");
+    playBadge.className = "media-card-play-badge";
+    playBadge.id = `media-card-play-badge-${card.key}`;
+    playBadge.setAttribute("aria-hidden", "true");
+    const playIcon = document.createElement("span");
+    playIcon.className = "media-card-play-icon";
+    playBadge.append(playIcon);
+    artwork.append(playBadge);
+  }
 
   const actions = card.actions || {};
   const isBook = card.watchScope === "audiobook" || card.watchScope === "book" || card.watchScope === "ebook";

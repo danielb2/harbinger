@@ -3655,6 +3655,9 @@ async fn web_single_file_audiobook_renders_player() {
     assert!(body.contains("class=\"audiobook-detail\""));
     assert!(body.contains("Ender&#39;s Game"));
     assert!(body.contains("/web/stream?library=0&amp;folder=0&amp;path=Ender%27s%20Game.m4b"));
+    // Long descriptions truncate with the shared More/Less toggle
+    // (@rules.harbinger.visual_element_ids), like movie synopses.
+    assert!(body.contains("id=\"audiobook-description\" data-expandable"));
 }
 
 #[tokio::test]
@@ -3901,7 +3904,7 @@ async fn web_audiobook_description_renders_sanitized_html() {
     assert!(body.contains("audiobook-player-shell"));
     assert!(body.contains("</article>"));
     let description_start = body
-        .find(r#"<div class="audiobook-description">"#)
+        .find("<div class=\"audiobook-description\" id=\"audiobook-description\" data-expandable")
         .expect("audiobook description is rendered");
     let description_end = description_start
         + body[description_start..]
@@ -3909,7 +3912,7 @@ async fn web_audiobook_description_renders_sanitized_html() {
             .expect("audiobook article closes");
     let description_markup = &body[description_start..description_end];
     assert!(description_markup.contains(
-        r#"<div class="audiobook-description"><p><strong>Safe</strong> harbor <em>secret</em>.</p><ul><li>One</li><li>Two</li></ul>"#
+        r#"<div class="audiobook-description" id="audiobook-description" data-expandable><p><strong>Safe</strong> harbor <em>secret</em>.</p><ul><li>One</li><li>Two</li></ul>"#
     ));
     assert!(description_markup.contains("good link"));
     assert!(description_markup.contains("href=\"https://example.com\""));
@@ -4064,13 +4067,22 @@ async fn web_audiobook_cover_upload_replaces_the_card_cover() {
             .unwrap();
     assert_eq!(metadata["cover"], "cover.jpg");
 
-    let response = send(
-        &fixture.app,
-        Method::GET,
-        &format!("/web/artwork/media/{item_id}/cover"),
-        Body::empty(),
-    )
-    .await;
+    // The cover upload invalidates the catalog and it rebuilds in the
+    // background (@rules.harbinger.interactive_priority) — poll the artwork
+    // route until the fresh cover is served.
+    let cover_uri = format!("/web/artwork/media/{item_id}/cover");
+    let mut response = send(&fixture.app, Method::GET, &cover_uri, Body::empty()).await;
+    for _ in 0..400 {
+        if response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value.as_bytes() == b"image/jpeg")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        response = send(&fixture.app, Method::GET, &cover_uri, Body::empty()).await;
+    }
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
     assert_eq!(
@@ -12785,6 +12797,40 @@ fn add_books_library(fixture: &Fixture, name: &str, directory: &Path) {
 }
 
 #[tokio::test]
+async fn book_request_serves_stale_catalog_instead_of_blocking_on_rebuild() {
+    // Regression: a books-grid request arrived during the startup-scan
+    // catalog rebuild and blocked on it (~6 s against a 17 s scan).
+    // Invalidating the catalog now keeps the last built catalog as a stale
+    // fallback, so a request gets the previous data immediately while the
+    // rebuild finishes in the background
+    // (@rules.harbinger.interactive_priority).
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("stale-books");
+    std::fs::create_dir_all(books_dir.join("Author")).unwrap();
+    write_test_epub_named(&books_dir.join("Author/First Book.epub"), "First Book", "Author One");
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    assert!(catalog.find(1, "Author/First Book.epub").is_some());
+
+    write_test_epub_named(
+        &books_dir.join("Author/Second Book.epub"),
+        "Second Book",
+        "Author Two",
+    );
+    crate::books::catalog::invalidate_cache();
+
+    // The next load must return the pre-change catalog immediately instead of
+    // waiting for a rebuild that would already see the second book.
+    let stale = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    assert!(stale.find(1, "Author/First Book.epub").is_some());
+    assert!(
+        stale.find(1, "Author/Second Book.epub").is_none(),
+        "request path blocked on the in-flight catalog rebuild"
+    );
+}
+
+#[tokio::test]
 async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let _book_guard = BOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
@@ -12868,6 +12914,16 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     crate::scan_library_inventory(&fixture.state, 1, false, false, false)
         .await
         .unwrap();
+    // The scan invalidates the book catalog and rebuilds it in the
+    // background (@rules.harbinger.interactive_priority) — wait for the
+    // rebuild to land before asserting the grid sees the new book.
+    for _ in 0..400 {
+        let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+        if catalog.find(1, "Author/Late Arrival.epub").is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
@@ -13633,7 +13689,7 @@ async fn book_related_endpoint_finds_matching_audiobook() {
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("audiobook"));
     // @rules.harbinger.media_artwork_ids — related items link by item id,
-    // never `?library=&path=`.
+    // never `?path=`.
     let audiobook_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
         .libraries[0]
         .items[0]
@@ -14243,11 +14299,23 @@ async fn watch_page_synopsis_marks_expandable_bulk_text() {
     .unwrap();
 
     // Long bulk text is expanded/collapsed by the shared expandable-text
-    // component (web/app.js). The server marks the synopsis [data-expandable]
-    // and ships the toggle-button CSS; app.js (always loaded for the web UI)
-    // truncates it and inserts the "More" button.
+    // component (web/app.js). The server marks the synopsis [data-expandable];
+    // app.js (always loaded for the web UI) truncates it and inserts the
+    // "More" button, styled by the shell CSS so every surface matches.
     assert!(body.contains("id=\"movie-synopsis\" class=\"compact-synopsis\" data-expandable"));
-    assert!(body.contains(".read-more-btn"));
+    let styles = send(&fixture.app, Method::GET, "/web/styles.css", Body::empty()).await;
+    assert_eq!(styles.status(), StatusCode::OK);
+    let styles = String::from_utf8(
+        to_bytes(styles.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(styles.contains(".read-more-btn"));
+    // One rule, in the shell CSS: the server pages no longer carry a second
+    // copy of the toggle-button style.
+    assert!(!body.contains(".read-more-btn {"));
 }
 
 #[tokio::test]
@@ -15690,9 +15758,11 @@ async fn photo_grid_serves_image_cards_without_progress() {
     let card = &items[0];
     assert_eq!(card["kind"], "image");
     assert_eq!(card["subtitle"], "2024-06-10");
-    // Photo item URLs carry their library so the page chrome keeps the image
-    // library active in the sidebar instead of falling back to Home.
-    assert!(card["href"].as_str().unwrap().starts_with("/?library=0&id="));
+    // @rules.harbinger.library_context_nav — item URLs are id-only; the SPA
+    // adds the clicked-from library on navigation. Photos never carry a
+    // video badge.
+    assert!(card["href"].as_str().unwrap().starts_with("/?id="));
+    assert_eq!(card["videoBadge"], false);
     assert!(card["cover"]
         .as_str()
         .unwrap()
@@ -15702,6 +15772,55 @@ async fn photo_grid_serves_image_cards_without_progress() {
     assert_eq!(card["actions"]["info"], true);
     assert!(card["related"].as_array().unwrap().is_empty());
     assert_eq!(payload["nextOffset"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn image_grid_marks_videos_with_a_play_badge() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].name = "Photos".to_owned();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let path = fixture.root.join("media/clip.mp4");
+    std::fs::write(&path, b"fake-video-bytes").unwrap();
+    let media = Media {
+        id: "1-1".to_owned(),
+        title: "clip.mp4".to_owned(),
+        path: path.clone(),
+        size: 16,
+        container: "mp4".to_owned(),
+        mime: "video/mp4".to_owned(),
+        metadata_revision: 0,
+    };
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let items = payload["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let card = &items[0];
+    // A video living in an images library is badged with a play button over
+    // its thumbnail so it reads as video, not photo.
+    assert_eq!(card["videoBadge"], true);
+    assert_eq!(card["kind"], "media");
+    assert!(card["href"].as_str().unwrap().starts_with("/?id="));
+}
+
+#[tokio::test]
+async fn image_grid_sort_options_have_no_read_unread_status() {
+    let (fixture, _media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    // @rules.harbinger.library_sort_topbar — photos have no read status: the
+    // grid offers filename, EXIF taken date, added date, and file size.
+    let options = payload["sort"]["options"].as_array().unwrap();
+    assert_eq!(
+        options
+            .iter()
+            .map(|option| option.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["title", "added", "published", "size"]
+    );
 }
 
 #[tokio::test]
