@@ -45,6 +45,11 @@
 - interactive_priority: web and Plex requests must never wait on library scans, metadata or artwork refresh, marker detection, or other background work. Missing artwork or metadata returns a fallback immediately, while refresh work is scheduled, coalesced, and bounded. Background jobs must not hold the shared SQLite connection or configuration lock across filesystem, process, or network I/O.
   - Verify: hold a background scan lock during an artwork request and confirm it still returns promptly; run a large-library scan while browsing and confirm the logs do not show repeated per-page scan starts, dashboard phases advance separately, and requests stay responsive; code review shows no request handler awaits a scan lock or starts full-library matching from a render path, and no database guard spans file, FFmpeg, or network work.
 
+## verification
+
+- runtime_log_check: before reporting a task complete, read `output.log` back to the most recent server start and triage it: every error, and every warning the change could plausibly cause, must be fixed or explicitly justified as known-benign (for example `http_response` latency warnings while the thumbnail cache is warming). If the change was never exercised against the running server, say so instead of claiming the log is clean, and name the exact action the user must take to produce a fresh trace.
+  - Verify: the completion report quotes the `output.log` tail since the last server start (or states why it was unavailable), lists each unresolved warning or error with its disposition, and names the user action needed when a fresh trace requires it.
+
 ## metadata
 
 - embedded_metadata_first: when a media file carries embedded metadata, that metadata outranks automatically discovered or provider metadata and filename/folder guesses for the same field. This applies across ebooks, audiobooks, and other embedded-metadata media. A user-confirmed manual match is the only thing that may override embedded values, because the user explicitly selected it. Discovered metadata fills fields the file does not provide, and a missing embedded series sequence may be completed from matched or filename evidence without replacing the embedded series name.
