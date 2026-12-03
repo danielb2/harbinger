@@ -431,9 +431,15 @@ fn image_info_store(connection: &Connection, media: &Media, info: &ImageInfo) {
 }
 
 /// Background index for a set of image files: dimensions, EXIF taken date,
-/// and SHA-1 checksum for every file that is not fully indexed yet. Bounded
-/// concurrency keeps a large first scan from fanning out unbounded file
-/// work (`@rules.harbinger.interactive_priority`).
+/// and SHA-1 checksum for every file whose index row is missing or stale
+/// (size/modification time changed). Files with a still-valid row are
+/// verified with one cheap database read and skipped — a routine scan must
+/// not re-read whole files for a large library. Every item, indexed or not,
+/// also gets its grid thumbnail back-filled when the cache file is missing
+/// (for example after the cache-key format changed), so the first browse
+/// renders from cache. Bounded concurrency keeps a large first scan from
+/// fanning out unbounded file work (`@rules.harbinger.interactive_priority`,
+/// `@rules.harbinger.no_request_storms`).
 pub(crate) fn spawn_image_indexing(state: AppState, items: Vec<Media>) {
     if items.is_empty() {
         return;
@@ -448,37 +454,6 @@ pub(crate) fn spawn_image_indexing(state: AppState, items: Vec<Media>) {
             let id = item.id.clone();
             let size = item.size;
             handles.push(tokio::spawn(async move {
-                if limit.acquire_owned().await.is_err() {
-                    return;
-                }
-                let blocking_path = path.clone();
-                let Ok(result) = tokio::task::spawn_blocking(move || {
-                    let modified = std::fs::metadata(&blocking_path)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|duration| duration.as_secs() as i64)
-                        .unwrap_or_default();
-                    let checksum = file_sha1_base64(&blocking_path)?;
-                    let (width, height) = image_dimensions(&blocking_path)?;
-                    let (taken_at, exif) = image_exif_read(&blocking_path, modified);
-                    Some((checksum, width, height, taken_at, modified, exif))
-                })
-                .await
-                else {
-                    return;
-                };
-                let Some((checksum, width, height, taken_at, modified, exif)) = result else {
-                    return;
-                };
-                let info = ImageInfo {
-                    width,
-                    height,
-                    taken_at,
-                    checksum,
-                    exif,
-                    indexed_at: Utc::now().timestamp(),
-                };
                 let media = Media {
                     id,
                     title: String::new(),
@@ -488,28 +463,82 @@ pub(crate) fn spawn_image_indexing(state: AppState, items: Vec<Media>) {
                     mime: String::new(),
                     metadata_revision: 0,
                 };
-                if let Ok(connection) = state.db.lock() {
-                    image_info_store(&connection, &media, &info);
-                    // Refresh the sync row so clients see the new index data.
-                    let _ = connection.execute(
-                        "UPDATE sync_asset SET update_id = ?1, checksum = ?2, width = ?3, height = ?4, file_created_at = ?5, modified = ?6 WHERE media_key = ?7",
-                        params![
-                            Uuid::now_v7().to_string(),
-                            info.checksum,
-                            info.width,
-                            info.height,
-                            info.taken_at,
-                            modified,
-                            media.id
-                        ],
-                    );
+                // Cheap up-to-date check first: a file whose size and
+                // modification time still match its index row is already
+                // indexed, so a routine scan must not re-read the whole file
+                // (SHA-1 + EXIF) for every photo in a large library — that
+                // background storm is exactly what
+                // @rules.harbinger.no_request_storms forbids.
+                let needs_index = match state.db.lock() {
+                    Ok(connection) => image_info_read(&connection, &media).is_none(),
+                    // Cannot verify: index to be safe.
+                    Err(_) => true,
+                };
+                if needs_index {
+                    // The heavy file work stays bounded by `limit`…
+                    let permit = match limit.acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => return,
+                    };
+                    let blocking_path = media.path.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let modified = std::fs::metadata(&blocking_path)
+                            .and_then(|meta| meta.modified())
+                            .ok()
+                            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|duration| duration.as_secs() as i64)
+                            .unwrap_or_default();
+                        let checksum = file_sha1_base64(&blocking_path)?;
+                        let (width, height) = image_dimensions(&blocking_path)?;
+                        let (taken_at, exif) = image_exif_read(&blocking_path, modified);
+                        Some((checksum, width, height, taken_at, modified, exif))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    drop(permit);
+                    let Some((checksum, width, height, taken_at, modified, exif)) = result else {
+                        return;
+                    };
+                    let info = ImageInfo {
+                        width,
+                        height,
+                        taken_at,
+                        checksum,
+                        exif,
+                        indexed_at: Utc::now().timestamp(),
+                    };
+                    if let Ok(connection) = state.db.lock() {
+                        image_info_store(&connection, &media, &info);
+                        // Refresh the sync row so clients see the new index data.
+                        let _ = connection.execute(
+                            "UPDATE sync_asset SET update_id = ?1, checksum = ?2, width = ?3, height = ?4, file_created_at = ?5, modified = ?6 WHERE media_key = ?7",
+                            params![
+                                Uuid::now_v7().to_string(),
+                                info.checksum,
+                                info.width,
+                                info.height,
+                                info.taken_at,
+                                modified,
+                                media.id
+                            ],
+                        );
+                    }
                 }
-                // Pre-generate the grid thumbnail while we already have the
-                // file open, so the first browse renders from cache instead
-                // of paying for the ffmpeg fan-out on the request path
-                // (@rules.harbinger.no_request_storms). Generation is cached
-                // and bounded by IMAGE_THUMBNAIL_LIMIT.
-                let _ = image_thumb(&state, &media, IMAGE_GRID_THUMB).await;
+                // …and the encoding stage is bounded by its own semaphore, so
+                // the indexing permit is released before waiting on FFmpeg.
+                // Pre-generate (or back-fill) the grid thumbnail so the first
+                // browse renders from cache instead of paying for the ffmpeg
+                // fan-out on the request path
+                // (@rules.harbinger.no_request_storms). The cache check is a
+                // single stat: already-cached photos cost nothing, and a
+                // missing file — for example after the cache-key format
+                // changed — is regenerated here in the background instead of
+                // on the first grid request.
+                let cache_path = image_thumb_cache_path(&state, &media, IMAGE_GRID_THUMB);
+                if tokio::fs::metadata(&cache_path).await.is_err() {
+                    let _ = image_thumb(&state, &media, IMAGE_GRID_THUMB).await;
+                }
             }));
         }
         for handle in handles {
@@ -519,7 +548,14 @@ pub(crate) fn spawn_image_indexing(state: AppState, items: Vec<Media>) {
     });
 }
 
-static IMAGE_THUMBNAIL_LIMIT: Semaphore = Semaphore::const_new(2);
+/// Bounded generation fan-out for on-demand thumbnail requests. A grid page
+/// is 60 tiles; with only two encoders in flight a cold page (or a few
+/// pages of infinite scroll) queues requests behind each other for tens of
+/// seconds — exactly the request-storm latency
+/// `@rules.harbinger.no_request_storms` forbids. Eight single-threaded
+/// FFmpeg processes keep a cold page in the low single-digit seconds while
+/// background backfills share the same bound.
+static IMAGE_THUMBNAIL_LIMIT: Semaphore = Semaphore::const_new(8);
 static IMAGE_THUMBNAIL_LOCKS: std::sync::OnceLock<
     std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 > = std::sync::OnceLock::new();
@@ -642,8 +678,12 @@ pub(crate) async fn image_thumb(
             .arg("1")
             .arg("-c:v")
             .arg("libsvtav1")
+            // Preset 13 (fastest): thumbnails are 360–1024px displays, where
+            // the extra compression efficiency of the slow presets is not
+            // visible but the encode time is — measured ~25% faster per
+            // thumbnail, which is what a cold grid page of 60 tiles feels.
             .arg("-preset")
-            .arg("10")
+            .arg("13")
             .arg("-crf")
             .arg("32")
             .arg(&temporary);
@@ -975,6 +1015,87 @@ mod tests {
         );
         assert!(is_image_item(Path::new("a/photo.jpg")));
         assert!(!is_image_item(Path::new("a/movie.mp4")));
+    }
+
+    #[test]
+    fn image_scan_skips_reindexing_unchanged_files() {
+        // The scan-time skip decision rests on image_info_read comparing the
+        // stored row against the file's *current* size and modification time;
+        // pin that contract so a routine scan keeps skipping already-indexed
+        // libraries instead of re-reading every file
+        // (@rules.harbinger.no_request_storms).
+        use std::io::Write as _;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute(
+            "CREATE TABLE image_info (
+                media_key TEXT PRIMARY KEY,
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                taken_at INTEGER NOT NULL DEFAULT 0,
+                checksum TEXT NOT NULL DEFAULT '',
+                indexed_at INTEGER NOT NULL DEFAULT 0,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                modified INTEGER NOT NULL DEFAULT 0,
+                exif TEXT
+            )",
+            [],
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "hb-image-index-skip-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("photo.bin");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(b"photo-bytes").unwrap();
+        }
+        let size = std::fs::metadata(&path).unwrap().len();
+        let modified = std::fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let media = Media {
+            id: "1-1".to_owned(),
+            title: String::new(),
+            path,
+            size,
+            container: String::new(),
+            mime: String::new(),
+            metadata_revision: 0,
+        };
+
+        // No index row: the file must be indexed.
+        assert!(image_info_read(&db, &media).is_none());
+
+        // A row matching the file's current size and modification time: skip.
+        db.execute(
+            "INSERT INTO image_info (media_key, width, height, taken_at, checksum, indexed_at, file_size, modified, exif)
+             VALUES (?1, 1, 1, 0, 'abc', 0, ?2, ?3, '{}')",
+            params![media.id, size as i64, modified],
+        )
+        .unwrap();
+        assert!(image_info_read(&db, &media).is_some());
+
+        // The file grew: the row is stale, index again.
+        db.execute("UPDATE image_info SET file_size = ?1", params![size as i64 + 1])
+            .unwrap();
+        assert!(image_info_read(&db, &media).is_none());
+
+        // The file was touched: the row is stale, index again.
+        db.execute(
+            "UPDATE image_info SET file_size = ?1, modified = ?2",
+            params![size as i64, modified + 1],
+        )
+        .unwrap();
+        assert!(image_info_read(&db, &media).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

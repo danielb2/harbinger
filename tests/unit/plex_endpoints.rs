@@ -15754,7 +15754,7 @@ fn photo_fixture_with_exif(exif: serde_json::Value, taken_at: i64) -> (Fixture, 
 /// in the image index.
 fn photo_grid_fixture(names: &[&str], taken_at: &[i64]) -> Fixture {
     assert_eq!(names.len(), taken_at.len());
-    let mut fixture = fixture();
+    let fixture = fixture();
     {
         let mut config = fixture.config.lock().unwrap();
         config.libraries[0].name = "Photos".to_owned();
@@ -15877,17 +15877,23 @@ async fn image_grid_timeline_lists_months_for_date_sort() {
     let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0&sort=published").await;
     assert_eq!(status, StatusCode::OK);
     let timeline = payload["timeline"].as_array().unwrap();
-    assert_eq!(timeline.len(), 3, "one point per month of material: {payload}");
-    // Newest first, matching the date-sorted grid.
+    assert_eq!(timeline.len(), 3, "one entry per month of material: {payload}");
+    // Newest first, matching the date-sorted grid. Each entry carries the
+    // month's first-item offset and its photo count so the client can draw a
+    // band proportional to how much material the month holds.
+    assert_eq!(timeline[0]["year"], 2024);
+    assert_eq!(timeline[0]["month"], 4);
     assert_eq!(timeline[0]["offset"], 0);
+    assert_eq!(timeline[0]["count"], 1);
     assert_eq!(timeline[0]["label"], "May 2024");
+    assert_eq!(timeline[1]["month"], 2);
     assert_eq!(timeline[1]["offset"], 1);
+    assert_eq!(timeline[1]["count"], 1);
     assert_eq!(timeline[1]["label"], "Mar 2024");
+    assert_eq!(timeline[2]["month"], 0);
     assert_eq!(timeline[2]["offset"], 2);
-    // January months are the major ticks and label the year.
-    assert_eq!(timeline[2]["major"], true);
-    assert_eq!(timeline[2]["label"], "2024");
-    assert_eq!(timeline[1]["major"], false);
+    assert_eq!(timeline[2]["count"], 1);
+    assert_eq!(timeline[2]["label"], "Jan 2024");
 
     // Any other sort (or kind) answers a null timeline.
     let (_, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;

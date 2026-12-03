@@ -1,7 +1,6 @@
 ---
 description: Write and apply a conventional commit message for staged changes
 mode: subagent
-model: opencode/beam-free#low
 steps: 10
 permissions:
   - action: question

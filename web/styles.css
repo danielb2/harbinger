@@ -940,18 +940,23 @@ a { color: #93c5fd; }
 .photo-view-arrow:hover { border-color: #60a5fa; background: #1f2937; }
 .photo-view-arrow:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
 
-/* Image grid (sorted by taken date): a column of date marks on the right
-   edge — like the marks on a wall. Every month of material has a visible,
-   labeled, clickable mark, evenly spaced, newest first; January marks are
-   the bold year lines. The month the grid is currently showing is lit. */
-.image-timeline { position: fixed; top: 50%; right: 12px; z-index: 80; transform: translateY(-50%); }
-.image-timeline-list { display: flex; flex-direction: column; justify-content: space-between; height: min(60vh, 420px); }
-.image-timeline-mark { display: flex; align-items: center; justify-content: flex-end; gap: 6px; border: 0; padding: 2px 0; background: transparent; color: #8fa3bd; font: inherit; font-size: 11px; line-height: 1; cursor: pointer; text-align: right; }
-.image-timeline-mark .image-timeline-tick { flex: 0 0 auto; width: 10px; height: 1px; background: #4b5f7d; }
-.image-timeline-mark.major { color: #dbe7f5; font-size: 12px; font-weight: 700; }
-.image-timeline-mark.major .image-timeline-tick { width: 14px; height: 2px; background: #7d94b5; }
-.image-timeline-mark:hover, .image-timeline-mark:focus-visible { color: #93c5fd; outline: none; }
-.image-timeline-mark:hover .image-timeline-tick { background: #93c5fd; }
-.image-timeline-mark.is-active { color: #60a5fa; font-weight: 700; }
-.image-timeline-mark.is-active .image-timeline-tick { width: 18px; height: 2px; background: #60a5fa; }
+/* Image grid (sorted by taken date): a Google Photos-style year rail on the
+   right edge — a thin full-height line mapping the whole photo history,
+   newest on top. Year labels fade in on hover/focus at content-proportional
+   positions, a small handle marks the month the grid is showing, and a date
+   bubble slides along the line with the pointer. Click, drag, or the arrow
+   keys jump the grid to that month. (Ref: photos.google.com year navigation —
+   a full-height 24px slider column at the right edge whose hover-revealed
+   labels sit at content-proportional offsets and whose sliding date bubble
+   carries a blue underline.) */
+.image-timeline { position: fixed; top: 24px; bottom: 24px; right: 8px; width: 24px; z-index: 80; }
+.image-timeline-track { position: absolute; inset: 0; cursor: pointer; touch-action: none; outline: none; }
+.image-timeline-track:focus-visible { box-shadow: 0 0 0 2px rgba(96, 165, 250, .5); border-radius: 2px; }
+.image-timeline-line { position: absolute; top: 0; bottom: 0; right: 11px; width: 1px; background: rgba(148, 163, 184, .28); transition: background .15s linear; }
+.image-timeline-handle { position: absolute; right: 10px; width: 3px; height: 18px; border-radius: 2px; background: #93c5fd; box-shadow: 0 0 4px rgba(147, 197, 253, .5); transform: translateY(-50%); }
+.image-timeline-labels { position: absolute; inset: 0; opacity: 0; transition: opacity .15s linear; pointer-events: none; }
+.image-timeline-year { position: absolute; right: 20px; transform: translateY(-50%); font-size: 11px; line-height: 1rem; letter-spacing: .0083em; color: #cbd5e1; white-space: nowrap; }
+.image-timeline-bubble { position: absolute; right: 30px; transform: translateY(-50%); box-sizing: border-box; min-width: 72px; height: 26px; padding: 2px 8px; border-radius: 4px 0 0 4px; border-bottom: 2px solid #3b82f6; background: rgba(30, 41, 59, .96); color: #e5e7eb; font-size: 12px; text-align: center; white-space: nowrap; box-shadow: 0 1px 2px rgba(0, 0, 0, .3), 0 2px 6px 2px rgba(0, 0, 0, .15); pointer-events: none; }
+.image-timeline:hover .image-timeline-labels, .image-timeline-track:focus .image-timeline-labels { opacity: 1; }
+.image-timeline:hover .image-timeline-line, .image-timeline-track:focus .image-timeline-line { background: rgba(148, 163, 184, .55); }
 @media (max-width: 700px) { .image-timeline { display: none; } }

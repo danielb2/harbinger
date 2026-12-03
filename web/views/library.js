@@ -103,72 +103,157 @@ function attachInfiniteScroll(root, params, nextOffset) {
   void params;
 }
 
-// Image grids sorted by taken date get a column of date marks on the right
-// edge (the server only answers `timeline` for that combination) — like the
-// marks on a wall: every month of material has a visible, labeled, clickable
-// mark, newest first, with the month the grid is currently showing highlighted.
-// Clicking a mark navigates the grid to the first item of that month.
+// Image grids sorted by taken date get a Google Photos-style year rail on
+// the right edge (the server only answers `timeline` for that combination):
+// a thin, full-height line mapping the entire photo history, newest on top.
+// Year labels fade in on hover/focus at content-proportional positions, a
+// small handle shows the month the grid is currently displaying, and a date
+// bubble slides along the line with the pointer — click, drag, or the arrow
+// keys jump the grid to that month. (Ref: Google Photos year navigation on
+// photos.google.com — a full-height 24px slider column at the right edge whose
+// hover-revealed labels sit at content-proportional offsets and whose sliding
+// date bubble carries a blue underline.)
 function attachImageTimeline(timeline) {
+  // timeline: [{year, month, offset, count, label}] newest first.
+  const total = timeline.reduce((sum, month) => sum + month.count, 0);
+  const currentOffset = Number(new URLSearchParams(location.search).get("offset") || 0);
+
+  // Each month owns a slice of the rail proportional to its photo count, so
+  // dense years stretch and sparse ones compress — the same mapping Google
+  // Photos uses for its year label positions.
+  let acc = 0;
+  const spans = timeline.map((month) => {
+    const span = { top: acc / total, height: month.count / total };
+    acc += month.count;
+    return span;
+  });
+  // The month the grid is currently showing, from ?offset= (the newest month
+  // whose first item is at or above the offset), and the handle's position
+  // inside that month's slice.
+  let currentIndex = 0;
+  for (let index = 0; index < timeline.length; index++) {
+    const next = timeline[index + 1];
+    if (currentOffset >= timeline[index].offset && (!next || currentOffset < next.offset)) {
+      currentIndex = index;
+    }
+  }
+  const intoMonth =
+    (currentOffset - timeline[currentIndex].offset) / Math.max(1, timeline[currentIndex].count);
+  const handleTop =
+    (spans[currentIndex].top + Math.min(1, Math.max(0, intoMonth)) * spans[currentIndex].height) * 100;
+
   const rail = document.createElement("aside");
   rail.className = "image-timeline";
   rail.id = "image-timeline";
   rail.setAttribute("aria-label", "Photo timeline");
 
-  const list = document.createElement("div");
-  list.className = "image-timeline-list";
-  list.id = "image-timeline-list";
-  // Every label must fit: grow the column with the month count, capped to
-  // the viewport, so marks never crowd together.
-  list.style.height = `${Math.min(
-    Math.max(280, timeline.length * 15),
-    Math.floor(window.innerHeight * 0.78),
-  )}px`;
+  const track = document.createElement("div");
+  track.className = "image-timeline-track";
+  track.id = "image-timeline-track";
+  track.setAttribute("role", "slider");
+  track.setAttribute("aria-label", "Jump to a date");
+  track.setAttribute("tabindex", "0");
+  track.setAttribute("aria-valuemin", "0");
+  track.setAttribute("aria-valuemax", String(timeline.length - 1));
+  track.setAttribute("aria-valuenow", String(currentIndex));
+  track.setAttribute("aria-valuetext", timeline[currentIndex].label);
 
-  // The month the grid is currently showing, from the ?offset= param: the
-  // mark is the newest month whose first item is at or above the offset.
-  const currentOffset = Number(
-    new URLSearchParams(location.search).get("offset") || 0,
-  );
-  let activeIndex = 0;
-  timeline.forEach((point, index) => {
-    const next = timeline[index + 1];
-    if (currentOffset >= point.offset && (!next || currentOffset < next.offset)) {
-      activeIndex = index;
-    }
+  const line = document.createElement("div");
+  line.className = "image-timeline-line";
+  line.id = "image-timeline-line";
+  line.setAttribute("aria-hidden", "true");
+
+  const labels = document.createElement("div");
+  labels.className = "image-timeline-labels";
+  labels.id = "image-timeline-labels";
+  labels.setAttribute("aria-hidden", "true");
+  let lastYear = null;
+  timeline.forEach((month, index) => {
+    if (month.year === lastYear) return; // one label per year, at its newest month
+    lastYear = month.year;
+    const label = document.createElement("span");
+    label.className = "image-timeline-year";
+    label.id = `image-timeline-year-${index}`;
+    label.style.top = `${spans[index].top * 100}%`;
+    label.textContent = String(month.year);
+    labels.append(label);
   });
 
-  const jump = (point) => {
-    if (!point) return;
+  const handle = document.createElement("div");
+  handle.className = "image-timeline-handle";
+  handle.id = "image-timeline-handle";
+  handle.setAttribute("aria-hidden", "true");
+  handle.style.top = `${handleTop}%`;
+
+  const bubble = document.createElement("div");
+  bubble.className = "image-timeline-bubble";
+  bubble.id = "image-timeline-bubble";
+  bubble.setAttribute("aria-hidden", "true");
+  bubble.hidden = true;
+
+  track.append(line, labels, handle);
+  rail.append(track, bubble);
+  document.body.append(rail);
+
+  // The month under a point on the rail: the rail's height fraction maps onto
+  // the cumulative month counts.
+  const monthAtY = (clientY) => {
+    const rect = track.getBoundingClientRect();
+    const frac = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    const target = frac * total;
+    let sum = 0;
+    for (let index = 0; index < timeline.length; index++) {
+      sum += timeline[index].count;
+      if (target < sum) return index;
+    }
+    return timeline.length - 1;
+  };
+  const jump = (index) => {
+    const point = timeline[Math.min(timeline.length - 1, Math.max(0, index))];
     const url = new URL(location.href);
     url.searchParams.set("sort", "published");
     url.searchParams.set("offset", String(point.offset));
     window.__mplexNavigate?.(url.pathname + url.search);
   };
+  const showBubble = (clientY, index) => {
+    bubble.textContent = timeline[index].label;
+    bubble.style.top = `${clientY - track.getBoundingClientRect().top}px`;
+    bubble.hidden = false;
+  };
+  const hideBubble = () => {
+    bubble.hidden = true;
+  };
 
-  timeline.forEach((point, index) => {
-    const mark = document.createElement("button");
-    mark.type = "button";
-    mark.className =
-      "image-timeline-mark" +
-      (point.major ? " major" : "") +
-      (index === activeIndex ? " is-active" : "");
-    mark.id = `image-timeline-mark-${index}`;
-    mark.title = point.label;
-    mark.setAttribute("aria-label", `Jump to ${point.label}`);
-    mark.setAttribute("aria-current", index === activeIndex ? "true" : "false");
-    const label = document.createElement("span");
-    label.className = "image-timeline-label";
-    label.id = `image-timeline-label-${index}`;
-    label.textContent = point.label;
-    const tick = document.createElement("span");
-    tick.className = "image-timeline-tick";
-    tick.id = `image-timeline-tick-${index}`;
-    mark.append(label, tick);
-    mark.addEventListener("click", () => jump(point));
-    list.append(mark);
+  let dragging = false;
+  track.addEventListener("pointermove", (event) => showBubble(event.clientY, monthAtY(event.clientY)));
+  track.addEventListener("pointerdown", (event) => {
+    dragging = true;
+    track.setPointerCapture(event.pointerId);
+    showBubble(event.clientY, monthAtY(event.clientY));
+    event.preventDefault();
   });
-  rail.append(list);
-  document.body.append(rail);
+  const endDrag = (event) => {
+    if (!dragging) return;
+    dragging = false;
+    hideBubble();
+    jump(monthAtY(event.clientY));
+  };
+  track.addEventListener("pointerup", endDrag);
+  track.addEventListener("pointercancel", endDrag);
+  track.addEventListener("pointerleave", () => {
+    if (!dragging) hideBubble();
+  });
+  track.addEventListener("keydown", (event) => {
+    let target = null;
+    if (event.key === "ArrowUp") target = currentIndex - 1; // newer month
+    else if (event.key === "ArrowDown") target = currentIndex + 1; // older month
+    else if (event.key === "Home") target = 0;
+    else if (event.key === "End") target = timeline.length - 1;
+    if (target === null) return;
+    event.preventDefault();
+    jump(target);
+  });
+
   // The rail lives outside <main>; the renderer hands this cleanup to the
   // navigation core so the next in-page navigation removes it.
   return () => rail.remove();

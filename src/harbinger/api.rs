@@ -8513,10 +8513,11 @@ fn photo_view_neighbors(
     (prev, next)
 }
 
-/// One point per calendar month of material, newest first (the Published
-/// grid order), each carrying the grid offset of that month's first item so
-/// the client's timeline rail can jump the grid to a date. January months
-/// are "major" ticks (year labels).
+/// One entry per calendar month of material, newest first (the Published
+/// grid order). Each carries the grid offset of the month's first item and
+/// the month's item count — the count is what lets the client's scrubber draw
+/// the month as a band proportional to how much material it holds (the
+/// Immich-style timeline), with label/dot thinning done client-side.
 fn image_timeline_points(
     media: &[Media],
     image_infos: &std::collections::HashMap<String, crate::harbinger::images::ImageInfo>,
@@ -8526,9 +8527,10 @@ fn image_timeline_points(
         "Jan", "Feb", "Mar", "Apr", "May", "Jun",
         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    // (year, month, first item index) — the grid is sorted newest-first, so
-    // months are first encountered newest-first.
-    let mut months: Vec<(i32, u32, usize)> = Vec::new();
+    // (year, month, first item index, count) — the grid is sorted newest-first,
+    // so months are first encountered newest-first and counts accumulate in
+    // order.
+    let mut months: Vec<(i32, u32, usize, usize)> = Vec::new();
     for (index, item) in media.iter().enumerate() {
         let Some(taken_at) = image_infos
             .get(&item.id)
@@ -8541,33 +8543,30 @@ fn image_timeline_points(
             continue;
         };
         let (year, month) = (date.year(), date.month0());
-        if months
-            .last()
-            .is_some_and(|(last_year, last_month, _)| *last_year == year && *last_month == month)
-        {
-            continue;
+        if let Some(last) = months.last_mut() {
+            if last.0 == year && last.1 == month {
+                last.3 += 1;
+                continue;
+            }
         }
-        months.push((year, month, index));
+        months.push((year, month, index, 1));
     }
-    // Keep the rail usable across long histories: never more than ~48 ticks.
-    let step = months.len().div_ceil(48);
+    if months.len() < 2 {
+        return None;
+    }
     let points: Vec<serde_json::Value> = months
         .iter()
-        .enumerate()
-        .filter(|(position, _)| *position % step == 0)
-        .map(|(_, (year, month, offset))| {
+        .map(|(year, month, offset, count)| {
             serde_json::json!({
+                "year": year,
+                "month": month,
                 "offset": offset,
-                "major": *month == 0,
-                "label": if *month == 0 {
-                    format!("{year}")
-                } else {
-                    format!("{} {}", MONTHS[*month as usize], year)
-                },
+                "count": count,
+                "label": format!("{} {}", MONTHS[*month as usize], year),
             })
         })
         .collect();
-    (points.len() >= 2).then(|| serde_json::json!(points))
+    Some(serde_json::json!(points))
 }
 
 /// Photo detail page for `?id=` on `images` libraries: the full-size image,
