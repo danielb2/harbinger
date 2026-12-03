@@ -385,11 +385,15 @@ const updateChrome = (url) => {
   const root = appRoot();
   const hasPlayer = Boolean(root?.querySelector(".player-card, video, audio"));
   document.body.classList.toggle("has-player", hasPlayer);
+  // Theater mode is a video concept: the button stays hidden (and `t` is a
+  // no-op) on audiobook pages, which have no video to enlarge.
+  const hasVideo = Boolean(root?.querySelector("video"));
+  document.body.classList.toggle("has-video", hasVideo);
   const readerMode = Boolean(root?.classList.contains("reader-page"));
   document.body.classList.toggle("reader-mode", readerMode);
   document.querySelector("#mobile-drawer-backdrop")?.classList.remove("is-open");
   shellElement()?.classList.remove("mobile-drawer-open");
-  if (!hasPlayer) {
+  if (!hasPlayer || !hasVideo) {
     shellElement()?.classList.remove("theater-mode");
     document.body.classList.remove("theatre-mode");
   }
@@ -729,8 +733,17 @@ window.addEventListener("click", (event) => {
   // stays on Home. Links that already carry a library (cross-references,
   // folder views) are left untouched.
   if (url.pathname === "/" && !url.searchParams.has("library") && url.searchParams.has("id")) {
-    const currentLibrary = new URLSearchParams(location.search).get("library");
-    if (currentLibrary !== null) url.searchParams.set("library", currentLibrary);
+    const current = new URLSearchParams(location.search);
+    const currentLibrary = current.get("library");
+    if (currentLibrary !== null) {
+      url.searchParams.set("library", currentLibrary);
+      // Carry the exact grid (folder + sort) so the item's back link restores
+      // where the user was scrolling, not the item's own folder.
+      const currentPath = current.get("path");
+      if (currentPath) url.searchParams.set("path", currentPath);
+      const currentSort = current.get("sort");
+      if (currentSort) url.searchParams.set("sort", currentSort);
+    }
   }
   event.preventDefault();
   navigate(url.href, { push: true });
@@ -764,10 +777,13 @@ window.addEventListener("submit", (event) => {
 });
 
 window.addEventListener("popstate", (event) => {
+  // Grids remember their own scroll depth (library.js); prefer that over the
+  // history entry's state so back/forward land where the user left off.
+  const gridPos = window.__hbGridPosRead?.(location.href);
   navigate(location.href, {
     push: false,
     restoreScroll: true,
-    scrollY: Number(event.state?.scrollY) || 0,
+    scrollY: gridPos?.y ?? (Number(event.state?.scrollY) || 0),
   });
 });
 
@@ -782,7 +798,8 @@ window.addEventListener("keydown", (event) => {
   const shell = () => document.querySelector(".app-shell");
   const setTheater = (active) => {
     const root = shell();
-    if (!root || !root.querySelector(".player-card, video, audio")) return;
+    // Video only: theater is meaningless on audiobook pages.
+    if (!root || !root.querySelector("video")) return;
     root.classList.toggle("theater-mode", active);
     document.body.classList.toggle("theatre-mode", active);
     root.querySelectorAll("article").forEach((article) => {

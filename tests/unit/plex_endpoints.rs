@@ -12145,7 +12145,7 @@ async fn web_player_receives_markers_and_independent_skip_modes() {
     assert!(page.contains("(Number(marker.endTimeOffset) / 1000) - 2"));
     assert!(page.contains("function renderMarkerInfo"));
     assert!(page.contains("function formatMarkerTime"));
-    assert!(page.contains("addInfoRow(infoContent, \"Markers\", \"None detected\")"));
+    assert!(page.contains("addMediaInfoRow(parent, \"Markers\", \"None detected\")"));
     assert!(page.contains("info-path-relative"));
     assert!(page.contains("item.Path"));
     assert!(page.contains("? \"Credits\" : \"Introduction\""));
@@ -14281,8 +14281,10 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     assert!(!body.contains("Applying match…"));
     assert!(body.contains("media-info-chapters"));
     assert!(body.contains("mplex-not-found"));
-    assert!(body.contains("class=\"media-info-dialog\""));
-    assert!(body.contains("aria-label=\"Close dialog\""));
+    // Stream/file info opens the shared media information dialog (the one the
+    // card actions and book/audiobook pages use), not a page-private modal.
+    assert!(body.contains("id=\"media-info-dialog\""));
+    assert!(body.contains("aria-label=\"Close media information\""));
     assert!(body.contains("title=\"Close\""));
 
     assert!(body.contains("window.__mplexToggleTheater"));

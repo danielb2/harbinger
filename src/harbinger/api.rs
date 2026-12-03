@@ -252,6 +252,10 @@ input[type="range"].volume-slider::-webkit-slider-thumb { -webkit-appearance: no
 .photo-view-heading h1 { margin: 0; color: var(--hb-text); font-size: 20px; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; }
 .photo-view-stage { display: grid; place-items: center; width: 100%; margin: 0; padding: 12px; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: radial-gradient(ellipse at 50% 0%, rgba(37, 99, 235, .1), transparent 60%), #0a0d14; }
 .photo-view-stage img { display: block; max-width: 100%; max-height: 72vh; object-fit: contain; border-radius: 4px; box-shadow: 0 18px 44px rgba(0, 0, 0, .5); }
+/* `f` toggles true fullscreen on the stage: a black edge-to-edge surface with
+   the image as large as the viewport allows. */
+.photo-view-stage:fullscreen { border: 0; border-radius: 0; padding: 0; background: #000; }
+.photo-view-stage:fullscreen img { max-height: 100vh; border-radius: 0; box-shadow: none; }
 .photo-view-details { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
 .photo-exif { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 0; padding: 14px 16px; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: var(--hb-bg-surface); }
 .photo-exif-row { display: grid; gap: 2px; min-width: 0; }
@@ -269,10 +273,6 @@ input[type="range"].volume-slider::-webkit-slider-thumb { -webkit-appearance: no
   .photo-exif { grid-template-columns: 1fr; }
 }
 
-dialog.media-info-dialog { position: fixed; width: min(480px, calc(100vw - 24px)); margin: auto; padding: 0; border: 1px solid var(--hb-border-strong); border-radius: var(--hb-radius-md); color: var(--hb-text); background: #111622; box-shadow: 0 24px 60px rgba(0, 0, 0, .8); }
-dialog.media-info-dialog::backdrop { background: rgba(2, 6, 15, .78); }
-dialog.media-info-dialog > form { position: absolute; top: 8px; right: 8px; margin: 0; }
-dialog.media-info-dialog > form button { width: 28px; height: 28px; min-height: 28px; padding: 0; font-size: 18px; line-height: 1; }
 .dialog-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--hb-border); }
 .dialog-title { margin: 0; font-size: 14px; font-weight: 700; }
 .dialog-body { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; color: #cbd5e1; font-size: 12.5px; }
@@ -3312,6 +3312,7 @@ pub(crate) async fn tv_match_select(
             config.metadata_storage == "media",
             &state,
             true,
+            true,
         )
         .await
         {
@@ -4336,6 +4337,169 @@ pub(crate) fn ordered_continue_paths(mut candidates: Vec<(String, i64)>) -> Vec<
         .collect()
 }
 
+/// Home "Continue listening" (audiobooks) and "Continue reading" (books)
+/// shelves. Video continue-watching resolves through the media snapshot in
+/// `home_shelves_data`; books and audiobooks live in separate catalogs and
+/// tables, but the same rules apply: the viewer's own progress, each
+/// library's `show_continue_watching` toggle, most recently active first,
+/// and — like the rest of the home data — never block on a cold catalog
+/// build (@rules.harbinger.no_request_storms).
+fn home_book_continue_shelves(
+    state: &AppState,
+    config: &Config,
+    user_id: &str,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let show_continue = |index: usize| {
+        config
+            .libraries
+            .get(index)
+            .is_some_and(|library| library.enabled && library.show_continue_watching)
+    };
+
+    // Continue listening: ABS progress rows share watch_progress with the
+    // video rows; audiobook media keys are stable item ids (`li_...`).
+    let mut listening = Vec::new();
+    if let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached(state) {
+        let mut rows = state
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| {
+                let mut statement = db
+                    .prepare(
+                        "SELECT media_key, position_ms, duration_ms, updated_at
+                           FROM watch_progress
+                          WHERE user_id = ?1
+                            AND media_key LIKE 'li_%'
+                            AND watched = 0
+                            AND hidden_from_continue = 0",
+                    )
+                    .ok()?;
+                let rows = statement
+                    .query_map([user_id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            (
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, Option<i64>>(2)?,
+                                row.get::<_, i64>(3)?,
+                            ),
+                        ))
+                    })
+                    .ok()?;
+                Some(rows.filter_map(Result::ok).collect::<Vec<_>>())
+            })
+            .unwrap_or_default();
+        rows.sort_by(|left, right| {
+            right.1
+                .2
+                .cmp(&left.1.2)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        for (item_id, (position, duration, _)) in
+            rows.into_iter().take(crate::harbinger::WEB_HOME_SHELF_LIMIT)
+        {
+            let Some(item) = catalog.find_item(&item_id) else {
+                continue;
+            };
+            let Some(source) = catalog.item_library(item) else {
+                continue;
+            };
+            let library_index = source.source_index;
+            if !show_continue(library_index) {
+                continue;
+            }
+            let (folder_index, relative) = source
+                .folders
+                .iter()
+                .enumerate()
+                .find_map(|(index, folder)| {
+                    item.path
+                        .strip_prefix(std::path::Path::new(&folder.full_path))
+                        .ok()
+                        .map(|path| (index, path.to_path_buf()))
+                })
+                .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
+            listening.push(audiobook_card_json(
+                state,
+                item,
+                &relative,
+                library_index,
+                (folder_index > 0).then_some(folder_index),
+                (position, duration, false),
+            ));
+            if listening.len() >= crate::harbinger::WEB_HOME_SHELF_LIMIT {
+                break;
+            }
+        }
+    }
+
+    // Continue reading: book_reading_progress is keyed by book key, and a
+    // work can have several editions — group by work and order by the
+    // most recent activity across its editions.
+    let mut reading = Vec::new();
+    if let Some(catalog) = crate::books::catalog::Catalog::cached(state) {
+        let mut rows = state
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| {
+                let mut statement = db
+                    .prepare(
+                        "SELECT book_key, updated_at FROM book_reading_progress
+                          WHERE user_id = ?1 AND finished = 0",
+                    )
+                    .ok()?;
+                let rows = statement
+                    .query_map([user_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .ok()?;
+                Some(rows.filter_map(Result::ok).collect::<Vec<_>>())
+            })
+            .unwrap_or_default();
+        rows.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let mut works: Vec<(Vec<&crate::books::catalog::Book>, i64)> = Vec::new();
+        let mut seen_works = std::collections::HashSet::new();
+        for (book_key, updated_at) in rows {
+            let Some(book) = catalog.books.iter().find(|book| book.key == book_key) else {
+                continue;
+            };
+            if !seen_works.insert(book.work_group) {
+                continue;
+            }
+            let editions = catalog.editions_of(book);
+            if !editions
+                .iter()
+                .any(|edition| show_continue(edition.library_index))
+            {
+                continue;
+            }
+            works.push((editions, updated_at));
+        }
+        let progress = crate::books::progress::progress_map(state, user_id);
+        for (editions, _) in works
+            .into_iter()
+            .take(crate::harbinger::WEB_HOME_SHELF_LIMIT)
+        {
+            let book = crate::books::api::display_edition(&editions);
+            let mut card = crate::books::api::work_card_json(state, &progress, &editions);
+            // Open the reader at the saved position instead of the overview:
+            // the reader auto-resumes without an explicit position, but a
+            // direct link keeps "Continue reading" honest on a cold load.
+            if let Some(saved) = crate::books::api::work_progress(&progress, &editions) {
+                card["href"] = serde_json::json!(book.href_char(
+                    Some(saved.chapter),
+                    Some(saved.char_offset)
+                ));
+            }
+            reading.push(card);
+        }
+    }
+
+    (listening, reading)
+}
+
 pub(crate) fn web_title_sort_key(title: &str) -> String {
     let title = title.trim();
     let sortable = title
@@ -4555,6 +4719,47 @@ pub(crate) async fn library_artwork(
 ) -> Option<Vec<String>> {
     let media_index = media_snapshot(state);
     let in_library = |media: &Media| media_in_library(media, library);
+    // Books and audiobooks live in their own catalogs, not the media
+    // snapshot, so their home cards need the catalog covers. Read the
+    // cached catalogs only — the home page must never wait for a cold
+    // catalog build (@rules.harbinger.no_request_storms).
+    if crate::harbinger::is_book_library(&library.kind) {
+        let Some(catalog) = crate::books::catalog::Catalog::cached(state) else {
+            return None;
+        };
+        return Some(
+            catalog
+                .books
+                .iter()
+                .filter(|book| book.library_index == index && book.cover_path.is_some())
+                .take(HOME_LIBRARY_COVERS)
+                .filter_map(|book| book.cover_url())
+                .collect(),
+        );
+    }
+    if crate::harbinger::is_audiobook_library(&library.kind) {
+        let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached(state) else {
+            return None;
+        };
+        return Some(
+            catalog
+                .libraries
+                .iter()
+                .find(|source| source.source_index == index)
+                .map(|source| {
+                    source
+                        .items
+                        .iter()
+                        .filter(|item| item.cover_version.is_some())
+                        .take(HOME_LIBRARY_COVERS)
+                        .map(|item| {
+                            item_artwork_url_with_version(&item.id, "cover", item.cover_version)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        );
+    }
     if crate::harbinger::images::is_image_library(&library.kind) || library.kind == "other" {
         // Photos have no sidecar covers: their generated per-item
         // thumbnails (the same route the grid scrolls through) are the
@@ -4666,6 +4871,18 @@ pub(crate) async fn web_client(
             default_skip_mode().as_str().to_owned(),
             default_skip_mode().as_str().to_owned(),
         ));
+    // The grid the user came from (library + folder), captured before `?id=`
+    // resolution rewrites `query.library`/`query.path` to the item's own
+    // location. The photo view's back link restores *this* grid — not the
+    // item's folder — so a photo opened from the root grid returns to the root
+    // grid at the user's scroll position, not to a subfolder. From Home (no
+    // `library` in the URL) this is empty and back goes to `/`.
+    let return_library = query.library;
+    let return_path = query
+        .path
+        .clone()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
     let mut missing_media_id = false;
     if let Some(id) = query.id.clone() {
         if let Some((library_index, folder_index, root, media)) = media_for_item_id(&s, &id) {
@@ -5310,6 +5527,8 @@ pub(crate) async fn web_client(
                 query.folder,
                 media,
                 selected,
+                return_library,
+                &return_path,
                 crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref()),
             )
             .await);
@@ -6266,7 +6485,7 @@ pub(crate) async fn web_client(
         <span id="label-favorite">Favorite</span>
       </button>
       <button type="button" id="btn-fix-match" class="action-chip-btn" data-fix-match data-library="{lib_str}" data-folder="{folder_str}" data-path="{rel_escaped}"><span>Match Metadata</span></button>
-      <button type="button" id="btn-open-info" class="action-chip-btn info-button" data-info-url="{info_url}" data-skip-markers="{marker_json}"><span>Stream Info</span></button>
+      <button type="button" id="btn-open-info" class="action-chip-btn" data-media-info data-info-url="{info_url}" data-skip-markers="{marker_json}" aria-label="Stream info" title="Stream info"><span>Stream Info</span></button>
     </div>
   </div>
   <p id="movie-synopsis" class="compact-synopsis" data-expandable>{synopsis}</p>
@@ -6409,8 +6628,7 @@ pub(crate) async fn web_client(
     .play-actions {{ display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .7rem 0; }}
     .play-actions button, .subtitle-picker select, .audio-picker select {{ padding: .45rem .65rem; }}
     .match-form {{ display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .6rem; }} .match-form input {{ min-width: 0; flex: 1 1 12rem; padding: .45rem .6rem; border: 1px solid #4b5563; border-radius: .35rem; color: #fff; background: #111827; }} .match-form button {{ padding: .45rem .65rem; }}
-    .info-button {{ background: #374151; }}
-    dialog {{ position: relative; max-width: min(760px, calc(100vw - 2rem)); width: 100%; color: #f9fafb; border: 1px solid #4b5563; border-radius: .75rem; background: #111827; }} dialog::backdrop {{ background: rgba(0,0,0,.7); }} dialog form {{ position: absolute; top: .75rem; right: .75rem; margin: 0; }} dialog form button {{ padding: .35rem .6rem; }} .info-grid {{ display: grid; gap: .45rem; max-height: 65vh; overflow: auto; }} .info-row {{ display: grid; grid-template-columns: minmax(140px, .4fr) 1fr; gap: .8rem; padding: .45rem 0; border-bottom: 1px solid #263244; }} .info-key {{ color: #9ca3af; }} .info-value {{ overflow-wrap: anywhere; }} .info-path-relative {{ color: #93c5fd; }}
+    dialog {{ position: relative; max-width: min(760px, calc(100vw - 2rem)); width: 100%; color: #f9fafb; border: 1px solid #4b5563; border-radius: .75rem; background: #111827; }} dialog::backdrop {{ background: rgba(0,0,0,.7); }} dialog form {{ position: absolute; top: .75rem; right: .75rem; margin: 0; }} dialog form button {{ padding: .35rem .6rem; }}
     .theatre-button {{ background: #4b5563; }}
     body.theatre-mode main {{ max-width: none; padding: 0; }}
     body.theatre-mode .library {{ display: block; }}
@@ -6535,7 +6753,6 @@ pub(crate) async fn web_client(
       .media-card-menu summary {{ min-width: 2.5rem; min-height: 2.5rem; padding: .45rem; border-radius: .45rem 0 0 0; }}
       .media-card-menu-items {{ right: 0; min-width: 9rem; max-width: calc(100vw - 2rem); }}
       .media-card-menu-items button {{ min-height: 2.5rem; }}
-      .info-row {{ grid-template-columns: minmax(0, 1fr); gap: .15rem; }}
       dialog {{ max-height: calc(100vh - 2rem); overflow: auto; }}
       dialog form button {{ min-width: 2.75rem; min-height: 2.75rem; }}
       .play-actions button, .subtitle-picker select, .audio-picker select, .match-form button, .skip-controls button {{ min-height: 2.75rem; }}
@@ -6552,144 +6769,14 @@ pub(crate) async fn web_client(
     {}
     <main{}>
       {content_markup}
-      <dialog id="info-modal" class="media-info-dialog" aria-labelledby="info-modal-title"><form method="dialog"><button type="submit" aria-label="Close dialog" title="Close">×</button></form><h2 id="info-modal-title">Media information</h2><div id="info-content" class="info-grid">Loading…</div></dialog>
     {}
     </main>
   </div>
   {shell_script}
   <script>
-    const infoModal = document.querySelector('#info-modal');
-    const infoContent = document.querySelector('#info-content');
-    if (!window.__mplexInfoEscapeBound) {{
-      window.__mplexInfoEscapeBound = true;
-      document.addEventListener("keydown", event => {{
-        if (event.key === "Escape") {{
-          document.querySelector('#info-modal')?.close();
-          document.querySelector('#tv-fix-match-dialog')?.close();
-        }}
-      }});
-    }}
-    function addInfoRow(parent, key, item) {{
-      if (item && typeof item === "object" && !Array.isArray(item) && typeof item.Path === "string") {{
-        const row = document.createElement("div");
-        row.className = "info-row";
-        const label = document.createElement("span");
-        label.className = "info-key";
-        label.textContent = (key || "Path").replaceAll("_", " ");
-        const content = document.createElement("span");
-        content.className = "info-value";
-        const full = String(item.Path ?? "");
-        const relative = typeof item.Relative === "string" ? item.Relative : "";
-        const offset = relative && full.endsWith(relative) ? full.length - relative.length : -1;
-        if (offset >= 0) {{
-          content.append(document.createTextNode(full.slice(0, offset)));
-          const highlighted = document.createElement("span");
-          highlighted.className = "info-path-relative";
-          highlighted.textContent = full.slice(offset);
-          content.append(highlighted);
-        }} else {{
-          content.textContent = full;
-        }}
-        row.append(label, content);
-        parent.append(row);
-        Object.entries(item).forEach(([childKey, childValue]) => {{
-          if (childKey !== "Path" && childKey !== "Relative") addInfoRow(parent, key ? `${{key}} / ${{childKey}}` : childKey, childValue);
-        }});
-        return row;
-      }}
-      if (item && typeof item === "object") {{
-        if (Array.isArray(item)) item.forEach((entry, index) => addInfoRow(parent, `${{key}} ${{index + 1}}`, entry));
-        else Object.entries(item).forEach(([childKey, childValue]) => addInfoRow(parent, key ? `${{key}} / ${{childKey}}` : childKey, childValue));
-        return;
-      }}
-      const row = document.createElement("div");
-      row.className = "info-row";
-      row.id = `media-info-row-${{parent.children.length}}`;
-      const label = document.createElement("span");
-      label.className = "info-key";
-      label.textContent = key.replaceAll("_", " ");
-      const content = document.createElement("span");
-      content.className = "info-value";
-      content.textContent = String(item ?? "");
-      row.append(label, content);
-      parent.append(row);
-      return row;
-    }}
-    function renderTechnicalInfo(value, append = false) {{
-      if (!append) infoContent.replaceChildren();
-      if (value && typeof value === "object" && Array.isArray(value.Chapters)) {{
-        const {{ Chapters, ...rest }} = value;
-        addInfoRow(infoContent, "", rest);
-        const details = document.createElement("details");
-        details.className = "info-chapters";
-        details.id = "media-info-chapters";
-        const summary = document.createElement("summary");
-        summary.id = "media-info-chapters-summary";
-        summary.textContent = `Chapters (${{Chapters.length}})`;
-        details.append(summary);
-        Chapters.forEach((chapter, index) => {{
-          const row = document.createElement("div");
-          row.className = "info-row";
-          row.id = `media-info-chapter-${{index}}`;
-          const label = document.createElement("span");
-          label.className = "info-key";
-          label.textContent = chapter.Start || "";
-          const content = document.createElement("span");
-          content.className = "info-value";
-          content.textContent = chapter.Title || `Chapter ${{index + 1}}`;
-          row.append(label, content);
-          details.append(row);
-        }});
-        infoContent.append(details);
-      }} else {{
-        addInfoRow(infoContent, "", value);
-      }}
-    }}
-    function formatMarkerTime(value) {{
-      const seconds = Math.max(0, Math.round(Number(value) / 1000));
-      return `${{Math.floor(seconds / 60)}}:${{String(seconds % 60).padStart(2, "0")}}`;
-    }}
-    function renderMarkerInfo(button) {{
-      let markers = [];
-      try {{ markers = JSON.parse(button.dataset.skipMarkers || "[]"); }} catch (_) {{ markers = []; }}
-      if (!Array.isArray(markers) || markers.length === 0) {{
-        addInfoRow(infoContent, "Markers", "None detected");
-        return;
-      }}
-      markers.forEach(marker => {{
-        const kind = marker && (marker.type === "credits" || marker.type === "credit") ? "Credits" : "Introduction";
-        const source = marker?.source === "introdb"
-          ? "Downloaded from TheIntroDB"
-          : marker?.source === "user"
-            ? "Manual"
-            : marker?.source === "detected"
-              ? "Generated locally"
-              : "";
-        const timing = `${{formatMarkerTime(marker.startTimeOffset)}}–${{formatMarkerTime(marker.endTimeOffset)}}`;
-        addInfoRow(infoContent, kind, source ? `${{timing}} · ${{source}}` : timing);
-      }});
-    }}
-    document.querySelectorAll(".info-button").forEach(button => {{
-      button.addEventListener("click", async () => {{
-        infoContent.replaceChildren();
-        // Only video watch pages carry skip markers; photo/file info
-        // buttons omit the Markers section.
-        if (button.hasAttribute("data-skip-markers")) renderMarkerInfo(button);
-        const loadingRow = addInfoRow(infoContent, "Technical details", "Loading…");
-        infoModal.showModal();
-        try {{
-          const response = await fetch(button.dataset.infoUrl, {{ cache: "no-store" }});
-          if (response.ok) {{
-            loadingRow.remove();
-            renderTechnicalInfo(await response.json(), true);
-          }} else {{
-            loadingRow.querySelector(".info-value").textContent = "No cached technical analysis found. Run Scan metadata or Force rescan in Settings.";
-          }}
-        }} catch (_) {{
-          loadingRow.querySelector(".info-value").textContent = "Media analysis could not be loaded.";
-        }}
-      }});
-    }});
+    // File/stream information opens the shared #media-info-dialog
+    // (media_card_action_script), which handles data-info-url buttons,
+    // chapter sections, and skip markers.
     document.querySelectorAll("video").forEach(video => {{
       video.volume = 1;
       video.muted = !video.controls && !video.closest(".player-card");
@@ -8579,6 +8666,8 @@ async fn photo_view_page(
     folder: Option<usize>,
     media: &Media,
     selected: &std::path::Path,
+    return_library: Option<usize>,
+    return_path: &std::path::Path,
     sort_mode: crate::harbinger::library_sort::LibrarySort,
 ) -> String {
     let library_name = library_index
@@ -8712,6 +8801,24 @@ async fn photo_view_page(
         }
         None => (None, None),
     };
+    // Back restores the grid the photo was *opened from* (library + folder +
+    // sort), not the photo's own folder. A photo opened from Home (no grid
+    // library in the URL) goes home instead of silently defaulting to a
+    // library.
+    let back_href = match return_library {
+        Some(index) => {
+            let mut href = format!("/?library={index}");
+            let grid = return_path.to_string_lossy().replace('\\', "/");
+            if !grid.is_empty() {
+                href.push_str(&format!("&path={}", url_encode(&grid)));
+            }
+            if !sort_mode.value().eq_ignore_ascii_case("title") {
+                href.push_str(&format!("&sort={}", sort_mode.value()));
+            }
+            href
+        }
+        None => "/".to_owned(),
+    };
     format!(
         r#"<section class="photo-view" id="photo-view" data-media-id="{media_id}">
   <header class="photo-view-header" id="photo-view-header">
@@ -8722,7 +8829,7 @@ async fn photo_view_page(
         <div class="meta-badges-row">{chips}</div>
       </div>
     </div>
-    <button type="button" id="photo-view-info" class="action-chip-btn info-button" data-info-url="{info_url}" aria-label="File information" title="File information"><span>File information</span></button>
+    <button type="button" id="photo-view-info" class="action-chip-btn" data-media-info data-info-url="{info_url}" aria-label="File information" title="File information"><span>File information</span></button>
   </header>
   <div class="photo-view-stage-row" id="photo-view-stage-row">
     {prev_button}
@@ -8738,7 +8845,7 @@ async fn photo_view_page(
   <script>{photo_view_script}</script>
 </section>"#,
         media_id = html(&media.id),
-        back_href = html(&format!("/?library={}", library_index.unwrap_or_default())),
+        back_href = html(&back_href),
         library_name = html(&library_name),
         title = html(&title),
         chips = chips,
@@ -11534,6 +11641,65 @@ const addMediaInfoRow = (parent, key, item) => {
   row.append(label, value);
   parent.append(row);
 };
+function formatMarkerTime(value) {
+  const seconds = Math.max(0, Math.round(Number(value) / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+function renderMediaInfoChapters(parent, chapters) {
+  const details = document.createElement("details");
+  details.className = "info-chapters";
+  details.id = "media-info-chapters";
+  const summary = document.createElement("summary");
+  summary.id = "media-info-chapters-summary";
+  summary.textContent = `Chapters (${chapters.length})`;
+  details.append(summary);
+  chapters.forEach((chapter, index) => {
+    const row = document.createElement("div");
+    row.className = "info-row";
+    row.id = `media-info-chapter-${index}`;
+    const label = document.createElement("span");
+    label.className = "info-key";
+    label.textContent = chapter.Start || "";
+    const content = document.createElement("span");
+    content.className = "info-value";
+    content.textContent = chapter.Title || `Chapter ${index + 1}`;
+    row.append(label, content);
+    details.append(row);
+  });
+  parent.append(details);
+}
+function renderMarkerInfo(parent, button) {
+  let markers = [];
+  try { markers = JSON.parse(button.dataset.skipMarkers || "[]"); } catch (_) { markers = []; }
+  if (!Array.isArray(markers) || markers.length === 0) {
+    addMediaInfoRow(parent, "Markers", "None detected");
+    return;
+  }
+  markers.forEach(marker => {
+    const kind = marker && (marker.type === "credits" || marker.type === "credit") ? "Credits" : "Introduction";
+    const source = marker?.source === "introdb"
+      ? "Downloaded from TheIntroDB"
+      : marker?.source === "user"
+        ? "Manual"
+        : marker?.source === "detected"
+          ? "Generated locally"
+          : "";
+    const timing = `${formatMarkerTime(marker.startTimeOffset)}–${formatMarkerTime(marker.endTimeOffset)}`;
+    addMediaInfoRow(parent, kind, source ? `${timing} · ${source}` : timing);
+  });
+}
+// One renderer for every media information payload: nested objects flatten
+// into rows, a `Chapters` array becomes a collapsible section, and video
+// watch pages add their skip markers (data-skip-markers) below.
+function renderMediaInfoValue(parent, value) {
+  if (value && typeof value === "object" && Array.isArray(value.Chapters)) {
+    const { Chapters, ...rest } = value;
+    addMediaInfoRow(parent, "", rest);
+    renderMediaInfoChapters(parent, Chapters);
+  } else {
+    addMediaInfoRow(parent, "", value);
+  }
+}
 const openMediaInfo = async button => {
   if (!mediaInfoDialog || !mediaInfoContent) return;
   mediaInfoContent.replaceChildren();
@@ -11542,18 +11708,41 @@ const openMediaInfo = async button => {
   loading.innerHTML = '<span class="info-key">File information</span><span class="info-value">Loading…</span>';
   mediaInfoContent.append(loading);
   mediaInfoDialog.showModal();
-  const params = new URLSearchParams();
-  for (const [key, query] of [["itemId", "id"], ["library", "library"], ["folder", "folder"], ["path", "path"]]) {
-    const value = button.dataset[key];
-    if (value) params.set(query, value);
+  // Watch and photo pages carry the exact /web/info URL (data-info-url);
+  // card buttons address the item through their dataset instead.
+  let url;
+  if (button.dataset.infoUrl) {
+    url = button.dataset.infoUrl;
+  } else {
+    const params = new URLSearchParams();
+    for (const [key, query] of [["itemId", "id"], ["library", "library"], ["folder", "folder"], ["path", "path"]]) {
+      const value = button.dataset[key];
+      if (value) params.set(query, value);
+    }
+    url = `/web/info?${params.toString()}`;
+  }
+  let response;
+  try {
+    response = await fetch(url, { cache: "no-store" });
+  } catch (_) {
+    loading.querySelector(".info-value").textContent = "Media analysis could not be loaded.";
+    return;
+  }
+  if (!response.ok) {
+    loading.querySelector(".info-value").textContent = "No cached technical analysis found. Run Scan metadata or Force rescan in Settings.";
+    return;
   }
   try {
-    const response = await fetch(`/web/info?${params.toString()}`, { cache: "no-store" });
-    if (!response.ok) throw new Error();
+    const value = await response.json();
     mediaInfoContent.replaceChildren();
-    addMediaInfoRow(mediaInfoContent, "", await response.json());
+    renderMediaInfoValue(mediaInfoContent, value);
+    if (button.hasAttribute("data-skip-markers")) renderMarkerInfo(mediaInfoContent, button);
   } catch (_) {
-    loading.querySelector(".info-value").textContent = "File information could not be loaded.";
+    mediaInfoContent.replaceChildren();
+    const row = document.createElement("div");
+    row.className = "info-row";
+    row.innerHTML = '<span class="info-key">File information</span><span class="info-value">Media analysis could not be loaded.</span>';
+    mediaInfoContent.append(row);
   }
 };
 bindCardAction(document, "click", event => {
@@ -12263,7 +12452,7 @@ fn audiobook_detail(
       <button type="button" class="button-secondary audiobook-match" data-book-match>Match audiobook</button>
       {matched_markup}
       <button type="button" class="button-secondary audiobook-match" data-set-cover>Set cover image</button>
-      <button type="button" class="button-secondary" data-media-info data-library="{library}" data-folder="{folder_index}" data-path="{path}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button>
+      <button type="button" class="button-secondary" data-media-info data-library="{library}" data-folder="{folder_index}" data-path="{path}" aria-label="File information" title="File information">{info_icon}</button>
     </div>
   </section>
 </article>"#,
@@ -12285,6 +12474,7 @@ fn audiobook_detail(
         taxonomy = taxonomy,
         fact_markup = fact_markup,
         matched_markup = matched_markup,
+        info_icon = crate::harbinger::info_button_icon(16),
     )
 }
 
@@ -13535,8 +13725,11 @@ pub(crate) async fn api_web_home(
         }));
     }
 
+    let user_id = crate::books::progress::web_user_id(&state, &headers);
     let (continue_items, recent_items) =
         home_shelves_data(&state, &config, &media_index[..]).await;
+    let (continue_listening_cards, continue_reading_cards) =
+        home_book_continue_shelves(&state, &config, &user_id);
     // Photos can surface on the home shelves; batch their EXIF taken dates
     // once so the card subtitles don't fan out per item.
     let home_image_ids: Vec<String> = continue_items
@@ -13580,7 +13773,6 @@ pub(crate) async fn api_web_home(
             )
         })
         .collect();
-    let user_id = crate::books::progress::web_user_id(&state, &headers);
     if recent_cards.len() < crate::harbinger::WEB_HOME_SHELF_LIMIT {
         recent_cards.extend(crate::books::api::recent_works_json(
             &state,
@@ -13608,6 +13800,8 @@ pub(crate) async fn api_web_home(
     Json(serde_json::json!({
         "libraries": libraries,
         "continueWatching": continue_cards,
+        "continueListening": continue_listening_cards,
+        "continueReading": continue_reading_cards,
         "recentlyAdded": recent_cards,
         "search": search,
     }))

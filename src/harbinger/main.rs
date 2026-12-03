@@ -123,6 +123,7 @@ use tracing_subscriber::{
     registry::LookupSpan,
     reload,
     util::SubscriberInitExt,
+    Layer,
 };
 
 const POSTER_CARD_MIN_WIDTH: usize = 140;
@@ -771,7 +772,7 @@ where
             write!(writer, " {}={}", name, logfmt_value(&value))?;
         }
         if let Some(message) = message {
-            write!(writer, " message={}", logfmt_value(&message))?;
+            write!(writer, " msg={}", logfmt_value(&message))?;
         }
         writeln!(writer)
     }
@@ -824,7 +825,7 @@ where
             write!(writer, " {}={}", name, logfmt_value(&value))?;
         }
         if let Some(message) = message {
-            write!(writer, " message={}", logfmt_value(&message))?;
+            write!(writer, " msg={}", logfmt_value(&message))?;
         }
         writeln!(writer)
     }
@@ -1105,18 +1106,27 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| EnvFilter::new(log_filter_directives("info"))),
     );
+    // The in-memory buffer always records at the widest useful level —
+    // every level of our own logs, with third-party crates still capped at
+    // warn so dependency trace noise cannot flood the live window —
+    // independent of the selected level. The web log view filters at display
+    // time, so lowering the selected level later still shows the lines that
+    // were already recorded.
+    let buffer_filter = EnvFilter::new(log_filter_directives("trace"));
     tracing_subscriber::registry()
-        .with(filter)
         .with(
             // stdout: the raw `ts=`/`level=` wire format for the terminal
             // pipeline (`hl`) and output.log — deliberately not the display
-            // form, which belongs to the web log surfaces.
+            // form, which belongs to the web log surfaces. The selected log
+            // level (and dependency noise suppression) is a per-layer filter
+            // on this wire layer only.
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_writer(io::stdout)
                 .event_format(RawLogfmtFormat {
                     timer: LocalSecondTimer,
-                }),
+                })
+                .with_filter(filter),
         )
         .with(
             // In-memory buffer for the web log view, its live socket, and
@@ -1126,7 +1136,8 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .with_writer(LogBufferMakeWriter)
                 .event_format(LogfmtFormat {
                     timer: LocalSecondTimer,
-                }),
+                })
+                .with_filter(buffer_filter),
         )
         .init();
     let _ = LOG_FILTER.set(handle);
@@ -2056,6 +2067,14 @@ pub(crate) async fn scan_library_inventory(
     state
         .metrics
         .begin_scan(&scan_key, &library.name, "Scanning files", 0);
+    if manual {
+        info!(
+            tag = "scan",
+            library = %library.name,
+            force,
+            "manual scan initiated"
+        );
+    }
     if is_audiobook_library(&library.kind) {
         let count_library = library.clone();
         let count = tokio::task::spawn_blocking(move || {
@@ -2436,6 +2455,7 @@ pub(crate) async fn scan_library_inventory(
                 path: None,
                 refresh: None,
                 assets_only: Some(assets_only),
+                manual: Some(manual),
             }),
         )
         .await;
@@ -3190,6 +3210,11 @@ pub(crate) struct ScanQuery {
     pub(crate) path: Option<String>,
     pub(crate) refresh: Option<bool>,
     pub(crate) assets_only: Option<bool>,
+    /// Set by the server-side callers that invoke a scan in-process: true when
+    /// the user initiated the scan (settings route), false for the automatic
+    /// scheduler. HTTP clients never send this parameter.
+    #[serde(default)]
+    pub(crate) manual: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -4820,8 +4845,11 @@ fn metadata_http_client() -> reqwest::Client {
 pub(crate) async fn scan_library_metadata(
     State(state): State<AppState>,
     Path(library_id): Path<usize>,
-    Query(scan_query): Query<ScanQuery>,
+    Query(mut scan_query): Query<ScanQuery>,
 ) -> Response {
+    // The settings route only answers to a user-initiated scan; the in-process
+    // callers set `manual` explicitly.
+    scan_query.manual.get_or_insert(true);
     let metadata_scan_lock = state.metadata_scan_lock.clone();
     let _metadata_guard = metadata_scan_lock.lock().await;
     scan_library_metadata_locked(State(state), Path(library_id), Query(scan_query)).await
@@ -4858,6 +4886,7 @@ pub(crate) async fn scan_library_metadata_locked(
         .map(|media| (media.path.clone(), media.id.clone()))
         .collect::<HashMap<_, _>>();
     let forced = scan_query.force.unwrap_or(false);
+    let manual = scan_query.manual.unwrap_or(false) || forced;
     let refreshing = scan_query.refresh.unwrap_or(false);
     let assets_only = scan_query.assets_only.unwrap_or(false);
     let target_path = match scan_query.path.as_deref() {
@@ -4870,7 +4899,11 @@ pub(crate) async fn scan_library_metadata_locked(
     if refreshing && target_path.is_none() {
         return settings_error("Refresh requires a media path");
     }
-    info!(tag = "match", library = %library.name, forced, refreshing, "metadata scan started");
+    if manual {
+        info!(tag = "match", library = %library.name, forced, refreshing, "manual metadata scan started");
+    } else {
+        debug!(library = %library.name, "automatic metadata scan started");
+    }
     let scan_key = format!("library-{library_id}");
     state.metrics.set_scan_phase(&scan_key, "Matching metadata");
     for folder in &library.folders {
@@ -4923,6 +4956,7 @@ pub(crate) async fn scan_library_metadata_locked(
                     library_id,
                     kind,
                     sidecar_mode,
+                    manual,
                 )
                 .await
                 {
@@ -5049,6 +5083,7 @@ pub(crate) async fn scan_library_metadata_locked(
                                 sidecar_mode,
                                 &state,
                                 false,
+                                manual,
                             )
                             .await
                             {
@@ -5112,6 +5147,7 @@ pub(crate) async fn scan_library_metadata_locked(
                                 sidecar_mode,
                                 &state,
                                 false,
+                                manual,
                             )
                             .await
                             {
@@ -5258,6 +5294,7 @@ pub(crate) async fn scan_library_metadata_locked(
                     sidecar_mode,
                     &state,
                     forced,
+                    manual,
                 )
                 .await
                 {
@@ -5303,6 +5340,7 @@ async fn refresh_matched_metadata(
     library_id: usize,
     kind: &str,
     sidecar_mode: bool,
+    manual: bool,
 ) -> Result<(), String> {
     let media_key = database_media_key(library_id + 1, &group[0].id);
     let metadata = read_metadata_sidecar(state, &media_key, group_path)
@@ -5373,6 +5411,7 @@ async fn refresh_matched_metadata(
             sidecar_mode,
             state,
             true,
+            manual,
         )
         .await
         {
@@ -7283,6 +7322,17 @@ async fn download_tmdb_season_artwork(
     Ok(())
 }
 
+/// How often a season that TMDB answers with a 404 is re-requested by
+/// automatic scans before the lookups stop for the life of the process
+/// (a restart or a manual scan starts the budget over).
+const SEASON_404_MAX_ATTEMPTS: u32 = 5;
+
+static SEASON_404_ATTEMPTS: OnceLock<Mutex<HashMap<(i64, u32), u32>>> = OnceLock::new();
+
+fn season_404_attempts() -> &'static Mutex<HashMap<(i64, u32), u32>> {
+    SEASON_404_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 async fn download_tmdb_season_metadata(
     client: &reqwest::Client,
     token: &str,
@@ -7293,18 +7343,39 @@ async fn download_tmdb_season_metadata(
     library_key: usize,
     state: &AppState,
     replace_existing: bool,
+    manual: bool,
 ) -> Result<(), String> {
     let Some(show_id) = show_metadata.get("id").and_then(serde_json::Value::as_i64) else {
         return Ok(());
     };
-    if !replace_existing
-        && episodes.iter().all(|media| {
-            read_config_metadata(state, &database_media_key(library_key, &media.id))
-                .and_then(|metadata| metadata.get("mplex_season_metadata_fetched").cloned())
-                .and_then(|value| value.as_bool())
-                == Some(true)
-        })
+    // A 404 season (the matched TMDB entry has no such season) is retried a
+    // bounded number of times — the season may be added to TMDB later — then
+    // the lookups stop for the life of the process: a restart or a manual
+    // scan starts the budget over. The budget is per (show, season).
+    let season_key = (show_id, season);
+    if manual {
+        // Manual scan: clear any exhausted budget so this attempt counts fresh.
+        if let Ok(mut attempts) = season_404_attempts().lock() {
+            attempts.remove(&season_key);
+        }
+    } else if season_404_attempts()
+        .lock()
+        .ok()
+        .and_then(|attempts| attempts.get(&season_key).copied())
+        .is_some_and(|attempts| attempts >= SEASON_404_MAX_ATTEMPTS)
     {
+        // Budget exhausted: stay quiet until a restart or manual scan.
+        return Ok(());
+    }
+    // Skip seasons already resolved (fetched) so routine scans make no
+    // repeated season requests.
+    let season_resolved = |media: &&Media| {
+        read_config_metadata(state, &database_media_key(library_key, &media.id))
+            .and_then(|metadata| metadata.get("mplex_season_metadata_fetched").cloned())
+            .and_then(|value| value.as_bool())
+            == Some(true)
+    };
+    if !replace_existing && episodes.iter().all(season_resolved) {
         return Ok(());
     }
     let response = client
@@ -7317,10 +7388,59 @@ async fn download_tmdb_season_metadata(
         .await
         .map_err(|error| format!("Could not fetch season {season}: {error}"))?;
     if !response.status().is_success() {
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            if manual {
+                // Manual scan: a fresh attempt restarts the retry window.
+                if let Ok(mut attempts) = season_404_attempts().lock() {
+                    attempts.insert(season_key, 1);
+                }
+                warn!(
+                    tag = "match",
+                    show_id,
+                    season,
+                    attempt = 1,
+                    max_attempts = SEASON_404_MAX_ATTEMPTS,
+                    "TMDB has no season {season} for this show; season scan continues without it"
+                );
+            } else {
+                let attempt = season_404_attempts()
+                    .lock()
+                    .ok()
+                    .and_then(|mut attempts| {
+                        let count = attempts.entry(season_key).or_insert(0);
+                        *count += 1;
+                        Some(*count)
+                    })
+                    .unwrap_or(1);
+                if attempt >= SEASON_404_MAX_ATTEMPTS {
+                    info!(
+                        tag = "match",
+                        show_id,
+                        season,
+                        attempts = attempt,
+                        "TMDB still has no season {season} for this show; retries stop until a restart or manual scan"
+                    );
+                } else {
+                    warn!(
+                        tag = "match",
+                        show_id,
+                        season,
+                        attempt,
+                        max_attempts = SEASON_404_MAX_ATTEMPTS,
+                        "TMDB has no season {season} for this show; will retry on the next scan"
+                    );
+                }
+            }
+            // The scan keeps going; only this season is skipped.
+            return Ok(());
+        }
         return Err(format!(
             "TMDB returned {} for season {season}",
             response.status()
         ));
+    }
+    if let Ok(mut attempts) = season_404_attempts().lock() {
+        attempts.remove(&season_key);
     }
     let season_metadata = response
         .json::<serde_json::Value>()
@@ -7759,6 +7879,7 @@ async fn ensure_tv_season_metadata(
     sidecar_mode: bool,
     state: &AppState,
     replace_existing: bool,
+    manual: bool,
 ) -> Result<(), String> {
     let mut seasons = BTreeMap::<u32, Vec<&Media>>::new();
     for media in group {
@@ -7801,6 +7922,7 @@ async fn ensure_tv_season_metadata(
                 library_key,
                 state,
                 replace_existing,
+                manual,
             )
             .await
         };
@@ -9188,6 +9310,14 @@ pub(crate) fn media_cover_card_with_related(
     )
 }
 
+/// The single "file information" button icon (a rounded square with an i),
+/// shared by every info button so all surfaces show the same glyph.
+pub(crate) fn info_button_icon(size: usize) -> String {
+    format!(
+        r#"<svg viewBox="0 0 24 24" width="{size}" height="{size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 8h.01"/><path d="M12 12v4"/></svg>"#
+    )
+}
+
 pub(crate) fn media_card_with_options(
     media_id: Option<&str>,
     href: &str,
@@ -9351,8 +9481,9 @@ pub(crate) fn media_card_with_options(
     let info_item = item_id
         .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
         .unwrap_or_default();
+    let info_icon = info_button_icon(14);
     let info_action = format!(
-        r#"<button type="button" data-media-info data-path="{path}" data-library="{library}" data-folder="{folder_index}"{info_item} id="media-card-info-{card_key}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg></button>"#
+        r#"<button type="button" data-media-info data-path="{path}" data-library="{library}" data-folder="{folder_index}"{info_item} id="media-card-info-{card_key}" aria-label="File information" title="File information">{info_icon}</button>"#
     );
     let menu = format!(
         r#"<details class="media-card-menu" id="media-card-menu-{card_key}"><summary aria-label="More options" title="More options">⋮</summary><div class="media-card-menu-items">{info_action}<button type="button" data-watch-action="watched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{watched_label}</button><button type="button" data-watch-action="unwatched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{unwatched_label}</button>{set_cover_action}{remove_action}{fix_match_action}</div></details>"#

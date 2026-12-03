@@ -1791,7 +1791,7 @@ fn log_events_are_formatted_as_logfmt_with_tags() {
     assert!(line.contains("event=http_request"), "{line}");
     assert!(line.contains("method=GET"), "{line}");
     assert!(line.contains("path=\"/api/libraries/a b\""), "{line}");
-    assert!(line.contains("message=\"finished quickly\""), "{line}");
+    assert!(line.contains("msg=\"finished quickly\""), "{line}");
 }
 
 #[test]
@@ -1874,5 +1874,5 @@ fn panics_are_captured_as_log_events() {
         line.contains("panic_message=\"swedish title boundary\""),
         "{line}"
     );
-    assert!(line.contains("message=\"panic captured\""), "{line}");
+    assert!(line.contains("msg=\"panic captured\""), "{line}");
 }

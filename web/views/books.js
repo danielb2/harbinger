@@ -1,6 +1,6 @@
 // Book overview view — rendered client-side from GET /api/web/books/:library/:item.
 // Readers stay on the in-page HTML path (no view=overview in the URL).
-import { bindCardActions, esc } from "./cards.js";
+import { bindCardActions, esc, infoIconSvg } from "./cards.js";
 
 function splitSeriesLabel(series) {
   const index = series.indexOf("#");
@@ -183,8 +183,7 @@ window.__harbingerRegisterView(
     infoButton.dataset.path = json.relPath || "";
     infoButton.setAttribute("aria-label", "File information");
     infoButton.setAttribute("title", "File information");
-    infoButton.innerHTML =
-      '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg>';
+    infoButton.innerHTML = infoIconSvg(16);
     actions.append(infoButton);
 
     const coverButton = document.createElement("button");

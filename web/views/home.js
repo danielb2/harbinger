@@ -198,6 +198,10 @@ window.__harbingerRegisterView(
     main.append(
       shelf("Continue watching", "home-continue-section", json.continueWatching || [],
         "Nothing to resume yet. Start watching something and it will appear here."),
+      shelf("Continue listening", "home-listening-section", json.continueListening || [],
+        "Nothing to resume yet. Start listening to an audiobook and it will appear here."),
+      shelf("Continue reading", "home-reading-section", json.continueReading || [],
+        "Nothing to resume yet. Start a book and it will appear here."),
       shelf("Recently added", "home-recent-section", json.recentlyAdded || [],
         "No recently added media yet."),
     );

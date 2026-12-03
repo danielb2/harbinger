@@ -11,6 +11,12 @@ export const esc = (value) => {
   return div.innerHTML;
 };
 
+// The single "file information" icon shared by every info button — the
+// client-side counterpart of the server's `info_button_icon`, so cards,
+// book overviews, and server-rendered pages all show the same glyph.
+export const infoIconSvg = (size) =>
+  `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 8h.01"/><path d="M12 12v4"/></svg>`;
+
 // Keep a card menu dropdown inside the viewport: right-align it to the
 // trigger, flip it below when there is no room above (so it never tucks under
 // the top bar), and clamp it to the screen edges. It stays positioned relative
@@ -229,7 +235,7 @@ function cardElement(card) {
   const unwatchedLabel = isBook ? "Mark as unread" : "Mark as unwatched";
   const menuItems = [];
   menuItems.push(
-    `<button type="button" data-media-info data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-folder="${card.folder ?? 0}"${card.itemId ? ` data-item-id="${esc(card.itemId)}"` : ""} id="media-card-info-${card.key}" aria-label="File information" title="File information"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7h.01"/></svg><span aria-hidden="true">Info</span></button>`,
+    `<button type="button" data-media-info data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-folder="${card.folder ?? 0}"${card.itemId ? ` data-item-id="${esc(card.itemId)}"` : ""} id="media-card-info-${card.key}" aria-label="File information" title="File information">${infoIconSvg(14)}<span aria-hidden="true">Info</span></button>`,
   );
   if (actions.watched) {
     menuItems.push(
@@ -1014,6 +1020,74 @@ export function bindCardActions() {
     row.append(label, value);
     parent.append(row);
   };
+  const formatMarkerTime = (value) => {
+    const seconds = Math.max(0, Math.round(Number(value) / 1000));
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  };
+  const renderMediaInfoChapters = (parent, chapters) => {
+    const details = document.createElement("details");
+    details.className = "info-chapters";
+    details.id = "media-info-chapters";
+    const summary = document.createElement("summary");
+    summary.id = "media-info-chapters-summary";
+    summary.textContent = `Chapters (${chapters.length})`;
+    details.append(summary);
+    chapters.forEach((chapter, index) => {
+      const row = document.createElement("div");
+      row.className = "info-row";
+      row.id = `media-info-chapter-${index}`;
+      const label = document.createElement("span");
+      label.className = "info-key";
+      label.textContent = chapter.Start || "";
+      const content = document.createElement("span");
+      content.className = "info-value";
+      content.textContent = chapter.Title || `Chapter ${index + 1}`;
+      row.append(label, content);
+      details.append(row);
+    });
+    parent.append(details);
+  };
+  const renderMarkerInfo = (parent, button) => {
+    let markers = [];
+    try {
+      markers = JSON.parse(button.dataset.skipMarkers || "[]");
+    } catch (_) {
+      markers = [];
+    }
+    if (!Array.isArray(markers) || markers.length === 0) {
+      addMediaInfoRow(parent, "Markers", "None detected");
+      return;
+    }
+    markers.forEach((marker) => {
+      const kind =
+        marker && (marker.type === "credits" || marker.type === "credit")
+          ? "Credits"
+          : "Introduction";
+      const source =
+        marker?.source === "introdb"
+          ? "Downloaded from TheIntroDB"
+          : marker?.source === "user"
+            ? "Manual"
+            : marker?.source === "detected"
+              ? "Generated locally"
+              : "";
+      const timing = `${formatMarkerTime(marker.startTimeOffset)}–${formatMarkerTime(marker.endTimeOffset)}`;
+      addMediaInfoRow(parent, kind, source ? `${timing} · ${source}` : timing);
+    });
+  };
+  // One renderer for every media information payload: nested objects flatten
+  // into rows, a `Chapters` array becomes a collapsible section, and video
+  // watch pages add their skip markers (data-skip-markers) below. Mirrors the
+  // server-side media_card_action_script implementation.
+  const renderMediaInfoValue = (parent, value) => {
+    if (value && typeof value === "object" && Array.isArray(value.Chapters)) {
+      const { Chapters, ...rest } = value;
+      addMediaInfoRow(parent, "", rest);
+      renderMediaInfoChapters(parent, Chapters);
+    } else {
+      addMediaInfoRow(parent, "", value);
+    }
+  };
   const openMediaInfo = async (button) => {
     if (!mediaInfoDialog || !mediaInfoContent) return;
     mediaInfoContent.replaceChildren();
@@ -1022,23 +1096,47 @@ export function bindCardActions() {
     loading.innerHTML = '<span class="info-key">File information</span><span class="info-value">Loading…</span>';
     mediaInfoContent.append(loading);
     mediaInfoDialog.showModal();
-    const params = new URLSearchParams();
-    for (const [key, query] of [
-      ["itemId", "id"],
-      ["library", "library"],
-      ["folder", "folder"],
-      ["path", "path"],
-    ]) {
-      const value = button.dataset[key];
-      if (value) params.set(query, value);
+    // Watch and photo pages carry the exact /web/info URL (data-info-url);
+    // card buttons address the item through their dataset instead.
+    let url;
+    if (button.dataset.infoUrl) {
+      url = button.dataset.infoUrl;
+    } else {
+      const params = new URLSearchParams();
+      for (const [key, query] of [
+        ["itemId", "id"],
+        ["library", "library"],
+        ["folder", "folder"],
+        ["path", "path"],
+      ]) {
+        const value = button.dataset[key];
+        if (value) params.set(query, value);
+      }
+      url = `/web/info?${params.toString()}`;
+    }
+    let response;
+    try {
+      response = await fetch(url, { cache: "no-store" });
+    } catch (_) {
+      loading.querySelector(".info-value").textContent = "Media analysis could not be loaded.";
+      return;
+    }
+    if (!response.ok) {
+      loading.querySelector(".info-value").textContent =
+        "No cached technical analysis found. Run Scan metadata or Force rescan in Settings.";
+      return;
     }
     try {
-      const response = await fetch(`/web/info?${params.toString()}`, { cache: "no-store" });
-      if (!response.ok) throw new Error();
+      const value = await response.json();
       mediaInfoContent.replaceChildren();
-      addMediaInfoRow(mediaInfoContent, "", await response.json());
+      renderMediaInfoValue(mediaInfoContent, value);
+      if (button.hasAttribute("data-skip-markers")) renderMarkerInfo(mediaInfoContent, button);
     } catch (_) {
-      loading.querySelector(".info-value").textContent = "File information could not be loaded.";
+      mediaInfoContent.replaceChildren();
+      const row = document.createElement("div");
+      row.className = "info-row";
+      row.innerHTML = '<span class="info-key">File information</span><span class="info-value">Media analysis could not be loaded.</span>';
+      mediaInfoContent.append(row);
     }
   };
   bindCardAction(mediaInfoDialog, "keydown", (event) => {

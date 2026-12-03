@@ -794,17 +794,22 @@ async fn item(
     let expanded = query_value(&uri, "expanded")
         .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "True"));
     if expanded || include.contains("progress") {
-        if let Some((current_time, duration)) = read_progress(&state, item, &identity.id) {
-            let row = state.db.lock().ok().and_then(|db| {
-                db.query_row(
-                    "SELECT watched, hidden_from_continue, updated_at FROM watch_progress WHERE user_id = ?1 AND media_key = ?2",
-                    params![identity.id, item.id],
-                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?)),
-                )
-                .ok()
-            });
-            if let Some((watched, hidden, updated)) = row {
-                response["userProgress"] = media_progress_json(
+        // @rules.audiobookshelf.abs_check_references — the field is
+        // `userMediaProgress` (ABS v2.38.0 LibraryItemController.findOne:
+        // `item.userMediaProgress = req.user.getOldMediaProgress(...)`).
+        // Clients opening an item read this field; absent progress answers
+        // null like the reference implementation.
+        response["userMediaProgress"] = match read_progress(&state, item, &identity.id)
+            .and_then(|(current_time, duration)| {
+                let row = state.db.lock().ok().and_then(|db| {
+                    db.query_row(
+                        "SELECT watched, hidden_from_continue, updated_at FROM watch_progress WHERE user_id = ?1 AND media_key = ?2",
+                        params![identity.id, item.id],
+                        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?)),
+                    )
+                    .ok()
+                });
+                row.map(|(watched, hidden, updated)| media_progress_json(
                     &identity.id,
                     item,
                     current_time,
@@ -816,9 +821,11 @@ async fn item(
                     watched,
                     hidden,
                     updated * 1000,
-                );
-            }
-        }
+                ))
+            }) {
+            Some(progress) => progress,
+            None => Value::Null,
+        };
     }
     Json(response).into_response()
 }

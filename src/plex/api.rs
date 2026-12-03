@@ -1303,6 +1303,7 @@ pub(crate) async fn plex_section_refresh(
             path: None,
             refresh: None,
             assets_only: Some(false),
+            manual: Some(true),
         }),
     )
     .await;
@@ -8987,6 +8988,7 @@ fn schedule_artwork_metadata_scan(state: &AppState, library_id: usize) {
                 path: None,
                 refresh: None,
                 assets_only: Some(false),
+                manual: None,
             }),
         )
         .await;

@@ -4,6 +4,36 @@
 // Sorting lives in the top navbar (@rules.harbinger.library_sort_topbar).
 import { renderItems, bindCardActions } from "./cards.js";
 
+// ---------------------------------------------------------------------------
+// Grid scroll memory
+// ---------------------------------------------------------------------------
+// Opening an item from a grid (photo view, watch page, overview) and coming
+// back must land where the user was scrolling, not at the top of a freshly
+// rebuilt grid. The scroll depth is remembered per grid identity (library +
+// folder + sort — offset excluded, it is derived from the saved depth) and,
+// on return, the lazy pages are re-chained down to that depth first.
+const gridPosKey = (url) => {
+  const params = new URLSearchParams(url.search);
+  params.delete("offset");
+  params.delete("view");
+  return `hb-grid-pos:${url.pathname}|${params.toString()}`;
+};
+const readGridPos = (url) => {
+  try {
+    const pos = JSON.parse(sessionStorage.getItem(gridPosKey(url)) || "null");
+    return Number.isFinite(pos?.y) && pos.y > 0 ? pos : null;
+  } catch (_) {
+    return null;
+  }
+};
+window.__hbGridPosRead = (href) => {
+  try {
+    return readGridPos(new URL(href, location.href));
+  } catch (_) {
+    return null;
+  }
+};
+
 function breadcrumbNav(crumbs) {
   const nav = document.createElement("nav");
   nav.className = "breadcrumb";
@@ -25,7 +55,7 @@ function breadcrumbNav(crumbs) {
   return nav;
 }
 
-function attachInfiniteScroll(root, params, nextOffset) {
+function attachInfiniteScroll(root, params, nextOffset, restoreY) {
   const grid = root.querySelector(".library");
   let sentinel = null;
   let loading = false;
@@ -100,6 +130,20 @@ function attachInfiniteScroll(root, params, nextOffset) {
   };
   setSentinel(nextOffset);
   window.__mplexLibraryInfiniteLoadMore = loadMore;
+  // Returning to a grid with a remembered scroll depth: chain-load the lazy
+  // pages until that depth exists, then land exactly where the user left off.
+  if (restoreY) {
+    (async () => {
+      let guard = 0;
+      while (guard++ < 200 && sentinel?.dataset.nextOffset != null) {
+        if (document.documentElement.scrollHeight >= restoreY + window.innerHeight) break;
+        const before = sentinel.dataset.nextOffset;
+        await loadMore();
+        if (!sentinel?.dataset.nextOffset || sentinel.dataset.nextOffset === before) break;
+      }
+      requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, restoreY)));
+    })();
+  }
   void params;
 }
 
@@ -312,6 +356,9 @@ window.__harbingerRegisterView(
     if (!hasMedia) return null;
     const search = new URLSearchParams(url.search);
     search.delete("view");
+    // Returning to a grid with a saved scroll position: rebuild from the top
+    // so the lazy pages can chain-load down to the saved depth.
+    if (readGridPos(url)) search.delete("offset");
     return "/api/web/library?" + search.toString();
   },
   async (json, url, root) => {
@@ -340,12 +387,42 @@ window.__harbingerRegisterView(
     layout.append(grid);
     root.append(layout);
     document.title = `${json.library.name} · harbinger`;
-    if (json.nextOffset != null) attachInfiniteScroll(root, url, json.nextOffset);
+    const savedPos = readGridPos(url);
+    if (json.nextOffset != null) {
+      attachInfiniteScroll(root, url, json.nextOffset, savedPos?.y ?? null);
+    } else if (savedPos) {
+      requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, savedPos.y)));
+    }
+    // Remember the scroll depth while the grid is visible so returning here
+    // (item page → back, or browser back/forward) lands where the user left
+    // off instead of the top of the grid.
+    let saveTimer = null;
+    const onGridScroll = () => {
+      if (saveTimer) return;
+      saveTimer = setTimeout(() => {
+        saveTimer = null;
+        if (window.scrollY <= 0) return;
+        try {
+          sessionStorage.setItem(gridPosKey(url), JSON.stringify({ y: Math.round(window.scrollY) }));
+        } catch (_) {}
+      }, 250);
+    };
+    window.addEventListener("scroll", onGridScroll, { passive: true });
+    const gridScrollCleanup = () => {
+      window.removeEventListener("scroll", onGridScroll);
+      if (saveTimer) clearTimeout(saveTimer);
+    };
     // The library view owns no document-level state by default; the timeline
     // rail (images sorted by taken date) registers its removal on attach.
-    window.__harbingerViewCleanup = () => {};
+    window.__harbingerViewCleanup = () => {
+      gridScrollCleanup();
+    };
     if (Array.isArray(json.timeline) && json.timeline.length > 1) {
-      window.__harbingerViewCleanup = attachImageTimeline(json.timeline);
+      const railCleanup = attachImageTimeline(json.timeline);
+      window.__harbingerViewCleanup = () => {
+        gridScrollCleanup();
+        railCleanup();
+      };
     }
   },
   { fallbackHtml: true },
