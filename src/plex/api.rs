@@ -6561,7 +6561,17 @@ pub(crate) async fn plex_photo_all(
         .iter()
         .skip(offset)
         .take(end.saturating_sub(offset))
-        .map(|item| plex_photo_json(item, section, &library))
+        .map(|item| {
+            // Photos keep the lightweight photo shape; a video in an `images`
+            // library is a playable video item.
+            if crate::harbinger::images::is_image_item(&item.path) {
+                plex_photo_json(item, section, &library)
+            } else {
+                let mut video = plex_video_json(item, section, &library, None);
+                plex_mark_direct_play(&mut video);
+                video
+            }
+        })
         .collect::<Vec<_>>();
     let mut container =
         plex_library_media_container(&library, section, &uuid, items.len(), offset, total);
@@ -7162,7 +7172,9 @@ pub(crate) async fn plex_item(
     let Some((section, library)) = media_library(&s, &media) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if library.kind == "images" {
+    // Photos get the lightweight photo shape; a video that happens to live in
+    // an `images` library falls through to the (playable) video shape below.
+    if library.kind == "images" && crate::harbinger::images::is_image_item(&media.path) {
         let uuid = plex_library_uuid(&s, &library.name, section);
         let mut container =
             plex_library_media_container(&library, section, &uuid, 1, 0, 1);
@@ -9005,7 +9017,11 @@ pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> 
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if crate::harbinger::images::is_image_library(&library.kind) {
+    // Photo items use the photo artwork path; a video in an `images` library
+    // uses the standard (frame-cover / sidecar) artwork path below.
+    if crate::harbinger::images::is_image_library(&library.kind)
+        && crate::harbinger::images::is_image_item(&media.path)
+    {
         return plex_photo_artwork(&state, &media, filename).await;
     }
     let config_mode = state
@@ -9477,6 +9493,10 @@ pub(crate) fn plex_video_json(
     let rating_key = plex_rating_key(media).to_string();
     let media_type = if library.kind == "tv" {
         "episode"
+    } else if library.kind == "images" {
+        // A video that lives in an `images` library is a standalone video work,
+        // not a photo.
+        "movie"
     } else {
         plex_kind(&library.kind)
     };

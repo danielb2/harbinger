@@ -26,32 +26,50 @@ function breadcrumbNav(crumbs) {
 }
 
 function attachInfiniteScroll(root, params, nextOffset) {
-  let sentinel = root.querySelector("#library-sentinel");
-  const ensureSentinel = () => {
-    if (sentinel) return sentinel;
-    sentinel = document.createElement("div");
-    sentinel.id = "library-sentinel";
-    sentinel.style.cssText = "grid-column:1/-1;height:1px";
-    root.querySelector(".library")?.append(sentinel);
-    return sentinel;
-  };
-  const syncSentinel = (offset) => {
+  const grid = root.querySelector(".library");
+  let sentinel = null;
+  let loading = false;
+  const observer = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) void loadMore();
+    },
+    { rootMargin: "800px 0px" },
+  );
+  // Keep a single sentinel pinned to the bottom of the grid, always connected
+  // to the DOM and observed. (renderItems appends new cards after it, so we
+  // re-append it to the end each time.) When the server reports no more pages
+  // the sentinel is removed and the observer disconnected.
+  const setSentinel = (offset) => {
     if (offset == null) {
-      sentinel?.remove();
-      sentinel = null;
+      if (sentinel) {
+        sentinel.remove();
+        sentinel = null;
+      }
       observer.disconnect();
       return;
     }
-    ensureSentinel().dataset.nextOffset = String(offset);
+    if (!sentinel || !sentinel.isConnected) {
+      if (sentinel) sentinel.remove();
+      sentinel = document.createElement("div");
+      sentinel.id = "library-sentinel";
+      sentinel.style.cssText = "grid-column:1/-1;height:1px";
+      observer.observe(sentinel);
+    }
+    sentinel.dataset.nextOffset = String(offset);
+    grid?.append(sentinel);
   };
-  let loading = false;
   const loadMore = async () => {
     if (loading || !sentinel?.dataset.nextOffset) return;
     loading = true;
     try {
+      // url.searchParams.toString() carries no leading "?", so the fetch URL
+      // gets exactly one. (url.search includes "?", which previously produced
+      // "/api/web/library??library=N&offset=M"; the server then read the query
+      // as "?library=N" — a broken param — fell back to the default library,
+      // and returned no items, so infinite scroll appeared dead.)
       const url = new URL(location.href);
       url.searchParams.set("offset", sentinel.dataset.nextOffset);
-      const response = await fetch("/api/web/library?" + url.search, {
+      const response = await fetch("/api/web/library?" + url.searchParams.toString(), {
         cache: "no-store",
         credentials: "same-origin",
       });
@@ -60,25 +78,15 @@ function attachInfiniteScroll(root, params, nextOffset) {
         return;
       }
       const payload = await response.json();
-      const grid = root.querySelector(".library");
-      const newSentinel = grid?.querySelector("#library-sentinel");
       renderItems(grid, payload.items || []);
-      if (newSentinel) newSentinel.remove();
-      syncSentinel(payload.nextOffset ?? null);
+      setSentinel(payload.nextOffset ?? null);
     } catch (_) {
       window.__mplexShowConnectionLost?.("Could not load more items.");
     } finally {
       loading = false;
     }
   };
-  const observer = new IntersectionObserver(
-    (entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) loadMore();
-    },
-    { rootMargin: "800px 0px" },
-  );
-  syncSentinel(nextOffset);
-  if (sentinel) observer.observe(sentinel);
+  setSentinel(nextOffset);
   window.__mplexLibraryInfiniteLoadMore = loadMore;
   void params;
 }

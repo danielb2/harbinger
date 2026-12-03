@@ -760,6 +760,43 @@ window.addEventListener("keydown", (event) => {
   window.__mplexShellInit = initShell;
   window.__mplexSetTheater = setTheater;
   window.__mplexToggleTheater = () => setTheater(!shell()?.classList.contains("theater-mode"));
+  // Mobile fullscreen: on touch devices the <video> element itself must enter
+  // fullscreen so the OS rotates the screen to the video's orientation — a
+  // container element cannot. iOS uses webkitEnterFullscreen (native
+  // controls); other touch devices use requestFullscreen on the video, with
+  // a temporary `controls` attribute so playback controls stay reachable.
+  const togglePlayerFullscreen = (card) => {
+    const video = card?.querySelector("video");
+    if (document.fullscreenElement || video?.webkitDisplayingFullscreen) {
+      if (video?.webkitExitFullscreen) video.webkitExitFullscreen();
+      else document.exitFullscreen?.();
+      return;
+    }
+    if (video?.webkitEnterFullscreen) {
+      video.webkitEnterFullscreen();
+      return;
+    }
+    const coarsePointer = !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+    if (coarsePointer && video?.requestFullscreen) {
+      if (!video.hasAttribute("controls")) {
+        video.setAttribute("controls", "");
+        video.setAttribute("data-hb-controls", "");
+      }
+      video.requestFullscreen().catch(() => {});
+      return;
+    }
+    card?.requestFullscreen?.().catch(() => video?.requestFullscreen?.());
+  };
+  // Leaving fullscreen: drop the temporary `controls` we added for Android
+  // video-fullscreen so the custom control bar returns.
+  document.addEventListener("fullscreenchange", () => {
+    document
+      .querySelectorAll(".player-card video[data-hb-controls]")
+      .forEach((video) => {
+        video.removeAttribute("data-hb-controls");
+        video.removeAttribute("controls");
+      });
+  });
   document.addEventListener("click", (event) => {
     if (event.target.closest?.(".sidebar-toggle, [data-sidebar-collapse]")) {
       event.preventDefault();
@@ -915,6 +952,59 @@ window.addEventListener("keydown", (event) => {
   }
 
   initShell();
+})();
+
+// Expandable bulk text: any element marked [data-expandable] (a movie
+// synopsis, a book description, or any long text) is truncated to a few
+// hundred characters with a "More"/"Less" toggle so it never takes over the
+// screen. One implementation covers every such element; a MutationObserver
+// wires them as SPA views render them.
+(() => {
+  if (window.__mplexExpandableBound) return;
+  window.__mplexExpandableBound = true;
+  const LIMIT = 280; // characters before the "More" toggle appears
+  const wired = new WeakSet();
+  const truncate = (text, max) => {
+    if (text.length <= max) return text;
+    let cut = text.slice(0, max);
+    const space = cut.lastIndexOf(" ");
+    if (space > max * 0.6) cut = cut.slice(0, space); // break on a word
+    return cut.replace(/\s+$/g, "");
+  };
+  const wire = (el) => {
+    if (!el || wired.has(el)) return;
+    const text = (el.textContent || "").trim();
+    if (text.length <= LIMIT) return; // short enough: leave untouched
+    wired.add(el);
+    el.dataset.expandFull = el.innerHTML; // original markup (may be HTML)
+    el.dataset.expandText = text; // flattened text for the collapsed view
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "read-more-btn";
+    button.setAttribute("aria-expanded", "false");
+    const render = (expanded) => {
+      button.textContent = expanded ? "Less" : "More";
+      button.setAttribute("aria-expanded", String(expanded));
+      el.classList.toggle("is-collapsed", !expanded);
+      if (expanded) el.innerHTML = el.dataset.expandFull;
+      else el.textContent = truncate(text, LIMIT);
+    };
+    button.addEventListener("click", () => render(el.classList.contains("is-collapsed")));
+    el.after(button);
+    render(false); // start collapsed
+  };
+  const wireAll = (root) => (root || document).querySelectorAll("[data-expandable]").forEach(wire);
+  wireAll();
+  new MutationObserver((muts) => {
+    for (const mut of muts) {
+      for (const node of mut.addedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (node.matches?.("[data-expandable]")) wire(node);
+        if (node.querySelector) wireAll(node);
+      }
+    }
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  window.__mplexWireExpandable = () => wireAll();
 })();
 
 // Views that change the library list (settings add/delete) re-read the shell

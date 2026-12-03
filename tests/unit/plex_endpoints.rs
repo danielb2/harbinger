@@ -14193,7 +14193,12 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     assert!(body.contains("class=\"primary-column\""));
     assert!(body.contains("class=\"secondary-rail\""));
     assert!(body.contains("id=\"player-card\""));
-    assert!(body.contains("id=\"stage-mode-badge\""));
+    // The stage overlay (play/pause + "Harbinger Stream" + view-mode badges)
+    // was removed because it sat over the video; the player and its controls
+    // remain.
+    assert!(!body.contains("id=\"stage-mode-badge\""));
+    assert!(!body.contains("stage-overlay"));
+    assert!(!body.contains("Harbinger Stream"));
     assert!(body.contains("id=\"seek-bar\""));
     assert!(body.contains("id=\"time-readout\""));
     assert!(body.contains("data-player-control=\"play-pause\""));
@@ -14216,6 +14221,33 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     assert!(body.contains("window.__mplexToggleTheater"));
     assert!(body.contains("if (isTyping(event.target) || event.metaKey"));
     assert!(body.contains(".app-shell.theater-mode .secondary-rail { order: 4; }"));
+}
+
+#[tokio::test]
+async fn watch_page_synopsis_marks_expandable_bulk_text() {
+    let fixture = fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&play=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    // Long bulk text is expanded/collapsed by the shared expandable-text
+    // component (web/app.js). The server marks the synopsis [data-expandable]
+    // and ships the toggle-button CSS; app.js (always loaded for the web UI)
+    // truncates it and inserts the "More" button.
+    assert!(body.contains("id=\"movie-synopsis\" class=\"compact-synopsis\" data-expandable"));
+    assert!(body.contains(".read-more-btn"));
 }
 
 #[tokio::test]

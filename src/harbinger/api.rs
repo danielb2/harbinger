@@ -169,10 +169,15 @@ body { margin: 0; min-height: 100vh; background: var(--hb-bg-canvas); color: var
 .player-card { overflow: hidden; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: var(--hb-bg-surface); box-shadow: 0 12px 32px rgba(0, 0, 0, .45); }
 .player-stage { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; background: #06080d; }
 .player-stage video { position: relative; z-index: 1; display: block; width: 100%; height: 100%; object-fit: contain; }
-.stage-overlay { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; justify-content: space-between; padding: 12px 14px; pointer-events: none; }
-.stage-top-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.stage-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid rgba(148, 163, 184, .22); border-radius: 999px; color: var(--hb-text); background: rgba(8, 11, 18, .78); font-size: 11px; font-weight: 600; }
 .skip-controls { position: absolute; right: 1rem; bottom: 1rem; z-index: 3; display: flex; gap: .5rem; }
+/* Desktop: the whole player-card enters Web Fullscreen so the custom control
+   bar stays available. Constrain the stage so the controls remain visible. */
+.player-card:fullscreen { border: 0; border-radius: 0; box-shadow: none; background: #06080d; }
+.player-card:fullscreen .player-stage { max-height: calc(100vh - 72px); }
+/* Mobile: only a <video> can enter fullscreen (iOS media-fullscreen / Android
+   element-fullscreen), and the OS rotates the screen to the video's aspect.
+   Fill the viewport and letterbox. */
+video:fullscreen, video:-webkit-full-screen { width: 100vw; height: 100vh; max-width: none; max-height: none; object-fit: contain; background: #000; }
 .player-controls { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px 10px; border-top: 1px solid var(--hb-border); background: var(--hb-bg-surface); }
 .seek-row, .controls-bar { display: flex; align-items: center; gap: 10px; }
 .controls-bar { justify-content: space-between; flex-wrap: wrap; }
@@ -209,6 +214,10 @@ input[type="range"].volume-slider::-webkit-slider-thumb { -webkit-appearance: no
 .action-chip-btn { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 1px solid var(--hb-border); border-radius: 999px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
 .action-chip-btn:hover { border-color: var(--hb-border-strong); background: var(--hb-bg-hover); }
 .compact-synopsis { margin: 0; padding: 8px 10px; border: 1px solid rgba(148, 163, 184, .08); border-radius: var(--hb-radius-sm); color: #cbd5e1; background: rgba(15, 20, 31, .7); font-size: 13px; line-height: 1.5; }
+/* Bulk text marked [data-expandable] is truncated by web/app.js to a few
+   hundred characters; this button (inserted next to the element) expands it. */
+.read-more-btn { margin-top: .35rem; padding: 0; border: 0; background: none; color: var(--hb-accent); font: inherit; font-size: .78rem; font-weight: 600; cursor: pointer; }
+.read-more-btn:hover { text-decoration: underline; }
 .collapsible-drawer { display: none; padding-top: 8px; gap: 12px; flex-wrap: wrap; align-items: flex-end; border-top: 1px solid var(--hb-border); }
 .collapsible-drawer.is-open { display: flex; }
 .drawer-field { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 180px; }
@@ -4849,21 +4858,29 @@ pub(crate) async fn web_client(
             _ => return StatusCode::NOT_FOUND.into_response(),
         }
     }
-    let watch_page = !audiobook_request
-        && selected_relative.is_some()
-        && library_kind
-            .as_deref()
-            .is_some_and(|kind| kind == "movie" || kind == "tv");
-    // Photos get their own detail view (large image, EXIF, map) instead of a
-    // watch page or a folder listing.
-    let image_photo_item = (library_kind.as_deref() == Some("images"))
-        .then(|| selected_relative.as_ref())
-        .flatten()
+    let selected_media = selected_relative
+        .as_ref()
         .and_then(|selected| {
             let path = library_root.join(selected);
             media_index.iter().find(|media| media.path == path)
         })
         .cloned();
+    let selected_is_video = selected_media
+        .as_ref()
+        .is_some_and(|media| crate::harbinger::media_type(&media.path).is_some());
+    // A movie/tv item always gets the watch page; so does a video that happens
+    // to live in an `images` library (handled per-item as a video).
+    let watch_page = !audiobook_request
+        && selected_relative.is_some()
+        && (library_kind
+            .as_deref()
+            .is_some_and(|kind| kind == "movie" || kind == "tv")
+            || selected_is_video);
+    // Photos get their own detail view (large image, EXIF, map) instead of a
+    // watch page or a folder listing. A video in an `images` library is an
+    // actual video item, so it takes the watch page, not the photo view.
+    let image_photo_item = selected_media
+        .filter(|media| crate::harbinger::images::is_image_item(&media.path));
     let mut player_article = String::new();
     let mut watch_audio_summary = TrackSummary::default();
     let mut watch_subtitle_summary = TrackSummary::default();
@@ -4940,6 +4957,11 @@ pub(crate) async fn web_client(
         && !tv_season_view;
 
     let info_panel = if audiobook_detail_item.is_some() {
+        String::new()
+    } else if image_photo_item.is_some() {
+        // A photo's own detail view (large image, EXIF, map) is shown in the
+        // main view; the metadata info panel (title, release date, runtime,
+        // rating) has nothing useful for an image.
         String::new()
     } else if let Some(selected_relative) = selected_relative.as_deref() {
         if tv_episode_info(&library_root, &library_root.join(selected_relative)).is_some() {
@@ -6235,7 +6257,7 @@ pub(crate) async fn web_client(
       <button type="button" id="btn-open-info" class="action-chip-btn info-button" data-info-url="{info_url}" data-skip-markers="{marker_json}"><span>Stream Info</span></button>
     </div>
   </div>
-  <p id="movie-synopsis" class="compact-synopsis">{synopsis}</p>
+  <p id="movie-synopsis" class="compact-synopsis" data-expandable>{synopsis}</p>
 </section>"##,
             title = html(title),
             year = html(&year),
@@ -7241,7 +7263,6 @@ pub(crate) async fn web_client(
       const seekBar = article?.querySelector('#seek-bar');
       const playPauseButton = article?.querySelector("[data-player-control='play-pause']");
       const playButtonText = article?.querySelector('#play-btn-text');
-      const stageStateLabel = article?.querySelector('#stage-state-label');
       const muteButton = article?.querySelector("[data-player-control='mute']");
       const volumeSlider = article?.querySelector('#volume-slider');
       const timeReadout = article?.querySelector('#time-readout');
@@ -7267,7 +7288,6 @@ pub(crate) async fn web_client(
         playPauseButton?.setAttribute("aria-pressed", String(playing));
         playPauseButton?.setAttribute("aria-label", playing ? "Pause" : "Play");
         if (playButtonText) playButtonText.textContent = playing ? "Pause" : "Play";
-        if (stageStateLabel) stageStateLabel.textContent = playing ? "Playing" : "Paused";
         if (muteButton) {{
           muteButton.setAttribute("aria-pressed", String(video.muted));
           muteButton.textContent = video.muted ? "🔇" : "🔊";
@@ -8355,7 +8375,11 @@ pub(crate) async fn web_photo_original(
     let Some((_, library)) = media_library(state, &media) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !crate::harbinger::images::is_image_library(&library.kind) {
+    // Photo originals only; a video in an `images` library streams through the
+    // video route instead.
+    if !crate::harbinger::images::is_image_library(&library.kind)
+        || !crate::harbinger::images::is_image_item(&media.path)
+    {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Ok(bytes) = tokio::fs::read(&media.path).await else {
@@ -9034,12 +9058,6 @@ pub(crate) fn web_client_item(
       {}
       Your browser does not support HTML video. <a href="/web/stream?{}path={}">Open the stream</a>.
       </video>
-      <div class="stage-overlay" aria-hidden="true">
-        <div class="stage-top-row">
-          <span class="stage-badge"><span id="stage-state-label">Paused</span><span aria-hidden="true">•</span><span class="tabular-nums">Harbinger Stream</span></span>
-          <span class="stage-badge" id="stage-mode-badge">Standard View</span>
-        </div>
-      </div>
       <div class="skip-controls" role="group" aria-label="Skip controls"><button type="button" class="skip-intro-button" data-skip-kind="intro" title="Skip to two seconds before the intro ends" aria-label="Skip intro" hidden>Skip Intro</button><button type="button" class="skip-credits-button" data-skip-kind="credits" title="Skip to two seconds before the credits end" aria-label="Skip credits" hidden>Skip Credits</button></div>
     </div>
     <div class="player-controls">
@@ -9246,8 +9264,30 @@ if (!window.__mplexShellBound) {
     if (event.target.closest?.("[data-fullscreen]")) {
       event.preventDefault();
       const card = event.target.closest("[data-fullscreen]").closest(".player-card") || window.document.querySelector(".player-card");
-      if (window.document.fullscreenElement) window.document.exitFullscreen?.();
-      else card?.requestFullscreen?.().catch(() => {});
+      // Mobile: the <video> element itself must enter fullscreen so the OS
+      // rotates to the video's orientation (a container can't). iOS uses
+      // webkitEnterFullscreen; other touch devices use requestFullscreen with
+      // a temporary `controls` attribute for playback controls.
+      const video = card?.querySelector("video");
+      if (window.document.fullscreenElement || video?.webkitDisplayingFullscreen) {
+        if (video?.webkitExitFullscreen) video.webkitExitFullscreen();
+        else window.document.exitFullscreen?.();
+        return;
+      }
+      if (video?.webkitEnterFullscreen) {
+        video.webkitEnterFullscreen();
+        return;
+      }
+      const coarsePointer = !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+      if (coarsePointer && video?.requestFullscreen) {
+        if (!video.hasAttribute("controls")) {
+          video.setAttribute("controls", "");
+          video.setAttribute("data-hb-controls", "");
+        }
+        video.requestFullscreen().catch(() => {});
+        return;
+      }
+      card?.requestFullscreen?.().catch(() => video?.requestFullscreen?.());
       return;
     }
     if (event.target.closest?.("[data-toggle-match]")) {
@@ -9260,6 +9300,16 @@ if (!window.__mplexShellBound) {
         if (open) drawer.querySelector("input")?.focus();
       }
     }
+  });
+  // Leaving fullscreen: drop the temporary `controls` added for Android
+  // video-fullscreen so the custom control bar returns.
+  window.document.addEventListener("fullscreenchange", () => {
+    window.document
+      .querySelectorAll(".player-card video[data-hb-controls]")
+      .forEach((video) => {
+        video.removeAttribute("data-hb-controls");
+        video.removeAttribute("controls");
+      });
   });
   window.document.addEventListener("keydown", event => {
     if (event.key === "Escape") {
@@ -12030,7 +12080,9 @@ fn web_media_type(path: &std::path::Path) -> Option<(&'static str, &'static str)
 fn web_library_media_type(kind: Option<&str>, include_audio: bool, path: &std::path::Path) -> bool {
     match kind {
         Some(kind) if crate::harbinger::images::is_image_library(kind) => {
-            crate::harbinger::images::image_media_type(path).is_some()
+            // An `images` library accepts image files and video containers;
+            // per-item type is decided downstream.
+            crate::harbinger::images::image_media_type(path).is_some() || media_type(path).is_some()
         }
         _ => web_media_type(path).is_some()
             && (include_audio || media_type(path).is_some()),
@@ -12680,10 +12732,16 @@ fn media_card_json(
         .then(|| format!("folder={folder_index}&"))
         .unwrap_or_default();
     let tv = library.kind == "tv";
-    // Photos carry their library in the URL so the page chrome (active
-    // sidebar library) resolves the image library instead of falling back to
-    // Home. Item pages are server-rendered, so the library view does not
-    // claim them.
+    // Per-item: an item in an `images` library is a photo only if it is an
+    // actual image file; a video living there is a normal media item (watch
+    // page, progress, cross-references) rather than a photo. This drives the
+    // card *kind* and its photo-specific fields.
+    let is_photo = crate::harbinger::images::is_image_library(&library.kind)
+        && crate::harbinger::images::is_image_item(&media.path);
+    // The item *href* carries its library for anything in an `images` library
+    // (photo or video) so the page chrome resolves the image library in the
+    // sidebar instead of falling back to Home. Item pages are server-rendered,
+    // so the library view does not claim them.
     let images = crate::harbinger::images::is_image_library(&library.kind);
     let href = if tv {
         format!(
@@ -12737,7 +12795,7 @@ fn media_card_json(
         })
         .or_else(|| title_year(&title))
         .or_else(|| title_year(&media.title));
-    let is_image = crate::harbinger::images::is_image_library(&library.kind);
+    let is_image = is_photo;
     let (subtitle, details) = if tv {
         tv_episode_card_labels(root, &media.path, metadata)
     } else if is_image {

@@ -1572,13 +1572,24 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
         .get::<SuppressHttpResponseLog>()
         .is_none()
     {
-        if noisy {
+        let latency_ms = started.elapsed().as_millis();
+        // A slow request stands out at warn level so it is easy to spot in
+        // the log without grepping for large latency numbers.
+        if latency_ms > 2_000 {
+            warn!(
+                tag,
+                event = "http_response",
+                id = request_id,
+                status = response.status().as_u16(),
+                latency_ms,
+            );
+        } else if noisy {
             debug!(
                 tag,
                 event = "http_response",
                 id = request_id,
                 status = response.status().as_u16(),
-                latency_ms = started.elapsed().as_millis()
+                latency_ms,
             );
         } else {
             info!(
@@ -1586,7 +1597,7 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
                 event = "http_response",
                 id = request_id,
                 status = response.status().as_u16(),
-                latency_ms = started.elapsed().as_millis()
+                latency_ms,
             );
         }
     }
@@ -2273,12 +2284,21 @@ pub(crate) async fn scan_library_inventory(
         if let Err(error) = crate::harbinger::images::reconcile_sync_assets(&state) {
             warn!(library = %library.name, %error, "image sync reconcile failed");
         }
-        let index_items: Vec<Media> = media_snapshot(&state)
+        let snapshot = media_snapshot(&state);
+        let index_items: Vec<Media> = snapshot
             .iter()
             .filter(|media| belongs_to_library(media))
             .cloned()
             .collect();
         crate::harbinger::images::spawn_image_indexing(state.clone(), index_items);
+        // Videos in an `images` library have no image dimensions/EXIF, so the
+        // image indexer skips them; they still need frame covers for artwork.
+        let video_items: Vec<Media> = snapshot
+            .iter()
+            .filter(|media| belongs_to_library(media) && media_type(&media.path).is_some())
+            .cloned()
+            .collect();
+        crate::plex::api::spawn_frame_cover_warmup(state.clone(), video_items);
     } else {
         // Video libraries: pre-generate the small frame covers used as
         // cover-art fallback, so the first browse never triggers ffmpeg.

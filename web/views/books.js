@@ -217,6 +217,9 @@ window.__harbingerRegisterView(
     const description = document.createElement("div");
     description.className = "book-description";
     description.id = "overview-description";
+    // Long descriptions are truncated with a "More" toggle by the shared
+    // expandable-text component (web/app.js); it adds the button itself.
+    description.setAttribute("data-expandable", "");
     const rawDescription = json.description || "";
     // Provider descriptions may carry HTML; the server sanitizes it into
     // `descriptionHtml`. Plain text keeps the paragraph-split rendering.
