@@ -5502,10 +5502,15 @@ async fn web_and_plex_clients_share_subtitle_selection() {
     assert!(web_player.contains("class=\"translation-progress sr-only\""));
     assert!(web_player.contains("new WebSocket(subtitleSocketUrl)"));
     assert!(!web_player.contains("setInterval(syncSubtitleSelection, 3000)"));
+    // The shared page script (sentinel infinite scroll, card behavior) is
+    // embedded in every web page — and it no longer runs a 5s auto-refresh:
+    // a timer started by a swapped-in item page outlived that page and
+    // re-rendered the live grid from server HTML (orphan-timer snap).
     assert!(web_player.contains(
-        "const hasPlayer = Boolean(current?.querySelector(\"video[data-progress-path], [data-audiobook-player]\"))"
+        "const infiniteSentinel = window.document.querySelector('#library-sentinel')"
     ));
-    assert!(web_player.contains("const hasAudiobookPlayback ="));
+    assert!(web_player.contains("const loadMoreLibrary = async () => {"));
+    assert!(!web_player.contains("setInterval(refreshLibrary, 5000)"));
 
     let plex_selection = send(
         &fixture.app,

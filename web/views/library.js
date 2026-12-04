@@ -55,13 +55,14 @@ function breadcrumbNav(crumbs) {
   return nav;
 }
 
-function attachInfiniteScroll(root, params, nextOffset, restoreY) {
+function attachInfiniteScroll(root, gridParams, nextOffset, restoreY) {
   const grid = root.querySelector(".library");
   let sentinel = null;
   let loading = false;
+  let alive = true;
   const observer = new IntersectionObserver(
     (entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) void loadMore();
+      if (alive && entries.some((entry) => entry.isIntersecting)) void loadMore();
     },
     { rootMargin: "800px 0px" },
   );
@@ -101,17 +102,17 @@ function attachInfiniteScroll(root, params, nextOffset, restoreY) {
     reobserveSentinel();
   };
   const loadMore = async () => {
-    if (loading || !sentinel?.dataset.nextOffset) return;
+    if (!alive || loading || !sentinel?.dataset.nextOffset) return;
     loading = true;
     try {
-      // url.searchParams.toString() carries no leading "?", so the fetch URL
-      // gets exactly one. (url.search includes "?", which previously produced
-      // "/api/web/library??library=N&offset=M"; the server then read the query
-      // as "?library=N" — a broken param — fell back to the default library,
-      // and returned no items, so infinite scroll appeared dead.)
-      const url = new URL(location.href);
-      url.searchParams.set("offset", sentinel.dataset.nextOffset);
-      const response = await fetch("/api/web/library?" + url.searchParams.toString(), {
+      // The grid's identity (library + folder + sort) was captured when this
+      // view attached. Rebuilding it from location.href is wrong: by the time
+      // a paged fetch fires the user may have navigated (photo view, back,
+      // home) and a context-less `?offset=N` falls back to the default
+      // library — appending another grid's items into this one.
+      const search = new URLSearchParams(gridParams);
+      search.set("offset", sentinel.dataset.nextOffset);
+      const response = await fetch("/api/web/library?" + search.toString(), {
         cache: "no-store",
         credentials: "same-origin",
       });
@@ -132,19 +133,30 @@ function attachInfiniteScroll(root, params, nextOffset, restoreY) {
   window.__mplexLibraryInfiniteLoadMore = loadMore;
   // Returning to a grid with a remembered scroll depth: chain-load the lazy
   // pages until that depth exists, then land exactly where the user left off.
+  // The grid stays hidden while the pages load so the top of the grid never
+  // flashes before the jump to the saved depth.
   if (restoreY) {
+    grid.style.visibility = "hidden";
     (async () => {
       let guard = 0;
-      while (guard++ < 200 && sentinel?.dataset.nextOffset != null) {
+      while (alive && guard++ < 200 && sentinel?.dataset.nextOffset != null) {
         if (document.documentElement.scrollHeight >= restoreY + window.innerHeight) break;
         const before = sentinel.dataset.nextOffset;
         await loadMore();
         if (!sentinel?.dataset.nextOffset || sentinel.dataset.nextOffset === before) break;
       }
+      if (!alive) return;
+      grid.style.visibility = "";
       requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, restoreY)));
     })();
   }
-  void params;
+  // The next in-page navigation calls this: cancel pending loads so a stale
+  // restore loop can't keep firing fetches (or appends) after the grid is
+  // gone.
+  return () => {
+    alive = false;
+    observer.disconnect();
+  };
 }
 
 // Image grids sorted by taken date get a Google Photos-style year rail on
@@ -160,7 +172,7 @@ function attachInfiniteScroll(root, params, nextOffset, restoreY) {
 // against a live screenshot — the rail appears on scroll, years are marked
 // with labels and dots, and the current position shows "Jun 2021" in bold
 // with a blue underline.)
-function attachImageTimeline(timeline) {
+function attachImageTimeline(timeline, gridParams) {
   // timeline: [{year, month, offset, count, label}] newest first.
   const total = timeline.reduce((sum, month) => sum + month.count, 0);
   const currentOffset = Number(new URLSearchParams(location.search).get("offset") || 0);
@@ -272,10 +284,13 @@ function attachImageTimeline(timeline) {
   };
   const jump = (index) => {
     const point = timeline[Math.min(timeline.length - 1, Math.max(0, index))];
-    const url = new URL(location.href);
-    url.searchParams.set("sort", "published");
-    url.searchParams.set("offset", String(point.offset));
-    window.__mplexNavigate?.(url.pathname + url.search);
+    // Jump within THIS grid: rebuild from its captured identity (library +
+    // folder) so the month offset lands on the right grid, not the default
+    // library.
+    const search = new URLSearchParams(gridParams);
+    search.set("sort", "published");
+    search.set("offset", String(point.offset));
+    window.__mplexNavigate?.("/?" + search.toString());
   };
   const showBubble = (clientY, index) => {
     bubble.textContent = timeline[index].label;
@@ -387,9 +402,16 @@ window.__harbingerRegisterView(
     layout.append(grid);
     root.append(layout);
     document.title = `${json.library.name} · harbinger`;
+    // The grid's fetch identity: exactly the query the user had (library +
+    // folder + sort). Every paged fetch and timeline jump on this view
+    // rebuilds from this — never from a later location.href.
+    const gridParams = new URLSearchParams(url.search);
+    gridParams.delete("view");
+    gridParams.delete("offset");
     const savedPos = readGridPos(url);
+    let infiniteCleanup = null;
     if (json.nextOffset != null) {
-      attachInfiniteScroll(root, url, json.nextOffset, savedPos?.y ?? null);
+      infiniteCleanup = attachInfiniteScroll(root, gridParams, json.nextOffset, savedPos?.y ?? null);
     } else if (savedPos) {
       requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, savedPos.y)));
     }
@@ -416,11 +438,13 @@ window.__harbingerRegisterView(
     // rail (images sorted by taken date) registers its removal on attach.
     window.__harbingerViewCleanup = () => {
       gridScrollCleanup();
+      infiniteCleanup?.();
     };
     if (Array.isArray(json.timeline) && json.timeline.length > 1) {
-      const railCleanup = attachImageTimeline(json.timeline);
+      const railCleanup = attachImageTimeline(json.timeline, gridParams);
       window.__harbingerViewCleanup = () => {
         gridScrollCleanup();
+        infiniteCleanup?.();
         railCleanup();
       };
     }

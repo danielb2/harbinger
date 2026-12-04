@@ -422,10 +422,6 @@ const applyPage = (html, responseUrl, options) => {
     target.setAttribute(attribute.name, attribute.value);
   });
   target.innerHTML = incoming.innerHTML;
-  if (!target.querySelector(".library") && window.__mplexLibraryRefreshTimer) {
-    clearInterval(window.__mplexLibraryRefreshTimer);
-    window.__mplexLibraryRefreshTimer = null;
-  }
 
   const incomingShell = parsed.querySelector(".app-shell");
   const shell = shellElement();

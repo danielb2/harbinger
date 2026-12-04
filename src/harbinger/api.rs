@@ -7704,55 +7704,10 @@ pub(crate) async fn web_client(
       video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + offset));
       }});
     }}
-    window.__mplexInfiniteLibrary = Boolean(window.document.querySelector('#library-sentinel'));
-    let refreshing = false;
-    async function refreshLibrary() {{
-      if (refreshing) return;
-      if (window.__mplexInfiniteLibrary) return;
-      if (window.document.visibilityState !== "visible") return;
-      refreshing = true;
-      try {{
-        const response = await fetch(window.location.href, {{ cache: "no-store", headers: {{ "X-Harbinger-View": "1" }} }});
-        if (!response.ok) {{
-          window.__mplexShowConnected?.();
-          if (response.status === 404) {{
-            clearInterval(window.__mplexLibraryRefreshTimer);
-            window.__mplexLibraryRefreshTimer = null;
-          }}
-          return;
-        }}
-        window.__mplexShowConnected?.();
-        const document = new DOMParser().parseFromString(await response.text(), "text/html");
-        const current = window.document.querySelector(".library");
-        const next = document.querySelector(".library");
-        const hasPlaybackState = [...window.document.querySelectorAll("video")]
-          .some(video => !video.paused && !video.ended || video.currentTime > 0);
-        const hasPlayer = Boolean(current?.querySelector("video[data-progress-path], [data-audiobook-player]"));
-        const hasAudiobookPlayback = [...window.document.querySelectorAll(".audiobook-audio")]
-          .some(audio => !audio.paused || audio.currentTime > 0);
-        if (!hasPlaybackState && !hasPlayer && !hasAudiobookPlayback && current && next && current.innerHTML !== next.innerHTML) {{
-          const currentCards = [...current.children];
-          const nextCards = [...next.children];
-          if (currentCards.length !== nextCards.length) {{
-            current.replaceWith(next);
-          }} else {{
-            nextCards.forEach((nextCard, index) => {{
-              const currentCard = currentCards[index];
-              if (currentCard && currentCard.outerHTML !== nextCard.outerHTML) {{
-                currentCard.replaceWith(nextCard);
-              }}
-            }});
-          }}
-          window.__mplexSelectedVideo = null;
-        }}
-      }} catch (_) {{
-        window.__mplexShowConnectionLost?.("Lost connection to Harbinger.");
-      }} finally {{
-        refreshing = false;
-      }}
-    }}
-    if (window.__mplexLibraryRefreshTimer) clearInterval(window.__mplexLibraryRefreshTimer);
-    window.__mplexLibraryRefreshTimer = setInterval(refreshLibrary, 5000);
+    // No automatic grid refresh here: the SPA owns live grid updates, and a
+    // refresh timer started by a swapped-in page (photo view, item pages)
+    // outlives that page and re-renders the live grid from server HTML on its
+    // next tick — the orphan-timer snap regression.
     const infiniteSentinel = window.document.querySelector('#library-sentinel');
     if (infiniteSentinel) {{
       let infiniteLoading = false;
@@ -11794,10 +11749,6 @@ async function navigateMplex(url, addHistory, restoreScroll) {
   }
   const parsed = new DOMParser().parseFromString(await response.text(), "text/html");
   if (sequence !== navigationSequence) return;
-  if (!parsed.querySelector(".library") && window.__mplexLibraryRefreshTimer) {
-    clearInterval(window.__mplexLibraryRefreshTimer);
-    window.__mplexLibraryRefreshTimer = null;
-  }
   const scripts = [...parsed.body.querySelectorAll("script")].map(script => script.textContent || "");
   parsed.body.querySelectorAll("script").forEach(script => script.remove());
   document.title = parsed.title;
