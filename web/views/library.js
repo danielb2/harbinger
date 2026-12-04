@@ -34,6 +34,38 @@ window.__hbGridPosRead = (href) => {
   }
 };
 
+// Session-lifetime memory of rendered grids, keyed by grid identity. Returning
+// to a grid (item → back, back/forward) re-attaches the exact previous state —
+// the already-loaded cards plus the scroll depth — instead of re-fetching,
+// re-chaining pages, and yanking the scroll into place. Back means previous
+// browser state; the fetch-and-restore dance is only the cold path (first
+// visit, or after a reload).
+const gridCache = new Map();
+
+// Shared scroll-depth saver for the fresh and cached grid paths: writes the
+// depth to sessionStorage (survives reloads) and, when the grid is cached,
+// keeps the entry's depth live so a re-attach lands precisely.
+const makeScrollSaver = (url, entry) => {
+  let timer = null;
+  const onScroll = () => {
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (window.scrollY <= 0) return;
+      const y = Math.round(window.scrollY);
+      if (entry) entry.scrollY = y;
+      try {
+        sessionStorage.setItem(gridPosKey(url), JSON.stringify({ y }));
+      } catch (_) {}
+    }, 250);
+  };
+  window.addEventListener("scroll", onScroll, { passive: true });
+  return () => {
+    window.removeEventListener("scroll", onScroll);
+    if (timer) clearTimeout(timer);
+  };
+};
+
 function breadcrumbNav(crumbs) {
   const nav = document.createElement("nav");
   nav.className = "breadcrumb";
@@ -150,12 +182,22 @@ function attachInfiniteScroll(root, gridParams, nextOffset, restoreY) {
       requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, restoreY)));
     })();
   }
-  // The next in-page navigation calls this: cancel pending loads so a stale
-  // restore loop can't keep firing fetches (or appends) after the grid is
-  // gone.
-  return () => {
-    alive = false;
-    observer.disconnect();
+  // The next in-page navigation calls `cleanup`: cancel pending loads so a
+  // stale restore loop can't keep firing fetches (or appends) after the grid
+  // is gone. `reattach` revives a cached grid (back navigation): its DOM and
+  // sentinel come back with it, and the observer re-evaluates.
+  return {
+    cleanup: () => {
+      alive = false;
+      observer.disconnect();
+    },
+    reattach: () => {
+      alive = true;
+      if (sentinel?.isConnected) {
+        observer.unobserve(sentinel);
+        observer.observe(sentinel);
+      }
+    },
   };
 }
 
@@ -378,6 +420,40 @@ window.__harbingerRegisterView(
     return "/api/web/library?" + search.toString();
   },
   async (json, url, root) => {
+    const explicitOffset = url.searchParams.has("offset");
+    const identity = gridPosKey(url);
+    // Previous-state fast path: returning to a bare grid we already rendered
+    // re-attaches that exact DOM and scroll depth — no fetch, no page
+    // chaining, no scroll yank. (An explicit `offset` is an intentional new
+    // position and never hits the cache.)
+    const hit = explicitOffset ? null : gridCache.get(identity);
+    if (hit) {
+      root.replaceChildren();
+      bindCardActions();
+      root.append(hit.layout);
+      document.title = hit.title;
+      hit.infinite?.reattach();
+      const stopSaving = makeScrollSaver(url, hit);
+      let railCleanup = null;
+      if (hit.timeline?.length > 1) {
+        railCleanup = attachImageTimeline(hit.timeline, hit.params);
+      }
+      // The cached grid itself outlives navigation; only its document-level
+      // listeners (scroll saver, rail) are released on the next view.
+      window.__harbingerViewCleanup = () => {
+        stopSaving();
+        railCleanup?.();
+      };
+      // Hand the scroll position to the navigation core (it runs after this
+      // renderer, so its own post-render scrollTo would otherwise win with 0).
+      window.__mplexViewScroll = hit.scrollY || 0;
+      requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, hit.scrollY || 0)));
+      return;
+    }
+    // A month jump renders a different vantage point: the cached state for
+    // this grid is stale from now on.
+    if (explicitOffset) gridCache.delete(identity);
+
     root.replaceChildren();
     bindCardActions();
     const layout = document.createElement("div");
@@ -413,43 +489,43 @@ window.__harbingerRegisterView(
     // explicit `offset` — a timeline month jump or deep link — wins over the
     // remembered depth, or clicking a month would just re-apply the old
     // scroll position.
-    const savedPos = url.searchParams.has("offset") ? null : readGridPos(url);
-    let infiniteCleanup = null;
+    const savedPos = explicitOffset ? null : readGridPos(url);
+    // The previous-state cache entry (bare grid URLs only): the rendered
+    // layout, timeline, fetch identity, and — kept live by the scroll saver —
+    // the depth the user last stood at.
+    let entry = null;
+    if (!explicitOffset && json.items?.length) {
+      entry = {
+        layout,
+        title: document.title,
+        timeline: Array.isArray(json.timeline) ? json.timeline : null,
+        params: gridParams,
+        infinite: null,
+        scrollY: savedPos?.y || 0,
+      };
+      if (gridCache.size >= 3) gridCache.delete(gridCache.keys().next().value);
+      gridCache.set(identity, entry);
+    }
+    const stopSaving = makeScrollSaver(url, entry);
+    let infinite = null;
     if (json.nextOffset != null) {
-      infiniteCleanup = attachInfiniteScroll(root, gridParams, json.nextOffset, savedPos?.y ?? null);
+      infinite = attachInfiniteScroll(root, gridParams, json.nextOffset, savedPos?.y ?? null);
+      if (entry) entry.infinite = infinite;
     } else if (savedPos) {
+      window.__mplexViewScroll = savedPos.y;
       requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, savedPos.y)));
     }
-    // Remember the scroll depth while the grid is visible so returning here
-    // (item page → back, or browser back/forward) lands where the user left
-    // off instead of the top of the grid.
-    let saveTimer = null;
-    const onGridScroll = () => {
-      if (saveTimer) return;
-      saveTimer = setTimeout(() => {
-        saveTimer = null;
-        if (window.scrollY <= 0) return;
-        try {
-          sessionStorage.setItem(gridPosKey(url), JSON.stringify({ y: Math.round(window.scrollY) }));
-        } catch (_) {}
-      }, 250);
-    };
-    window.addEventListener("scroll", onGridScroll, { passive: true });
-    const gridScrollCleanup = () => {
-      window.removeEventListener("scroll", onGridScroll);
-      if (saveTimer) clearTimeout(saveTimer);
-    };
     // The library view owns no document-level state by default; the timeline
     // rail (images sorted by taken date) registers its removal on attach.
     window.__harbingerViewCleanup = () => {
-      gridScrollCleanup();
-      infiniteCleanup?.();
+      stopSaving();
+      infinite?.cleanup();
     };
     if (Array.isArray(json.timeline) && json.timeline.length > 1) {
       const railCleanup = attachImageTimeline(json.timeline, gridParams);
       window.__harbingerViewCleanup = () => {
-        gridScrollCleanup();
-        infiniteCleanup?.();
+        stopSaving();
+        infinite?.cleanup();
         railCleanup();
       };
     }

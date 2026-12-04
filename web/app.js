@@ -593,7 +593,11 @@ const navigate = async (
         }
         updateChrome(pageUrl);
         if (push) history.pushState({ scrollY: 0 }, "", pageUrl);
-        const scrollTop = options_scrollTop(restoreScroll, keepScroll, scrollY);
+        // A rendered view may own the scroll position (grid previous-state
+        // restore); otherwise the navigation options decide.
+        const viewScroll = window.__mplexViewScroll;
+        delete window.__mplexViewScroll;
+        const scrollTop = viewScroll ?? options_scrollTop(restoreScroll, keepScroll, scrollY);
         requestAnimationFrame(() =>
           requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
         );
