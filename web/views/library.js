@@ -371,9 +371,10 @@ window.__harbingerRegisterView(
     if (!hasMedia) return null;
     const search = new URLSearchParams(url.search);
     search.delete("view");
-    // Returning to a grid with a saved scroll position: rebuild from the top
-    // so the lazy pages can chain-load down to the saved depth.
-    if (readGridPos(url)) search.delete("offset");
+    // An explicit `offset` in the URL is an intentional position (timeline
+    // month jump, deep link) and is always honored. A bare grid URL is the
+    // back-navigation case: it rebuilds from the top so the renderer can
+    // chain-load down to the user's saved scroll depth.
     return "/api/web/library?" + search.toString();
   },
   async (json, url, root) => {
@@ -408,7 +409,11 @@ window.__harbingerRegisterView(
     const gridParams = new URLSearchParams(url.search);
     gridParams.delete("view");
     gridParams.delete("offset");
-    const savedPos = readGridPos(url);
+    // Scroll restore only applies to a bare grid URL (back navigation). An
+    // explicit `offset` — a timeline month jump or deep link — wins over the
+    // remembered depth, or clicking a month would just re-apply the old
+    // scroll position.
+    const savedPos = url.searchParams.has("offset") ? null : readGridPos(url);
     let infiniteCleanup = null;
     if (json.nextOffset != null) {
       infiniteCleanup = attachInfiniteScroll(root, gridParams, json.nextOffset, savedPos?.y ?? null);
