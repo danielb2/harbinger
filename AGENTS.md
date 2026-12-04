@@ -4,36 +4,64 @@ Project guidance for `harbinger`: the target is a 100% drop-in replacement for P
 
 ## Essential rules
 
-- Follow DRY principles across UI components, markup, styles, route behavior, data transformations, validation, media logic, code architecture, and code-reuse. Home and Library presentation should share implementations where sensible. This way we minimize bugs from having a well-tested code path, not multiple.
+Each rule follows the standard format: a `- name: requirement` bullet with an indented `Verify:` line; names are stable `snake_case` identifiers and must not collide with names in `rules/`.
+
+- dry: follow DRY principles across UI components, markup, styles, route behavior, data transformations, validation, media logic, file and protocol handling, code architecture, and code-reuse. A behavior served from two surfaces (SPA view and server-rendered page, Home and Library presentation) must share one implementation where sensible — one well-tested code path, not copies; a second implementation of existing behavior is a defect, not convenience.
+  - Verify: new code reuses existing shared components, helpers, scripts, and routes; before adding logic, search for an existing implementation of the same behavior; a diff for a second surface points at the shared implementation instead of duplicating markup, scripts, or handlers.
 
 - progress_checklist: use the `progress-checklist` skill for any multi-step task. Start with a Markdown checklist where every item is unchecked (`[ ]`), keep it visible as work proceeds, tick each item off (`[x]`) in the next progress update after it is completed, and explicitly state what is being worked on now. Do not pre-check items, and do not only show a fully checked list at the end.
   - Verify: progress responses show the checklist evolving from unchecked to checked; each completed item is ticked in the update after completion; the final response has the fully checked list.
 
-- Never expand scope beyond what the user requested. Make only changes needed to fulfill the request; do not add adjacent features, cleanup, or speculative improvements. If broader work seems necessary, explain why and ask before proceeding.
+- no_scope_creep: never expand scope beyond what the user requested. Make only changes needed to fulfill the request; do not add adjacent features, cleanup, or speculative improvements. If broader work seems necessary, explain why and ask before proceeding.
+  - Verify: a diff for a request contains only the changes that request needs; any extra change is absent or preceded by an explicit user request in the conversation.
 
-- Read the named rules for a user-facing feature before changing it. Treat their requirements and `Verify:` checks as contracts; tests and implementation details verify those requirements but do not redefine them. If a proposed implementation conflicts with a rule, preserve the rule and find another implementation. Record regressions as regressions.
+- rules_are_contracts: read the named rules for a user-facing feature before changing it. Treat their requirements and `Verify:` checks as contracts; tests and implementation details verify those requirements but do not redefine them. If a proposed implementation conflicts with a rule, preserve the rule and find another implementation. Record regressions as regressions, naming the violated rule.
+  - Verify: a plan names the rules it touches before code changes; an implementation that conflicts with a rule changes the implementation, not the rule; a regression is reported as a regression with the rule it violates named.
 
-- Read relevant code and current Plex request traces before changing behavior.
-- Match log sources to the client the user is currently using. If a needed trace requires the user to reproduce an action or switch clients, state the exact action and why before asking; never assume a stale client log represents the current behavior.
-- When investigating a regression, inspect Git history before changing behavior. Find the commit that introduced the failure and the last known-good behavior, compare their code and tests with current logs/traces, and preserve the previously working contract. Do not change tests merely to make a regression pass.
-- Each client protocol (Plex, Jellyfin, Audiobookshelf) is its own service on its own listener with its own route tree and DTOs. Never serve one protocol's routes or response shapes on another protocol's listener, and never branch Plex behavior on Jellyfin requests. Jellyfin support is additional, not a modification of the Plex surface.
+- read_before_change: read the relevant code and current Plex request traces before changing behavior.
+  - Verify: a behavior change is preceded by reading the relevant code paths and the current client trace; the change cites what was read instead of guessing.
+
+- match_log_to_client: match log sources to the client the user is currently using. If a needed trace requires the user to reproduce an action or switch clients, state the exact action and why before asking; never assume a stale client log represents the current behavior.
+  - Verify: a diagnosis cites traces from the client under test; when a fresh trace is needed, the reply names the exact client and action to reproduce.
+
+- regression_via_git: when investigating a regression, inspect Git history before changing behavior. Find the commit that introduced the failure and the last known-good behavior, compare their code and tests with current logs/traces, and preserve the previously working contract. Do not change tests merely to make a regression pass.
+  - Verify: a regression fix names the commit that introduced the failure (from `git log`/`git blame`) and the last known-good behavior; the diff does not edit a previously passing test to make a failing one pass.
+
+- protocol_isolation: each client protocol (Plex, Jellyfin, Audiobookshelf) is its own service on its own listener with its own route tree and DTOs. Never serve one protocol's routes or response shapes on another protocol's listener, and never branch Plex behavior on Jellyfin requests. Jellyfin support is additional, not a modification of the Plex surface.
   - Verify: the Plex listener serves only Plex routes and Plex response shapes; each other protocol has its own listener and route tree; a Jellyfin request never changes a Plex response.
-- Before implementing or changing any Plex API behavior, consult the official PMS API documentation at https://developer.plex.tv/pms and verify the operation, parameters, response formats, and status codes. Do not rely on request traces or assumptions in place of the documentation. If the documentation does not specify a detail or is unavailable, state that clearly and use current request traces and a reference PMS or compatible implementation where available; do not present an inference as documented behavior. Validate client-visible behavior, including the full item menus, against Plex clients; do not infer parity from route tests alone.
-- For Plex webhooks, also consult the official support article at https://support.plex.tv/articles/115002267687-webhooks/ and inspect current Plex client traces before implementation. Webhook destination management is account-level; verify the account API behavior against traces and a compatible implementation when the PMS API reference does not document it. Do not replace existing Plex webhook destinations with an unrelated local URL list.
-- Playback is a core requirement: support direct play, direct stream/remux, and transcoding when a Plex client requires it.
-- Prefer portable in-process Rust libraries for media work where practical. FFmpeg-backed libraries and bundled `ffmpeg`/`ffprobe` binaries are acceptable for now; Docker and other supported distributions must provide the versions Harbinger uses.
-- Keep platform support in mind when selecting media libraries and features. Do not make one operating system's hardware decoder mandatory.
-- Preserve original-file serving and seeking when a client can play the source directly. Transcoding must be selected from client capabilities and media metadata, not used as a blanket path.
-- Keep shared file handling and media logic reusable. Avoid duplicated protocol responses, route behavior, or UI implementations.
+
+- pms_docs_first: before implementing or changing any Plex API behavior, consult the official PMS API documentation at https://developer.plex.tv/pms and verify the operation, parameters, response formats, and status codes — check the official API for a solution rather than guessing from logs. Do not rely on request traces or assumptions in place of the documentation; where the documentation does not specify a detail or is unavailable, state that clearly and use current request traces plus reference implementations (https://github.com/debridmediamanager/rex, https://github.com/braedonsaunders/ether/, https://github.com/edde746/plezy) without presenting an inference as documented behavior. Validate client-visible behavior, including the full item menus, against Plex clients; do not infer parity from route tests alone.
+  - Verify: a Plex API change cites the PMS operation, parameters, and status codes; where the docs are silent the reply says so and names the trace or reference implementation used; client-visible behavior, including item menus, is validated against a Plex client rather than route tests alone.
+
+- plex_webhooks_reference: for Plex webhooks, also consult the official support article at https://support.plex.tv/articles/115002267687-webhooks/ and inspect current Plex client traces before implementation. Webhook destination management is account-level; verify the account API behavior against traces and a compatible implementation when the PMS API reference does not document it. Do not replace existing Plex webhook destinations with an unrelated local URL list.
+  - Verify: webhook work cites the support article and current client traces; account-level destination behavior is verified against traces; existing destinations are preserved, not swapped for a local URL list.
+
+- playback_core: playback is a core requirement: support direct play, direct stream/remux, and transcoding when a Plex client requires it, selecting the mode from client capabilities and media metadata — transcoding is never a blanket path. Preserve original-file serving and seeking when a client can play the source directly.
+  - Verify: direct play, direct stream/remux, and transcode each work for a client that requests them; a directly playable source is served and seeked from the original file without re-encoding; a change that removes or degrades a mode is called out explicitly.
+
+- portable_media_libs: prefer portable in-process Rust libraries for media work where practical. FFmpeg-backed libraries and bundled `ffmpeg`/`ffprobe` binaries are acceptable for now; Docker and other supported distributions must provide the versions Harbinger uses.
+  - Verify: a new media dependency is an in-process Rust crate or the bundled `ffmpeg`/`ffprobe`; the Docker and distribution story provides the required version; no external service is made a hard dependency.
+
+- cross_platform_decoding: keep platform support in mind when selecting media libraries and features. Do not make one operating system's hardware decoder mandatory.
+  - Verify: a new decode or feature path has a fallback for the other supported platforms or documents its platform constraint; no hot path requires one OS's hardware decoder.
+
 - no_request_storms: one page render, API request, or background pass must not fan out into hundreds of blocking operations or follow-up requests. Large libraries are the normal case. Batch database reads, cache or key per-request lookups instead of canonicalizing or reading files per item, return catalog data without waiting for a cold rebuild on hot paths, keep synchronous filesystem, FFmpeg, DNS, and network work off Tokio workers (`tokio::fs`/`tokio::process` or `spawn_blocking`), and bound concurrency for expensive work. Never make an unrelated endpoint (such as the dashboard metrics feed) wait on library-size work.
   - Verify: open a library with hundreds of items and confirm the page, the metrics feed, and unrelated pages stay responsive; confirm a cold restart stays responsive while catalog and artwork work runs in the background; profile a render to show it does not perform O(items) sidecar reads, per-item `canonicalize` calls, whole-catalog clones, or unbounded child requests.
-- Add or update tests for behavior changes, including success and failure paths. Keep the Plex endpoint inventory and route tests in sync with the official API documentation.
-- Treat `tests/unit/plex_regressions.rs` as an append-only protected suite. Never edit, reformat, rename, or remove an existing test or expectation there unless the user explicitly authorizes it. Add new cases only; ask before changing an existing case.
-- Do not commit secrets, generated artifacts, or changes unless explicitly asked.
-- When asked to commit, use the commit subject as a concise summary; include a detailed body when useful to explain the change, rationale, and validation. The subject is not a substitute for the body.
-- For fixes and regressions, commit messages must include a detailed body that records the observed symptoms/errors, the root cause and relevant history or traces, what changed, regression coverage, and validation performed. Make the body specific enough that a future agent can find and understand the fix from `git log` without relying on chat history.
-- Whenever the project version is bumped, create a Git tag for that version after the version bump commit, using the `v` prefix (for example, `v0.1.1`).
-- Before work begins on a task refer to https://developer.plex.tv/pms and check offcial API for a solution rather than guessing or checking logs. also consolt implementations from https://github.com/debridmediamanager/rex, https://github.com/braedonsaunders/ether/, and https://github.com/edde746/plezy
+
+- tests_for_behavior_changes: add or update tests for behavior changes, including success and failure paths. Keep the Plex endpoint inventory and route tests in sync with the official API documentation.
+  - Verify: a behavior change ships with new or updated tests covering success and failure paths; after any route change the Plex endpoint inventory and route tests still match the official API documentation.
+
+- protected_regressions_suite: treat `tests/unit/plex_regressions.rs` as an append-only protected suite. Never edit, reformat, rename, or remove an existing test or expectation there unless the user explicitly authorizes it. Add new cases only; ask before changing an existing case.
+  - Verify: a diff leaves existing cases in `tests/unit/plex_regressions.rs` untouched (the file's diff shows only appended tests); any change to an existing case has explicit user authorization in the conversation.
+
+- commit_only_when_asked: do not commit, tag, or push changes unless explicitly asked in the current message; never commit secrets or generated artifacts.
+  - Verify: `git log` shows no new commits in any session where the user did not ask to commit in the message that triggered the work; diffs contain no secrets or generated artifacts.
+
+- commit_message_convention: when asked to commit, use the commit subject as a concise summary and carry the detail in the body — the subject is not a substitute for the body. For fixes and regressions the body must record the observed symptoms/errors, the root cause with relevant history or traces, what changed, regression coverage, and validation performed, specific enough that a future agent can find and understand the fix from `git log` without chat history.
+  - Verify: a fix or regression commit's body contains symptoms, root cause, the change, coverage, and validation; the subject alone never carries that detail.
+
+- version_tags: whenever the project version is bumped, create a Git tag for that version after the version bump commit, using the `v` prefix (for example, `v0.1.1`).
+  - Verify: `git tag` shows a `v<version>` tag matching every version-bump commit.
 
 ## @rules/
 Named rules in `rules/*.md` are mandatory requirements, not suggestions.
