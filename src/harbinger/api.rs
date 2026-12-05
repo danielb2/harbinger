@@ -4840,7 +4840,26 @@ fn media_for_item_id(state: &AppState, id: &str) -> Option<(usize, usize, PathBu
     None
 }
 
-pub(crate) async fn web_client(
+/// Resolve an audiobook item id (7-char nav id or full stable id) to the web
+/// path query that renders its detail page.
+async fn resolve_audiobook_item(state: &AppState, id: &str) -> Option<WebPath> {
+    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
+    let item = catalog.find_item(id)?;
+    let library = catalog.item_library(item)?;
+    let folder_index = library
+        .folders
+        .iter()
+        .position(|folder| item.path.starts_with(std::path::Path::new(&folder.full_path)))
+        .unwrap_or(0);
+    Some(WebPath {
+        library: Some(library.source_index),
+        folder: (folder_index > 0).then_some(folder_index),
+        path: Some(item.rel_path.clone()),
+        ..WebPath::default()
+    })
+}
+
+async fn web_client(
     State(s): State<AppState>,
     Query(mut query): Query<WebPath>,
     headers: HeaderMap,
@@ -4925,44 +4944,51 @@ pub(crate) async fn web_client(
             query.view = None;
         } else {
             let user_id = crate::books::progress::web_user_id(&s, &headers);
-            let response =
-                crate::books::api::books_web_client(s.clone(), query.clone(), user_id).await;
-            if response.status() != StatusCode::NOT_FOUND {
-                return response;
-            }
-            // A book id was not it either: an audiobook item id addresses
-            // its detail page, the same way a book id or media id does
-            // (@rules.harbinger.media_artwork_ids).
-            let audiobook_catalog =
-                crate::audiobookshelf::catalog::Catalog::load_async(&s).await;
-            let resolved = audiobook_catalog
-                .find_item(&id)
-                .and_then(|item| {
-                    audiobook_catalog
-                        .item_library(item)
-                        .map(|library| {
-                            let folder_index = library
-                                .folders
-                                .iter()
-                                .position(|folder| {
-                                    item.path
-                                        .starts_with(std::path::Path::new(&folder.full_path))
-                                })
-                                .unwrap_or(0);
-                            (library.source_index, folder_index, item.rel_path.clone())
-                        })
+            // The `library` parameter is the item's navigation context. Use it
+            // to pick the catalog to resolve first: opening an audiobook in an
+            // audiobook library must not warm or wait on the ebook catalog
+            // (and vice versa). Only one catalog is loaded in the normal case
+            // (@rules.harbinger.interactive_priority).
+            let audiobook_hint = query.library.is_some_and(|index| {
+                s.config.lock().is_ok_and(|config| {
+                    config
+                        .libraries
+                        .get(index)
+                        .is_some_and(|library| is_audiobook_library(&library.kind))
                 })
-                .map(|(source_index, folder_index, rel_path)| {
-                    WebPath {
-                        library: Some(source_index),
-                        folder: (folder_index > 0).then_some(folder_index),
-                        path: Some(rel_path),
-                        ..WebPath::default()
-                    }
-                });
+            });
+            if !audiobook_hint {
+                let response = crate::books::api::books_web_client(
+                    s.clone(),
+                    query.clone(),
+                    user_id.clone(),
+                )
+                .await;
+                if response.status() != StatusCode::NOT_FOUND {
+                    return response;
+                }
+            }
+            // A book id was not it (or the context was an audiobook library):
+            // an audiobook item id addresses its detail page, the same way a
+            // book id or media id does (@rules.harbinger.media_artwork_ids).
+            let resolved = resolve_audiobook_item(&s, &id).await;
             if let Some(resolved) = resolved {
                 query = resolved;
             } else {
+                // The hint may be stale (a cross-library deep link, or an id
+                // pasted from another library); fall back to the ebook catalog
+                // before declaring the id unknown.
+                if audiobook_hint {
+                    let response = crate::books::api::books_web_client(
+                        s.clone(),
+                        query.clone(),
+                        user_id,
+                    )
+                    .await;
+                    if response.status() != StatusCode::NOT_FOUND {
+                        return response;
+                    }
+                }
                 missing_media_id = true;
                 query = WebPath {
                     library: query.library,
@@ -5120,9 +5146,22 @@ pub(crate) async fn web_client(
         tv_episode_show_directory(&library_root, &selected_path)
     });
     let banner_directory = episode_banner_directory.unwrap_or_else(|| directory.clone());
-    let banner_group_matches = |media: &Media| {
-        let group_directory = tv_episode_show_directory(&library_root, &media.path)
-            .unwrap_or_else(|| {
+    // A banner is a video-library decoration; audiobook, ebook, and photo
+    // libraries never have one. Scanning every media file (and canonicalizing
+    // each group directory) for them made opening one audiobook page walk the
+    // whole audio library (@rules.harbinger.no_request_storms,
+    // @rules.harbinger.interactive_priority).
+    let banner_library = library_kind
+        .as_deref()
+        .is_some_and(|kind| kind == "movie" || kind == "tv");
+    let banner_media = if banner_library {
+        let in_library = |media: &Media| {
+            library_config
+                .as_ref()
+                .is_some_and(|library| media_in_library(media, library))
+        };
+        let group_directory = |media: &Media| {
+            tv_episode_show_directory(&library_root, &media.path).unwrap_or_else(|| {
                 let group_path = metadata_group_path(
                     &library_root,
                     &media.path,
@@ -5133,38 +5172,60 @@ pub(crate) async fn web_client(
                 } else {
                     group_path
                 }
-            });
-        group_directory == banner_directory
-            || std::fs::canonicalize(&group_directory)
-                .is_ok_and(|canonical| canonical == banner_directory)
-    };
-    let config_banner_exists = query.library.is_some_and(|library_index| {
+            })
+        };
+        // The lexical comparison is the common case and needs no filesystem
+        // I/O. Canonicalize only when it misses, so a symlinked library still
+        // resolves without one canonicalize call per media file.
         media_index
             .iter()
-            .filter(|media| {
+            .filter(|media| in_library(media))
+            .find(|media| group_directory(media) == banner_directory)
+            .or_else(|| {
+                let canonical_banner = std::fs::canonicalize(&banner_directory).ok()?;
+                media_index
+                    .iter()
+                    .filter(|media| in_library(media))
+                    .find(|media| {
+                        std::fs::canonicalize(group_directory(media))
+                            .is_ok_and(|canonical| canonical == canonical_banner)
+                    })
+            })
+    } else {
+        None
+    };
+    // The banner is addressed by a stable media id in the banner group
+    // (@rules.harbinger.media_artwork_ids).
+    let banner_media_id = banner_media.map(|media| media.id.clone());
+    // Match the artwork route, which accepts a banner stored under any media
+    // key in the same group (plex_artwork). Restrict the check to the group's
+    // own files instead of stat-ing every file in the library.
+    let config_banner_exists = banner_media.is_some_and(|media| {
+        let library_index = query.library.unwrap_or_default();
+        let group_path = metadata_group_path(
+            &library_root,
+            &media.path,
+            library_kind.as_deref().unwrap_or("movie"),
+        );
+        media_index
+            .iter()
+            .filter(|candidate| {
                 library_config
                     .as_ref()
-                    .is_some_and(|library| media_in_library(media, library))
+                    .is_some_and(|library| media_in_library(candidate, library))
+                    && metadata_group_path(
+                        &library_root,
+                        &candidate.path,
+                        library_kind.as_deref().unwrap_or("movie"),
+                    ) == group_path
             })
-            .filter(|media| banner_group_matches(media))
-            .any(|media| {
-                let key = database_media_key(library_index + 1, &media.id);
+            .any(|candidate| {
+                let key = database_media_key(library_index + 1, &candidate.id);
                 config_metadata_sidecar_path(&s, &key)
                     .parent()
                     .is_some_and(|path| path.join("banner.jpg").is_file())
             })
     });
-    // The banner is addressed by a stable media id in the banner group
-    // (@rules.harbinger.media_artwork_ids).
-    let banner_media_id = media_index
-        .iter()
-        .filter(|media| {
-            library_config
-                .as_ref()
-                .is_some_and(|library| media_in_library(media, library))
-        })
-        .find(|media| banner_group_matches(media))
-        .map(|media| media.id.clone());
     let pane_banner = if banner_media_id.is_some()
         && (banner_directory.join(".hbgr/banner.jpg").is_file() || config_banner_exists)
     {
@@ -8697,6 +8758,24 @@ pub(crate) async fn web_media_artwork(
         return plex_artwork(&state, &id, filename).await;
     }
     if kind == "cover" {
+        // Resolve against an already-built catalog first so an audiobook
+        // cover never warms the (slow) ebook catalog, and vice versa; only a
+        // cold pair falls back to the normal loaders
+        // (@rules.harbinger.interactive_priority).
+        if let Some(book) = crate::books::catalog::Catalog::cached(&state)
+            .and_then(|catalog| catalog.find_id(&id).cloned())
+        {
+            return crate::books::api::book_cover_response(&book, versioned).await;
+        }
+        if let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached(&state) {
+            if let Some(item) = catalog.find_item(&id) {
+                let source_index = catalog
+                    .item_library(item)
+                    .map(|library| library.source_index)
+                    .unwrap_or_default();
+                return audiobook_item_cover(&state, source_index, item, versioned).await;
+            }
+        }
         let book_catalog = crate::books::catalog::Catalog::load_async(&state).await;
         if let Some(book) = book_catalog.find_id(&id).cloned() {
             return crate::books::api::book_cover_response(&book, versioned).await;
@@ -12446,7 +12525,6 @@ fn audiobook_detail(
         };
         reported.clamp(0.0, duration)
     };
-    let location_query = format!("library={library}&folder={folder_index}&");
     let total_size = item.audio_files.iter().map(|file| file.size).sum::<u64>();
     let tracks = item
         .audio_files
@@ -12461,9 +12539,16 @@ fn audiobook_detail(
             } else {
                 0.0
             };
+            // Tracks are addressed by the audiobook's 7-char item id and the
+            // track index, never by a filesystem path
+            // (@rules.harbinger.media_artwork_ids).
             serde_json::json!({
                 "title": file.title,
-                "url": format!("/web/stream?{}path={}", location_query, url_encode(&file.rel_path)),
+                "url": format!(
+                    "/web/stream?id={}&track={}",
+                    url_encode(&item_short_id),
+                    file.index
+                ),
                 "duration": estimated_duration,
             })
         })
@@ -13158,6 +13243,18 @@ pub(crate) async fn web_stream(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    // Audiobook tracks are addressed by the item's 7-char id plus the track
+    // index, the same id that addresses the item page and its object
+    // directory (@rules.harbinger.media_artwork_ids). Video and folder-level
+    // previews still stream by path.
+    if let Some(id) = query
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return web_stream_item(&s, id, query.track, method, headers).await;
+    }
     let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -13194,6 +13291,45 @@ pub(crate) async fn web_stream(
         container: container.to_owned(),
         mime: mime.to_owned(),
         metadata_revision: 0,
+    };
+    stream_file(&media, method, headers, false).await
+}
+
+/// Stream one audio track of an audiobook item addressed by its item id.
+async fn web_stream_item(
+    state: &AppState,
+    id: &str,
+    track: Option<usize>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    // The catalog is already warm when the player page renders; a stale entry
+    // answers immediately and refreshes in the background
+    // (@rules.harbinger.interactive_priority).
+    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
+    let Some(item) = catalog.find_item(id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let file = match track {
+        Some(index) => item.audio_files.iter().find(|file| file.index == index),
+        None => item.audio_files.first(),
+    };
+    let Some(file) = file else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let media = Media {
+        id: item.id.clone(),
+        title: file.title.clone(),
+        path: file.path.clone(),
+        size: file.size,
+        container: file
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("audio")
+            .to_ascii_lowercase(),
+        mime: file.mime.clone(),
+        metadata_revision: item.updated_ms.max(0) as u64,
     };
     stream_file(&media, method, headers, false).await
 }

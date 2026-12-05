@@ -309,20 +309,28 @@ impl Catalog {
         root: &Path,
         requested: &Path,
     ) -> Option<&Item> {
+        let library = self
+            .libraries
+            .iter()
+            .find(|library| library.source_index == source_index)?;
+        let relative_string = relative.to_string_lossy();
+        // The request path is usually already canonical (web_path canonicalizes
+        // it), so try the lexical comparison first. Canonicalizing here on
+        // every request added two blocking filesystem calls to opening an
+        // audiobook page, which is costly on a network-mounted library.
+        if let Some(item) = library.items.iter().find(|item| {
+            item.path == requested
+                || (item.rel_path == relative_string && item.path.starts_with(root))
+        }) {
+            return Some(item);
+        }
         let requested_canonical =
             fs::canonicalize(requested).unwrap_or_else(|_| requested.to_path_buf());
         let root_canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let relative_string = relative.to_string_lossy();
-        self.libraries
-            .iter()
-            .find(|library| library.source_index == source_index)?
-            .items
-            .iter()
-            .find(|item| {
-                item.path == requested
-                    || item.path == requested_canonical
-                    || (item.rel_path == relative_string && item.path.starts_with(&root_canonical))
-            })
+        library.items.iter().find(|item| {
+            item.path == requested_canonical
+                || (item.rel_path == relative_string && item.path.starts_with(&root_canonical))
+        })
     }
 
     /// Return the cached catalog without starting a build. Use this on hot

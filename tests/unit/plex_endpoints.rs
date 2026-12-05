@@ -3631,7 +3631,9 @@ async fn web_library_book_folder_renders_audiobook_player() {
         .items[0]
         .id
         .clone();
-    let uri = format!("/?id={item_id}");
+    // The library context is an audiobook library, so the page resolves from
+    // the audiobook catalog without touching the ebook catalog.
+    let uri = format!("/?id={item_id}&library=0");
     let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
@@ -3661,9 +3663,13 @@ async fn web_library_book_folder_renders_audiobook_player() {
     assert!(body.contains("Tracks · 1"));
     assert!(body.contains(r#"<span class="audiobook-track-name">Chapter 01.m4b</span>"#));
     assert!(body.contains("16 B"));
-    assert!(body.contains(
-        "/web/stream?library=0&amp;folder=0&amp;path=Author%20One%2FBook%20One%2FChapter%2001.m4b"
-    ));
+    // Tracks are id-addressed: the item's 7-char id plus its track index,
+    // never a filesystem path (@rules.harbinger.media_artwork_ids).
+    assert!(body.contains(&format!(
+        "/web/stream?id={}&amp;track=1",
+        crate::media_store::short_id(&item_id)
+    )));
+    assert!(!body.contains("Chapter%2001.m4b"));
     assert!(!body.contains("No supported media or subfolders here."));
 }
 
@@ -3703,7 +3709,11 @@ async fn web_single_file_audiobook_renders_player() {
     assert!(body.contains("data-audiobook-player"));
     assert!(body.contains("class=\"audiobook-detail\""));
     assert!(body.contains("Ender&#39;s Game"));
-    assert!(body.contains("/web/stream?library=0&amp;folder=0&amp;path=Ender%27s%20Game.m4b"));
+    assert!(body.contains(&format!(
+        "/web/stream?id={}&amp;track=1",
+        crate::media_store::short_id(&item_id)
+    )));
+    assert!(!body.contains("path=Ender"));
     // Long descriptions truncate with the shared More/Less toggle
     // (@rules.harbinger.visual_element_ids), like movie synopses.
     assert!(body.contains("id=\"audiobook-description\" data-expandable"));
@@ -3795,9 +3805,10 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
     assert!(body.contains("&quot;title&quot;:&quot;The Arrival&quot;"));
     assert!(body.contains("data-duration=\"25\""));
     assert!(body.contains("data-start=\"0\""));
-    assert!(body.contains(
-        "/web/stream?library=0&amp;folder=0&amp;path=Author%20One%2FBook%20One%2FChapter%2001.m4b"
-    ));
+    assert!(body.contains(&format!(
+        "/web/stream?id={}&amp;track=1",
+        crate::media_store::short_id(&item_id)
+    )));
 
     let update = fixture
         .app
@@ -3982,13 +3993,23 @@ async fn web_audiobook_description_renders_sanitized_html() {
 #[tokio::test]
 async fn web_stream_serves_audio_with_range_requests() {
     let fixture = audiobook_web_fixture("audiobooks-web-stream");
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state).libraries[0].items
+        [0]
+    .id
+        .clone();
+    // The player streams by item id and track index, not by path
+    // (@rules.harbinger.media_artwork_ids).
+    let uri = format!(
+        "/web/stream?id={}&track=1",
+        crate::media_store::short_id(&item_id)
+    );
     let response = fixture
         .app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri("/web/stream?library=0&path=Author%20One%2FBook%20One%2FChapter%2001.m4b")
+                .uri(uri)
                 .header(header::RANGE, "bytes=2-5")
                 .body(Body::empty())
                 .unwrap(),
@@ -3999,6 +4020,34 @@ async fn web_stream_serves_audio_with_range_requests() {
     assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/mp4");
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(&bytes[..], b"2345");
+}
+
+#[tokio::test]
+async fn web_stream_id_rejects_unknown_items_and_tracks() {
+    let fixture = audiobook_web_fixture("audiobooks-web-stream-missing");
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state).libraries[0].items
+        [0]
+    .id
+        .clone();
+    let unknown_item = send(
+        &fixture.app,
+        Method::GET,
+        "/web/stream?id=ZZZZZZZ&track=1",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(unknown_item.status(), StatusCode::NOT_FOUND);
+    let unknown_track = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/web/stream?id={}&track=99",
+            crate::media_store::short_id(&item_id)
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(unknown_track.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

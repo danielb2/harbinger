@@ -7963,6 +7963,8 @@ pub(crate) struct WebPath {
     pub(crate) folder: Option<usize>,
     pub(crate) offset: Option<usize>,
     pub(crate) stream: Option<usize>,
+    /// Audio track index within an audiobook item addressed by `id`.
+    pub(crate) track: Option<usize>,
     pub(crate) play: Option<String>,
     pub(crate) episode: Option<String>,
     pub(crate) season: Option<u32>,
