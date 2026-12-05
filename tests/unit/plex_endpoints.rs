@@ -13186,6 +13186,8 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("data-reader-chapters"));
     assert!(body.contains("data-reader-prev"));
     assert!(body.contains("data-reader-next"));
+    assert!(body.contains(r#"event.key === "ArrowLeft""#));
+    assert!(body.contains(r#"event.key === "ArrowRight""#));
     assert!(body.contains("data-reader-viewport"));
     assert!(body.contains("data-page-label"));
 

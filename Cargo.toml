@@ -51,6 +51,8 @@ rust_h265 = "=0.4.1"
 rusty_h264-common = "=0.16.1"
 rusty_h264-encoder = "=0.16.1"
 ammonia = "4.2.5"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+unpdf = { version = "0.51", default-features = false, features = ["fast-parse", "refine"] }
 quick-xml = "0.42"
 ebook-rs = { version = "=0.20.0", default-features = false, features = ["pdf"] }
 kindling-mobi = "=0.45.6"

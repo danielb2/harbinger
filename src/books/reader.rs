@@ -8,8 +8,12 @@ use quick_xml::Reader as XmlReader;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const DOCUMENT_CACHE_SIZE: usize = 4;
+/// A Markdown line longer than this comes from an extractor that collapsed a
+/// page's wrapped lines into one paragraph, not from normal hard-wrapped text.
+const PDF_COLLAPSED_LINE_CHARS: usize = 240;
 
 static DOCUMENT_CACHE: OnceLock<Mutex<Vec<(String, Arc<EbookBook>)>>> = OnceLock::new();
+static PDF_DOCUMENT_CACHE: OnceLock<Mutex<Vec<(String, Arc<unpdf::Document>)>>> = OnceLock::new();
 
 fn document_for(book: &Book) -> Result<Arc<EbookBook>, String> {
     let cache = DOCUMENT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
@@ -29,11 +33,206 @@ fn document_for(book: &Book) -> Result<Arc<EbookBook>, String> {
     Ok(document)
 }
 
+fn pdf_document_for(book: &Book) -> Result<Arc<unpdf::Document>, String> {
+    let cache = PDF_DOCUMENT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(cache) = cache.lock() {
+        if let Some((_, document)) = cache.iter().find(|(id, _)| id == &book.id) {
+            return Ok(document.clone());
+        }
+    }
+    let bytes = std::fs::read(&book.path).map_err(|error| error.to_string())?;
+    let document = Arc::new(unpdf::parse_bytes(&bytes).map_err(|error| error.to_string())?);
+    if let Ok(mut cache) = cache.lock() {
+        cache.retain(|(id, _)| id != &book.id);
+        cache.push((book.id.clone(), document.clone()));
+        if cache.len() > DOCUMENT_CACHE_SIZE {
+            cache.remove(0);
+        }
+    }
+    Ok(document)
+}
+
+static PDF_BACKEND_CACHE: OnceLock<Mutex<Vec<(String, Arc<unpdf::parser::backend::RawBackend>)>>> =
+    OnceLock::new();
+
+fn pdf_backend_for(book: &Book) -> Result<Arc<unpdf::parser::backend::RawBackend>, String> {
+    let cache = PDF_BACKEND_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(cache) = cache.lock() {
+        if let Some((_, backend)) = cache.iter().find(|(id, _)| id == &book.id) {
+            return Ok(backend.clone());
+        }
+    }
+    let bytes = std::fs::read(&book.path).map_err(|error| error.to_string())?;
+    let backend = Arc::new(
+        unpdf::parser::backend::RawBackend::load_bytes(&bytes)
+            .map_err(|error| error.to_string())?,
+    );
+    if let Ok(mut cache) = cache.lock() {
+        cache.retain(|(id, _)| id != &book.id);
+        cache.push((book.id.clone(), backend.clone()));
+        if cache.len() > DOCUMENT_CACHE_SIZE {
+            cache.remove(0);
+        }
+    }
+    Ok(backend)
+}
+
+fn pdf_render_options(page_number: u32) -> unpdf::RenderOptions {
+    unpdf::RenderOptions::default()
+        .with_pages(unpdf::PageSelection::Pages(vec![page_number]))
+        // Extracted lines are `LineBreak`s inside a paragraph. Without this,
+        // unpdf joins them with spaces and a page of dialogue renders as one
+        // run-on blob; with it each line becomes a hard break in the Markdown.
+        .with_line_breaks(true)
+}
+
+fn escape_pdf_markdown(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '|' => {
+                escaped.push('\\');
+                escaped.push(character);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// Build Markdown from unpdf's line-level model. Its page renderer joins the
+/// lines of one text block with spaces, so a page of dialogue came out as a
+/// single glob. Re-read the lines, group them into paragraphs — a first-line
+/// indent or the block split the layout already found — and reflow each
+/// paragraph's wrapped lines.
+fn pdf_blocks_markdown(blocks: &[unpdf::parser::TextBlock]) -> String {
+    use unpdf::parser::BlockType;
+    let mut markdown = String::new();
+    for block in blocks {
+        if block.lines.is_empty() {
+            continue;
+        }
+        let margin = block
+            .lines
+            .iter()
+            .map(|line| line.x)
+            .fold(f32::MAX, f32::min);
+        let mut paragraphs: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for line in &block.lines {
+            let text = line.text();
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            // A first line set in from the block's left margin starts a new
+            // paragraph; its wrapped lines return to the margin.
+            let indented = (line.x - margin) > line.font_size.max(1.0) * 0.5;
+            if !current.is_empty() && indented {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() && !current.ends_with('-') {
+                current.push(' ');
+            }
+            current.push_str(text);
+        }
+        if !current.is_empty() {
+            paragraphs.push(current);
+        }
+        for (index, paragraph) in paragraphs.iter().enumerate() {
+            if index == 0 && block.block_type == BlockType::Heading {
+                let level = block.heading_level.clamp(1, 6);
+                markdown.push_str(&"#".repeat(level as usize));
+                markdown.push(' ');
+            }
+            markdown.push_str(&escape_pdf_markdown(paragraph));
+            markdown.push_str("\n\n");
+        }
+    }
+    markdown
+}
+
+/// Fallback for pages whose Markdown came out as one line: re-read the page's
+/// line model and group it back into paragraphs.
+fn pdf_line_markdown(book: &Book, page_number: u32) -> Result<String, String> {
+    let backend = pdf_backend_for(book)?;
+    let mut analyzer = unpdf::parser::LayoutAnalyzer::new(backend.as_ref());
+    let blocks = analyzer
+        .extract_page_blocks(page_number)
+        .map_err(|error| error.to_string())?;
+    Ok(pdf_blocks_markdown(&blocks))
+}
+
+/// Whether a page's Markdown has a run-on line, even if a heading or another
+/// short block keeps it from being a single line.
+fn pdf_markdown_is_collapsed(markdown: &str) -> bool {
+    markdown
+        .lines()
+        .any(|line| line.trim().chars().count() > PDF_COLLAPSED_LINE_CHARS)
+}
+
+/// PDF extraction yields Markdown per page. Render it as HTML so headings,
+/// emphasis, links, lists, and tables read as formatted text instead of
+/// literal Markdown syntax (the previous one-line-at-a-time conversion left
+/// inline formatting and tables visible as source).
+fn pdf_markdown_html(markdown: &str, page_number: u32) -> String {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    // PDF image resources are not exposed as reader assets, so their
+    // `![alt](resource)` links would render as broken images. Keep the alt
+    // text and drop the image markup.
+    let parser = Parser::new_ext(markdown, options).filter_map(|event| match event {
+        Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => None,
+        other => Some(other),
+    });
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, parser);
+    format!(r#"<div data-pdf-page="{page_number}">{html}</div>"#)
+}
+
+fn render_pdf_chapter(book: &Book, chapter: usize) -> Result<(String, usize), String> {
+    let document = pdf_document_for(book)?;
+    let count = document.page_count() as usize;
+    if count == 0 {
+        return Err(format!("This {} has no readable pages.", book.format));
+    }
+    let chapter = chapter.min(count - 1);
+    let page = document
+        .pages
+        .get(chapter)
+        .ok_or_else(|| format!("Page {} is missing from this {}.", chapter + 1, book.format))?;
+    let options = pdf_render_options(page.number);
+    let markdown = unpdf::render::to_markdown(document.as_ref(), &options)
+        .map_err(|error| error.to_string())?;
+    let markdown = ebook_rs::pdf::reflow_two_column_markdown(&markdown);
+    // Some PDFs collapse a whole page into one text block, which the page
+    // renderer writes as one very long Markdown line (a heading can keep the
+    // page from being literally one line). Re-read the page's line model so
+    // its printed paragraphs survive.
+    let markdown = if pdf_markdown_is_collapsed(&markdown) {
+        pdf_line_markdown(book, page.number).unwrap_or(markdown)
+    } else {
+        markdown
+    };
+    Ok((pdf_markdown_html(&markdown, page.number), count))
+}
+
 pub(crate) fn render_chapter(
     book: &Book,
     chapter: usize,
     asset_base: &str,
 ) -> Result<(String, usize), String> {
+    if book.format.eq_ignore_ascii_case("PDF") {
+        // Use the Markdown-aware path, but fall back to the shared ebook
+        // document (which repairs some indirect page trees) when a PDF cannot
+        // be parsed or rendered here.
+        if let Ok((html, count)) = render_pdf_chapter(book, chapter) {
+            return Ok((sanitize_chapter(&html, asset_base), count));
+        }
+    }
     let document = document_for(book)?;
     let count = document.sections().len();
     if count == 0 {
@@ -396,6 +595,87 @@ mod tests {
         let html = r#"<img src="OEBPS/images/img_0010.jpg" alt="Image">"#;
         let sanitized = sanitize_chapter(html, "/web/book-asset/id");
         assert!(sanitized.contains("src=\"/web/book-asset/id/OEBPS/images/img_0010.jpg\""));
+    }
+
+    #[test]
+    fn pdf_markdown_renders_formatting_instead_of_literal_syntax() {
+        let html = pdf_markdown_html(
+            "# Chapter\n\nSome **bold**, *italic*, and a [link](https://example.com).\n\n1. First\n2. Second\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+            3,
+        );
+        assert!(html.contains("<h1>Chapter</h1>"));
+        assert!(html.contains("<strong>bold</strong>"));
+        assert!(html.contains("<em>italic</em>"));
+        assert!(html.contains(r#"<a href="https://example.com">link</a>"#));
+        assert!(html.contains("<ol>"));
+        assert!(html.contains("<table>"));
+        assert!(html.contains("data-pdf-page=\"3\""));
+        assert!(!html.contains("**bold**"));
+        assert!(!html.contains("| A | B |"));
+    }
+
+    #[test]
+    fn pdf_block_markdown_groups_indented_paragraphs() {
+        let span = |text: &str, x: f32| {
+            vec![unpdf::parser::TextSpan::new(
+                text.to_owned(),
+                x,
+                100.0,
+                12.0,
+                "Body".to_owned(),
+            )]
+        };
+        let lines = vec![
+            unpdf::parser::TextLine::from_spans(span(
+                "For the first time in living memory, an",
+                72.0,
+            )),
+            unpdf::parser::TextLine::from_spans(span("earthquake struck the Unaras Spur.", 72.0)),
+            unpdf::parser::TextLine::from_spans(span(
+                "But in Asgilioch, the southern bulwark fell.",
+                84.0,
+            )),
+            unpdf::parser::TextLine::from_spans(span("The survivors grieved the stone.", 72.0)),
+        ];
+        let block = unpdf::parser::TextBlock::new(lines, unpdf::parser::BlockType::Paragraph);
+        let markdown = pdf_blocks_markdown(&[block]);
+        assert!(
+            markdown.contains(
+                "For the first time in living memory, an earthquake struck the Unaras Spur.\n\n"
+            ),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains(
+                "But in Asgilioch, the southern bulwark fell. The survivors grieved the stone.\n\n"
+            ),
+            "{markdown}"
+        );
+        let html = pdf_markdown_html(&markdown, 1);
+        assert!(html.contains("<p>For the first time"), "{html}");
+        assert!(html.contains("<p>But in Asgilioch"), "{html}");
+        assert_eq!(html.matches("<p>").count(), 2, "{html}");
+    }
+
+    #[test]
+    fn pdf_markdown_detects_collapsed_prose_even_beneath_a_heading() {
+        assert!(!pdf_markdown_is_collapsed(
+            "# Heading\n\nA short paragraph.\n"
+        ));
+        let collapsed = format!("# Heading\n\n{}\n\n", "word ".repeat(100));
+        assert!(pdf_markdown_is_collapsed(&collapsed));
+    }
+
+    #[test]
+    fn pdf_render_options_preserve_line_breaks() {
+        assert!(pdf_render_options(1).preserve_line_breaks);
+    }
+
+    #[test]
+    fn pdf_markdown_drops_image_links_that_have_no_reader_asset() {
+        let html = pdf_markdown_html("Before ![diagram](image_1) after", 1);
+        assert!(html.contains("<p>Before diagram after</p>"));
+        assert!(!html.contains("<img"));
     }
 
     #[test]
