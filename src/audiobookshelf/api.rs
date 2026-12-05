@@ -113,6 +113,10 @@ pub(crate) fn router(state: crate::harbinger::AppState) -> Router {
             "/items/:id/file/:ino",
             get(stream_file_by_ino).head(stream_file_by_ino),
         )
+        .route(
+            "/items/:id/file/:ino/download",
+            get(download_file_by_ino).head(download_file_by_ino),
+        )
         .route("/items/:id/play", post(play))
         .route("/items/:id/play/:episode", post(play))
         .route("/me", get(me))
@@ -518,7 +522,7 @@ async fn library(
         return response;
     }
     let catalog = Catalog::load_async(&state).await;
-    match catalog.find_library(&id) {
+    match catalog.resolve_library(&id) {
         Some(library) => {
             let include = query_value(&uri, "include").unwrap_or_default();
             if include.split(',').any(|part| part.trim() == "filterdata") {
@@ -542,7 +546,7 @@ async fn library_items(
         Err(response) => return response,
     };
     let catalog = Catalog::load_async(&state).await;
-    let Some(library) = catalog.find_library(&id) else {
+    let Some(library) = catalog.resolve_library(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let page = query_value(&uri, "page")
@@ -1491,11 +1495,33 @@ async fn stream_file_by_ino(
     uri: Uri,
     method: Method,
 ) -> Response {
-    if let Err(response) = require_auth(&state, &headers, &uri) {
+    stream_audio_file(&state, &id, &ino, headers, &uri, method, false).await
+}
+
+async fn download_file_by_ino(
+    State(state): State<crate::harbinger::AppState>,
+    Path((id, ino)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: Uri,
+    method: Method,
+) -> Response {
+    stream_audio_file(&state, &id, &ino, headers, &uri, method, true).await
+}
+
+async fn stream_audio_file(
+    state: &crate::harbinger::AppState,
+    id: &str,
+    ino: &str,
+    headers: HeaderMap,
+    uri: &Uri,
+    method: Method,
+    download: bool,
+) -> Response {
+    if let Err(response) = require_auth(state, &headers, uri) {
         return response;
     }
-    let catalog = Catalog::load_async(&state).await;
-    let Some(item) = catalog.find_item(&id) else {
+    let catalog = Catalog::load_async(state).await;
+    let Some(item) = catalog.find_item(id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(file) = item
@@ -1505,7 +1531,7 @@ async fn stream_file_by_ino(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    serve_audio(item, file, method, headers).await
+    serve_audio(item, file, method, headers, download).await
 }
 
 async fn public_session_track(
@@ -1528,7 +1554,7 @@ async fn public_session_track(
     let Some(file) = item.audio_files.iter().find(|file| file.index == index) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    serve_audio(item, file, method, headers).await
+    serve_audio(item, file, method, headers, false).await
 }
 
 async fn stream_track(
@@ -1553,7 +1579,7 @@ async fn stream_track(
     }) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    serve_audio(item, file, method, headers).await
+    serve_audio(item, file, method, headers, false).await
 }
 
 async fn serve_audio(
@@ -1561,6 +1587,7 @@ async fn serve_audio(
     file: &super::catalog::AudioFile,
     method: Method,
     headers: HeaderMap,
+    download: bool,
 ) -> Response {
     let media = crate::harbinger::Media {
         id: item.id.clone(),
@@ -1576,7 +1603,7 @@ async fn serve_audio(
         mime: file.mime.clone(),
         metadata_revision: file.modified_ms as u64,
     };
-    crate::harbinger::stream_file(&media, method, headers, false).await
+    crate::harbinger::stream_file(&media, method, headers, download).await
 }
 
 fn require_auth(
@@ -2229,7 +2256,7 @@ async fn library_authors(
         return response;
     }
     let catalog = Catalog::load_async(&state).await;
-    let Some(library) = catalog.find_library(&id) else {
+    let Some(library) = catalog.resolve_library(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut groups = author_groups(library);
@@ -2464,7 +2491,7 @@ async fn library_search(
         return response;
     }
     let catalog = Catalog::load_async(&state).await;
-    let Some(library) = catalog.find_library(&id) else {
+    let Some(library) = catalog.resolve_library(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let needle = query_value(&uri, "q")
@@ -2543,7 +2570,7 @@ async fn library_personalized(
         Err(response) => return response,
     };
     let catalog = Catalog::load_async(&state).await;
-    let Some(library) = catalog.find_library(&id) else {
+    let Some(library) = catalog.resolve_library(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let limit = query_value(&uri, "limit")
@@ -2627,7 +2654,7 @@ async fn library_series(
         return response;
     }
     let catalog = Catalog::load_async(&state).await;
-    let Some(library) = catalog.find_library(&id) else {
+    let Some(library) = catalog.resolve_library(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut groups = series_groups(library);
@@ -2714,7 +2741,7 @@ async fn library_series_detail(
         Err(response) => return response,
     };
     let catalog = Catalog::load_async(&state).await;
-    let Some(library) = catalog.find_library(&id) else {
+    let Some(library) = catalog.resolve_library(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(group) = series_groups(library)
@@ -2816,7 +2843,7 @@ async fn library_collections(
         return response;
     }
     let catalog = Catalog::load_async(&state).await;
-    if catalog.find_library(&id).is_none() {
+    if catalog.resolve_library(&id).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let records = state
@@ -3296,7 +3323,7 @@ async fn library_playlists(
         Err(response) => return response,
     };
     let catalog = Catalog::load_async(&state).await;
-    if catalog.find_library(&id).is_none() {
+    if catalog.resolve_library(&id).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let records = state
@@ -4153,7 +4180,7 @@ async fn library_stats(
         return response;
     }
     let catalog = Catalog::load_async(&state).await;
-    let Some(library) = catalog.find_library(&id) else {
+    let Some(library) = catalog.resolve_library(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut author_counts = std::collections::HashMap::<String, usize>::new();

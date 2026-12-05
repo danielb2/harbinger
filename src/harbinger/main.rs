@@ -2887,7 +2887,8 @@ fn open_database(
              kind TEXT NOT NULL DEFAULT 'other',
              added_at INTEGER NOT NULL,
              scanned_at INTEGER NOT NULL DEFAULT 0,
-             updated_at INTEGER NOT NULL DEFAULT 0
+             updated_at INTEGER NOT NULL DEFAULT 0,
+             abs_id TEXT
          );
          CREATE TABLE IF NOT EXISTS library_catalog_state (
              id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -3063,6 +3064,10 @@ fn open_database(
     // Chapter markers joined the duration cache after it shipped. SQLite only
     // reports an error when the column already exists; ignore it then.
     let _ = connection.execute("ALTER TABLE audio_durations ADD COLUMN chapters TEXT", []);
+    // ABS library ids were added after `library_groups` shipped. The id is
+    // assigned once (see the audiobook catalog) so renaming a library does not
+    // invalidate clients that stored it.
+    let _ = connection.execute("ALTER TABLE library_groups ADD COLUMN abs_id TEXT", []);
 
     connection.execute(
         "INSERT OR IGNORE INTO library_catalog_state (id, updated_at) VALUES (1, strftime('%s', 'now'))",

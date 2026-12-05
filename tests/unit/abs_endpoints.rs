@@ -1055,6 +1055,41 @@ async fn playback_streams_ranges_and_syncs_progress() {
 }
 
 #[tokio::test]
+async fn audio_file_download_route_matches_abs_and_supports_ranges() {
+    let fixture = fixture();
+    let token = login(&fixture).await;
+    let path = format!("/api/items/{}/file/1/download", fixture.item_id);
+
+    let (status, body, headers) = send(
+        &fixture.app,
+        Method::GET,
+        &path,
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"0123456789abcdef");
+    let disposition = headers[header::CONTENT_DISPOSITION].to_str().unwrap();
+    assert!(disposition.starts_with("attachment;"));
+    assert!(disposition.contains("Track%2001.mp3"));
+
+    let (status, body, headers) = send(
+        &fixture.app,
+        Method::GET,
+        &path,
+        Some(&token),
+        None,
+        Some("bytes=4-7"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body, b"4567");
+    assert_eq!(headers[header::CONTENT_RANGE], "bytes 4-7/16");
+}
+
+#[tokio::test]
 async fn protected_routes_reject_missing_auth_and_unknown_ids() {
     let fixture = fixture();
     let (status, _, _) = send(
@@ -1088,6 +1123,29 @@ async fn protected_routes_reject_missing_auth_and_unknown_ids() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn legacy_shaped_library_id_recovers_the_only_library() {
+    let fixture = fixture();
+    let token = login(&fixture).await;
+    let real_id = catalog_library_id(&fixture, &token).await;
+    // A client can hold an id minted before the library was renamed. The
+    // single-library case resolves it so `activeLibraryDetails` succeeds and
+    // the client can store the current id again.
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        "/api/libraries/lib_182a7c57d1d5359ae0065ee0?include=filterdata",
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["library"]["id"], real_id);
+    assert_eq!(value["library"]["name"], "Audiobooks");
 }
 
 #[tokio::test]

@@ -449,7 +449,8 @@ impl Catalog {
                 .to_path_buf(),
         };
         load_audio_duration_cache(state);
-        let catalog = Arc::new(build_catalog(&config.libraries, &cover_settings));
+        let abs_ids = library_abs_ids(state, &config.libraries);
+        let catalog = Arc::new(build_catalog(&config.libraries, &abs_ids, &cover_settings));
         save_audio_duration_cache(state);
         if let Ok(mut guard) = cache.lock() {
             *guard = Some(CacheEntry {
@@ -471,6 +472,22 @@ impl Catalog {
 
     pub(crate) fn find_library(&self, id: &str) -> Option<&Library> {
         self.libraries.iter().find(|library| library.id == id)
+    }
+
+    /// Resolve a library id from a request. Clients such as Storii persist the
+    /// id returned by `/api/libraries` and keep using it after a library is
+    /// renamed. Older Harbinger builds derived that id from the library name,
+    /// so a rename can leave a client holding an id that no longer exists. When
+    /// the id has the legacy `lib_<24 hex>` shape and there is exactly one
+    /// library, return it so the client can refresh its stored library instead
+    /// of being stuck on a 404.
+    pub(crate) fn resolve_library(&self, id: &str) -> Option<&Library> {
+        self.find_library(id).or_else(|| {
+            let legacy_shaped = id.strip_prefix("lib_").is_some_and(|digest| {
+                digest.len() == 24 && digest.chars().all(|character| character.is_ascii_hexdigit())
+            });
+            (legacy_shaped && self.libraries.len() == 1).then(|| &self.libraries[0])
+        })
     }
 
     pub(crate) fn empty() -> Self {
@@ -539,8 +556,70 @@ pub(crate) fn count_audio_files(library: &crate::harbinger::ConfigLibrary) -> us
     files.len()
 }
 
+/// Fallback ABS id for a library that has no persisted `abs_id` (tests and
+/// freshly seen configs before their `library_groups` row exists). Derive it
+/// from the configured kind and folders instead of the mutable display name or
+/// position, so a rename cannot change it. Item ids include this id, so they
+/// stay stable too.
+fn library_stable_id(kind: &str, roots: &[PathBuf]) -> String {
+    let mut identity = roots
+        .iter()
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    identity.sort();
+    stable_id("lib", &format!("{}|{}", kind, identity.join("|")))
+}
+
+/// The pre-persistence id formula. On the first build after upgrading, this
+/// value is stored in `library_groups.abs_id` so existing clients keep the id
+/// they already cached, then all later builds read the stored value.
+fn legacy_library_id(index: usize, name: &str) -> String {
+    stable_id("lib", &format!("{index}|{name}"))
+}
+
+/// Read (and, for databases created before `abs_id`, seed) the persisted ABS
+/// library id for each audiobook library. Seeding with the legacy value means
+/// upgrading does not invalidate the id a client already stored.
+fn library_abs_ids(
+    state: &AppState,
+    config_libraries: &[crate::harbinger::ConfigLibrary],
+) -> HashMap<String, String> {
+    let Ok(db) = state.db.lock() else {
+        return HashMap::new();
+    };
+    library_abs_ids_from_db(&db, config_libraries)
+}
+
+fn library_abs_ids_from_db(
+    db: &rusqlite::Connection,
+    config_libraries: &[crate::harbinger::ConfigLibrary],
+) -> HashMap<String, String> {
+    let mut ids = HashMap::new();
+    for (index, library) in config_libraries.iter().enumerate() {
+        if !is_audiobook_library(&library.kind) {
+            continue;
+        }
+        let legacy = legacy_library_id(index, &library.name);
+        let _ = db.execute(
+            "UPDATE library_groups SET abs_id = ?1 \
+             WHERE name = ?2 AND (abs_id IS NULL OR abs_id = '')",
+            (&legacy, &library.name),
+        );
+        if let Ok(id) = db.query_row(
+            "SELECT abs_id FROM library_groups \
+             WHERE name = ?1 AND abs_id IS NOT NULL AND abs_id != ''",
+            [&library.name],
+            |row| row.get::<_, String>(0),
+        ) {
+            ids.insert(library.name.clone(), id);
+        }
+    }
+    ids
+}
+
 fn build_catalog(
     config_libraries: &[crate::harbinger::ConfigLibrary],
+    abs_ids: &HashMap<String, String>,
     cover_settings: &CoverSettings,
 ) -> Catalog {
     let started = Instant::now();
@@ -564,7 +643,10 @@ fn build_catalog(
                 .iter()
                 .map(|folder| canonical_or_absolute(folder))
                 .collect::<Vec<_>>();
-            let id = stable_id("lib", &format!("{}|{}", index, configured.name));
+            let id = abs_ids
+                .get(&configured.name)
+                .cloned()
+                .unwrap_or_else(|| library_stable_id(&configured.kind, &roots));
             let folders = roots
                 .iter()
                 .enumerate()
@@ -1699,6 +1781,97 @@ mod tests {
             config_mode: false,
             config_dir: root.join("config"),
         }
+    }
+
+    fn test_audiobook_library(
+        name: &str,
+        folders: &[PathBuf],
+    ) -> crate::harbinger::ConfigLibrary {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "kind": "audiobooks",
+            "folders": folders,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn library_ids_stay_stable_when_a_library_is_renamed_or_reordered() {
+        let root = catalog_temp_dir("stable-library-id");
+        let first = root.join("first");
+        let second = root.join("second");
+        let other = root.join("other");
+        for folder in [&first, &second, &other] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let settings = cover_settings(&root);
+
+        let before = build_catalog(
+            &[
+                test_audiobook_library("audio books", &[first.clone(), second.clone()]),
+                test_audiobook_library("Other", &[other.clone()]),
+            ],
+            &HashMap::new(),
+            &settings,
+        );
+        let after = build_catalog(
+            &[
+                test_audiobook_library("Other", &[other]),
+                test_audiobook_library("audiobooks", &[second.clone(), first.clone()]),
+            ],
+            &HashMap::new(),
+            &settings,
+        );
+
+        let before_id = before
+            .libraries
+            .iter()
+            .find(|library| library.name == "audio books")
+            .unwrap()
+            .id
+            .clone();
+        let after_id = after
+            .libraries
+            .iter()
+            .find(|library| library.name == "audiobooks")
+            .unwrap()
+            .id
+            .clone();
+
+        assert_eq!(before_id, after_id);
+        assert_eq!(
+            after_id,
+            library_stable_id(
+                "audiobooks",
+                &[
+                    std::fs::canonicalize(&first).unwrap(),
+                    std::fs::canonicalize(&second).unwrap()
+                ]
+            )
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persisted_library_id_survives_a_library_rename() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE library_groups (name TEXT PRIMARY KEY, abs_id TEXT);
+             INSERT INTO library_groups (name, abs_id) VALUES ('audiobooks', NULL);",
+        )
+        .unwrap();
+        let mut library =
+            test_audiobook_library("audiobooks", &[PathBuf::from("/media/audiobooks")]);
+
+        let before = library_abs_ids_from_db(&db, std::slice::from_ref(&library));
+        let before_id = before.get("audiobooks").unwrap().clone();
+        assert_eq!(before_id, legacy_library_id(0, "audiobooks"));
+
+        db.execute("UPDATE library_groups SET name = 'Renamed'", [])
+            .unwrap();
+        library.name = "Renamed".to_owned();
+        let after = library_abs_ids_from_db(&db, &[library]);
+        assert_eq!(after.get("Renamed"), Some(&before_id));
     }
 
     fn ffmpeg_binary() -> String {
