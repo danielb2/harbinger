@@ -77,6 +77,11 @@ fn inventory_request_path(path: &str, fixture: &Fixture) -> String {
     result.replace("start.*", "start.mkv")
 }
 
+/// The 7-char web id for the default fixture's media item (`1-1`).
+fn demo_nav() -> String {
+    crate::media_store::short_id("1-1")
+}
+
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 static LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 // The book catalog is a process-wide cache. Serialize tests that rebuild or
@@ -321,7 +326,7 @@ async fn web_info_summarizes_technical_codec_and_bitrate() {
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/info?library=0&path=Demo.mkv",
+        &format!("/web/info?id={}", demo_nav()),
         Body::empty(),
     )
     .await;
@@ -370,7 +375,7 @@ async fn web_info_includes_detailed_video_audio_and_subtitle_tracks() {
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/info?library=0&path=Demo.mkv",
+        &format!("/web/info?id={}", demo_nav()),
         Body::empty(),
     )
     .await;
@@ -3217,10 +3222,7 @@ async fn web_library_root_shows_audiobook_cards() {
     assert!(body.contains("image.complete && image.naturalWidth === 0"));
     assert!(body.contains("replaceBrokenCoverImage"));
 
-    let info_uri = format!(
-        "/web/info?library=0&path={}",
-        super::url_encode("Author One/Book One")
-    );
+    let info_uri = format!("/web/info?id={item_id}");
     let response = send(&fixture.app, Method::GET, &info_uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 200_000).await.unwrap();
@@ -3589,8 +3591,7 @@ async fn web_watch_action_marks_audiobook_with_catalog_item_key() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "path": "Author One/Book One",
-                        "library": 0,
+                        "id": item.id,
                         "action": "watched",
                     })
                     .to_string(),
@@ -3820,8 +3821,7 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "path": "Author One/Book One",
-                        "library": 0,
+                        "id": item_id,
                         "position_ms": 12500,
                         "duration_ms": 25000,
                         "watched": false,
@@ -3856,10 +3856,7 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
     let progress_response = send(
         &fixture.app,
         Method::GET,
-        &format!(
-            "/web/progress?library=0&path={}",
-            super::url_encode("Author One/Book One")
-        ),
+        &format!("/web/progress?id={item_id}"),
         Body::empty(),
     )
     .await;
@@ -4048,6 +4045,46 @@ async fn web_stream_id_rejects_unknown_items_and_tracks() {
     )
     .await;
     assert_eq!(unknown_track.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn web_player_endpoints_require_an_item_id() {
+    let fixture = fixture();
+    let nav = demo_nav();
+    // Player endpoints address the item by id; a path-only request is not a
+    // valid item address (@rules.harbinger.media_artwork_ids).
+    for uri in [
+        "/web/progress?path=Demo.mkv",
+        "/web/subtitle?library=0&path=Demo.mkv&stream=1",
+        "/web/subtitle-selection?path=Demo.mkv",
+        "/web/subtitle-selection/socket?path=Demo.mkv",
+    ] {
+        let response = send(&fixture.app, Method::GET, uri, Body::empty()).await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            ),
+            "{uri} answered {}",
+            response.status()
+        );
+    }
+    let unknown = send(
+        &fixture.app,
+        Method::GET,
+        "/web/progress?id=ZZZZZZZ",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let ok = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/progress?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -4523,7 +4560,7 @@ async fn web_and_plex_clients_share_playback_progress() {
                 .uri("/web/progress")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"path":"Demo.mkv","position_ms":2500,"duration_ms":10000,"watched":false}"#,
+                    format!(r#"{{"id":"{}","position_ms":2500,"duration_ms":10000,"watched":false}}"#, demo_nav()),
                 ))
                 .unwrap(),
         )
@@ -4596,7 +4633,7 @@ async fn web_and_plex_clients_share_playback_progress() {
     let progress = send(
         &fixture.app,
         Method::GET,
-        "/web/progress?path=Demo.mkv",
+        &format!("/web/progress?id={}", demo_nav()),
         Body::empty(),
     )
     .await;
@@ -4976,7 +5013,7 @@ async fn watch_card_actions_change_and_hide_continue_progress() {
                 .uri("/web/progress")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"path":"Demo.mkv","position_ms":2500,"duration_ms":10000,"watched":false}"#,
+                    format!(r#"{{"id":"{}","position_ms":2500,"duration_ms":10000,"watched":false}}"#, demo_nav()),
                 ))
                 .unwrap(),
         )
@@ -4993,7 +5030,7 @@ async fn watch_card_actions_change_and_hide_continue_progress() {
                 .uri("/web/watch-action")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"path":"Demo.mkv","library":0,"action":"remove_from_continue"}"#,
+                    format!(r#"{{"id":"{}","action":"remove_from_continue"}}"#, demo_nav()),
                 ))
                 .unwrap(),
         )
@@ -5004,7 +5041,7 @@ async fn watch_card_actions_change_and_hide_continue_progress() {
     let progress = send(
         &fixture.app,
         Method::GET,
-        "/web/progress?path=Demo.mkv",
+        &format!("/web/progress?id={}", demo_nav()),
         Body::empty(),
     )
     .await;
@@ -5034,7 +5071,7 @@ async fn watch_card_actions_change_and_hide_continue_progress() {
                 .uri("/web/watch-action")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"path":"Demo.mkv","library":0,"action":"unwatched"}"#,
+                    format!(r#"{{"id":"{}","action":"unwatched"}}"#, demo_nav()),
                 ))
                 .unwrap(),
         )
@@ -5044,7 +5081,7 @@ async fn watch_card_actions_change_and_hide_continue_progress() {
     let progress = send(
         &fixture.app,
         Method::GET,
-        "/web/progress?path=Demo.mkv",
+        &format!("/web/progress?id={}", demo_nav()),
         Body::empty(),
     )
     .await;
@@ -5061,7 +5098,7 @@ async fn watch_card_actions_change_and_hide_continue_progress() {
                 .uri("/web/watch-action")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"path":"Demo.mkv","library":0,"action":"watched"}"#,
+                    format!(r#"{{"id":"{}","action":"watched"}}"#, demo_nav()),
                 ))
                 .unwrap(),
         )
@@ -5071,7 +5108,7 @@ async fn watch_card_actions_change_and_hide_continue_progress() {
     let progress = send(
         &fixture.app,
         Method::GET,
-        "/web/progress?path=Demo.mkv",
+        &format!("/web/progress?id={}", demo_nav()),
         Body::empty(),
     )
     .await;
@@ -5084,6 +5121,7 @@ async fn watch_card_actions_change_and_hide_continue_progress() {
 #[tokio::test]
 async fn marking_a_tv_episode_watched_shows_the_next_episode_in_continue_watching() {
     let fixture = tv_fixture();
+    let media_nav = crate::media_store::short_id("tv-0");
     let watched = fixture
         .app
         .clone()
@@ -5093,7 +5131,7 @@ async fn marking_a_tv_episode_watched_shows_the_next_episode_in_continue_watchin
                 .uri("/web/watch-action")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"path":"Example Show/Season 01/Example.Show.S01E01.Pilot.mkv","library":0,"action":"watched"}"#,
+                    format!(r#"{{"id":"{media_nav}","action":"watched"}}"#),
                 ))
                 .unwrap(),
         )
@@ -5124,6 +5162,7 @@ async fn marking_a_tv_episode_watched_shows_the_next_episode_in_continue_watchin
 #[tokio::test]
 async fn plex_dashboard_shows_the_next_episode_after_an_episode_is_watched() {
     let fixture = tv_fixture();
+    let media_nav = crate::media_store::short_id("tv-0");
     let watched = fixture
         .app
         .clone()
@@ -5133,7 +5172,7 @@ async fn plex_dashboard_shows_the_next_episode_after_an_episode_is_watched() {
                 .uri("/web/watch-action")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"path":"Example Show/Season 01/Example.Show.S01E01.Pilot.mkv","library":0,"action":"watched"}"#,
+                    format!(r#"{{"id":"{media_nav}","action":"watched"}}"#),
                 ))
                 .unwrap(),
         )
@@ -5229,6 +5268,10 @@ async fn continue_watching_shows_only_the_first_unwatched_episode_per_show() {
         ),
         ("Example Show/Season 01/Example.Show.S01E02.Next.mkv", 1_000),
     ] {
+        let media_nav = crate::media_store::short_id(match path {
+            "Example Show/Season 01/Example.Show.S01E01.Pilot.mkv" => "tv-0",
+            _ => "tv-1",
+        });
         let response = fixture
             .app
             .clone()
@@ -5239,7 +5282,7 @@ async fn continue_watching_shows_only_the_first_unwatched_episode_per_show() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
-                            "path": path,
+                            "id": media_nav,
                             "position_ms": position_ms,
                             "duration_ms": 10_000,
                             "watched": false
@@ -5470,7 +5513,7 @@ async fn plex_episode_metadata_includes_guid_ancestry_and_watch_state() {
 #[tokio::test]
 async fn marking_a_continue_watching_episode_unwatched_keeps_it_at_zero_progress() {
     let fixture = tv_fixture();
-    let path = "Example Show/Season 01/Example.Show.S01E01.Pilot.mkv";
+    let media_nav = crate::media_store::short_id("tv-0");
     let saved = fixture
         .app
         .clone()
@@ -5480,7 +5523,7 @@ async fn marking_a_continue_watching_episode_unwatched_keeps_it_at_zero_progress
                 .uri("/web/progress")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"path":"{path}","position_ms":2500,"duration_ms":10000,"watched":false}}"#
+                    r#"{{"id":"{media_nav}","position_ms":2500,"duration_ms":10000,"watched":false}}"#
                 )))
                 .unwrap(),
         )
@@ -5497,7 +5540,7 @@ async fn marking_a_continue_watching_episode_unwatched_keeps_it_at_zero_progress
                 .uri("/web/watch-action")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"path":"{path}","library":0,"action":"unwatched"}}"#
+                    r#"{{"id":"{media_nav}","action":"unwatched"}}"#
                 )))
                 .unwrap(),
         )
@@ -5508,7 +5551,7 @@ async fn marking_a_continue_watching_episode_unwatched_keeps_it_at_zero_progress
     let progress = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/progress?path={}", path.replace(' ', "%20")),
+        &format!("/web/progress?id={media_nav}"),
         Body::empty(),
     )
     .await;
@@ -5544,7 +5587,8 @@ async fn web_and_plex_clients_share_subtitle_selection() {
                 .uri("/web/subtitle-selection")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"path":"Demo.mkv","library":0,"stream_id":{}}}"#,
+                    r#"{{"id":"{}","stream_id":{}}}"#,
+                    demo_nav(),
                     fixture.subtitle_id
                 )))
                 .unwrap(),
@@ -5584,6 +5628,21 @@ async fn web_and_plex_clients_share_subtitle_selection() {
             .to_vec(),
     )
     .unwrap();
+    // Video playback is id-addressed too, not by `library`/`path`
+    // (@rules.harbinger.media_artwork_ids).
+    let media_nav = crate::media_store::short_id("1-1");
+    assert!(web_player.contains(&format!("src=\"/web/stream?id={media_nav}\"")));
+    assert!(!web_player.contains("/web/stream?library="));
+    // The path-based playback route is gone, not just unused
+    // (@rules.harbinger.media_artwork_ids).
+    let path_stream = send(
+        &fixture.app,
+        Method::GET,
+        "/web/stream?library=0&path=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(path_stream.status(), StatusCode::BAD_REQUEST);
     assert!(web_player.contains(&format!(
         "data-stream-id=\"{}\" data-bilingual=\"false\" selected",
         fixture.subtitle_id
@@ -5617,7 +5676,7 @@ async fn web_and_plex_clients_share_subtitle_selection() {
     let web_selection = send(
         &fixture.app,
         Method::GET,
-        "/web/subtitle-selection?library=0&path=Demo.mkv",
+        &format!("/web/subtitle-selection?id={}", demo_nav()),
         Body::empty(),
     )
     .await;
@@ -5686,7 +5745,7 @@ async fn built_in_player_selects_primary_subtitle_language_by_default() {
     let selection = send(
         &fixture.app,
         Method::GET,
-        "/web/subtitle-selection?library=0&path=Demo.mkv",
+        &format!("/web/subtitle-selection?id={}", demo_nav()),
         Body::empty(),
     )
     .await;
@@ -5708,7 +5767,7 @@ async fn saved_subtitle_off_overrides_the_language_default() {
                 .uri("/web/subtitle-selection")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"path":"Demo.mkv","library":0,"stream_id":0}"#,
+                    format!(r#"{{"id":"{}","stream_id":0}}"#, demo_nav()),
                 ))
                 .unwrap(),
         )
@@ -5781,7 +5840,8 @@ async fn subtitle_selection_survives_an_in_memory_reset() {
                 .uri("/web/subtitle-selection")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"path":"Demo.mkv","library":0,"stream_id":{}}}"#,
+                    r#"{{"id":"{}","stream_id":{}}}"#,
+                    demo_nav(),
                     fixture.subtitle_id
                 )))
                 .unwrap(),
@@ -5794,7 +5854,7 @@ async fn subtitle_selection_survives_an_in_memory_reset() {
     let selection = send(
         &fixture.app,
         Method::GET,
-        "/web/subtitle-selection?library=0&path=Demo.mkv",
+        &format!("/web/subtitle-selection?id={}", demo_nav()),
         Body::empty(),
     )
     .await;
@@ -5894,7 +5954,8 @@ async fn subtitle_selection_is_not_reused_for_another_item() {
                 .uri("/web/subtitle-selection")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"path":"Demo.mkv","library":0,"stream_id":{first_vietnamese_id}}}"#
+                    r#"{{"id":"{}","stream_id":{first_vietnamese_id}}}"#,
+                    demo_nav()
                 )))
                 .unwrap(),
         )
@@ -6413,7 +6474,7 @@ async fn web_generate_bilingual_stream_serves_checkpoint_immediately() {
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/subtitle?library=0&path=Demo.mkv&bilingual=true",
+        &format!("/web/subtitle?id={}&bilingual=true", demo_nav()),
         Body::empty(),
     )
     .await;
@@ -6731,14 +6792,7 @@ async fn bilingual_subtitles_can_be_disabled_globally() {
         .any(|stream| stream["displayTitle"] == "English + Vietnamese"));
 
     let media = fixture.state.media.read().unwrap()[0].clone();
-    let web_tracks = super::subtitle_tracks(
-        &fixture.state,
-        &media,
-        std::path::Path::new("Demo.mkv"),
-        Some(0),
-        None,
-    )
-    .await;
+    let web_tracks = super::subtitle_tracks(&fixture.state, &media).await;
     assert!(!web_tracks.iter().any(|track| track.bilingual));
 }
 
@@ -7232,7 +7286,7 @@ async fn embedded_text_subtitle_can_be_selected_as_translation_source() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "path":"Demo.mkv", "library":0, "stream_id":3,
+                        "id": demo_nav(), "stream_id":3,
                         "first_language":"en", "second_language":"vi", "prepared":true
                     })
                     .to_string(),
@@ -7268,7 +7322,7 @@ async fn unprepared_subtitle_requests_are_rejected_without_creating_output() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "path":"Demo.mkv", "library":0, "stream_id":3,
+                        "id": demo_nav(), "stream_id":3,
                         "first_language":"en", "second_language":"vi", "prepared":false
                     })
                     .to_string(),
@@ -7302,7 +7356,7 @@ async fn web_translation_progress_reports_staged_cues_and_completed_srt() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 serde_json::json!({
-                    "path":"Demo.mkv", "library":0, "stream_id":0,
+                    "id": demo_nav(), "stream_id":0,
                     "first_language":"en", "second_language":"vi",
                     "source_key":"stream:7", "total_cues":1
                 })
@@ -7490,7 +7544,7 @@ async fn web_library_combines_multiple_folders_and_streams_from_the_selected_fol
             .to_vec(),
     )
     .unwrap();
-    assert!(body.contains("src=\"/web/stream?library=0&folder=1&path=Second.mkv\""));
+    assert!(body.contains(&format!("src=\"/web/stream?id={second_nav}\"")));
 
     let watched = fixture
         .app
@@ -7501,7 +7555,7 @@ async fn web_library_combines_multiple_folders_and_streams_from_the_selected_fol
                 .uri("/web/watch-action")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"path":"Second.mkv","library":0,"folder":1,"action":"watched"}"#,
+                    format!(r#"{{"id":"{second_nav}","action":"watched"}}"#),
                 ))
                 .unwrap(),
         )
@@ -7511,7 +7565,7 @@ async fn web_library_combines_multiple_folders_and_streams_from_the_selected_fol
     let progress = send(
         &fixture.app,
         Method::GET,
-        "/web/progress?path=Second.mkv&library=0&folder=1",
+        &format!("/web/progress?id={second_nav}"),
         Body::empty(),
     )
     .await;
@@ -7522,7 +7576,7 @@ async fn web_library_combines_multiple_folders_and_streams_from_the_selected_fol
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/stream?library=0&folder=1&path=Second.mkv",
+        &format!("/web/stream?id={second_nav}"),
         Body::empty(),
     )
     .await;
@@ -16530,7 +16584,7 @@ async fn web_info_for_photo_reports_exif_and_location() {
     );
     let (status, payload) = web_json_response(
         &fixture.app,
-        "/web/info?library=0&path=beach.jpg",
+        &format!("/web/info?id={}", media.id),
     )
     .await;
     assert_eq!(status, StatusCode::OK);

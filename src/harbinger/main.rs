@@ -3253,18 +3253,17 @@ pub(crate) struct BrowseQuery {
     pub(crate) path: Option<String>,
 }
 
+// Every player-facing request addresses its media item by the same 7-char id
+// as `/?id=` and `/web/stream?id=` — never by `library`/`folder`/`path`
+// (@rules.harbinger.media_artwork_ids).
 #[derive(Deserialize)]
 pub(crate) struct ProgressQuery {
-    pub(crate) path: String,
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
+    pub(crate) id: String,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ProgressUpdate {
-    pub(crate) path: String,
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
+    pub(crate) id: String,
     pub(crate) position_ms: i64,
     pub(crate) duration_ms: Option<i64>,
     pub(crate) watched: bool,
@@ -3272,39 +3271,29 @@ pub(crate) struct ProgressUpdate {
 
 #[derive(Deserialize)]
 pub(crate) struct WebTranslationStopRequest {
-    pub(crate) path: String,
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
+    pub(crate) id: String,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WebSubtitleSelectionUpdate {
-    pub(crate) path: String,
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
+    pub(crate) id: String,
     pub(crate) stream_id: u64,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WebAudioSelectionUpdate {
-    pub(crate) path: String,
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
+    pub(crate) id: String,
     pub(crate) stream_id: u64,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WebSubtitleSelectionQuery {
-    pub(crate) path: String,
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
+    pub(crate) id: String,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WebTranslatedSubtitleRequest {
-    pub(crate) path: String,
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
+    pub(crate) id: String,
     #[serde(default)]
     pub(crate) stream_id: u64,
     #[serde(default)]
@@ -3322,9 +3311,7 @@ pub(crate) struct WebTranslatedSubtitleRequest {
 
 #[derive(Deserialize)]
 pub(crate) struct WebTranslationProgressRequest {
-    pub(crate) path: String,
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
+    pub(crate) id: String,
     #[serde(default)]
     pub(crate) stream_id: u64,
     pub(crate) first_language: String,
@@ -4248,9 +4235,7 @@ where
 
 #[derive(Deserialize)]
 pub(crate) struct WebWatchActionUpdate {
-    pub(crate) path: String,
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
+    pub(crate) id: String,
     pub(crate) action: String,
     pub(crate) scope: Option<String>,
 }
@@ -8965,24 +8950,9 @@ pub(crate) async fn web_audio_tracks(state: &AppState, media: &Media) -> Vec<Aud
         .collect()
 }
 
-async fn subtitle_tracks(
-    state: &AppState,
-    media: &Media,
-    relative: &std::path::Path,
-    library: Option<usize>,
-    folder: Option<usize>,
-) -> Vec<SubtitleTrack> {
+async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<SubtitleTrack> {
     let started = Instant::now();
     let mut tracks = Vec::new();
-    let library_query = format!(
-        "{}{}",
-        library
-            .map(|index| format!("library={index}&"))
-            .unwrap_or_default(),
-        folder
-            .map(|index| format!("folder={index}&"))
-            .unwrap_or_default()
-    );
     let (bilingual_enabled, subtitle_primary, subtitle_secondary) =
         configured_bilingual_languages(state);
     let languages = bilingual_enabled.then_some((subtitle_primary, subtitle_secondary));
@@ -9013,17 +8983,7 @@ async fn subtitle_tracks(
         }
         tracks.push(SubtitleTrack {
             label: format!("External: {}", external_subtitle_label(&media.path, &path)),
-            url: format!(
-                "/web/subtitle?{}path={}",
-                library_query,
-                url_encode(
-                    &relative
-                        .parent()
-                        .unwrap_or(std::path::Path::new("."))
-                        .join(path.file_name().unwrap_or_default())
-                        .to_string_lossy()
-                )
-            ),
+            url: web_subtitle_stream_url(media, plex_external_subtitle_id(media, &path)),
             stream_id: plex_external_subtitle_id(media, &path),
             language: Some(external_subtitle_language(&media.path, &path).0.to_owned()),
             bilingual: external_subtitle_pair(&media.path, &path).is_some(),
@@ -9045,11 +9005,7 @@ async fn subtitle_tracks(
             if saved {
                 tracks.push(SubtitleTrack {
                     label: format!("Bilingual: {language_pair}"),
-                    url: format!(
-                        "/web/subtitle?{}path={}&bilingual=true",
-                        library_query,
-                        url_encode(&relative.to_string_lossy())
-                    ),
+                    url: web_bilingual_subtitle_url(media),
                     stream_id,
                     language: Some(first.clone()),
                     bilingual: true,
@@ -9059,11 +9015,7 @@ async fn subtitle_tracks(
             } else if checkpoint && selected_checkpoint {
                 tracks.push(SubtitleTrack {
                     label: format!("{language_pair} (generating…)"),
-                    url: format!(
-                        "/web/subtitle?{}path={}&bilingual=true",
-                        library_query,
-                        url_encode(&relative.to_string_lossy())
-                    ),
+                    url: web_bilingual_subtitle_url(media),
                     stream_id,
                     language: Some(first.clone()),
                     bilingual: true,
@@ -9073,11 +9025,7 @@ async fn subtitle_tracks(
             } else {
                 tracks.push(SubtitleTrack {
                     label: format!("{language_pair} (generate)"),
-                    url: format!(
-                        "/web/subtitle?{}path={}&bilingual=true",
-                        library_query,
-                        url_encode(&relative.to_string_lossy())
-                    ),
+                    url: web_bilingual_subtitle_url(media),
                     stream_id,
                     language: None,
                     bilingual: false,
@@ -9101,11 +9049,7 @@ async fn subtitle_tracks(
                 let label = plex_track_label(track, 3);
                 tracks.push(SubtitleTrack {
                     label: format!("Embedded: {label}"),
-                    url: format!(
-                        "/web/subtitle?{}path={}&stream={stream_id}",
-                        library_query,
-                        url_encode(&relative.to_string_lossy())
-                    ),
+                    url: web_subtitle_stream_url(media, stream_id),
                     stream_id,
                     language: Some(plex_track_language(track).0.to_owned()),
                     bilingual: false,
@@ -9532,6 +9476,24 @@ pub(crate) fn media_card_with_options(
     } else {
         card.replace(&remove_action, "")
     }
+}
+
+/// Subtitle URLs address the media item by the same 7-char id as every other
+/// web item URL (@rules.harbinger.media_artwork_ids). External and embedded
+/// tracks are selected by stream id; bilingual tracks by the flag.
+pub(crate) fn web_subtitle_url(media: &Media) -> String {
+    format!(
+        "/web/subtitle?id={}",
+        crate::media_store::short_id(&media.id)
+    )
+}
+
+pub(crate) fn web_subtitle_stream_url(media: &Media, stream_id: u64) -> String {
+    format!("{}&stream={stream_id}", web_subtitle_url(media))
+}
+
+pub(crate) fn web_bilingual_subtitle_url(media: &Media) -> String {
+    format!("{}&bilingual=true", web_subtitle_url(media))
 }
 
 pub(crate) fn url_encode(value: &str) -> String {

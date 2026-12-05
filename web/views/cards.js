@@ -160,7 +160,9 @@ function cardElement(card) {
   wrapper.style.cssText = "align-self:start;background:rgba(31,41,55,.3);padding:.7rem";
   wrapper.id = `media-card-${card.key}`;
   wrapper.dataset.mediaId = card.mediaId || "";
-  if (card.itemId) wrapper.dataset.itemId = card.itemId;
+  // One item address for every card action and every stream/info request:
+  // the same 7-char id used by `/?id=` and `/web/stream?id=`.
+  wrapper.dataset.itemId = card.key || card.itemId || card.mediaId || "";
   wrapper.dataset.mediaPath = card.path || "";
   wrapper.dataset.library = String(card.library ?? 0);
   wrapper.dataset.folder = String(card.folder ?? 0);
@@ -235,14 +237,14 @@ function cardElement(card) {
   const unwatchedLabel = isBook ? "Mark as unread" : "Mark as unwatched";
   const menuItems = [];
   menuItems.push(
-    `<button type="button" data-media-info data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-folder="${card.folder ?? 0}"${card.itemId ? ` data-item-id="${esc(card.itemId)}"` : ""} id="media-card-info-${card.key}" aria-label="File information" title="File information">${infoIconSvg(14)}<span aria-hidden="true">Info</span></button>`,
+    `<button type="button" data-media-info data-item-id="${esc(card.key || card.itemId || card.mediaId || "")}" id="media-card-info-${card.key}" aria-label="File information" title="File information">${infoIconSvg(14)}<span aria-hidden="true">Info</span></button>`,
   );
   if (actions.watched) {
     menuItems.push(
-      `<button type="button" data-watch-action="watched" data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-watch-scope="${esc(card.watchScope || "item")}" data-watch-key="${esc(card.watchKey || "")}">${watchedLabel}</button>`,
+      `<button type="button" data-watch-action="watched" data-item-id="${esc(card.key || card.itemId || card.mediaId || "")}" data-watch-scope="${esc(card.watchScope || "item")}" data-watch-key="${esc(card.watchKey || "")}">${watchedLabel}</button>`,
     );
     menuItems.push(
-      `<button type="button" data-watch-action="unwatched" data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-watch-scope="${esc(card.watchScope || "item")}" data-watch-key="${esc(card.watchKey || "")}">${unwatchedLabel}</button>`,
+      `<button type="button" data-watch-action="unwatched" data-item-id="${esc(card.key || card.itemId || card.mediaId || "")}" data-watch-scope="${esc(card.watchScope || "item")}" data-watch-key="${esc(card.watchKey || "")}">${unwatchedLabel}</button>`,
     );
   }
   if (actions.setCover) menuItems.push(`<button type="button" data-set-cover>Set cover image</button>`);
@@ -887,8 +889,7 @@ export function bindCardActions() {
     button.disabled = true;
     const card = button.closest(".media-card");
     const { watchAction: action } = button.dataset;
-    const path = button.dataset.path || card?.dataset.mediaPath;
-    const library = button.dataset.library || card?.dataset.library;
+    const itemId = button.dataset.itemId || card?.dataset.itemId;
     const watchScope = button.dataset.watchScope || card?.dataset.watchScope;
     const watchKey = button.dataset.watchKey || card?.dataset.watchKey;
     const showFailure = () => {
@@ -908,9 +909,7 @@ export function bindCardActions() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           action,
-          path,
-          library: Number(library),
-          folder: Number(card?.dataset.folder || 0),
+          id: itemId,
           scope: watchScope,
         }),
       });
@@ -922,8 +921,9 @@ export function bindCardActions() {
       button.closest(".media-card-menu")?.querySelector(".media-card-menu-status")?.remove();
       button.closest("details")?.removeAttribute("open");
       const matchesItem = (item) =>
-        item.dataset.library === library &&
-        (watchScope === "show" ? item.dataset.watchKey === watchKey : item.dataset.mediaPath === path);
+        watchScope === "show"
+          ? item.dataset.watchKey === watchKey
+          : item.dataset.itemId === itemId;
       if (action === "unwatched" || action === "watched") {
         const percentValue = action === "watched" ? "100" : "0";
         document.querySelectorAll(".media-card").forEach((item) => {
@@ -1098,21 +1098,11 @@ export function bindCardActions() {
     mediaInfoDialog.showModal();
     // Watch and photo pages carry the exact /web/info URL (data-info-url);
     // card buttons address the item through their dataset instead.
-    let url;
-    if (button.dataset.infoUrl) {
-      url = button.dataset.infoUrl;
-    } else {
-      const params = new URLSearchParams();
-      for (const [key, query] of [
-        ["itemId", "id"],
-        ["library", "library"],
-        ["folder", "folder"],
-        ["path", "path"],
-      ]) {
-        const value = button.dataset[key];
-        if (value) params.set(query, value);
-      }
-      url = `/web/info?${params.toString()}`;
+    const itemId = button.dataset.itemId || button.closest(".media-card")?.dataset.itemId;
+    const url = button.dataset.infoUrl || (itemId ? `/web/info?id=${encodeURIComponent(itemId)}` : "");
+    if (!url) {
+      loading.querySelector(".info-value").textContent = "This item has no id yet.";
+      return;
     }
     let response;
     try {

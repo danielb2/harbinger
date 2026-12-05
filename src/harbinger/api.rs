@@ -898,14 +898,7 @@ pub(crate) async fn web_translation_progress(
         )
             .into_response();
     }
-    let Some(relative) = clean_relative_path(&request.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let root = selected_library_folder_root(&state, request.library, request.folder);
-    let Some(media) = web_media_for_relative(&state, &root, &relative).await else {
+    let Some(media) = media_for_nav_id(&state, &request.id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let final_path = configured_bilingual_subtitle_path(
@@ -991,7 +984,7 @@ pub(crate) async fn web_translated_subtitle(
     Json(request): Json<WebTranslatedSubtitleRequest>,
 ) -> Response {
     info!(
-        path = %request.path,
+        id = %request.id,
         prepared = request.prepared,
         source_stream_id = request.stream_id,
         first_language = %request.first_language,
@@ -1027,14 +1020,7 @@ pub(crate) async fn web_translated_subtitle(
         )
             .into_response();
     }
-    let Some(relative) = clean_relative_path(&request.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let root = selected_library_folder_root(&state, request.library, request.folder);
-    let Some(media) = web_media_for_relative(&state, &root, &relative).await else {
+    let Some(media) = media_for_nav_id(&state, &request.id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let (contents, inferred_source_language, format) = if request.source_cues.is_empty() {
@@ -1129,46 +1115,13 @@ pub(crate) async fn web_translated_subtitle(
         .into_response()
 }
 
-async fn audiobook_media_key_for_web_path(
-    state: &AppState,
-    library: Option<usize>,
-    folder: Option<usize>,
-    relative: &std::path::Path,
-) -> Option<String> {
-    let is_audiobook = library
-        .and_then(|index| {
-            state
-                .config
-                .lock()
-                .ok()
-                .and_then(|config| config.libraries.get(index).cloned())
-        })
-        .is_some_and(|config| is_audiobook_library(&config.kind));
-    if !is_audiobook {
-        return None;
-    }
-    let root = selected_library_folder_root(state, library, folder);
-    let path = web_path(state, &root, relative).await.ok()?;
-    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
-    catalog
-        .find_item_path(library.unwrap_or_default(), relative, &root, &path)
-        .map(|item| item.id.clone())
-}
-
 pub(crate) async fn web_progress(
     State(state): State<AppState>,
     Query(query): Query<ProgressQuery>,
 ) -> Response {
-    let Some(path) = clean_relative_path(&query.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let root = selected_library_folder_root(&state, query.library, query.folder);
-    if web_path(&state, &root, &path).await.is_err() {
+    let Some(media_key) = web_progress_key_for_id(&state, &query.id).await else {
         return StatusCode::NOT_FOUND.into_response();
-    }
-    let media_key = audiobook_media_key_for_web_path(&state, query.library, query.folder, &path)
-        .await
-        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    };
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1196,14 +1149,7 @@ pub(crate) async fn stop_web_translation(
     State(state): State<AppState>,
     Json(request): Json<WebTranslationStopRequest>,
 ) -> Response {
-    let Some(relative) = clean_relative_path(&request.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let root = selected_library_folder_root(&state, request.library, request.folder);
-    let Some(media) = web_media_for_relative(&state, &root, &relative).await else {
+    let Some(media) = media_for_nav_id(&state, &request.id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     cancel_streaming_translation_jobs(&media.id);
@@ -1214,16 +1160,9 @@ pub(crate) async fn update_web_progress(
     State(state): State<AppState>,
     Json(update): Json<ProgressUpdate>,
 ) -> Response {
-    let Some(path) = clean_relative_path(&update.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let root = selected_library_folder_root(&state, update.library, update.folder);
-    if web_path(&state, &root, &path).await.is_err() {
+    let Some(media_key) = web_progress_key_for_id(&state, &update.id).await else {
         return StatusCode::NOT_FOUND.into_response();
-    }
-    let media_key = audiobook_media_key_for_web_path(&state, update.library, update.folder, &path)
-        .await
-        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    };
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1248,65 +1187,20 @@ pub(crate) async fn web_watch_action(
     headers: HeaderMap,
     Json(update): Json<WebWatchActionUpdate>,
 ) -> Response {
-    let Some(relative) = clean_relative_path(&update.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let book_library = update.library.and_then(|index| {
-        state.config.lock().ok().and_then(|config| {
-            config
-                .libraries
-                .get(index)
-                .map(|library| library.kind.clone())
-        })
-    });
-    if book_library
-        .as_deref()
-        .is_some_and(crate::harbinger::is_book_library)
-    {
-        let library = update.library.unwrap_or_default();
-        let rel_path = relative.to_string_lossy().replace('\\', "/");
-        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
-        let Some(book) = catalog.find(library, &rel_path) else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let user_id = crate::books::progress::web_user_id(&state, &headers);
-        let finished = match update.action.as_str() {
-            "watched" => true,
-            "unwatched" => false,
-            _ => return StatusCode::BAD_REQUEST.into_response(),
-        };
-        return match crate::books::progress::set_finished(&state, &user_id, &book.key, finished) {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(()) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-    }
-    let root = selected_library_folder_root(&state, update.library, update.folder);
-    let audiobook_media_key =
-        audiobook_media_key_for_web_path(&state, update.library, update.folder, &relative).await;
-    let media_keys = if let Some(media_key) = audiobook_media_key {
-        vec![media_key]
-    } else {
-        let Some(media) = web_media_for_relative(&state, &root, &relative).await else {
-            warn!(path = %relative.display(), library = ?update.library, action = %update.action, "Web watch action could not find media");
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let Ok(media_key) = media.path.strip_prefix(&root) else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let media_key = media_key.to_string_lossy().into_owned();
+    // Resolve the 7-char item id to its media kind. Video is an in-memory
+    // lookup; audiobooks resolve through their catalog; otherwise the id is
+    // an ebook.
+    let media_keys = if let Some(address) = video_media_address(&state, &update.id) {
+        let media_key = address.relative.to_string_lossy().into_owned();
         if update.scope.as_deref() == Some("show") {
-            let library_config = update.library.and_then(|index| {
-                state
-                    .config
-                    .lock()
-                    .ok()
-                    .and_then(|config| config.libraries.get(index).cloned())
-            });
+            let library_config = state
+                .config
+                .lock()
+                .ok()
+                .and_then(|config| config.libraries.get(address.library).cloned());
             if let Some(library_config) = library_config.filter(|library| library.kind == "tv") {
-                let show_folder = relative
+                let show_folder = address
+                    .relative
                     .components()
                     .next()
                     .map(|component| PathBuf::from(component.as_os_str()));
@@ -1316,7 +1210,8 @@ pub(crate) async fn web_watch_action(
                             .iter()
                             .filter(|item| media_in_library(item, &library_config))
                             .filter_map(|item| {
-                                let relative = item.path.strip_prefix(&root).ok()?;
+                                let relative =
+                                    item.path.strip_prefix(&address.root).ok()?;
                                 relative
                                     .starts_with(&show_folder)
                                     .then(|| relative.to_string_lossy().into_owned())
@@ -1331,6 +1226,23 @@ pub(crate) async fn web_watch_action(
         } else {
             vec![media_key]
         }
+    } else if let Some((item, ..)) = audiobook_item_for_id(&state, &update.id).await {
+        vec![item.id]
+    } else {
+        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+        let Some(book) = catalog.find_id(&update.id).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let user_id = crate::books::progress::web_user_id(&state, &headers);
+        let finished = match update.action.as_str() {
+            "watched" => true,
+            "unwatched" => false,
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        return match crate::books::progress::set_finished(&state, &user_id, &book.key, finished) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(()) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
     };
     let updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1354,7 +1266,7 @@ pub(crate) async fn web_watch_action(
     info!(
         action = %update.action,
         scope = ?update.scope,
-        library = ?update.library,
+        id = %update.id,
         media_keys = ?media_keys,
         "Web watch action saved"
     );
@@ -2165,17 +2077,10 @@ pub(crate) async fn web_subtitle_selection(
     State(state): State<AppState>,
     Query(query): Query<WebSubtitleSelectionQuery>,
 ) -> Response {
-    let Some(relative) = clean_relative_path(&query.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let root = selected_library_folder_root(&state, query.library, query.folder);
-    let Some(media) = web_media_for_relative(&state, &root, &relative).await else {
+    let Some(media) = media_for_nav_id(&state, &query.id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let subtitles = subtitle_tracks(&state, &media, &relative, query.library, query.folder).await;
+    let subtitles = subtitle_tracks(&state, &media).await;
     let stream_id = selected_web_subtitle_stream_id(&state, &media, &subtitles);
     Json(serde_json::json!({ "streamId": stream_id })).into_response()
 }
@@ -2185,19 +2090,12 @@ pub(crate) async fn web_subtitle_selection_socket(
     Query(query): Query<WebSubtitleSelectionQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let Some(relative) = clean_relative_path(&query.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let root = selected_library_folder_root(&state, query.library, query.folder);
-    let Some(media) = web_media_for_relative(&state, &root, &relative).await else {
+    let Some(media) = media_for_nav_id(&state, &query.id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let part_id = plex_part_id(&media);
     let mut updates = web_subtitle_selection_broadcast().subscribe();
-    let subtitles = subtitle_tracks(&state, &media, &relative, query.library, query.folder).await;
+    let subtitles = subtitle_tracks(&state, &media).await;
     let stream_id = selected_web_subtitle_stream_id(&state, &media, &subtitles);
     upgrade
         .on_upgrade(move |mut socket| async move {
@@ -2257,14 +2155,7 @@ pub(crate) async fn update_web_audio_selection(
     State(state): State<AppState>,
     Json(update): Json<WebAudioSelectionUpdate>,
 ) -> Response {
-    let Some(relative) = clean_relative_path(&update.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let root = selected_library_folder_root(&state, update.library, update.folder);
-    let Some(media) = web_media_for_relative(&state, &root, &relative).await else {
+    let Some(media) = media_for_nav_id(&state, &update.id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if update.stream_id != 0
@@ -2291,14 +2182,7 @@ pub(crate) async fn update_web_subtitle_selection(
     State(state): State<AppState>,
     Json(update): Json<WebSubtitleSelectionUpdate>,
 ) -> Response {
-    let Some(relative) = clean_relative_path(&update.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let root = selected_library_folder_root(&state, update.library, update.folder);
-    let Some(media) = web_media_for_relative(&state, &root, &relative).await else {
+    let Some(media) = media_for_nav_id(&state, &update.id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let external = external_subtitle_files(&media.path).await;
@@ -4840,19 +4724,84 @@ fn media_for_item_id(state: &AppState, id: &str) -> Option<(usize, usize, PathBu
     None
 }
 
-/// Resolve an audiobook item id (7-char nav id or full stable id) to the web
-/// path query that renders its detail page.
-async fn resolve_audiobook_item(state: &AppState, id: &str) -> Option<WebPath> {
+/// Resolve a video/image media item by its 7-char navigation id or full id.
+fn media_for_nav_id(state: &AppState, id: &str) -> Option<Media> {
+    media_snapshot(state)
+        .iter()
+        .find(|media| {
+            media.id == id || crate::media_store::short_id(&media.id) == id
+        })
+        .cloned()
+}
+
+/// A video/image item resolved together with its library and relative path.
+struct WebMediaAddress {
+    library: usize,
+    root: PathBuf,
+    relative: PathBuf,
+}
+
+fn video_media_address(state: &AppState, id: &str) -> Option<WebMediaAddress> {
+    let media = media_for_nav_id(state, id)?;
+    let (library_id, library) = media_library(state, &media)?;
+    let folder = library
+        .folders
+        .iter()
+        .position(|folder| media.path.starts_with(folder))?;
+    let root = library.folders[folder].clone();
+    let relative = media.path.strip_prefix(&root).ok()?.to_path_buf();
+    Some(WebMediaAddress {
+        library: library_id - 1,
+        root,
+        relative,
+    })
+}
+
+/// Resolve an audiobook item id (7-char nav id or full stable id) together with
+/// its library/folder and library root.
+async fn audiobook_item_for_id(
+    state: &AppState,
+    id: &str,
+) -> Option<(
+    crate::audiobookshelf::catalog::Item,
+    usize,
+    usize,
+    PathBuf,
+)> {
     let catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
-    let item = catalog.find_item(id)?;
-    let library = catalog.item_library(item)?;
-    let folder_index = library
+    let item = catalog.find_item(id)?.clone();
+    let library = catalog.item_library(&item)?;
+    let folder = library
         .folders
         .iter()
         .position(|folder| item.path.starts_with(std::path::Path::new(&folder.full_path)))
         .unwrap_or(0);
+    let root = library
+        .folders
+        .get(folder)
+        .map(|folder| PathBuf::from(&folder.full_path))
+        .unwrap_or_default();
+    Some((item, library.source_index, folder, root))
+}
+
+/// The `watch_progress.media_key` for an item addressed by id: the library
+/// relative path for video/images, the item id for audiobooks — the same keys
+/// the server already writes.
+async fn web_progress_key_for_id(state: &AppState, id: &str) -> Option<String> {
+    if let Some(address) = video_media_address(state, id) {
+        return Some(address.relative.to_string_lossy().into_owned());
+    }
+    audiobook_item_for_id(state, id)
+        .await
+        .map(|(item, ..)| item.id)
+}
+
+/// Resolve an audiobook item id (7-char nav id or full stable id) to the web
+/// path query that renders its detail page.
+async fn resolve_audiobook_item(state: &AppState, id: &str) -> Option<WebPath> {
+    let (item, library, folder_index, _) = audiobook_item_for_id(state, id).await?;
     Some(WebPath {
-        library: Some(library.source_index),
+        library: Some(library),
         folder: (folder_index > 0).then_some(folder_index),
         path: Some(item.rel_path.clone()),
         ..WebPath::default()
@@ -5567,9 +5516,7 @@ async fn web_client(
         items.push_str(&audiobook_detail(
             &s,
             item,
-            &relative,
             query.library.unwrap_or_default(),
-            query.folder,
             audiobook_catalog.as_deref(),
         ));
         items.push_str(&crate::harbinger::cross_reference::detail_section(
@@ -5584,13 +5531,11 @@ async fn web_client(
         has_content = true;
     }
     if let Some(media) = image_photo_item.as_ref() {
-        if let Some(selected) = selected_relative.as_deref() {
+        if selected_relative.is_some() {
             items.push_str(&photo_view_page(
                 &s,
                 query.library,
-                query.folder,
                 media,
-                selected,
                 return_library,
                 &return_path,
                 crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref()),
@@ -6147,6 +6092,7 @@ async fn web_client(
             let preview = first_media_file(&directory, include_audio, library_kind.as_deref())
                 .await
                 .and_then(|path| path.strip_prefix(&library_root).ok().map(PathBuf::from));
+            let preview_id = preview_media_id(&media_index, &library_root, preview.as_deref());
             let cover_id = (sidecar_mode
                 && tokio::fs::metadata(directory.join(".hbgr/cover.jpg"))
                     .await
@@ -6164,7 +6110,7 @@ async fn web_client(
                 &child_relative,
                 query.library,
                 query.folder,
-                preview.as_deref(),
+                preview_id.as_deref(),
                 cover_id.as_deref(),
                 banner_id.as_deref(),
                 None,
@@ -6248,7 +6194,7 @@ async fn web_client(
                 None
             };
             let subtitles = if let Some(media) = matched_media.as_ref() {
-                subtitle_tracks(&s, media, &child_relative, query.library, query.folder).await
+                subtitle_tracks(&s, media).await
             } else {
                 Vec::new()
             };
@@ -6292,10 +6238,8 @@ async fn web_client(
                 .unwrap_or_else(|| "[]".to_owned());
             let player_markup = web_client_item(
                 player_title,
-                &child_relative.to_string_lossy(),
+                matched_media.as_ref().map(|media| media.id.as_str()),
                 mime,
-                query.library,
-                query.folder,
                 &subtitles,
                 &audio_tracks,
                 artwork,
@@ -6489,18 +6433,11 @@ async fn web_client(
             .and_then(|p| p.to_str())
             .unwrap_or("");
         let lib_str = query.library.map(|i| i.to_string()).unwrap_or_default();
-        let info_url = format!(
-            "/web/info?{}{}path={}",
-            query
-                .library
-                .map(|i| format!("library={i}&"))
-                .unwrap_or_default(),
-            query
-                .folder
-                .map(|i| format!("folder={i}&"))
-                .unwrap_or_default(),
-            url_encode(rel_str)
-        );
+        let info_url = selected_relative
+            .as_deref()
+            .and_then(|relative| preview_media_id(&media_index, &library_root, Some(relative)))
+            .map(|id| web_info_url(&id))
+            .unwrap_or_default();
         let episode_chip = detail
             .and_then(|detail| detail.episode.as_deref())
             .map(|episode| {
@@ -6989,9 +6926,7 @@ async fn web_client(
           }}
         }}, {{ once: true }});
       }}
-      const path = video.dataset.progressPath;
-      const library = video.dataset.library;
-      const folder = video.dataset.folder;
+      const itemId = video.dataset.itemId;
       let skipMarkers = [];
       try {{ skipMarkers = JSON.parse(video.dataset.skipMarkers || "[]"); }} catch (_) {{ skipMarkers = []; }}
       if (!Array.isArray(skipMarkers)) skipMarkers = [];
@@ -7071,7 +7006,7 @@ async fn web_client(
           applyAudioTrack(Number(option?.dataset.trackIndex ?? -1));
           fetch("/web/audio-selection", {{
             method: "POST", headers: {{ "content-type": "application/json" }},
-            body: JSON.stringify({{ path, library: library ? Number(library) : null, folder: folder ? Number(folder) : null, stream_id: streamId }})
+            body: JSON.stringify({{ id: itemId, stream_id: streamId }})
           }}).catch(() => {{
             if (audioNote) audioNote.textContent = "Could not save the voice selection.";
           }});
@@ -7106,9 +7041,7 @@ async fn web_client(
       if (subtitleSelect) {{
         applyServerSubtitle(Number(subtitleSelect.dataset.selectedStreamId || 0));
         lastSubtitleValue = subtitleSelect.value;
-        const subtitleQuery = new URLSearchParams({{ path }});
-        if (library) subtitleQuery.set("library", library);
-        if (folder) subtitleQuery.set("folder", folder);
+        const subtitleQuery = new URLSearchParams({{ id: itemId }});
         subtitleSelect.addEventListener("change", event => {{
           const select = event.currentTarget;
           const option = select.selectedOptions[0];
@@ -7122,7 +7055,7 @@ async fn web_client(
           select.dataset.selectedStreamId = String(streamId);
           fetch("/web/subtitle-selection", {{
             method: "POST", headers: {{ "content-type": "application/json" }},
-            body: JSON.stringify({{ path, library: library ? Number(library) : null, folder: folder ? Number(folder) : null, stream_id: streamId }})
+            body: JSON.stringify({{ id: itemId, stream_id: streamId }})
           }}).catch(() => {{}});
         }});
         const subtitleSocketUrl = new URL("/web/subtitle-selection/socket", window.location.href);
@@ -7272,7 +7205,7 @@ async fn web_client(
           }} else if (!sourceId) {{ showTranslationError("Select a text subtitle track first."); return; }}
           if (activeStreamingSourceKey && (prepared || activeStreamingSourceKey !== sourceKey)) {{
             await fetch("/web/translation-stop", {{ method: "POST", headers: {{ "content-type": "application/json" }},
-              body: JSON.stringify({{ path, library: library ? Number(library) : null, folder: folder ? Number(folder) : null }}) }}).catch(() => {{}});
+              body: JSON.stringify({{ id: itemId }}) }}).catch(() => {{}});
             activeStreamingSourceKey = null;
             activeStreamingSourceName = null;
           }}
@@ -7288,7 +7221,7 @@ async fn web_client(
             : prepared ? `Generating from ${{selectedSourceName}}…` : `Translating from ${{selectedSourceName}}…`;
           translationControls.querySelectorAll("button").forEach(button => button.disabled = true);
           try {{
-            latestTranslationRequest = {{ path, library: library ? Number(library) : null, folder: folder ? Number(folder) : null,
+            latestTranslationRequest = {{ id: itemId,
                 stream_id: sourceId, first_language: translationControls.querySelector(".translation-first").value,
                 second_language: translationControls.querySelector(".translation-second").value,
                 source_language: sourceLanguage, source_cues: browserCues, source_key: sourceKey, prepared }};
@@ -7298,7 +7231,7 @@ async fn web_client(
               generationProgress.hidden = false;
               generationProgress.value = 0;
               generationProgressLabel.textContent = "Starting bilingual subtitle generation…";
-              const progressRequest = {{ path, library: latestTranslationRequest.library, folder: latestTranslationRequest.folder, stream_id: sourceId,
+              const progressRequest = {{ id: itemId, stream_id: sourceId,
                 first_language: latestTranslationRequest.first_language, second_language: latestTranslationRequest.second_language,
                 source_key: sourceKey, total_cues: browserCues.length || null }};
               const refreshProgress = async () => {{
@@ -7347,7 +7280,7 @@ async fn web_client(
               if (waitingForBilingual) {{
                 fetch("/web/subtitle-selection", {{
                   method: "POST", headers: {{ "content-type": "application/json" }},
-                  body: JSON.stringify({{ path, library: library ? Number(library) : null, folder: folder ? Number(folder) : null, stream_id: Number(translatedOption.dataset.streamId) }})
+                  body: JSON.stringify({{ id: itemId, stream_id: Number(translatedOption.dataset.streamId) }})
                 }}).catch(() => {{}});
               }}
             }}
@@ -7411,7 +7344,7 @@ async fn web_client(
           const secondLanguage = translationControls.querySelector(".translation-second").value;
           const progressResponse = await fetch("/web/translation-progress", {{
             method: "POST", headers: {{ "content-type": "application/json" }}, cache: "no-store",
-            body: JSON.stringify({{ path, library: library ? Number(library) : null, folder: folder ? Number(folder) : null,
+            body: JSON.stringify({{ id: itemId,
               stream_id: sourceId, first_language: firstLanguage, second_language: secondLanguage, source_key: sourceKey }})
           }}).catch(() => null);
           if (!progressResponse?.ok) return;
@@ -7438,7 +7371,7 @@ async fn web_client(
             try {{
               const response = await fetch("/web/translation-progress", {{
                 method: "POST", headers: {{ "content-type": "application/json" }}, cache: "no-store",
-                body: JSON.stringify({{ path, library: library ? Number(library) : null, folder: folder ? Number(folder) : null,
+                body: JSON.stringify({{ id: itemId,
                   stream_id: streamId, first_language: firstLanguage, second_language: secondLanguage }})
               }});
               if (!response.ok) return;
@@ -7494,7 +7427,7 @@ async fn web_client(
           lastSubtitleValue = String(pendingOption.value);
           fetch("/web/subtitle-selection", {{
             method: "POST", headers: {{ "content-type": "application/json" }},
-            body: JSON.stringify({{ path, library: library ? Number(library) : null, folder: folder ? Number(folder) : null, stream_id: Number(pendingOption.dataset.streamId || 0) }})
+            body: JSON.stringify({{ id: itemId, stream_id: Number(pendingOption.dataset.streamId || 0) }})
           }}).catch(() => {{}});
           status.setAttribute("role", "status");
           status.setAttribute("aria-live", "polite");
@@ -7517,7 +7450,7 @@ async fn web_client(
           fetch("/web/translated-subtitle", {{
             method: "POST", headers: {{ "content-type": "application/json" }},
             body: JSON.stringify({{
-              path, library: library ? Number(library) : null, folder: folder ? Number(folder) : null,
+              id: itemId,
               stream_id: sourceId, first_language: translationControls.querySelector(".translation-first").value,
               second_language: translationControls.querySelector(".translation-second").value,
               source_language: sourceLanguage, source_cues: browserCues, source_key: sourceKey, prepared: true
@@ -7534,7 +7467,7 @@ async fn web_client(
         }};
         translationControls.querySelector(".translate-prepare").addEventListener("click", () => translate(true));
       }}
-      if (!path) return;
+      if (!itemId) return;
       const article = video.closest("article");
       const resumeButton = article?.querySelector(".resume-button");
       const startButton = article?.querySelector(".start-button");
@@ -7610,9 +7543,7 @@ async fn web_client(
         new MutationObserver(syncTranslationStrip).observe(translationProgress, {{ attributes: true, attributeFilter: ["hidden", "value"] }});
         syncTranslationStrip();
       }}
-      const progressQuery = new URLSearchParams({{ path }});
-      if (library) progressQuery.set("library", library);
-      if (folder) progressQuery.set("folder", folder);
+      const progressQuery = new URLSearchParams({{ id: itemId }});
       fetch(`/web/progress?${{progressQuery.toString()}}`, {{ cache: "no-store" }})
         .then(response => response.ok ? response.json() : null)
         .then(progress => {{
@@ -7632,7 +7563,7 @@ async fn web_client(
         lastProgressSave = Date.now();
         fetch("/web/progress", {{
           method: "POST", headers: {{ "content-type": "application/json" }},
-          body: JSON.stringify({{ path, library: library ? Number(library) : null, folder: folder ? Number(folder) : null, position_ms: Math.round(video.currentTime * 1000), duration_ms: Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : null, watched }})
+          body: JSON.stringify({{ id: itemId, position_ms: Math.round(video.currentTime * 1000), duration_ms: Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : null, watched }})
         }}).catch(() => {{}});
         if (resumeButton && video.currentTime > 2) {{
           resumeButton.hidden = false;
@@ -7655,7 +7586,7 @@ async fn web_client(
       }};
       video.addEventListener("timeupdate", () => {{ syncSkipMarkers(); if (!video.paused) save(false); }});
       video.addEventListener("pause", () => save(false));
-      const translationStopRequest = JSON.stringify({{ path, library: library ? Number(library) : null, folder: folder ? Number(folder) : null }});
+      const translationStopRequest = JSON.stringify({{ id: itemId }});
       const cancelStreamingTranslation = () => fetch("/web/translation-stop", {{
         method: "POST", headers: {{ "content-type": "application/json" }}, body: translationStopRequest
       }}).catch(() => {{}});
@@ -7846,9 +7777,7 @@ async fn web_client(
         fetch("/web/progress", {{
           method: "POST", headers: {{ "content-type": "application/json" }}, keepalive: true,
           body: JSON.stringify({{
-            path: player.dataset.path,
-            library: Number(player.dataset.library),
-            folder: Number(player.dataset.folder),
+            id: player.dataset.itemId,
             position_ms: watched ? 0 : positionMs,
             duration_ms: duration > 0 ? Math.round(duration * 1000) : null,
             watched
@@ -8136,21 +8065,18 @@ pub(crate) async fn web_subtitle(
     State(s): State<AppState>,
     Query(query): Query<WebPath>,
 ) -> Response {
-    let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
+    let Some(id) = query
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if contains_hidden_component(&relative) {
+    let Some(media) = media_for_nav_id(&s, id) else {
         return StatusCode::NOT_FOUND.into_response();
-    }
-    let root = selected_library_folder_root(&s, query.library, query.folder);
-    let path = match web_path(&s, &root, &relative).await {
-        Ok(path) => path,
-        Err(status) => return status.into_response(),
     };
     if query.bilingual.unwrap_or(false) {
-        let Some(media) = web_media_for_relative(&s, &root, &relative).await else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
         let languages = s.config.lock().ok().and_then(|config| {
             config.bilingual_subtitles_enabled.then(|| {
                 (
@@ -8164,39 +8090,39 @@ pub(crate) async fn web_subtitle(
         };
         return translated_subtitle_stream_response(&s, &media, &first, &second, "vtt").await;
     }
-    if let Some(stream) = query.stream {
-        let stream_id = stream as u64;
-        let Some(media) = media_snapshot(&s)
-            .iter()
-            .find(|media| media.path == path)
-            .cloned()
-        else {
+    let Some(stream_id) = query.stream.map(|stream| stream as u64) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    // External subtitle files are addressed by their stable subtitle stream
+    // id, not by a file path (@rules.harbinger.media_artwork_ids).
+    for path in external_subtitle_files(&media.path).await {
+        if plex_external_subtitle_id(&media, &path) != stream_id {
+            continue;
+        }
+        let Ok(contents) = tokio::fs::read_to_string(&path).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        return match embedded_subtitle_source(&s, &media, stream_id).await {
-            Ok((srt, _language)) => (
-                [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
-                srt_to_vtt(&srt),
-            )
-                .into_response(),
-            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let vtt = match extension.as_str() {
+            "vtt" => contents,
+            "srt" => srt_to_vtt(&contents),
+            "ass" => ass_to_vtt(&contents),
+            _ => return StatusCode::NOT_FOUND.into_response(),
         };
+        return ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], vtt).into_response();
     }
-    let Ok(contents) = tokio::fs::read_to_string(&path).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let vtt = match extension.as_str() {
-        "vtt" => contents,
-        "srt" => srt_to_vtt(&contents),
-        "ass" => ass_to_vtt(&contents),
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], vtt).into_response()
+    match embedded_subtitle_source(&s, &media, stream_id).await {
+        Ok((srt, _language)) => (
+            [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+            srt_to_vtt(&srt),
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 pub(crate) async fn media_info_panel(
@@ -8498,6 +8424,22 @@ fn representative_media_id(
         .iter()
         .find(|media| media.path.starts_with(group_directory))
         .map(|media| media.id.clone())
+}
+
+/// The 7-char nav id of a folder's preview media file, when the inventory has
+/// indexed it. Folder previews play by item id like every other stream
+/// (@rules.harbinger.media_artwork_ids).
+fn preview_media_id(
+    media_index: &[Media],
+    root: &std::path::Path,
+    preview: Option<&std::path::Path>,
+) -> Option<String> {
+    let preview = preview?;
+    let target = root.join(preview);
+    media_index
+        .iter()
+        .find(|media| media.path == target)
+        .map(|media| crate::media_store::short_id(&media.id))
 }
 
 async fn tv_episode_overview(
@@ -8992,9 +8934,7 @@ fn image_timeline_points(
 async fn photo_view_page(
     state: &AppState,
     library_index: Option<usize>,
-    folder: Option<usize>,
     media: &Media,
-    selected: &std::path::Path,
     return_library: Option<usize>,
     return_path: &std::path::Path,
     sort_mode: crate::harbinger::library_sort::LibrarySort,
@@ -9101,12 +9041,7 @@ async fn photo_view_page(
         .collect();
     let chips = chips.join("");
 
-    let info_url = format!(
-        "/web/info?{}{}path={}",
-        library_index.map(|index| format!("library={index}&")).unwrap_or_default(),
-        folder.map(|index| format!("folder={index}&")).unwrap_or_default(),
-        url_encode(&selected.to_string_lossy().replace('\\', "/"))
-    );
+    let info_url = web_info_url(&media.id);
     let photo_url = item_artwork_url(&media.id, "photo");
     let title = media.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| media.title.clone());
     // Prev/next follow the grid's active sort order — the same items the
@@ -9315,23 +9250,17 @@ pub(crate) async fn web_episode_artwork(
 }
 
 pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebPath>) -> Response {
-    let library = query
-        .library
-        .and_then(|index| s.config.lock().ok()?.libraries.get(index).cloned());
-    if library
-        .as_ref()
-        .is_some_and(|library| library.kind == "books")
-    {
-        let catalog = crate::books::catalog::Catalog::load_async(&s).await;
-        let Some(book) = crate::books::api::resolve_book(
-            &catalog,
-            query.id.as_deref(),
-            query.library,
-            query.path.as_deref(),
-        ) else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let files = catalog
+    let Some(id) = query
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let book_catalog = crate::books::catalog::Catalog::load_async(&s).await;
+    if let Some(book) = book_catalog.find_id(id).cloned() {
+        let files = book_catalog
             .editions_of(&book)
             .iter()
             .map(|edition| {
@@ -9351,71 +9280,75 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
         }))
         .into_response();
     }
-    let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
+    if let Some((item, ..)) = audiobook_item_for_id(&s, id).await {
+        let mut info = serde_json::json!({
+            "Path": item.path.to_string_lossy(),
+            "Relative": item.rel_path,
+            "Title": item.title,
+            "Author": item.author,
+        });
+        info["Files"] = serde_json::Value::Array(
+            item.audio_files
+                .iter()
+                .map(|file| {
+                    serde_json::json!({
+                        "Path": file.path.to_string_lossy(),
+                        "Relative": file.rel_path,
+                        "Title": file.title,
+                    })
+                })
+                .collect(),
+        );
+        if let Some(first) = item.audio_files.first() {
+            if let Some(mut summary) =
+                crate::harbinger::audio_technical_summary(&first.path).await
+            {
+                if let Some(object) = summary.as_object_mut() {
+                    object.insert("File".to_owned(), serde_json::json!(first.rel_path));
+                }
+                info["Technical"] = summary;
+            }
+        }
+        if info.get("Technical").is_none() {
+            if let Some(sidecar) = read_sidecar_info(
+                item.path
+                    .parent()
+                    .unwrap_or(std::path::Path::new(".")),
+            )
+            .await
+            {
+                if let Some(technical) = sidecar.get("technical") {
+                    info["Technical"] = technical_summary(technical);
+                }
+            }
+        }
+        return Json(info).into_response();
     }
-    let root = selected_library_folder_root(&s, query.library, query.folder);
-    let path = match web_path(&s, &root, &relative).await {
-        Ok(path) => path,
-        Err(status) => return status.into_response(),
+    let Some(address) = video_media_address(&s, id) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
+    let Some(media) = media_for_nav_id(&s, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let relative = address.relative;
+    let path = media.path.clone();
+    let library = s
+        .config
+        .lock()
+        .ok()
+        .and_then(|config| config.libraries.get(address.library).cloned());
     let mut info = serde_json::json!({
         "Path": path.to_string_lossy(),
         "Relative": relative.to_string_lossy(),
     });
     if library
         .as_ref()
-        .is_some_and(|library| library.kind == "audiobooks")
-    {
-        let catalog = crate::audiobookshelf::catalog::Catalog::load_async(&s).await;
-        if let Some(item) =
-            catalog.find_item_path(query.library.unwrap_or_default(), &relative, &root, &path)
-        {
-            info["Title"] = serde_json::json!(item.title);
-            info["Author"] = serde_json::json!(item.author);
-            info["Files"] = serde_json::Value::Array(
-                item.audio_files
-                    .iter()
-                    .map(|file| {
-                        serde_json::json!({
-                            "Path": file.path.to_string_lossy(),
-                            "Relative": file.rel_path,
-                            "Title": file.title,
-                        })
-                    })
-                    .collect(),
-            );
-            if let Some(first) = item.audio_files.first() {
-                if let Some(mut summary) =
-                    crate::harbinger::audio_technical_summary(&first.path).await
-                {
-                    if let Some(object) = summary.as_object_mut() {
-                        object.insert("File".to_owned(), serde_json::json!(first.rel_path));
-                    }
-                    info["Technical"] = summary;
-                }
-            }
-        }
-    } else if library
-        .as_ref()
         .is_some_and(|library| library.kind == "images")
         && crate::harbinger::images::image_media_type(&path).is_some()
     {
         // Photo file info: dimensions, taken date, EXIF camera/exposure
         // data, and the GPS location — no ffprobe involved.
-        let media = media_snapshot(&s)
-            .iter()
-            .find(|media| {
-                media.path == path
-                    || media
-                        .path
-                        .strip_prefix(&root)
-                        .is_ok_and(|media_relative| media_relative == relative)
-            })
-            .cloned();
+        let media = Some(media.clone());
         info["Title"] = serde_json::json!(path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -9503,16 +9436,7 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
             }
         }
     } else if path.is_file() {
-        let media = media_snapshot(&s)
-            .iter()
-            .find(|media| {
-                media.path == path
-                    || media
-                        .path
-                        .strip_prefix(&root)
-                        .is_ok_and(|media_relative| media_relative == relative)
-            })
-            .cloned();
+        let media = Some(media.clone());
         info["Files"] = serde_json::json!([{
             "Path": path.to_string_lossy(),
             "Size": media.as_ref().map(|media| media.size),
@@ -9550,6 +9474,29 @@ pub(crate) fn item_artwork_url(id: &str, kind: &str) -> String {
     format!("/web/artwork/media/{}/{}", url_encode(id), kind)
 }
 
+/// The only builder for web playback URLs. A stream addresses its media item
+/// by the same 7-char navigation id as `/?id=` and artwork, never by a
+/// library/path query (@rules.harbinger.media_artwork_ids).
+pub(crate) fn web_stream_url(id: &str) -> String {
+    format!(
+        "/web/stream?id={}",
+        url_encode(&crate::media_store::short_id(id))
+    )
+}
+
+/// Stream URL for one track of a multi-file item (audiobooks).
+pub(crate) fn web_stream_url_for_track(id: &str, track: usize) -> String {
+    format!("{}&track={track}", web_stream_url(id))
+}
+
+/// Stream-info dialog URL, addressed by the same item id as playback.
+pub(crate) fn web_info_url(id: &str) -> String {
+    format!(
+        "/web/info?id={}",
+        url_encode(&crate::media_store::short_id(id))
+    )
+}
+
 pub(crate) fn item_artwork_url_with_version(id: &str, kind: &str, version: Option<i64>) -> String {
     match version {
         Some(version) => {
@@ -9565,10 +9512,8 @@ pub(crate) fn item_artwork_url_with_version(id: &str, kind: &str, version: Optio
 
 pub(crate) fn web_client_item(
     name: &str,
-    relative: &str,
+    stream_id: Option<&str>,
     mime: &str,
-    library: Option<usize>,
-    folder: Option<usize>,
     subtitles: &[SubtitleTrack],
     audio_tracks: &[AudioTrack],
     artwork: Option<String>,
@@ -9584,29 +9529,32 @@ pub(crate) fn web_client_item(
     skip_intro_mode: &str,
     skip_credits_mode: &str,
 ) -> String {
-    let stream_path = url_encode(relative);
-    let library_query = format!(
-        "{}{}",
-        library
-            .map(|index| format!("library={index}&"))
-            .unwrap_or_default(),
-        folder
-            .map(|index| format!("folder={index}&"))
-            .unwrap_or_default()
-    );
-    if mime.starts_with("audio/") {
-        let stream_url = format!("/web/stream?{}path={}", library_query, stream_path);
+    // A stream always addresses the media item by id; a file that the
+    // inventory has not indexed yet cannot be streamed
+    // (@rules.harbinger.media_artwork_ids).
+    let Some(stream_id) = stream_id else {
         return format!(
             r#"<article>
-  <div class="player-stage"><audio controls preload="auto" data-library="{}" data-folder="{}" data-progress-path="{}" src="{}">Your browser does not support HTML audio. <a href="{}">Open the stream</a>.</audio></div>
+  <div class="details">
+    <h2>{}</h2>
+    <p class="note">This file is still being indexed. Reload in a moment.</p>
+  </div>
+</article>"#,
+            html(name)
+        );
+    };
+    let item_id = crate::media_store::short_id(stream_id);
+    let stream_url = web_stream_url(stream_id);
+    if mime.starts_with("audio/") {
+        return format!(
+            r#"<article>
+  <div class="player-stage"><audio controls preload="auto" data-item-id="{}" src="{}">Your browser does not support HTML audio. <a href="{}">Open the stream</a>.</audio></div>
   <div class="details">
     <h2>{}</h2>
     <div class="play-actions"><a href="{}">Open stream</a></div>
   </div>
 </article>"#,
-            library.map(|index| index.to_string()).unwrap_or_default(),
-            folder.map(|index| index.to_string()).unwrap_or_default(),
-            html(relative),
+            html(&item_id),
             html(&stream_url),
             html(&stream_url),
             html(name),
@@ -9663,9 +9611,7 @@ pub(crate) fn web_client_item(
         r#"<span class="audio-note">No embedded audio tracks detected.</span>"#.to_owned()
     } else {
         format!(
-            r#"<label class="audio-picker">Voice <select id="audio-switcher" class="compact-select audio-select" data-progress-path="{}" data-library="{}" data-selected-stream-id="{}" aria-label="Voice track"><option value="-1" data-stream-id="0" data-track-index="-1"{}>Default</option>{}</select></label><span class="audio-note" role="status" aria-live="polite"></span>"#,
-            html(relative),
-            library.map(|index| index.to_string()).unwrap_or_default(),
+            r#"<label class="audio-picker">Voice <select id="audio-switcher" class="compact-select audio-select" data-selected-stream-id="{}" aria-label="Voice track"><option value="-1" data-stream-id="0" data-track-index="-1"{}>Default</option>{}</select></label><span class="audio-note" role="status" aria-live="polite"></span>"#,
             effective_audio_stream_id,
             if effective_audio_stream_id == 0 {
                 " selected"
@@ -9701,9 +9647,7 @@ pub(crate) fn web_client_item(
             .to_owned()
     } else {
         format!(
-            r#"<label class="subtitle-picker">Subtitles <select id="subtitle-switcher" class="compact-select subtitle-select" data-progress-path="{}" data-library="{}" data-selected-stream-id="{}" data-bilingual-stream-id="{}" aria-label="Subtitle track switcher"><option value="-1" data-stream-id="0"{}>Off</option>{}</select></label><span class="subtitle-note sr-only" role="status" aria-live="polite">External subtitle selection syncs with Plex clients.</span>"#,
-            html(relative),
-            library.map(|index| index.to_string()).unwrap_or_default(),
+            r#"<label class="subtitle-picker">Subtitles <select id="subtitle-switcher" class="compact-select subtitle-select" data-selected-stream-id="{}" data-bilingual-stream-id="{}" aria-label="Subtitle track switcher"><option value="-1" data-stream-id="0"{}>Off</option>{}</select></label><span class="subtitle-note sr-only" role="status" aria-live="polite">External subtitle selection syncs with Plex clients.</span>"#,
             selected_subtitle_stream_id,
             bilingual_stream_id,
             if selected_subtitle_stream_id == 0 {
@@ -9724,12 +9668,6 @@ pub(crate) fn web_client_item(
     } else {
         String::new()
     };
-    let relative_path = PathBuf::from(relative);
-    let _info_url = format!(
-        "/web/info?{}path={}",
-        library_query,
-        url_encode(&relative_path.to_string_lossy())
-    );
     let poster = artwork
         .map(|url| format!(r#" poster="{}""#, html(&url)))
         .unwrap_or_default();
@@ -9737,9 +9675,9 @@ pub(crate) fn web_client_item(
         r##"<article class="theatre-card">
   <section class="player-card" id="player-card" aria-label="Video player">
     <div class="player-stage" id="player-stage">
-      <video preload="auto" playsinline data-library="{}" data-folder="{}" data-progress-path="{}" data-skip-markers="{}" data-skip-intro-mode="{}" data-skip-credits-mode="{}"{} src="/web/stream?{}path={}" type="{}">
+      <video preload="auto" playsinline data-item-id="{}" data-skip-markers="{}" data-skip-intro-mode="{}" data-skip-credits-mode="{}"{} src="{}" type="{}">
       {}
-      Your browser does not support HTML video. <a href="/web/stream?{}path={}">Open the stream</a>.
+      Your browser does not support HTML video. <a href="{}">Open the stream</a>.
       </video>
       <div class="skip-controls" role="group" aria-label="Skip controls"><button type="button" class="skip-intro-button" data-skip-kind="intro" title="Skip to two seconds before the intro ends" aria-label="Skip intro" hidden>Skip Intro</button><button type="button" class="skip-credits-button" data-skip-kind="credits" title="Skip to two seconds before the credits end" aria-label="Skip credits" hidden>Skip Credits</button></div>
     </div>
@@ -9762,25 +9700,20 @@ pub(crate) fn web_client_item(
       {}
     </div>
   </section>
-  <a class="sr-only" href="/web/stream?{}path={}">Open stream</a>
+  <a class="sr-only" href="{}">Open stream</a>
 </article>"##,
-        library.map(|index| index.to_string()).unwrap_or_default(),
-        folder.map(|index| index.to_string()).unwrap_or_default(),
-        html(relative),
+        html(&item_id),
         html(marker_json),
         html(skip_intro_mode),
         html(skip_credits_mode),
         poster,
-        library_query,
-        stream_path,
+        html(&stream_url),
         mime,
         tracks,
-        library_query,
-        url_encode(relative),
+        html(&stream_url),
         track_selectors,
         translation_controls,
-        library_query,
-        url_encode(relative)
+        html(&stream_url)
     )
 }
 
@@ -10965,7 +10898,7 @@ pub(crate) fn folder_card(
     relative: &std::path::Path,
     library: Option<usize>,
     folder: Option<usize>,
-    preview: Option<&std::path::Path>,
+    preview_id: Option<&str>,
     cover_id: Option<&str>,
     banner_id: Option<&str>,
     progress: Option<f64>,
@@ -10975,7 +10908,7 @@ pub(crate) fn folder_card(
         relative,
         library,
         folder,
-        preview,
+        preview_id,
         cover_id,
         banner_id,
         progress,
@@ -11815,8 +11748,7 @@ bindCardAction(document, "click", async event => {
   button.disabled = true;
   const card = button.closest(".media-card");
   const { watchAction: action } = button.dataset;
-  const path = button.dataset.path || card?.dataset.mediaPath;
-  const library = button.dataset.library || card?.dataset.library;
+  const itemId = button.dataset.itemId || card?.dataset.itemId;
   const watchScope = button.dataset.watchScope || card?.dataset.watchScope;
   const watchKey = button.dataset.watchKey || card?.dataset.watchKey;
   const showFailure = () => {
@@ -11834,7 +11766,7 @@ bindCardAction(document, "click", async event => {
     const response = await fetch("/web/watch-action", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action, path, library: Number(library), folder: Number(card?.dataset.folder || 0), scope: watchScope })
+      body: JSON.stringify({ action, id: itemId, scope: watchScope })
     });
     if (!response.ok) {
       button.disabled = false;
@@ -11843,11 +11775,9 @@ bindCardAction(document, "click", async event => {
     }
     button.closest(".media-card-menu")?.querySelector(".media-card-menu-status")?.remove();
     button.closest("details")?.removeAttribute("open");
-    const matchesItem = item => item.dataset.library === library && (
-      watchScope === "show"
-        ? item.dataset.watchKey === watchKey
-        : item.dataset.mediaPath === path
-    );
+    const matchesItem = item => watchScope === "show"
+      ? item.dataset.watchKey === watchKey
+      : item.dataset.itemId === itemId;
     if (action === "unwatched" || action === "watched") {
       const percentValue = action === "watched" ? "100" : "0";
       document.querySelectorAll(".media-card").forEach(item => {
@@ -12038,17 +11968,12 @@ const openMediaInfo = async button => {
   mediaInfoContent.append(loading);
   mediaInfoDialog.showModal();
   // Watch and photo pages carry the exact /web/info URL (data-info-url);
-  // card buttons address the item through their dataset instead.
-  let url;
-  if (button.dataset.infoUrl) {
-    url = button.dataset.infoUrl;
-  } else {
-    const params = new URLSearchParams();
-    for (const [key, query] of [["itemId", "id"], ["library", "library"], ["folder", "folder"], ["path", "path"]]) {
-      const value = button.dataset[key];
-      if (value) params.set(query, value);
-    }
-    url = `/web/info?${params.toString()}`;
+  // card buttons address the item by its 7-char id.
+  const itemId = button.dataset.itemId || button.closest(".media-card")?.dataset.itemId;
+  const url = button.dataset.infoUrl || (itemId ? `/web/info?id=${encodeURIComponent(itemId)}` : "");
+  if (!url) {
+    loading.querySelector(".info-value").textContent = "This item has no id yet.";
+    return;
   }
   let response;
   try {
@@ -12205,7 +12130,7 @@ pub(crate) fn folder_card_with_badge(
     relative: &std::path::Path,
     library: Option<usize>,
     folder: Option<usize>,
-    preview: Option<&std::path::Path>,
+    preview_id: Option<&str>,
     cover_id: Option<&str>,
     banner_id: Option<&str>,
     progress: Option<f64>,
@@ -12221,16 +12146,19 @@ pub(crate) fn folder_card_with_badge(
             .map(|index| format!("folder={index}&"))
             .unwrap_or_default()
     );
-    let preview_markup = if cover_id.is_some() { None } else { preview }
-        .map(|path| {
-            format!(
-                r#"<video class="folder-preview-video" muted playsinline preload="auto" src="/web/stream?{}path={}" aria-label="Preview of {}"></video>"#,
-                location_query,
-                url_encode(&path.to_string_lossy()),
-                html(name)
-            )
-        })
-        .unwrap_or_default();
+    let preview_markup = if cover_id.is_some() {
+        None
+    } else {
+        preview_id
+    }
+    .map(|id| {
+        format!(
+            r#"<video class="folder-preview-video" muted playsinline preload="auto" src="{}" aria-label="Preview of {}"></video>"#,
+            html(&web_stream_url(id)),
+            html(name)
+        )
+    })
+    .unwrap_or_default();
     // Folder artwork is addressed by a stable media id in the folder
     // (@rules.harbinger.media_artwork_ids).
     let artwork_markup = cover_id
@@ -12242,7 +12170,7 @@ pub(crate) fn folder_card_with_badge(
             )
         })
         .unwrap_or_default();
-    let fallback_icon = if cover_id.is_some() || preview.is_some() {
+    let fallback_icon = if cover_id.is_some() || preview_id.is_some() {
         String::new()
     } else {
         r#"<span class="folder-preview-icon" aria-hidden="true">📁</span>"#.to_owned()
@@ -12483,13 +12411,10 @@ pub(crate) fn description_html(value: &str) -> String {
 fn audiobook_detail(
     state: &AppState,
     item: &crate::audiobookshelf::catalog::Item,
-    relative: &std::path::Path,
     library: usize,
-    folder: Option<usize>,
     catalog: Option<&crate::audiobookshelf::catalog::Catalog>,
 ) -> String {
     let book = &item.metadata;
-    let folder_index = folder.unwrap_or_default();
     let item_short_id = crate::media_store::short_id(&item.id);
     // The item id addresses the cover through the uniform artwork route
     // (@rules.harbinger.media_artwork_ids).
@@ -12544,11 +12469,7 @@ fn audiobook_detail(
             // (@rules.harbinger.media_artwork_ids).
             serde_json::json!({
                 "title": file.title,
-                "url": format!(
-                    "/web/stream?id={}&track={}",
-                    url_encode(&item_short_id),
-                    file.index
-                ),
+                "url": web_stream_url_for_track(&item.id, file.index),
                 "duration": estimated_duration,
             })
         })
@@ -12953,7 +12874,7 @@ fn audiobook_detail(
     let duration_label = clock_duration(duration);
 
     format!(
-        r#"<article class="audiobook-detail" id="audiobook-detail" data-audiobook-player data-item-id="{item_id}" data-library="{library}" data-folder="{folder_index}" data-path="{path}" data-title="{book_title}" data-author="{author_name}" data-duration="{duration}" data-start="{saved_seconds}" data-tracks="{tracks}" data-chapters="{chapters}">
+        r#"<article class="audiobook-detail" id="audiobook-detail" data-audiobook-player data-item-id="{item_id}" data-title="{book_title}" data-author="{author_name}" data-duration="{duration}" data-start="{saved_seconds}" data-tracks="{tracks}" data-chapters="{chapters}">
   <div class="audiobook-glow" id="audiobook-glow" aria-hidden="true"></div>
   <div class="audiobook-stage" id="audiobook-stage">
     <section class="audiobook-player-shell" id="audiobook-player-shell" aria-label="Audiobook player">
@@ -13016,7 +12937,7 @@ fn audiobook_detail(
           <button type="button" class="audiobook-action" id="audiobook-favorite" aria-pressed="false"><span class="audiobook-action-icon is-rose" aria-hidden="true">♥</span><span id="audiobook-label-favorite">Favorite</span></button>
           <button type="button" class="audiobook-action" id="audiobook-fix-match" data-book-match><span class="audiobook-action-icon is-blue" aria-hidden="true">{search_icon}</span><span>Fix match</span></button>
           <button type="button" class="audiobook-action" id="audiobook-set-cover" data-set-cover><span class="audiobook-action-icon is-blue" aria-hidden="true">{image_icon}</span><span>Set cover image</span></button>
-          <button type="button" class="audiobook-action" id="audiobook-file-info" data-media-info data-library="{library}" data-folder="{folder_index}" data-path="{path}" aria-label="File information" title="File information"><span class="audiobook-action-icon is-sky" aria-hidden="true">{info_icon}</span><span>Audio &amp; file info</span></button>
+          <button type="button" class="audiobook-action" id="audiobook-file-info" data-media-info data-info-url="{info_url}" aria-label="File information" title="File information"><span class="audiobook-action-icon is-sky" aria-hidden="true">{info_icon}</span><span>Audio &amp; file info</span></button>
         </div>
       </section>
       <section class="audiobook-tabs" id="audiobook-tabs" aria-label="Audiobook sections">
@@ -13048,9 +12969,6 @@ fn audiobook_detail(
   </div>
   <audio class="audiobook-audio" id="audiobook-audio" preload="metadata" src="{first_track}">Your browser does not support HTML audio.</audio>
 </article>"#,
-        library = library,
-        folder_index = folder_index,
-        path = html(&relative.to_string_lossy()),
         book_title = html(&item.title),
         subtitle_markup = subtitle_markup,
         author_name = html(&item.author),
@@ -13082,6 +13000,7 @@ fn audiobook_detail(
         finished_label = if watched { "Finished ✓" } else { "Mark finished" },
         search_icon = search_icon(),
         image_icon = image_icon(),
+        info_url = html(&web_info_url(&item.id)),
         info_icon = crate::harbinger::info_button_icon(16),
         chapter_rows = chapter_rows,
         fact_tiles = fact_tiles,
@@ -13243,60 +13162,45 @@ pub(crate) async fn web_stream(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    // Audiobook tracks are addressed by the item's 7-char id plus the track
-    // index, the same id that addresses the item page and its object
-    // directory (@rules.harbinger.media_artwork_ids). Video and folder-level
-    // previews still stream by path.
-    if let Some(id) = query
+    // Every stream addresses its media item by the same 7-char id as `/?id=`
+    // and artwork. There is deliberately no library/path fallback: a filename
+    // is not an item address (@rules.harbinger.media_artwork_ids).
+    let Some(id) = query
         .id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-    {
-        return web_stream_item(&s, id, query.track, method, headers).await;
-    }
-    let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
+    else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let library_root = selected_library_folder_root(&s, query.library, query.folder);
-    let path = match web_path(&s, &library_root, &relative).await {
-        Ok(path) => path,
-        Err(status) => return status.into_response(),
-    };
-    let Ok(metadata) = tokio::fs::metadata(&path).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    // Image files stream their original bytes straight through (photo
-    // browsing); everything else stays a video/audio container.
-    let Some((container, mime)) =
-        web_media_type(&path).or_else(|| crate::harbinger::images::image_media_type(&path))
-    else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if !metadata.is_file() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let media = Media {
-        id: relative.to_string_lossy().into_owned(),
-        title: path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or("Video")
-            .to_owned(),
-        path,
-        size: metadata.len(),
-        container: container.to_owned(),
-        mime: mime.to_owned(),
-        metadata_revision: 0,
-    };
-    stream_file(&media, method, headers, false).await
+    web_stream_item(&s, id, query.track, method, headers).await
 }
 
-/// Stream one audio track of an audiobook item addressed by its item id.
+/// Stream a video/image item or one audiobook track, addressed by the item's
+/// 7-char navigation id.
 async fn web_stream_item(
+    state: &AppState,
+    id: &str,
+    track: Option<usize>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    // `track` only exists for audiobooks; resolve that catalog directly.
+    if let Some(track) = track {
+        return web_stream_audiobook_track(state, id, Some(track), method, headers).await;
+    }
+    // Video and image items live in the in-memory media snapshot, so they
+    // resolve without touching the audiobook catalog. This is the hot path for
+    // movie/TV playback.
+    if let Some(media) = media_for_nav_id(state, id) {
+        return stream_file(&media, method, headers, false).await;
+    }
+    web_stream_audiobook_track(state, id, None, method, headers).await
+}
+
+/// Stream one audio track of an audiobook item (or its first track when the
+/// caller did not name one).
+async fn web_stream_audiobook_track(
     state: &AppState,
     id: &str,
     track: Option<usize>,
@@ -14150,7 +14054,7 @@ fn folder_card_json(
     relative: &std::path::Path,
     library: Option<usize>,
     folder: Option<usize>,
-    preview: Option<&std::path::Path>,
+    preview_id: Option<&str>,
     cover_id: Option<&str>,
     banner_id: Option<&str>,
     media_count: usize,
@@ -14169,13 +14073,9 @@ fn folder_card_json(
         "name": name,
         "href": format!("/?{}path={}", location_query, url_encode(&relative.to_string_lossy())),
         "mediaCount": media_count,
-        "preview": preview.map(|path| {
-            format!(
-                "/web/stream?{}path={}",
-                location_query,
-                url_encode(&path.to_string_lossy())
-            )
-        }),
+        // The folder's preview plays by media id like every other stream
+        // (@rules.harbinger.media_artwork_ids).
+        "preview": preview_id.map(web_stream_url),
         // Folder artwork is addressed by a media id in the folder
         // (@rules.harbinger.media_artwork_ids).
         "cover": cover_id.map(|id| item_artwork_url(id, "cover")),
@@ -14808,6 +14708,7 @@ pub(crate) async fn api_web_library(
             let preview = first_media_file(&folder_path, false, Some(library.kind.as_str()))
                 .await
                 .and_then(|path| path.strip_prefix(&library_root).ok().map(PathBuf::from));
+            let preview_id = preview_media_id(&media_index, &library_root, preview.as_deref());
             let cover_id = (sidecar_mode
                 && tokio::fs::metadata(folder_path.join(".hbgr/cover.jpg"))
                     .await
@@ -14825,7 +14726,7 @@ pub(crate) async fn api_web_library(
                 child_relative,
                 Some(library_index),
                 query.folder,
-                preview.as_deref(),
+                preview_id.as_deref(),
                 cover_id.as_deref(),
                 banner_id.as_deref(),
                 media_count,
