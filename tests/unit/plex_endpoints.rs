@@ -3613,14 +3613,14 @@ async fn web_library_book_folder_renders_audiobook_player() {
     assert!(body.contains("sidebar-mobile-toggle"));
     assert!(body.contains("app-sidebar-panel"));
     assert!(body
-        .contains(".audiobook-player-options { flex-wrap: wrap; gap: .5rem; font-size: .75rem; }"));
-    assert!(body.contains(".audiobook-chapter-control { flex-basis: 100%; }"));
-    assert!(body.contains(".audiobook-transport button { min-width: 2.75rem; height: 2.75rem;"));
+        .contains(".audiobook-player-options { display: flex; align-items: center; justify-content: space-between;"));
+    assert!(body.contains(".audiobook-stage { position: relative; z-index: 1; display: grid; grid-template-columns: minmax(0, 380px)"));
+    assert!(body.contains(".audiobook-transport .audiobook-transport-play { width: 48px;"));
     assert!(body.contains("input, select, textarea { font-size: 16px; }"));
-    assert!(body.contains("About this book"));
+    assert!(body.contains("class=\"audiobook-title\""));
     assert!(body.contains("data-author=\"Author One\""));
     assert!(body.contains("Chapter 01"));
-    assert!(body.contains(r#"<details class="audiobook-track-list"><summary>1 track</summary>"#));
+    assert!(body.contains("Tracks · 1"));
     assert!(body.contains(r#"<span class="audiobook-track-name">Chapter 01.m4b</span>"#));
     assert!(body.contains("16 B"));
     assert!(body.contains(
@@ -3691,16 +3691,19 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
         .find(r#"<article class="audiobook-detail""#)
         .expect("audiobook detail is rendered")..];
     let cover_index = detail_markup
-        .find(r#"<div class="audiobook-player-cover">"#)
+        .find(r#"<div class="audiobook-player-cover""#)
         .expect("cover is rendered");
     let toggle_index = detail_markup
         .find("audiobook-toggle-button")
         .expect("play button is rendered");
-    let main_index = detail_markup
-        .find(r#"<div class="audiobook-player-main">"#)
-        .expect("player details are rendered");
+    let heading_index = detail_markup
+        .find(r#"<div class="audiobook-player-heading""#)
+        .expect("player heading is rendered");
+    let controls_index = detail_markup
+        .find(r#"<div class="audiobook-player-controls""#)
+        .expect("player controls are rendered");
     let transport_start = detail_markup
-        .find(r#"<div class="audiobook-transport">"#)
+        .find(r#"<div class="audiobook-transport""#)
         .expect("navigation buttons are rendered");
     let seek_index = detail_markup
         .find(r#"class="audiobook-seek""#)
@@ -3711,18 +3714,19 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
             .expect("navigation buttons are contained");
     let transport_markup = &detail_markup[transport_start..transport_end];
     assert!(cover_index < toggle_index);
-    assert!(toggle_index < main_index);
-    assert!(main_index < transport_start);
-    assert!(transport_start < seek_index);
-    assert!(detail_markup[cover_index..main_index].contains("audiobook-toggle-button"));
+    assert!(toggle_index < heading_index);
+    assert!(heading_index < controls_index);
+    assert!(controls_index < seek_index);
+    assert!(seek_index < transport_start);
+    assert!(detail_markup[cover_index..heading_index].contains("audiobook-toggle-button"));
     assert!(transport_markup.contains("audiobook-previous-chapter"));
     assert!(transport_markup.contains("audiobook-next-chapter"));
-    assert!(!transport_markup.contains("audiobook-toggle-button"));
-    assert!(transport_markup.contains(">↺ 15</button>"));
-    assert!(transport_markup.contains(">↻ 30</button>"));
-    assert!(body.contains(r#"<option value="0.5">0.5×</option>"#));
-    assert!(body.contains(r#"<option value="3">3×</option>"#));
-    assert!(body.contains(".audiobook-player-options { display: flex; flex-wrap: nowrap;"));
+    assert!(transport_markup.contains("audiobook-transport-play"));
+    assert!(transport_markup.contains(">15s</span>"));
+    assert!(transport_markup.contains(">30s</span>"));
+    assert!(body.contains(r#"<option value="0.5">0.50×</option>"#));
+    assert!(body.contains(r#"<option value="3">3.00×</option>"#));
+    assert!(body.contains(".audiobook-player-options { display: flex; align-items: center; justify-content: space-between;"));
     assert!(body
         .contains(r#"<h1 id="page-title" class="page-title">Nora Vale - The Silent Harbor</h1>"#));
     assert!(!body.contains(r#"class="breadcrumb""#));
@@ -3740,7 +3744,7 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
     assert!(body.contains("The Arrival"));
     assert!(body.contains("The Lighthouse"));
     assert!(body.contains(
-        r#"<label class="audiobook-chapter-control">Chapter <select class="audiobook-chapter-select" aria-label="Select chapter">"#
+        r#"<label class="audiobook-chapter-control sr-only" id="audiobook-chapter-control">Chapter <select class="audiobook-chapter-select" id="audiobook-chapter-select" aria-label="Select chapter">"#
     ));
     assert!(
         body.contains(r#"<option value="0" data-audiobook-seek="0">The Arrival · 0:13</option>"#)
@@ -3864,7 +3868,7 @@ async fn web_audiobook_detail_shows_provider_match_indicator() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
-    assert!(body.contains(r#"<details class="audiobook-matched">"#));
+    assert!(body.contains(r#"<details class="audiobook-matched" id="audiobook-matched">"#));
     assert!(body.contains(r#"class="audiobook-matched-check""#));
     assert!(body.contains(">✓</span>"));
     assert!(body.contains("Matched from Audible"));
