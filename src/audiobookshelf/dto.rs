@@ -692,6 +692,7 @@ mod tests {
             duration,
             track_number: None,
             disc_number: None,
+            chapters: Vec::new(),
         }
     }
 

@@ -1,11 +1,13 @@
 use super::scanner::{self, BookFiles, ParsedBookPath};
 use crate::harbinger::{is_audiobook_library, is_hidden_path, AppState};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
@@ -28,9 +30,12 @@ pub(crate) struct AudioFile {
     pub(crate) duration: f64,
     pub(crate) track_number: Option<u32>,
     pub(crate) disc_number: Option<u32>,
+    /// Chapters embedded in this exact audio file, before any offsets for
+    /// multi-file books are applied.
+    pub(crate) chapters: Vec<BookChapter>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct BookChapter {
     pub(crate) id: usize,
     pub(crate) title: String,
@@ -153,7 +158,16 @@ struct CacheEntry {
 
 static CATALOG_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
 static CATALOG_BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-type AudioDurationCache = Mutex<HashMap<PathBuf, (u64, i64, Option<f64>)>>;
+
+#[derive(Clone, Debug, Default)]
+struct AudioProbe {
+    duration: Option<f64>,
+    /// `None` means embedded chapters have not been probed yet; `Some(vec![])`
+    /// means the file was probed and has no chapters.
+    chapters: Option<Vec<BookChapter>>,
+}
+
+type AudioDurationCache = Mutex<HashMap<PathBuf, (u64, i64, AudioProbe)>>;
 static AUDIO_DURATION_CACHE: OnceLock<AudioDurationCache> = OnceLock::new();
 static AUDIO_DURATION_CACHE_LOADED: AtomicBool = AtomicBool::new(false);
 static AUDIO_DURATION_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -167,7 +181,7 @@ fn load_audio_duration_cache(state: &AppState) {
         return;
     };
     let Ok(mut statement) =
-        db.prepare("SELECT path, size, modified, duration FROM audio_durations")
+        db.prepare("SELECT path, size, modified, duration, chapters FROM audio_durations")
     else {
         return;
     };
@@ -177,6 +191,7 @@ fn load_audio_duration_cache(state: &AppState) {
             row.get::<_, u64>(1)?,
             row.get::<_, i64>(2)?,
             row.get::<_, Option<f64>>(3)?,
+            row.get::<_, Option<String>>(4)?,
         ))
     }) else {
         return;
@@ -184,7 +199,20 @@ fn load_audio_duration_cache(state: &AppState) {
     let cache = AUDIO_DURATION_CACHE.get_or_init(Default::default);
     if let Ok(mut guard) = cache.lock() {
         for row in rows.flatten() {
-            guard.insert(PathBuf::from(row.0), (row.1, row.2, row.3));
+            let chapters = row
+                .4
+                .and_then(|raw| serde_json::from_str::<Vec<BookChapter>>(&raw).ok());
+            guard.insert(
+                PathBuf::from(row.0),
+                (
+                    row.1,
+                    row.2,
+                    AudioProbe {
+                        duration: row.3,
+                        chapters,
+                    },
+                ),
+            );
         }
     }
 }
@@ -197,12 +225,16 @@ fn save_audio_duration_cache(state: &AppState) {
     let snapshot = match cache.lock() {
         Ok(guard) => guard
             .iter()
-            .map(|(path, (size, modified, duration))| {
+            .map(|(path, (size, modified, probe))| {
                 (
                     path.to_string_lossy().into_owned(),
                     *size,
                     *modified,
-                    *duration,
+                    probe.duration,
+                    probe
+                        .chapters
+                        .as_ref()
+                        .and_then(|chapters| serde_json::to_string(chapters).ok()),
                 )
             })
             .collect::<Vec<_>>(),
@@ -214,15 +246,16 @@ fn save_audio_duration_cache(state: &AppState) {
     let Ok(transaction) = db.transaction() else {
         return;
     };
-    for (path, size, modified, duration) in snapshot {
+    for (path, size, modified, duration, chapters) in snapshot {
         let _ = transaction.execute(
-            "INSERT INTO audio_durations (path, size, modified, duration)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO audio_durations (path, size, modified, duration, chapters)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(path) DO UPDATE SET
                 size = excluded.size,
                 modified = excluded.modified,
-                duration = excluded.duration",
-            rusqlite::params![path, size, modified, duration],
+                duration = excluded.duration,
+                chapters = excluded.chapters",
+            rusqlite::params![path, size, modified, duration, chapters],
         );
     }
     let _ = transaction.commit();
@@ -584,6 +617,8 @@ fn build_item(
         .map(|file| {
             let mime = audio_mime(&file.path)?;
             let metadata = fs::metadata(&file.path).ok()?;
+            let modified = timestamp_ms(metadata.modified().ok());
+            let probe = audio_probe(&file.path, metadata.len(), modified);
             let (track_number, disc_number) = scanner::filename_track_numbers(&parsed, file);
             Some(AudioFile {
                 index: 0,
@@ -592,15 +627,11 @@ fn build_item(
                 title: scanner::file_stem(&file.path),
                 mime: mime.to_owned(),
                 size: metadata.len(),
-                modified_ms: timestamp_ms(metadata.modified().ok()),
-                duration: audio_duration(
-                    &file.path,
-                    metadata.len(),
-                    timestamp_ms(metadata.modified().ok()),
-                )
-                .unwrap_or(0.0),
+                modified_ms: modified,
+                duration: probe.duration.unwrap_or(0.0),
                 track_number,
                 disc_number,
+                chapters: probe.chapters.unwrap_or_default(),
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -612,6 +643,12 @@ fn build_item(
         .map(read_book_metadata)
         .unwrap_or_default();
     let metadata_present = metadata_has_content(&metadata);
+    // Stored chapters only come from a user edit (automatic matching never
+    // writes them), so keep those. Otherwise use the file's embedded markers
+    // rather than inventing one chapter per audio file.
+    if metadata.chapters.is_empty() {
+        metadata.chapters = book_chapters_from_audio_files(&audio_files);
+    }
     let fallback_title = if book.is_file {
         scanner::file_stem(&book.path)
     } else {
@@ -1326,25 +1363,48 @@ pub(crate) fn image_content_type(path: &Path) -> &'static str {
     }
 }
 
-fn audio_duration(path: &Path, size: u64, modified: i64) -> Option<f64> {
-    // The in-memory/persisted cache is checked before the sidecar so routine
+fn audio_probe(path: &Path, size: u64, modified: i64) -> AudioProbe {
+    // The in-memory/persisted cache is checked before probing so routine
     // catalog refreshes do not stat or read one sidecar per audio file.
     let cache = AUDIO_DURATION_CACHE.get_or_init(Default::default);
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_size, cached_modified, duration)) = guard.get(path) {
-            if *cached_size == size && *cached_modified == modified {
-                return *duration;
-            }
-        }
+    let cached = cache.lock().ok().and_then(|guard| {
+        guard
+            .get(path)
+            .filter(|(cached_size, cached_modified, _)| {
+                *cached_size == size && *cached_modified == modified
+            })
+            .map(|(_, _, probe)| probe.clone())
+    });
+    let cache_hit = cached.is_some();
+    let mut probe = cached.unwrap_or_default();
+    let mut changed = !cache_hit;
+    if !cache_hit {
+        probe.duration = probed_duration(path);
     }
-    if let Some(duration) = sidecar_duration(path).filter(|duration| *duration > 0.0) {
+    if probe.chapters.is_none() {
+        // Invalid or unreadable audio has no duration and cannot carry usable
+        // chapter markers; skip spawning ffprobe for it.
+        probe.chapters = Some(if probe.duration.is_some() {
+            embedded_chapters(path)
+        } else {
+            Vec::new()
+        });
+        changed = true;
+    }
+    if changed {
         if let Ok(mut guard) = cache.lock() {
-            guard.insert(path.to_path_buf(), (size, modified, Some(duration)));
+            guard.insert(path.to_path_buf(), (size, modified, probe.clone()));
         }
         AUDIO_DURATION_CACHE_DIRTY.store(true, Ordering::Release);
+    }
+    probe
+}
+
+fn probed_duration(path: &Path) -> Option<f64> {
+    if let Some(duration) = sidecar_duration(path).filter(|duration| *duration > 0.0) {
         return Some(duration);
     }
-    let duration = vuio_media_info::inspect(path)
+    vuio_media_info::inspect(path)
         .ok()
         .and_then(|report| {
             report
@@ -1353,12 +1413,140 @@ fn audio_duration(path: &Path, size: u64, modified: i64) -> Option<f64> {
                 .or_else(|| report.audios.iter().find_map(|audio| audio.duration_ms))
         })
         .map(|milliseconds| milliseconds / 1000.0)
-        .filter(|duration| duration.is_finite() && *duration > 0.0);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(path.to_path_buf(), (size, modified, duration));
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+}
+
+/// Probe embedded chapter markers the same way Audiobookshelf does
+/// (`ffprobe -show_chapters`), because the native metadata reader used for
+/// duration does not expose MP4/M4B chapters.
+fn embedded_chapters(path: &Path) -> Vec<BookChapter> {
+    let output = Command::new(ffprobe_binary())
+        .args(["-v", "error", "-show_chapters", "-of", "json"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    output
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+        .map(|value| parse_ffprobe_chapters(&value))
+        .unwrap_or_default()
+}
+
+fn ffprobe_binary() -> String {
+    if let Ok(ffprobe) = std::env::var("HARBINGER_FFPROBE") {
+        return ffprobe;
     }
-    AUDIO_DURATION_CACHE_DIRTY.store(true, Ordering::Release);
-    duration
+    if let Ok(ffmpeg) = std::env::var("HARBINGER_FFMPEG") {
+        let ffmpeg = Path::new(&ffmpeg);
+        if let Some(parent) = ffmpeg
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            let sibling = parent.join(if cfg!(windows) {
+                "ffprobe.exe"
+            } else {
+                "ffprobe"
+            });
+            if sibling.is_file() {
+                return sibling.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "ffprobe".to_owned()
+}
+
+fn parse_ffprobe_chapters(value: &Value) -> Vec<BookChapter> {
+    let Some(values) = value.get("chapters").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut chapters = values
+        .iter()
+        .filter_map(|value| {
+            let time_base = value
+                .get("time_base")
+                .and_then(Value::as_str)
+                .and_then(|time_base| time_base.split('/').nth(1))
+                .and_then(|denominator| denominator.parse::<f64>().ok())
+                .filter(|denominator| *denominator > 0.0)
+                .unwrap_or(1.0);
+            let start = number_value(value.get("start_time"))
+                .or_else(|| number_value(value.get("start")).map(|start| start / time_base))
+                .unwrap_or(0.0);
+            let end = number_value(value.get("end_time"))
+                .or_else(|| number_value(value.get("end")).map(|end| end / time_base))
+                .unwrap_or(start);
+            let title = value
+                .get("tags")
+                .and_then(|tags| tags.get("title"))
+                .or_else(|| value.get("TAG:title"))
+                .or_else(|| value.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            (start.is_finite() && end.is_finite()).then_some(BookChapter {
+                id: 0,
+                title,
+                start,
+                end,
+            })
+        })
+        .collect::<Vec<_>>();
+    chapters.sort_by(|left, right| left.start.total_cmp(&right.start));
+    for (index, chapter) in chapters.iter_mut().enumerate() {
+        chapter.id = index;
+        if chapter.title.is_empty() {
+            chapter.title = format!("Chapter {}", index + 1);
+        }
+    }
+    chapters
+}
+
+/// Build book chapters from embedded markers, following Audiobookshelf's
+/// multi-file rules: reuse the first file's chapters when every file repeats
+/// the same list, otherwise concatenate each file's chapters with its offset.
+fn book_chapters_from_audio_files(files: &[AudioFile]) -> Vec<BookChapter> {
+    let Some(first) = files.first() else {
+        return Vec::new();
+    };
+    if first.chapters.is_empty() {
+        return Vec::new();
+    }
+    let same_chapters = files.len() == 1
+        || files.get(1).is_some_and(|second| {
+            first.chapters.len() == second.chapters.len()
+                && first
+                    .chapters
+                    .iter()
+                    .zip(&second.chapters)
+                    .all(|(left, right)| left.title == right.title && left.start == right.start)
+        });
+    if same_chapters {
+        return first.chapters.clone();
+    }
+    let mut chapters = Vec::new();
+    let mut offset = 0.0;
+    for file in files {
+        if file.duration > 0.0 {
+            for chapter in file
+                .chapters
+                .iter()
+                .filter(|chapter| chapter.end - chapter.start >= 0.1)
+            {
+                let id = chapters.len();
+                chapters.push(BookChapter {
+                    id,
+                    title: chapter.title.clone(),
+                    start: chapter.start + offset,
+                    end: chapter.end + offset,
+                });
+            }
+            offset += file.duration;
+        }
+    }
+    chapters
 }
 
 fn sidecar_duration(path: &Path) -> Option<f64> {
@@ -1477,9 +1665,21 @@ mod tests {
         }
     }
 
+    fn ffmpeg_binary() -> String {
+        std::env::var("HARBINGER_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned())
+    }
+
     fn ffmpeg_available() -> bool {
-        let ffmpeg = std::env::var("HARBINGER_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
-        std::process::Command::new(ffmpeg)
+        std::process::Command::new(ffmpeg_binary())
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn ffprobe_available() -> bool {
+        std::process::Command::new(ffprobe_binary())
             .arg("-version")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1525,14 +1725,151 @@ mod tests {
         let path = root.join("track.mp3");
         fs::write(&path, STANDARD.decode(EMBEDDED_COVER_MP3).unwrap()).unwrap();
         let metadata = fs::metadata(&path).unwrap();
-        let duration = audio_duration(
+        let probe = audio_probe(
             &path,
             metadata.len(),
             timestamp_ms(metadata.modified().ok()),
-        )
-        .expect("duration is probed");
+        );
+        let duration = probe.duration.expect("duration is probed");
         assert!(duration > 0.0, "duration {duration}");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn audio_file_with_chapters(
+        index: usize,
+        duration: f64,
+        chapters: Vec<BookChapter>,
+    ) -> AudioFile {
+        AudioFile {
+            index,
+            path: PathBuf::from(format!("/tmp/{index}.m4b")),
+            rel_path: format!("Book/{index}.m4b"),
+            title: format!("Track {index}"),
+            mime: "audio/mp4".to_owned(),
+            size: 0,
+            modified_ms: 0,
+            duration,
+            track_number: None,
+            disc_number: None,
+            chapters,
+        }
+    }
+
+    fn chapter(title: &str, start: f64, end: f64) -> BookChapter {
+        BookChapter {
+            id: 0,
+            title: title.to_owned(),
+            start,
+            end,
+        }
+    }
+
+    #[test]
+    fn embedded_chapters_are_parsed_from_ffprobe_json() {
+        let value = serde_json::json!({
+            "chapters": [
+                {"start_time": "12.5", "end_time": "20.0", "tags": {"title": " Second "}},
+                {"start_time": "0.0", "end_time": "12.5", "tags": {"title": "First"}},
+                {"start_time": "20.0", "end_time": "25.0"}
+            ]
+        });
+        let chapters = parse_ffprobe_chapters(&value);
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[0].id, 0);
+        assert_eq!(chapters[0].title, "First");
+        assert_eq!(chapters[0].start, 0.0);
+        assert_eq!(chapters[1].title, "Second");
+        assert_eq!(chapters[1].start, 12.5);
+        assert_eq!(chapters[2].title, "Chapter 3");
+    }
+
+    #[test]
+    fn embedded_chapters_are_read_from_a_real_m4b() {
+        if !ffmpeg_available() || !ffprobe_available() {
+            eprintln!("skipping embedded chapter test because ffmpeg/ffprobe is unavailable");
+            return;
+        }
+        let root = catalog_temp_dir("embedded-chapters");
+        let base = root.join("base.m4a");
+        let metadata = root.join("chapters.txt");
+        let book = root.join("book.m4b");
+        let ffmpeg = ffmpeg_binary();
+        assert!(
+            Command::new(&ffmpeg)
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=3",
+                    "-c:a",
+                    "aac",
+                ])
+                .arg(&base)
+                .status()
+                .is_ok_and(|status| status.success())
+        );
+        fs::write(
+            &metadata,
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=One\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=3000\ntitle=Two\n",
+        )
+        .unwrap();
+        assert!(
+            Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&base)
+                .args(["-i"])
+                .arg(&metadata)
+                .args([
+                    "-map",
+                    "0",
+                    "-map_metadata",
+                    "1",
+                    "-map_chapters",
+                    "1",
+                    "-c",
+                    "copy",
+                ])
+                .arg(&book)
+                .status()
+                .is_ok_and(|status| status.success())
+        );
+
+        let chapters = embedded_chapters(&book);
+        assert_eq!(chapters.len(), 2, "chapters: {chapters:?}");
+        assert_eq!(chapters[0].title, "One");
+        assert_eq!(chapters[0].start, 0.0);
+        assert_eq!(chapters[1].title, "Two");
+        assert_eq!(chapters[1].start, 1.0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_chapters_from_multiple_files_get_file_offsets() {
+        let files = vec![
+            audio_file_with_chapters(0, 100.0, vec![chapter("One", 0.0, 100.0)]),
+            audio_file_with_chapters(1, 50.0, vec![chapter("Two", 0.0, 50.0)]),
+        ];
+        let chapters = book_chapters_from_audio_files(&files);
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].start, 0.0);
+        assert_eq!(chapters[1].start, 100.0);
+        assert_eq!(chapters[1].end, 150.0);
+        assert_eq!(chapters[1].id, 1);
+    }
+
+    #[test]
+    fn repeated_embedded_chapters_use_the_first_file_only() {
+        let repeated = vec![chapter("One", 0.0, 100.0)];
+        let files = vec![
+            audio_file_with_chapters(0, 100.0, repeated.clone()),
+            audio_file_with_chapters(1, 100.0, repeated),
+        ];
+        let chapters = book_chapters_from_audio_files(&files);
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].end, 100.0);
     }
 
     #[test]

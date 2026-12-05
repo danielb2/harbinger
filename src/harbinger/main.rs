@@ -2872,7 +2872,8 @@ fn open_database(
              path TEXT PRIMARY KEY,
              size INTEGER NOT NULL,
              modified INTEGER NOT NULL,
-             duration REAL
+             duration REAL,
+             chapters TEXT
          );
          CREATE TABLE IF NOT EXISTS marker_sidecar_state (
              path TEXT PRIMARY KEY,
@@ -3059,6 +3060,9 @@ fn open_database(
     // errors on a fresh schema that already has the column, so the failure is
     // expected and ignored there.
     let _ = connection.execute("ALTER TABLE image_info ADD COLUMN exif TEXT", []);
+    // Chapter markers joined the duration cache after it shipped. SQLite only
+    // reports an error when the column already exists; ignore it then.
+    let _ = connection.execute("ALTER TABLE audio_durations ADD COLUMN chapters TEXT", []);
 
     connection.execute(
         "INSERT OR IGNORE INTO library_catalog_state (id, updated_at) VALUES (1, strftime('%s', 'now'))",
