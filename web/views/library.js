@@ -42,6 +42,14 @@ window.__hbGridPosRead = (href) => {
 // visit, or after a reload).
 const gridCache = new Map();
 
+// A catalog-backed grid (audiobooks) answers `preparing` while the server
+// builds that catalog in the background, so navigation never waits on the
+// build (@rules.harbinger.interactive_priority). Retry the grid on a bounded
+// timer; once the catalog is ready the same request renders the cards.
+const PREPARING_RETRY_LIMIT = 20;
+const PREPARING_RETRY_MS = 3000;
+const preparingAttempts = new Map();
+
 // Shared scroll-depth saver for the fresh and cached grid paths: writes the
 // depth to sessionStorage (survives reloads) and, when the grid is cached,
 // keeps the entry's depth live so a re-attach lands precisely.
@@ -420,6 +428,16 @@ window.__harbingerRegisterView(
     return "/api/web/library?" + search.toString();
   },
   async (json, url, root) => {
+    const preparingKey = url.pathname + url.search;
+    let preparingAttempt = 0;
+    if (json.preparing) {
+      preparingAttempt = (preparingAttempts.get(preparingKey) || 0) + 1;
+      preparingAttempts.set(preparingKey, preparingAttempt);
+    } else {
+      preparingAttempts.delete(preparingKey);
+    }
+    const preparingExhausted =
+      Boolean(json.preparing) && preparingAttempt > PREPARING_RETRY_LIMIT;
     const explicitOffset = url.searchParams.has("offset");
     const identity = gridPosKey(url);
     // Previous-state fast path: returning to a bare grid we already rendered
@@ -471,7 +489,14 @@ window.__harbingerRegisterView(
     if (!json.items?.length) {
       const empty = document.createElement("p");
       empty.className = "note";
-      empty.textContent = "No supported media or subfolders here.";
+      empty.id = "library-empty-note";
+      let emptyMessage = "No supported media or subfolders here.";
+      if (json.preparing) {
+        emptyMessage = preparingExhausted
+          ? "This library's catalog is still being prepared. Reload the page to check again."
+          : "Preparing this library's catalog. This page will refresh automatically.";
+      }
+      empty.textContent = emptyMessage;
       grid.append(empty);
     } else {
       renderItems(grid, json.items);
@@ -515,17 +540,24 @@ window.__harbingerRegisterView(
       window.__mplexViewScroll = savedPos.y;
       requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, savedPos.y)));
     }
+    // Re-check a warming catalog in place (no history entry) until it is
+    // ready or the bounded attempts run out; navigation clears the timer.
+    const preparingTimer =
+      json.preparing && !preparingExhausted
+        ? setTimeout(() => window.__mplexRefresh?.(), PREPARING_RETRY_MS)
+        : null;
     // The library view owns no document-level state by default; the timeline
     // rail (images sorted by taken date) registers its removal on attach.
-    window.__harbingerViewCleanup = () => {
+    const baseCleanup = () => {
       stopSaving();
       infinite?.cleanup();
+      if (preparingTimer) clearTimeout(preparingTimer);
     };
+    window.__harbingerViewCleanup = baseCleanup;
     if (Array.isArray(json.timeline) && json.timeline.length > 1) {
       const railCleanup = attachImageTimeline(json.timeline, gridParams);
       window.__harbingerViewCleanup = () => {
-        stopSaving();
-        infinite?.cleanup();
+        baseCleanup();
         railCleanup();
       };
     }

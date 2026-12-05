@@ -337,6 +337,42 @@ impl Catalog {
         (entry.key == key).then(|| entry.catalog.clone())
     }
 
+    /// Request-path read: hand back the last built catalog immediately and
+    /// schedule a coalesced background rebuild when the cache is missing or
+    /// stale. Never awaits a cold full-library scan, so a web request cannot
+    /// block behind startup or scan catalog work
+    /// (@rules.harbinger.interactive_priority).
+    pub(crate) fn cached_or_refresh(state: &AppState) -> Option<Arc<Catalog>> {
+        let config = state.config.lock().ok()?.clone();
+        let key = catalog_cache_key(&config);
+        let cached = CATALOG_CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().and_then(|entry| {
+                    (entry.key == key).then(|| {
+                        (
+                            entry.catalog.clone(),
+                            entry.stale || entry.created.elapsed() >= CATALOG_TTL,
+                        )
+                    })
+                })
+            });
+        match cached {
+            Some((catalog, needs_refresh)) => {
+                if needs_refresh {
+                    refresh_catalog_in_background(state.clone());
+                }
+                Some(catalog)
+            }
+            None => {
+                refresh_catalog_in_background(state.clone());
+                None
+            }
+        }
+    }
+
     pub(crate) async fn load_async(state: &AppState) -> Arc<Catalog> {
         let config = state
             .config

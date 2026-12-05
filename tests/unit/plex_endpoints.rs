@@ -3346,6 +3346,44 @@ async fn audiobook_library_paginates_with_a_scroll_sentinel() {
 }
 
 #[tokio::test]
+async fn audiobook_grid_answers_preparing_instead_of_waiting_for_a_cold_catalog() {
+    // Regression: GET /api/web/library?library=<audiobooks> called
+    // Catalog::load_async, which waited on the startup catalog build for the
+    // whole full-library scan (~24 s+ on a large library). A cold cache must
+    // answer a preparing grid immediately and rebuild in the background
+    // (@rules.harbinger.interactive_priority).
+    let fixture = audiobook_web_fixture("audiobooks-grid-cold-catalog");
+    // Rename the library so the warmed cache key no longer matches: the next
+    // request sees a genuinely cold catalog. (`clear_cache` only marks the
+    // built catalog stale so request paths keep serving it while rebuilding.)
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].name = "Cold Catalog Audiobooks".to_owned();
+    }
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert_eq!(payload["view"], "grid");
+    assert_eq!(payload["preparing"], true);
+    assert_eq!(payload["library"]["kind"], "audiobooks");
+    assert!(payload["items"].as_array().unwrap().is_empty());
+    assert!(payload["nextOffset"].is_null());
+
+    // The request scheduled the rebuild; let it land so no build is left in
+    // flight for later tests. (Leave the built entry in place rather than
+    // clearing the shared catalog cache out from under parallel tests.)
+    let _ = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+}
+
+#[tokio::test]
 async fn web_connection_check_uses_a_lightweight_ping() {
     let fixture = fixture();
     let response = send(&fixture.app, Method::GET, "/web/ping", Body::empty()).await;

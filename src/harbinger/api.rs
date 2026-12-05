@@ -5690,15 +5690,11 @@ pub(crate) async fn web_client(
                 )
             });
             if is_audiobook_library(&library.kind) {
-                let catalog = match crate::audiobookshelf::catalog::Catalog::cached(&s) {
-                    Some(catalog) => Some(catalog),
-                    None => tokio::time::timeout(
-                        Duration::from_millis(250),
-                        crate::audiobookshelf::catalog::Catalog::load_async(&s),
-                    )
-                    .await
-                    .ok(),
-                };
+                // Same non-blocking read as the SPA JSON grid
+                // (@rules.harbinger.interactive_priority): the last built
+                // catalog answers immediately, or the server-rendered grid
+                // shows its preparing note while the build runs.
+                let catalog = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(&s);
                 if let Some(catalog) = catalog {
                     if let Some(abs_library) = catalog
                         .libraries
@@ -5823,7 +5819,6 @@ pub(crate) async fn web_client(
                         }
                     }
                 } else {
-                    crate::audiobookshelf::catalog::refresh_catalog_in_background(s.clone());
                     folder_cards.push_str(
                         "<p class=\"note\">Preparing the audiobook catalog. This page will refresh automatically.</p>",
                     );
@@ -14751,7 +14746,7 @@ pub(crate) async fn api_web_library(
 /// Shared JSON shape for every kind of /api/web/library grid answer.
 /// `timeline` is only answered for date-sorted image grids (the client's
 /// right-edge rail); every other grid carries null.
-fn library_grid_response(
+fn library_grid_value(
     library: &ConfigLibrary,
     library_index: usize,
     breadcrumbs: Vec<serde_json::Value>,
@@ -14760,12 +14755,12 @@ fn library_grid_response(
     has_more: bool,
     offset: usize,
     timeline: Option<serde_json::Value>,
-) -> Response {
+) -> serde_json::Value {
     let options = crate::harbinger::library_sort::LibrarySort::options(&library.kind)
         .iter()
         .map(|option| option.value())
         .collect::<Vec<_>>();
-    Json(serde_json::json!({
+    serde_json::json!({
         "view": "grid",
         "library": { "id": library_index, "name": library.name, "kind": library.kind },
         "breadcrumbs": breadcrumbs,
@@ -14776,8 +14771,54 @@ fn library_grid_response(
         },
         "nextOffset": has_more.then(|| offset + crate::harbinger::WEB_LIBRARY_PAGE_SIZE),
         "timeline": timeline,
-    }))
+    })
+}
+
+fn library_grid_response(
+    library: &ConfigLibrary,
+    library_index: usize,
+    breadcrumbs: Vec<serde_json::Value>,
+    items: Vec<serde_json::Value>,
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
+    has_more: bool,
+    offset: usize,
+    timeline: Option<serde_json::Value>,
+) -> Response {
+    Json(library_grid_value(
+        library,
+        library_index,
+        breadcrumbs,
+        items,
+        sort_mode,
+        has_more,
+        offset,
+        timeline,
+    ))
     .into_response()
+}
+
+/// Empty first page for a catalog-backed grid whose catalog is still warming
+/// in the background. Answering immediately, instead of awaiting the build,
+/// keeps library navigation responsive; the client shows a preparing note
+/// and re-fetches on a bounded timer
+/// (@rules.harbinger.interactive_priority).
+fn library_grid_preparing_response(
+    library: &ConfigLibrary,
+    library_index: usize,
+    sort_mode: crate::harbinger::library_sort::LibrarySort,
+) -> Response {
+    let mut payload = library_grid_value(
+        library,
+        library_index,
+        Vec::new(),
+        Vec::new(),
+        sort_mode,
+        false,
+        0,
+        None,
+    );
+    payload["preparing"] = serde_json::Value::Bool(true);
+    Json(payload).into_response()
 }
 
 /// Book work grid: one card per work (shared editions), filterable by
@@ -14887,7 +14928,18 @@ async fn api_web_audiobook_grid(
     if query.path.is_some() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(s).await;
+    // Never wait for a cold catalog build on a web request
+    // (@rules.harbinger.interactive_priority): the last built catalog answers
+    // immediately, and a missing/stale one is rebuilt in the background while
+    // the client renders a preparing note.
+    let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(s) else {
+        tracing::info!(
+            tag = "hb",
+            library = %library.name,
+            "audiobook catalog still warming; serving a preparing grid"
+        );
+        return library_grid_preparing_response(library, library_index, sort_mode);
+    };
     let Some(abs_library) = catalog
         .libraries
         .iter()
