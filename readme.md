@@ -137,6 +137,10 @@ Items that represent the same work link to each other across libraries and media
 
 Removing a folder from a library only detaches it. It does not delete the media files. Removing media from a folder is detected by a later scan.
 
+## Community
+
+Join the Harbinger Discord for help, feedback, and release news: https://discord.gg/mHaPetPB5
+
 ## Current limitations
 
 Harbinger is under active development. [Plezy](https://github.com/edde746/plezy) is the only supported Plex client; Plex Web, Plex Desktop, Plex for Android, and other Plex clients are not supported.
