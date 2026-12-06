@@ -88,6 +88,11 @@ static LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 // read it so one fixture cannot invalidate another test's catalog mid-request.
 static BOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+// The audiobook catalog is a process-wide cache too: serialize every test
+// that builds an audiobook fixture or reads through the catalog, or one
+// test's clear_cache()/load() races another test's in-flight requests.
+static AUDIOBOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Fixture {
     app: Router,
     state: AppState,
@@ -3043,6 +3048,7 @@ async fn other_libraries_skip_tmdb_metadata_matching() {
 
 #[tokio::test]
 async fn audiobook_libraries_skip_tmdb_metadata_matching() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
     fixture.config.lock().unwrap().libraries[0].kind = "audiobooks".to_owned();
 
@@ -3075,6 +3081,7 @@ async fn audiobook_libraries_skip_tmdb_metadata_matching() {
 
 #[tokio::test]
 async fn scan_files_counts_audio_for_audiobook_libraries() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
     let root = fixture.root.join("audiobooks-scan");
     std::fs::create_dir_all(&root).unwrap();
@@ -3168,6 +3175,7 @@ async fn body_string(response: axum::response::Response) -> String {
 
 #[tokio::test]
 async fn web_library_root_shows_audiobook_cards() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-root");
     let response = send(&fixture.app, Method::GET, "/?library=0", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -3277,6 +3285,7 @@ async fn video_media_cards_offer_set_cover_image() {
 
 #[tokio::test]
 async fn audiobook_without_cover_fails_fast_for_the_placeholder() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-no-cover");
     let root = fixture.root.join("audiobooks-no-cover");
     std::fs::remove_file(root.join("Author One/Book One/cover.png")).unwrap();
@@ -3300,6 +3309,7 @@ async fn audiobook_without_cover_fails_fast_for_the_placeholder() {
 
 #[tokio::test]
 async fn audiobook_library_paginates_with_a_scroll_sentinel() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-pagination");
     let root = fixture.root.join("audiobooks-pagination");
     for index in 0..60 {
@@ -3349,6 +3359,7 @@ async fn audiobook_library_paginates_with_a_scroll_sentinel() {
 
 #[tokio::test]
 async fn audiobook_grid_answers_preparing_instead_of_waiting_for_a_cold_catalog() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     // Regression: GET /api/web/library?library=<audiobooks> called
     // Catalog::load_async, which waited on the startup catalog build for the
     // whole full-library scan (~24 s+ on a large library). A cold cache must
@@ -3513,6 +3524,7 @@ async fn tv_library_paginates_with_a_scroll_sentinel() {
 
 #[tokio::test]
 async fn web_search_finds_audiobooks_by_author() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-search-author");
     let response = send(
         &fixture.app,
@@ -3546,6 +3558,7 @@ async fn web_search_finds_audiobooks_by_author() {
 
 #[tokio::test]
 async fn web_audiobook_card_shows_series_instead_of_track_count() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture_with_metadata(
         "audiobooks-web-card-series",
         "A harbor town keeps a dangerous secret.",
@@ -3577,6 +3590,7 @@ async fn web_audiobook_card_shows_series_instead_of_track_count() {
 
 #[tokio::test]
 async fn web_watch_action_marks_audiobook_with_catalog_item_key() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-watch-action");
     let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
     let item = &catalog.libraries[0].items[0];
@@ -3625,6 +3639,7 @@ async fn web_watch_action_marks_audiobook_with_catalog_item_key() {
 
 #[tokio::test]
 async fn web_library_book_folder_renders_audiobook_player() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-player");
     // @rules.harbinger.media_artwork_ids — the detail page is id-addressed.
     let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
@@ -3676,6 +3691,7 @@ async fn web_library_book_folder_renders_audiobook_player() {
 
 #[tokio::test]
 async fn web_single_file_audiobook_renders_player() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-single-file");
     let root = fixture.root.join("audiobooks-web-single-file");
     std::fs::write(root.join("Ender's Game.m4b"), b"0123456789abcdef").unwrap();
@@ -3722,6 +3738,7 @@ async fn web_single_file_audiobook_renders_player() {
 
 #[tokio::test]
 async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture_with_metadata(
         "audiobooks-web-metadata-player",
         "A harbor town keeps a dangerous secret.",
@@ -3881,6 +3898,7 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
 
 #[tokio::test]
 async fn web_audiobook_detail_shows_provider_match_indicator() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-match-indicator");
     let book_dir = fixture
         .root
@@ -3926,6 +3944,7 @@ async fn web_audiobook_detail_shows_provider_match_indicator() {
 
 #[tokio::test]
 async fn web_audiobook_detail_hides_match_indicator_without_provider() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-no-match-indicator");
     let response = send(
         &fixture.app,
@@ -3945,6 +3964,7 @@ async fn web_audiobook_detail_hides_match_indicator_without_provider() {
 
 #[tokio::test]
 async fn web_audiobook_description_renders_sanitized_html() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let description = r#"<p><strong>Safe</strong> harbor <em>secret</em>.</p><ul><li>One</li><li>Two</li></ul><script>alert('xss')</script><a href="javascript:alert(1)" onclick="alert(2)">bad link</a><a href="https://example.com" title="safe">good link</a><img src="https://example.com/cover.png"><div onclick="alert(3)">Trick <span>text</span></div><p>unclosed"#;
     let fixture =
         audiobook_web_fixture_with_metadata("audiobooks-web-html-description", description);
@@ -3989,6 +4009,7 @@ async fn web_audiobook_description_renders_sanitized_html() {
 
 #[tokio::test]
 async fn web_stream_serves_audio_with_range_requests() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-stream");
     let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state).libraries[0].items
         [0]
@@ -4021,6 +4042,7 @@ async fn web_stream_serves_audio_with_range_requests() {
 
 #[tokio::test]
 async fn web_stream_id_rejects_unknown_items_and_tracks() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-stream-missing");
     let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state).libraries[0].items
         [0]
@@ -4089,6 +4111,7 @@ async fn web_player_endpoints_require_an_item_id() {
 
 #[tokio::test]
 async fn web_artwork_serves_local_audiobook_cover() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-cover");
     let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
         .libraries[0]
@@ -4127,6 +4150,7 @@ async fn web_artwork_serves_local_audiobook_cover() {
 
 #[tokio::test]
 async fn web_artwork_serves_stored_sidecar_cover_before_catalog_rebuild() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
     let root = fixture.root.join("audiobooks-web-sidecar-cover");
     let book_dir = root.join("Author One").join("Book One");
@@ -4170,6 +4194,7 @@ async fn web_artwork_serves_stored_sidecar_cover_before_catalog_rebuild() {
 
 #[tokio::test]
 async fn web_audiobook_cover_upload_replaces_the_card_cover() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-cover-upload");
     let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
         .libraries[0]
@@ -4247,6 +4272,7 @@ async fn web_audiobook_cover_upload_replaces_the_card_cover() {
 
 #[tokio::test]
 async fn web_audiobook_cover_options_and_select_folder_image() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-cover-options");
     let book_dir = fixture
         .root
@@ -4305,6 +4331,7 @@ async fn web_audiobook_cover_options_and_select_folder_image() {
 
 #[tokio::test]
 async fn web_book_match_rejects_invalid_asin() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-book-match");
     let response = fixture
         .app
@@ -4332,6 +4359,7 @@ async fn web_book_match_rejects_invalid_asin() {
 
 #[tokio::test]
 async fn web_audiobook_cover_upload_respects_config_storage_mode() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-cover-config");
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
     let upload = b"\x89PNG\r\n\x1a\nuploaded-cover".to_vec();
@@ -13810,6 +13838,7 @@ async fn embedded_book_metadata_outranks_automatic_match_until_manual_override()
 
 #[tokio::test]
 async fn book_related_endpoint_finds_matching_audiobook() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let _book_guard = BOOK_TEST_LOCK.lock().await;
     let fixture =
         audiobook_web_fixture_with_metadata("book-related-audio", "A related description.");
@@ -13900,6 +13929,7 @@ async fn book_related_endpoint_finds_matching_audiobook() {
 
 #[tokio::test]
 async fn cross_reference_links_every_medium_in_both_directions() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let _book_guard = BOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture_with_metadata("cross-reference-all", "Related.");
     let books_dir = fixture.root.join("cross-books");
@@ -15619,6 +15649,7 @@ fn book_grid_fixture(name: &str) -> Fixture {
 
 #[tokio::test]
 async fn web_library_grid_answers_json_for_books_and_audiobooks() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     // Audiobook grid: JSON, id-addressed artwork, author sort offered.
     let ab_fixture = audiobook_web_fixture("ab-json-grid");
     let response = send(
@@ -15767,6 +15798,7 @@ async fn home_shelves_cap_continue_watching_and_recently_added() {
 
 #[tokio::test]
 async fn audiobook_detail_page_is_addressed_by_item_id() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-detail-id");
     let item = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
         .libraries[0]
@@ -15809,6 +15841,7 @@ async fn audiobook_detail_page_is_addressed_by_item_id() {
 
 #[tokio::test]
 async fn audiobook_detail_page_rereads_stored_metadata_on_open() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-reread-metadata");
     let book_dir = fixture
         .root
@@ -16674,7 +16707,21 @@ async fn tv_episode_page_keeps_breadcrumb_navigation() {
 
 #[tokio::test]
 async fn book_match_search_resolves_an_audiobook_by_id_alone() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-match-search-by-id");
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/search.json"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({ "docs": [] }),
+        ))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override(
+        "https://openlibrary.org",
+        &server.uri(),
+    );
     let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
     let item = &catalog.libraries[0].items[0];
     let nav_id = crate::media_store::short_id(&item.id);
@@ -16726,6 +16773,7 @@ async fn book_match_search_resolves_an_audiobook_by_id_alone() {
 
 #[tokio::test]
 async fn book_match_search_still_requires_an_address() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-match-search-no-address");
     // No item id, no library, no path: nothing to resolve.
     let response = send(
@@ -16751,14 +16799,28 @@ async fn book_match_search_still_requires_an_address() {
 
 #[tokio::test]
 async fn book_match_select_accepts_an_audiobook_id_without_path() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-match-select-by-id");
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    // The provider cannot load the ASIN; that failure must come after the
+    // item resolved (502), not as an address 400.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/books/B0NOTREAL1"))
+        .respond_with(wiremock::ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override(
+        "https://api.audnex.us",
+        &server.uri(),
+    );
     let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
     let item = &catalog.libraries[0].items[0];
     let nav_id = crate::media_store::short_id(&item.id);
     let body = serde_json::json!({
         "item_id": nav_id,
-        "provider": "openlibrary",
-        "id": "NOTAVALIDOLID",
+        "provider": "audible",
+        "id": "B0NOTREAL1",
     });
     let response = fixture
         .app
@@ -17132,4 +17194,517 @@ async fn web_show_endpoint_watch_then_unwatch_round_trips() {
     let episode = payload["seasons"][0]["episodes"][0].as_object().unwrap().clone();
     assert_eq!(episode["watched"], false);
     assert_eq!(episode["progress"].as_f64(), Some(0.0));
+}
+
+// ---------------------------------------------------------------------------
+// Provider-mocked match tests: provider endpoints are redirected to a local
+// wiremock server through the `#[cfg(test)]` override in providers::endpoint,
+// so these tests assert provider behavior (mapping, fallbacks, persistence)
+// without ever touching the network.
+// ---------------------------------------------------------------------------
+
+/// Provider URL overrides are process-wide: tests that redirect them run one
+/// at a time and start from a clean override set.
+static PROVIDER_MOCK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn provider_mock_context() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = PROVIDER_MOCK_LOCK.lock().await;
+    crate::net::clear_test_url_overrides();
+    guard
+}
+
+fn audiobook_fixture_item_nav_id(fixture: &Fixture) -> String {
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = &catalog.libraries[0].items[0];
+    crate::media_store::short_id(&item.id)
+}
+
+#[tokio::test]
+async fn book_match_search_maps_mocked_audible_results() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("audiobooks-match-audible-mock");
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/1.0/catalog/products"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "products": [{
+                "asin": "B0MOCKBOOK",
+                "title": "The Mocked Tide",
+                "authors": [{ "name": "Iris Vale" }],
+                "narrators": [{ "name": "Nora Quinn" }],
+                "runtime_length_min": 420,
+                "release_date": "2024-05-01T00:00:00Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override(
+        "https://api.audible.com",
+        &server.uri(),
+    );
+    let nav_id = audiobook_fixture_item_nav_id(&fixture);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/book-match/search?item_id={nav_id}&query=Mocked&provider=audible"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    let results = body["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["title"], "The Mocked Tide");
+    assert_eq!(results[0]["provider"], "audible");
+    assert_eq!(results[0]["provider_id"], "B0MOCKBOOK");
+    assert_eq!(results[0]["authors"][0], "Iris Vale");
+    assert_eq!(results[0]["narrators"][0], "Nora Quinn");
+    assert_eq!(results[0]["published_year"], "2024");
+    assert_eq!(results[0]["duration_minutes"], 420);
+}
+
+#[tokio::test]
+async fn book_match_select_saves_a_mocked_audible_match() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("audiobooks-match-select-mock");
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/books/B0MOCKBOOK"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "asin": "B0MOCKBOOK",
+            "title": "The Mocked Tide",
+            "authors": [{ "name": "Iris Vale" }],
+            "releaseDate": "2024-05-01T00:00:00Z",
+            "runtimeLengthMin": 420
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.audnex.us", &server.uri());
+    let nav_id = audiobook_fixture_item_nav_id(&fixture);
+    let body = serde_json::json!({
+        "item_id": nav_id,
+        "provider": "audible",
+        "id": "B0MOCKBOOK",
+    });
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/web/book-match/select")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["success"], true);
+    assert_eq!(body["title"], "The Mocked Tide");
+    assert_eq!(body["provider"], "audible");
+    assert_eq!(body["id"], "B0MOCKBOOK");
+}
+
+fn books_match_fixture(name: &str) -> (Fixture, std::path::PathBuf) {
+    // The books catalog is a process-wide cache; serialize with the other
+    // book tests. Callers must also hold provider_mock_context().
+    let fixture = fixture();
+    let books_dir = fixture.root.join(name);
+    std::fs::create_dir_all(books_dir.join("Author")).unwrap();
+    write_test_epub_named(
+        &books_dir.join("Author/First Book.epub"),
+        "First Book",
+        "Author One",
+    );
+    add_books_library(&fixture, name, &books_dir);
+    (fixture, books_dir)
+}
+
+#[tokio::test]
+async fn book_match_search_google_fallback_uses_openlibrary_results() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let _guard = provider_mock_context().await;
+    let (fixture, _books_dir) = books_match_fixture("match-books-fallback");
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/books/v1/volumes"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({ "totalItems": 0, "items": [] }),
+        ))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/search.json"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "docs": [{
+                "key": "/works/OL123W",
+                "title": "The First Book",
+                "author_name": ["Author One"],
+                "first_publish_year": 2001
+            }]
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override(
+        "https://www.googleapis.com",
+        &server.uri(),
+    );
+    crate::net::set_test_url_override("https://openlibrary.org", &server.uri());
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(1, "Author/First Book.epub")
+        .expect("book in catalog");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/web/book-match/search?item_id={}&query=First%20Book&provider=google",
+            book.id
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["provider"], "openlibrary");
+    assert_eq!(
+        body["warning"],
+        "Google Books returned no results; showing Open Library results instead."
+    );
+    let results = body["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["title"], "The First Book");
+    assert_eq!(results[0]["provider_id"], "/works/OL123W");
+}
+
+#[tokio::test]
+async fn book_match_search_google_error_warns_when_both_providers_empty() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let _guard = provider_mock_context().await;
+    let (fixture, _books_dir) = books_match_fixture("match-books-ratelimit");
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/books/v1/volumes"))
+        .respond_with(wiremock::ResponseTemplate::new(429))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/search.json"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({ "docs": [] }),
+        ))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override(
+        "https://www.googleapis.com",
+        &server.uri(),
+    );
+    crate::net::set_test_url_override("https://openlibrary.org", &server.uri());
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(1, "Author/First Book.epub")
+        .expect("book in catalog");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/web/book-match/search?item_id={}&query=First%20Book&provider=google",
+            book.id
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    // A rate-limited Google keeps its provider and explains the empty results.
+    assert_eq!(body["provider"], "google");
+    assert_eq!(
+        body["warning"],
+        "Google Books returned no results. It may be rate-limited; try Open Library or another provider."
+    );
+    assert_eq!(body["results"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn book_match_search_maps_mocked_google_results() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let _guard = provider_mock_context().await;
+    let (fixture, _books_dir) = books_match_fixture("match-books-google");
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/books/v1/volumes"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "totalItems": 1,
+            "items": [{
+                "id": "MOCKVOL2",
+                "volumeInfo": {
+                    "title": "The Mocked Harbor",
+                    "authors": ["Nora Vale"],
+                    "publishedDate": "2019-03-05"
+                }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override(
+        "https://www.googleapis.com",
+        &server.uri(),
+    );
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(1, "Author/First Book.epub")
+        .expect("book in catalog");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/web/book-match/search?item_id={}&query=Mocked&provider=google",
+            book.id
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    // Non-empty Google results mean no fallback and no warning.
+    assert_eq!(body["provider"], "google");
+    assert!(body["warning"].is_null());
+    let results = body["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["title"], "The Mocked Harbor");
+    assert_eq!(results[0]["provider"], "google");
+    assert_eq!(results[0]["provider_id"], "MOCKVOL2");
+    assert_eq!(results[0]["authors"][0], "Nora Vale");
+    assert_eq!(results[0]["published_year"], "2019");
+}
+
+#[tokio::test]
+async fn book_match_select_saves_a_mocked_ebook_match() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let _guard = provider_mock_context().await;
+    let (fixture, _books_dir) = books_match_fixture("match-books-select");
+    let server = wiremock::MockServer::start().await;
+    // No imageLinks: the match has no cover_url, so persistence stays local.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/books/v1/volumes/MOCKVOL1"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "MOCKVOL1",
+            "volumeInfo": {
+                "title": "The Mocked Harbor",
+                "authors": ["Nora Vale"],
+                "publishedDate": "2019-03-05",
+                "description": "A mocked description."
+            }
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override(
+        "https://www.googleapis.com",
+        &server.uri(),
+    );
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(1, "Author/First Book.epub")
+        .expect("book in catalog");
+    let body = serde_json::json!({
+        "item_id": book.id,
+        "provider": "google",
+        "id": "MOCKVOL1",
+    });
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/web/book-match/select")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["title"], "The Mocked Harbor");
+    // The match must be persisted to the book's sidecar.
+    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, &book)
+        .join("metadata.json");
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&sidecar).expect("sidecar metadata.json written"),
+    )
+    .unwrap();
+    assert_eq!(saved["title"], "The Mocked Harbor");
+    assert_eq!(saved["matchManual"], true);
+    assert_eq!(saved["matchProvider"], "google");
+    assert_eq!(saved["matchProviderId"], "MOCKVOL1");
+}
+
+// ---------------------------------------------------------------------------
+// TMDB (movie/TV) match mocks: /web/tv-match/* through the same seam.
+// ---------------------------------------------------------------------------
+
+fn tmdb_match_fixture() -> Fixture {
+    let fixture = fixture();
+    fixture
+        .config
+        .lock()
+        .unwrap()
+        .tmdb_bearer_token = Some("mock-tmdb-token".to_owned());
+    fixture
+}
+
+#[tokio::test]
+async fn tv_match_search_maps_mocked_tmdb_movie_results() {
+    let _guard = provider_mock_context().await;
+    let fixture = tmdb_match_fixture();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/search/movie"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_results": 1,
+            "results": [{
+                "id": 550,
+                "title": "Fight Mockbook",
+                "release_date": "1999-10-15",
+                "overview": "A mocked overview.",
+                "poster_path": null
+            }]
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/tv-match/search?library=0&path=Demo.mkv&query=Fight",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    let results = body["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["id"], 550);
+    assert_eq!(results[0]["title"], "Fight Mockbook");
+    // Movie results map release_date into the shared first_air_date field.
+    assert_eq!(results[0]["first_air_date"], "1999-10-15");
+    assert_eq!(results[0]["overview"], "A mocked overview.");
+}
+
+#[tokio::test]
+async fn tv_match_search_maps_mocked_tmdb_tv_results() {
+    let _guard = provider_mock_context().await;
+    let fixture = tv_fixture();
+    fixture
+        .config
+        .lock()
+        .unwrap()
+        .tmdb_bearer_token = Some("mock-tmdb-token".to_owned());
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/search/tv"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{
+                "id": 770,
+                "name": "Gomorrah Mockwork",
+                "first_air_date": "2008-01-20",
+                "overview": "A mocked TV overview.",
+                "poster_path": null
+            }]
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/tv-match/search?library=0&path=Example%20Show&query=Gomorrah",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    let results = body["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["id"], 770);
+    // TV results map name into title and keep first_air_date.
+    assert_eq!(results[0]["title"], "Gomorrah Mockwork");
+    assert_eq!(results[0]["first_air_date"], "2008-01-20");
+}
+
+#[tokio::test]
+async fn tv_match_select_saves_a_mocked_movie_match() {
+    let _guard = provider_mock_context().await;
+    let fixture = tmdb_match_fixture();
+    let server = wiremock::MockServer::start().await;
+    // No poster_path/backdrop_path: the artwork step stays local, keeping
+    // the test hermetic.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/movie/550"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 550,
+            "title": "Fight Mockbook",
+            "release_date": "1999-10-15",
+            "overview": "A mocked overview."
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    let body = serde_json::json!({
+        "library": 0,
+        "path": "Demo.mkv",
+        "tmdb_id": 550,
+    });
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/web/tv-match/select")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["ok"], true);
+    // The match must be persisted as a sidecar under the media folder.
+    let persisted = std::fs::read_dir(fixture.root.join("media/.hbgr"))
+        .expect("sidecar directory exists")
+        .flatten()
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .any(|contents| contents.contains("Fight Mockbook"));
+    assert!(persisted, "matched metadata was not persisted to the sidecar");
+}
+
+#[tokio::test]
+async fn tv_match_search_reports_tmdb_error_status() {
+    let _guard = provider_mock_context().await;
+    let fixture = tmdb_match_fixture();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/search/movie"))
+        .respond_with(wiremock::ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/tv-match/search?library=0&path=Demo.mkv&query=Fight",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["error"], "TMDB returned 401 Unauthorized");
 }

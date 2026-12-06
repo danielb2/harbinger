@@ -12,6 +12,8 @@ mod harbinger;
 mod immich;
 #[path = "media_store.rs"]
 pub(crate) mod media_store;
+#[path = "net.rs"]
+pub(crate) mod net;
 #[path = "plex/main.rs"]
 mod plex;
 

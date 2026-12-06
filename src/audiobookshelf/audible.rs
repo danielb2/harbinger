@@ -1,4 +1,5 @@
 use super::providers::MatchedBook;
+use crate::net::endpoint;
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -152,10 +153,13 @@ async fn search(
     region: &str,
 ) -> Vec<CatalogProduct> {
     let mut request = client
-        .get(format!(
-            "https://api.audible{}/1.0/catalog/products",
-            region_tld(region)
-        ))
+        .get(
+            endpoint(&format!(
+                "https://api.audible{}/1.0/catalog/products",
+                region_tld(region)
+            ))
+            .as_str()
+        )
         .query(&[
             ("num_results", SEARCH_RESULT_LIMIT.to_string()),
             ("products_sort_by", "Relevance".to_owned()),
@@ -201,7 +205,7 @@ pub(crate) async fn book_by_asin(
 ) -> Option<MatchedBook> {
     let asin = asin.trim().to_ascii_uppercase();
     let response = client
-        .get(format!("https://api.audnex.us/books/{asin}"))
+        .get(endpoint(&format!("https://api.audnex.us/books/{asin}")).as_str())
         .query(&[("region", region)])
         .send()
         .await

@@ -1,3 +1,4 @@
+use crate::net::endpoint;
 use super::audible;
 use serde::{Deserialize, Serialize};
 
@@ -382,7 +383,7 @@ async fn add_cover_fallback(client: &reqwest::Client, mut book: MatchedBook) -> 
 
 async fn audiobook_covers(client: &reqwest::Client, title: &str) -> Option<String> {
     let response = client
-        .get("https://api.audiobookcovers.com/cover/bytext/")
+        .get(endpoint("https://api.audiobookcovers.com/cover/bytext/").as_str())
         .query(&[("q", title)])
         .send()
         .await
@@ -443,7 +444,7 @@ async fn itunes_search(client: &reqwest::Client, title: &str, author: &str) -> V
         format!("{title} {author}")
     };
     let response = match client
-        .get("https://itunes.apple.com/search")
+        .get(endpoint("https://itunes.apple.com/search").as_str())
         .query(&[
             ("term", term),
             ("entity", "audiobook".to_owned()),
@@ -474,7 +475,7 @@ async fn itunes_search(client: &reqwest::Client, title: &str, author: &str) -> V
 
 async fn itunes_lookup(client: &reqwest::Client, id: &str) -> Option<MatchedBook> {
     let response = client
-        .get("https://itunes.apple.com/lookup")
+        .get(endpoint("https://itunes.apple.com/lookup").as_str())
         .query(&[("id", id), ("entity", "audiobook")])
         .send()
         .await
@@ -585,7 +586,7 @@ async fn google_books_search(
         query.push_str(&format!(" inauthor:{author}"));
     }
     let mut request = client
-        .get("https://www.googleapis.com/books/v1/volumes")
+        .get(endpoint("https://www.googleapis.com/books/v1/volumes").as_str())
         .query(&[("q", query), ("maxResults", "10".to_owned())]);
     if let Ok(key) = std::env::var("GOOGLE_BOOKS_API_KEY") {
         if !key.trim().is_empty() {
@@ -608,7 +609,7 @@ async fn google_books_search(
 
 async fn google_books_lookup(client: &reqwest::Client, id: &str) -> Option<MatchedBook> {
     let response = client
-        .get(format!("https://www.googleapis.com/books/v1/volumes/{id}"))
+        .get(endpoint(&format!("https://www.googleapis.com/books/v1/volumes/{id}")).as_str())
         .send()
         .await
         .ok()?;
@@ -714,7 +715,7 @@ async fn open_library_search(
         query.push(("author", author.to_owned()));
     }
     let response = match client
-        .get("https://openlibrary.org/search.json")
+        .get(endpoint("https://openlibrary.org/search.json").as_str())
         .query(&query)
         .send()
         .await
@@ -745,7 +746,7 @@ async fn open_library_lookup(client: &reqwest::Client, id: &str) -> Option<Match
         format!("/works/{id}")
     };
     let response = client
-        .get(format!("https://openlibrary.org{key}.json"))
+        .get(endpoint(&format!("https://openlibrary.org{key}.json")).as_str())
         .send()
         .await
         .ok()?;
@@ -1063,7 +1064,7 @@ async fn fantlab_search(client: &reqwest::Client, title: &str, author: &str) -> 
         format!("{title} {author}")
     };
     let response = match client
-        .get("https://api.fantlab.ru/search-works")
+        .get(endpoint("https://api.fantlab.ru/search-works").as_str())
         .query(&[
             ("q", query),
             ("page", "1".to_owned()),
@@ -1107,7 +1108,7 @@ async fn fantlab_lookup(client: &reqwest::Client, id: &str) -> Option<MatchedBoo
 
 async fn fantlab_work(client: &reqwest::Client, work_id: u64) -> Option<MatchedBook> {
     let response = client
-        .get(format!("https://api.fantlab.ru/work/{work_id}/extended"))
+        .get(endpoint(&format!("https://api.fantlab.ru/work/{work_id}/extended")).as_str())
         .send()
         .await
         .ok()?;

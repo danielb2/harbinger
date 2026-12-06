@@ -2569,7 +2569,7 @@ pub(crate) async fn update_preferences(
         .map(str::to_owned);
     if let Some(token) = requested_token.as_deref() {
         let Ok(response) = reqwest::Client::new()
-            .get("https://api.themoviedb.org/3/configuration")
+            .get(endpoint("https://api.themoviedb.org/3/configuration").as_str())
             .bearer_auth(token)
             .send()
             .await
@@ -3093,7 +3093,7 @@ pub(crate) async fn tv_match_search(
     let media_kind = if library.kind == "tv" { "tv" } else { "movie" };
     info!(library = %library.name, title = %title, query = search, "metadata fix-match search started");
     let response = match reqwest::Client::new()
-        .get(format!("https://api.themoviedb.org/3/search/{media_kind}"))
+        .get(endpoint(&format!("https://api.themoviedb.org/3/search/{media_kind}")).as_str())
         .bearer_auth(token)
         .query(&[("query", search), ("language", "en-US")])
         .send()
@@ -3190,10 +3190,13 @@ pub(crate) async fn tv_match_select(
     info!(library = %library.name, title = %title, tmdb_id = selection.tmdb_id, "metadata fix-match selection started");
     let client = reqwest::Client::new();
     let response = match client
-        .get(format!(
-            "https://api.themoviedb.org/3/{media_kind}/{}",
-            selection.tmdb_id
-        ))
+        .get(
+            endpoint(&format!(
+                "https://api.themoviedb.org/3/{media_kind}/{}",
+                selection.tmdb_id
+            ))
+            .as_str()
+        )
         .bearer_auth(&token)
         .query(&[("language", "en-US")])
         .send()
@@ -3349,7 +3352,7 @@ pub(crate) async fn scan_media_metadata(
     }
     let client = reqwest::Client::new();
     let Ok(response) = client
-        .get(format!("https://api.themoviedb.org/3/search/{kind}"))
+        .get(endpoint(&format!("https://api.themoviedb.org/3/search/{kind}")).as_str())
         .bearer_auth(token)
         .query(&[
             ("query", title.as_str()),

@@ -1,3 +1,4 @@
+use crate::net::endpoint;
 use crate::plex::plex_tls;
 #[path = "api.rs"]
 mod api;
@@ -5142,7 +5143,7 @@ pub(crate) async fn scan_library_metadata_locked(
             let title = metadata_search_title(&group_title);
             info!(tag = "match", library = %library.name, title = %group_title, media_kind = kind, "TMDB metadata search started");
             let response = client
-                .get(format!("https://api.themoviedb.org/3/search/{}", kind))
+                .get(endpoint(&format!("https://api.themoviedb.org/3/search/{}", kind)).as_str())
                 .bearer_auth(token)
                 .query(&[
                     ("query", title.as_str()),
@@ -5335,7 +5336,7 @@ async fn refresh_matched_metadata(
     } else {
         let id = metadata["id"].as_i64().unwrap_or_default();
         let response = client
-            .get(format!("https://api.themoviedb.org/3/movie/{id}"))
+            .get(endpoint(&format!("https://api.themoviedb.org/3/movie/{id}")).as_str())
             .bearer_auth(token)
             .query(&[("language", "en-US")])
             .send()
@@ -5878,7 +5879,7 @@ async fn tmdb_tv_show_details(
 ) -> Option<serde_json::Value> {
     let id = metadata.get("id")?.as_u64()?;
     let response = client
-        .get(format!("https://api.themoviedb.org/3/tv/{id}"))
+        .get(endpoint(&format!("https://api.themoviedb.org/3/tv/{id}")).as_str())
         .bearer_auth(token)
         .query(&[
             ("language", "en-US"),
@@ -7263,9 +7264,12 @@ async fn download_tmdb_season_artwork(
         return Ok(());
     };
     let response = client
-        .get(format!(
-            "https://api.themoviedb.org/3/tv/{show_id}/season/{season}"
-        ))
+        .get(
+            endpoint(&format!(
+                "https://api.themoviedb.org/3/tv/{show_id}/season/{season}"
+            ))
+            .as_str()
+        )
         .bearer_auth(token)
         .query(&[("language", "en-US")])
         .send()
@@ -7360,9 +7364,12 @@ async fn download_tmdb_season_metadata(
         return Ok(());
     }
     let response = client
-        .get(format!(
-            "https://api.themoviedb.org/3/tv/{show_id}/season/{season}"
-        ))
+        .get(
+            endpoint(&format!(
+                "https://api.themoviedb.org/3/tv/{show_id}/season/{season}"
+            ))
+            .as_str()
+        )
         .bearer_auth(token)
         .query(&[("language", "en-US")])
         .send()
@@ -7664,10 +7671,13 @@ async fn download_tmdb_episode_metadata(
             continue;
         }
         let response = match client
-            .get(format!(
-                "https://api.themoviedb.org/3/tv/{show_id}/season/{}/episode/{}",
-                episode.season, episode.episode
-            ))
+            .get(
+                endpoint(&format!(
+                    "https://api.themoviedb.org/3/tv/{show_id}/season/{}/episode/{}",
+                    episode.season, episode.episode
+                ))
+                .as_str(),
+            )
             .bearer_auth(token)
             .query(&[("language", "en-US")])
             .send()
