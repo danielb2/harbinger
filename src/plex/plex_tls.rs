@@ -230,7 +230,7 @@ async fn request_certificate(
             .header("X-Plex-Token", server_token)
     };
     let endpoint =
-        format!("https://servers.plex.tv/api/v2/devices/{machine_identifier}/certificate");
+        crate::net::endpoint(&format!("https://servers.plex.tv/api/v2/devices/{machine_identifier}/certificate"));
     let subject = identity_headers(client.get(format!("{endpoint}/subject")))
         .header("Accept", "application/xml")
         .send()

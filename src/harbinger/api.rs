@@ -2304,7 +2304,7 @@ pub(crate) async fn start_plex_auth(State(state): State<AppState>, headers: Head
         return settings_error("Could not initialize Plex device authentication");
     };
     let response = match client
-        .post("https://clients.plex.tv/api/v2/pins")
+        .post(crate::net::endpoint("https://clients.plex.tv/api/v2/pins").as_str())
         .json(&serde_json::json!({
             "jwk": plex_device_jwk(&signing_key, &kid),
             "strong": true
@@ -2394,7 +2394,7 @@ pub(crate) async fn disconnect_plex(
     };
     let client = reqwest::Client::new();
     let devices = match client
-        .get("https://plex.tv/devices.xml")
+        .get(crate::net::endpoint("https://plex.tv/devices.xml").as_str())
         .header("Accept", "application/xml")
         .header("X-Plex-Product", "harbinger")
         .header("X-Plex-Client-Identifier", &machine_identifier)
@@ -2411,7 +2411,10 @@ pub(crate) async fn disconnect_plex(
     if let Some(body) = devices {
         if let Some(device_id) = find_plex_device_id(&body, &machine_identifier) {
             let result = client
-                .delete(format!("https://plex.tv/devices/{device_id}.xml"))
+                .delete(
+                    crate::net::endpoint(&format!("https://plex.tv/devices/{device_id}.xml"))
+                        .as_str(),
+                )
                 .header("Accept", "application/xml")
                 .header("X-Plex-Product", "harbinger")
                 .header("X-Plex-Client-Identifier", &machine_identifier)

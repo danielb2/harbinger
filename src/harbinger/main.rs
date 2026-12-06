@@ -4355,7 +4355,7 @@ pub(crate) async fn claim_and_publish_plex_server(
         .build()
         .map_err(|error| format!("could not initialize Plex server claim: {error}"))?;
     let claim_response = client
-        .get("https://plex.tv/api/claim/token.json")
+        .get(endpoint("https://plex.tv/api/claim/token.json").as_str())
         .header("Accept", "application/json")
         .header("X-Plex-Product", "Plex Media Server")
         .header("X-Plex-Version", crate::plex::PMS_VERSION)
@@ -4383,7 +4383,7 @@ pub(crate) async fn claim_and_publish_plex_server(
     }
 
     let exchange_response = client
-        .post("https://plex.tv/api/claim/exchange")
+        .post(endpoint("https://plex.tv/api/claim/exchange").as_str())
         .query(&[("token", claim.token.as_str())])
         .header("Accept", "application/xml")
         .header("X-Plex-Product", "Plex Media Server")
@@ -4506,7 +4506,7 @@ async fn verify_plex_resource(
     let mut last_resources = serde_json::Value::Null;
     for attempt in 0..ATTEMPTS {
         let resources = client
-            .get("https://clients.plex.tv/api/v2/resources")
+            .get(endpoint("https://clients.plex.tv/api/v2/resources").as_str())
             .query(&[
                 ("includeHttps", "1"),
                 ("includeRelay", "1"),

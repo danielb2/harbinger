@@ -317,8 +317,9 @@ pub(crate) fn plex_auth_url(
 }
 
 pub(crate) fn plex_pin_status_url(pin_id: i64, device_jwt: &str) -> reqwest::Url {
-    let mut url = reqwest::Url::parse(&format!("https://clients.plex.tv/api/v2/pins/{pin_id}"))
-        .expect("Plex PIN status URL is valid");
+    let mut url =
+        reqwest::Url::parse(&crate::net::endpoint(&format!("https://clients.plex.tv/api/v2/pins/{pin_id}")))
+            .expect("Plex PIN status URL is valid");
     url.query_pairs_mut().append_pair("deviceJWT", device_jwt);
     url
 }
@@ -659,7 +660,7 @@ pub(crate) async fn plex_account_id(
     server_token: &str,
 ) -> Result<String, String> {
     let response = client
-        .get("https://servers.plex.tv/api/v2/user")
+        .get(crate::net::endpoint("https://servers.plex.tv/api/v2/user").as_str())
         .query(&[("includeSubscriptions", "1"), ("includeProviders", "1")])
         .header("User-Agent", format!("PlexMediaServer/{}", crate::plex::PMS_VERSION))
         .header("Accept", "*/*")
@@ -735,11 +736,15 @@ pub(crate) async fn plex_connectivity_check(
 }
 
 pub(crate) fn plex_presence_url(account_id: &str, machine_identifier: &str) -> String {
-    format!("https://pubsub.plex.tv/sub/eventsource/{account_id}/{machine_identifier}")
+    crate::net::endpoint(&format!(
+        "https://pubsub.plex.tv/sub/eventsource/{account_id}/{machine_identifier}"
+    ))
 }
 
 pub(crate) fn plex_connectivity_url(machine_identifier: &str) -> String {
-    format!("https://plex.tv/api/servers/{machine_identifier}/connectivity")
+    crate::net::endpoint(&format!(
+        "https://plex.tv/api/servers/{machine_identifier}/connectivity"
+    ))
 }
 
 pub(crate) fn plex_async_identifier() -> String {
@@ -761,15 +766,15 @@ pub(crate) fn plex_async_identifier() -> String {
     )
 }
 
-pub(crate) fn plex_server_registration_url() -> &'static str {
-    "https://plex.tv/servers.xml"
+pub(crate) fn plex_server_registration_url() -> String {
+    crate::net::endpoint("https://plex.tv/servers.xml")
 }
 
 pub(crate) fn plex_device_announce_url(machine_identifier: &str) -> String {
-    format!(
+    crate::net::endpoint(&format!(
         "https://servers.plex.tv/devices/{}",
         url_encode(machine_identifier)
-    )
+    ))
 }
 
 pub(crate) fn plex_device_announce_query<'a>(

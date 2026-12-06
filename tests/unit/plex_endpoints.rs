@@ -1108,8 +1108,11 @@ fn plex_server_registration_keeps_instance_identity_distinct() {
     assert!(!second_xml.contains(" port=\""));
 }
 
-#[test]
-fn plex_server_registration_uses_reference_pms_endpoint() {
+#[tokio::test]
+async fn plex_server_registration_uses_reference_pms_endpoint() {
+    // The reference endpoint is the production URL; run under the provider
+    // mock lock so an overlapping mocked test's override cannot answer.
+    let _guard = provider_mock_context().await;
     assert_eq!(
         super::plex_server_registration_url(),
         "https://plex.tv/servers.xml"
@@ -17204,13 +17207,23 @@ async fn web_show_endpoint_watch_then_unwatch_round_trips() {
 // ---------------------------------------------------------------------------
 
 /// Provider URL overrides are process-wide: tests that redirect them run one
-/// at a time and start from a clean override set.
+/// at a time and start from a clean override set. The returned guard clears
+/// the overrides when the test ends so they can never leak into a later
+/// test's URL-builder assertions or provider fetches.
 static PROVIDER_MOCK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn provider_mock_context() -> tokio::sync::MutexGuard<'static, ()> {
+struct ProviderMockGuard(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+
+impl Drop for ProviderMockGuard {
+    fn drop(&mut self) {
+        crate::net::clear_test_url_overrides();
+    }
+}
+
+async fn provider_mock_context() -> ProviderMockGuard {
     let guard = PROVIDER_MOCK_LOCK.lock().await;
     crate::net::clear_test_url_overrides();
-    guard
+    ProviderMockGuard(guard)
 }
 
 fn audiobook_fixture_item_nav_id(fixture: &Fixture) -> String {
@@ -17707,4 +17720,360 @@ async fn tv_match_search_reports_tmdb_error_status() {
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
     assert_eq!(body["error"], "TMDB returned 401 Unauthorized");
+}
+
+// ---------------------------------------------------------------------------
+// Server registration/claim: the whole Plex sign-in -> claim -> publish ->
+// verify flow runs against a local wiremock server through the `net::endpoint`
+// seam, so the @rules.plex.plex_registration contract (success only with a
+// usable published connection; a rejected PIN or missing connection is not
+// success; disconnect and reconnect work) is covered end to end without
+// touching the network.
+// ---------------------------------------------------------------------------
+
+/// Start a mock server and redirect every Plex cloud host to it. Callers
+/// must hold `provider_mock_context()` first.
+async fn plex_cloud_mock() -> wiremock::MockServer {
+    let server = wiremock::MockServer::start().await;
+    for prefix in [
+        "https://clients.plex.tv",
+        "https://servers.plex.tv",
+        "https://pubsub.plex.tv",
+        "https://plex.tv",
+    ] {
+        crate::net::set_test_url_override(prefix, &server.uri());
+    }
+    server
+}
+
+/// A published server resource for the machine identifier. With `local` the
+/// server has a usable local connection; without it only a remote one, which
+/// must never count as a successful registration.
+fn plex_mock_resources(machine_identifier: &str, local: bool) -> serde_json::Value {
+    let local_address = if local { "127.0.0.1" } else { "10.0.0.9" };
+    serde_json::json!([{
+        "clientIdentifier": machine_identifier,
+        "name": "harbinger",
+        "provides": "server",
+        "accessToken": "srv-mock-token",
+        "connections": [
+            {
+                "address": local_address,
+                "port": 32400,
+                "protocol": "http",
+                "local": local,
+                "uri": format!("http://{local_address}:32400")
+            },
+            {
+                "address": "10.0.0.5",
+                "port": 32400,
+                "protocol": "https",
+                "local": false,
+                "uri": "https://10-0-0-5.abc123def456.plex.direct:32400"
+            }
+        ]
+    }])
+}
+
+/// Mount the mocked Plex cloud backend for the sign-in -> claim -> publish ->
+/// verify flow. The certificate subject endpoint answers 500 on purpose so
+/// the run exercises the documented HTTP fallback: registration still
+/// succeeds and the TLS error is only recorded.
+async fn mount_mocked_plex_cloud(
+    server: &wiremock::MockServer,
+    resources: serde_json::Value,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/api/v2/pins"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": 42, "code": "MOCK1234"})),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/v2/pins/42"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"authToken": "account-token"})),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/claim/token.json"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"token": "claim-mock-token"})),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/api/claim/exchange"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(
+            "<Server><name>harbinger</name><authentication-token>srv-mock-token</authentication-token></Server>",
+        ))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(
+            "/api/v2/devices/[^/]+/certificate/subject",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/servers.xml"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        .and(wiremock::matchers::path_regex("/devices/[^/]+"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/v2/resources"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(resources))
+        .mount(server)
+        .await;
+}
+
+fn plex_registration_state(fixture: &Fixture) -> (Option<String>, bool, Option<String>) {
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT plex_account_token, claimed, plex_last_error FROM server_identity WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn plex_sign_in_completes_a_mocked_claim_and_persists_registration() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let machine = fixture.state.machine_identifier.to_string();
+    let server = plex_cloud_mock().await;
+    mount_mocked_plex_cloud(&server, plex_mock_resources(&machine, true)).await;
+    let response = send(&fixture.app, Method::GET, "/settings/plex/start", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        location.contains("code=MOCK1234"),
+        "auth URL carries the PIN code: {location}"
+    );
+    assert!(
+        location.contains("pin_id%3D42"),
+        "callback targets the created PIN: {location}"
+    );
+    let response = send(&fixture.app, Method::GET, "/settings/plex/status", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["authorized"], true);
+    assert_eq!(
+        body["claimed"], true,
+        "a usable local connection is a successful registration: {body}"
+    );
+    let (token, claimed, error) = plex_registration_state(&fixture);
+    assert_eq!(token.as_deref(), Some("srv-mock-token"));
+    assert!(claimed);
+    // The certificate endpoint fails in this mock, so the HTTP fallback error
+    // is recorded without blocking registration.
+    assert!(
+        error.as_deref().is_some_and(|message| message.contains("certificate")),
+        "the TLS fallback error is surfaced: {error:?}"
+    );
+    let pins: i64 = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM plex_auth WHERE id = 42", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(pins, 0, "the consumed PIN is deleted");
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests.iter().any(|request| {
+            request.method.as_str() == "PUT" && request.url.path().starts_with("/devices/")
+        }),
+        "the device announce published the connection URLs"
+    );
+    assert!(
+        requests.iter().any(|request| {
+            request.method.as_str() == "POST" && request.url.path() == "/servers.xml"
+        }),
+        "the server registration ran"
+    );
+}
+
+#[tokio::test]
+async fn plex_sign_in_with_a_rejected_pin_is_not_a_registration() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let server = plex_cloud_mock().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/api/v2/pins"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": 43, "code": "MOCKEXPI"})),
+        )
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/v2/pins/43"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(404)
+                .set_body_json(serde_json::json!({"error": "PIN not found"})),
+        )
+        .mount(&server)
+        .await;
+    let response = send(&fixture.app, Method::GET, "/settings/plex/start", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let response = send(&fixture.app, Method::GET, "/settings/plex/status", Body::empty()).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "a PIN 404 is not a successful registration"
+    );
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["authorized"], false);
+    let (token, claimed, _) = plex_registration_state(&fixture);
+    assert_eq!(token, None);
+    assert!(!claimed);
+}
+
+#[tokio::test]
+async fn plex_claim_without_a_usable_local_connection_reports_failure() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let machine = fixture.state.machine_identifier.to_string();
+    let server = plex_cloud_mock().await;
+    mount_mocked_plex_cloud(&server, plex_mock_resources(&machine, false)).await;
+    let response = send(&fixture.app, Method::GET, "/settings/plex/start", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let response = send(&fixture.app, Method::GET, "/settings/plex/status", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["authorized"], true);
+    assert_eq!(
+        body["claimed"],
+        false,
+        "a resource list without a usable local connection is not success: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("usable local")),
+        "the failure explains itself: {body}"
+    );
+    let (_, claimed, _) = plex_registration_state(&fixture);
+    assert!(!claimed);
+}
+
+#[tokio::test]
+async fn plex_disconnect_revokes_the_device_and_clears_registration() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let machine = fixture.state.machine_identifier.to_string();
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE server_identity SET plex_account_token = 'srv-token', claimed = 1, plex_last_error = 'stale' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    let server = plex_cloud_mock().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/devices.xml"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(format!(
+            "<MediaContainer><Device id=\"777\" clientIdentifier=\"{machine}\" name=\"harbinger\"/></MediaContainer>"
+        )))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+        .and(wiremock::matchers::path("/devices/777.xml"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let response =
+        send_async_form(&fixture.app, Method::POST, "/settings/plex/disconnect", "").await;
+    assert!(
+        response.status().is_success() || response.status() == StatusCode::SEE_OTHER,
+        "disconnect succeeds: {}",
+        response.status()
+    );
+    let (token, claimed, error) = plex_registration_state(&fixture);
+    assert_eq!(token, None, "the account token is cleared");
+    assert!(!claimed, "the claimed flag is cleared");
+    assert_eq!(error, None, "the stale error is cleared");
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests.iter().any(|request| {
+            request.method.as_str() == "DELETE" && request.url.path() == "/devices/777.xml"
+        }),
+        "the device was revoked with Plex before local state was cleared"
+    );
+}
+
+#[tokio::test]
+async fn plex_reconnect_after_disconnect_claims_again() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let machine = fixture.state.machine_identifier.to_string();
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE server_identity SET plex_account_token = 'srv-token', claimed = 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    let server = plex_cloud_mock().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/devices.xml"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(format!(
+            "<MediaContainer><Device id=\"777\" clientIdentifier=\"{machine}\" name=\"harbinger\"/></MediaContainer>"
+        )))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+        .and(wiremock::matchers::path("/devices/777.xml"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let response =
+        send_async_form(&fixture.app, Method::POST, "/settings/plex/disconnect", "").await;
+    assert!(response.status().is_success() || response.status() == StatusCode::SEE_OTHER);
+    let (token, claimed, _) = plex_registration_state(&fixture);
+    assert_eq!(token, None);
+    assert!(!claimed);
+    // A full sign-in + claim run re-registers the server after the disconnect.
+    mount_mocked_plex_cloud(&server, plex_mock_resources(&machine, true)).await;
+    let response = send(&fixture.app, Method::GET, "/settings/plex/start", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let response = send(&fixture.app, Method::GET, "/settings/plex/status", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["claimed"], true, "reconnect re-claims the server: {body}");
+    let (token, claimed, _) = plex_registration_state(&fixture);
+    assert_eq!(token.as_deref(), Some("srv-mock-token"));
+    assert!(claimed);
 }
