@@ -15025,6 +15025,25 @@ pub(crate) async fn api_web_show(
 
     let representative = episodes.first().copied();
     let show_metadata = matched_tv_show_metadata(&s, &media_index, &show_directory);
+    // The matched show object carries TMDB's per-season records (overview,
+    // air date, episode count) — the season info source in both storage
+    // modes, keyed by season number.
+    let tmdb_seasons: BTreeMap<u32, &serde_json::Value> = show_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("seasons"))
+        .and_then(serde_json::Value::as_array)
+        .map(|seasons| {
+            seasons
+                .iter()
+                .filter_map(|season| {
+                    season
+                        .get("season_number")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|number| (number as u32, season))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let show_title = representative
         .map(|media| tv_show_title(&address.root, &media.path))
         .unwrap_or_else(|| {
@@ -15140,11 +15159,22 @@ pub(crate) async fn api_web_show(
             .first()
             .map(|media| media.path.clone())
             .unwrap_or_else(|| show_directory.join(format!("Season {number:02}")));
-        // The season's own description only — a season without one omits the
-        // description instead of falling back to the show summary.
-        let mut description = None;
-        let mut season_year = None;
-        if sidecar_mode {
+        // The season's own info: TMDB's season record first (present in both
+        // storage modes), then the media-mode season sidecar, then the season
+        // description stored on the season's episodes. A season without one
+        // omits the description instead of falling back to the show summary.
+        let tmdb_season = tmdb_seasons.get(&number).copied();
+        let mut description = tmdb_season
+            .and_then(|season| season.get("overview"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+        let mut season_year = tmdb_season
+            .and_then(|season| season.get("air_date"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(release_year)
+            .map(|year| year.to_string());
+        if description.is_none() && sidecar_mode {
             let season_directory = tv_season_directory(&show_directory, number, &representative_path);
             if let Some(info) = read_sidecar_info(&season_directory).await {
                 let metadata = info.get("metadata_json");
@@ -15153,11 +15183,13 @@ pub(crate) async fn api_web_show(
                     .and_then(serde_json::Value::as_str)
                     .filter(|text| !text.is_empty())
                     .map(str::to_owned);
-                season_year = metadata
-                    .and_then(|metadata| metadata.get("air_date"))
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(release_year)
-                    .map(|year| year.to_string());
+                if season_year.is_none() {
+                    season_year = metadata
+                        .and_then(|metadata| metadata.get("air_date"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(release_year)
+                        .map(|year| year.to_string());
+                }
             }
         }
         if description.is_none() {
@@ -15169,6 +15201,22 @@ pub(crate) async fn api_web_show(
                     .filter(|text| !text.is_empty())
                     .map(str::to_owned)
             });
+        }
+        // Without a season-level air date, the season year is the earliest
+        // episode air date in it.
+        if season_year.is_none() {
+            season_year = season_episodes
+                .iter()
+                .filter_map(|media| {
+                    section_metadata
+                        .get(&media.id)
+                        .and_then(|metadata| metadata.get("mplex_episode_metadata"))
+                        .and_then(|details| details.get("air_date"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(release_year)
+                })
+                .min()
+                .map(|year| year.to_string());
         }
         let episode_json = season_episodes
             .iter()

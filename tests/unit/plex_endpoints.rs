@@ -16968,3 +16968,96 @@ async fn web_show_endpoint_rejects_unknown_ids_and_missing_id() {
     .await;
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn web_show_endpoint_answers_season_info_from_the_show_metadata() {
+    let fixture = tv_fixture();
+    // The matched show object (as TMDB matching stores it) carries the
+    // per-season records the unified view renders.
+    let media_key = super::database_media_key(1, "tv-0");
+    let path = super::config_metadata_sidecar_path(&fixture.state, &media_key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "metadata_json": {
+                "name": "Example Show",
+                "overview": "The show.",
+                "seasons": [{
+                    "season_number": 1,
+                    "air_date": "2022-02-18",
+                    "overview": "The first season overview."
+                }],
+                "mplex_episode_metadata": {
+                    "name": "Pilot",
+                    "overview": "Episode one.",
+                    "air_date": "2022-02-25",
+                    "runtime": 42
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let nav = crate::media_store::short_id(&"tv-0");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/show?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let season = &payload["seasons"][0];
+    assert_eq!(season["description"], "The first season overview.");
+    // The season-level air date wins over the episode air dates.
+    assert_eq!(season["year"], "2022");
+    let episode = &season["episodes"][0];
+    assert_eq!(episode["overview"], "Episode one.");
+    assert_eq!(episode["airDate"], "2022-02-25");
+    assert_eq!(episode["runtime"], 42);
+}
+
+#[tokio::test]
+async fn web_show_endpoint_derives_the_season_year_from_episode_air_dates() {
+    let fixture = tv_fixture();
+    // No seasons record: the season year falls back to the earliest episode
+    // air date, and a season without a description stays null.
+    for (index, air_date) in [("tv-0", "2023-01-15"), ("tv-1", "2023-01-08")] {
+        let media_key = super::database_media_key(1, index);
+        let path = super::config_metadata_sidecar_path(&fixture.state, &media_key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "metadata_json": {
+                    "mplex_episode_metadata": { "air_date": air_date }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    let nav = crate::media_store::short_id(&"tv-0");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/show?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let season = &payload["seasons"][0];
+    assert_eq!(season["year"], "2023");
+    assert!(season["description"].is_null());
+}

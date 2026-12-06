@@ -149,10 +149,15 @@ window.__harbingerRegisterView(
       unwatchedOnly: false,
       layout: "list",
     };
-    const requestedSeason = Number(url.searchParams.get("season"));
+    // Only an explicit `season` parameter requests a season: Number(null)
+    // would be 0 and silently select the Specials season.
+    const rawSeason = url.searchParams.get("season");
+    const requestedSeason = rawSeason === null ? null : Number(rawSeason);
     const nextToWatch = getNextToWatchEpisode(seasons);
     state.activeSeason =
-      seasons.find((season) => season.number === requestedSeason) ||
+      seasons.find(
+        (season) => requestedSeason !== null && season.number === requestedSeason,
+      ) ||
       seasons.find((season) => nextToWatch && season === nextToWatch.season) ||
       seasons[0] ||
       null;
