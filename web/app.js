@@ -391,6 +391,12 @@ const updateChrome = (url) => {
   document.body.classList.toggle("has-video", hasVideo);
   const readerMode = Boolean(root?.classList.contains("reader-page"));
   document.body.classList.toggle("reader-mode", readerMode);
+  // The reader page arrives as a server document with <body class="reader-body">
+  // whose stylesheet sets `overflow: hidden` (paginated reader, no window
+  // scroll). The JSON-view path below never replaces body attributes, so the
+  // class must be re-synced here too — otherwise leaving the reader through a
+  // client-rendered view leaves the whole app unscrollable.
+  document.body.classList.toggle("reader-body", readerMode);
   document.querySelector("#mobile-drawer-backdrop")?.classList.remove("is-open");
   shellElement()?.classList.remove("mobile-drawer-open");
   if (!hasPlayer || !hasVideo) {
@@ -472,6 +478,8 @@ const renderNotFound = (url, push) => {
   const target = appRoot();
   if (!target) return;
   target.className = "spa-view";
+  // Leaving a reader page must not keep its locked-scroll body state.
+  document.body.classList.remove("reader-mode", "reader-body");
   target.innerHTML =
     '<section class="library" id="mplex-not-found"><h1 id="mplex-not-found-title">Not found</h1><p class="note" id="mplex-not-found-message">That media is no longer available. It may have been moved or deleted.</p><p><a class="ctrl-btn" id="mplex-not-found-home" data-spa-link href="/">Back to home</a></p></section>';
   document.title = "Not found · harbinger";

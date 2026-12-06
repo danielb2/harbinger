@@ -15176,6 +15176,29 @@ async fn web_app_router_is_served_as_javascript() {
     assert!(!body.contains("window.location.reload"));
 }
 
+#[tokio::test]
+async fn web_app_router_clears_reader_body_lock_on_navigation() {
+    // Regression: the reader page arrives through the in-page HTML swap with
+    // <body class="reader-body"> (stylesheet: overflow hidden, paginated
+    // reader). Leaving the reader through a client-rendered view used to keep
+    // that class — and the collected reader stylesheet — on the document, so
+    // the whole app stopped scrolling after reading a book. updateChrome runs
+    // on every navigation path and must re-sync `reader-body` with the
+    // reader page state, and the not-found render must clear it too.
+    let fixture = fixture();
+    let response = send(&fixture.app, Method::GET, "/web/app.js", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(
+        body.contains(r#"document.body.classList.toggle("reader-body", readerMode);"#),
+        "updateChrome must toggle reader-body so leaving the reader restores scrolling"
+    );
+    assert!(
+        body.contains(r#"document.body.classList.remove("reader-mode", "reader-body");"#),
+        "the not-found render must clear the reader body state"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // /api/web/* JSON data layer (client-side SPA)
 // ---------------------------------------------------------------------------
