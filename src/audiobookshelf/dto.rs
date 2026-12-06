@@ -1,3 +1,4 @@
+use crate::clock::now_millis;
 use super::catalog::{AudioFile, BookChapter, Item, Library, SERVER_VERSION};
 use serde_json::{json, Value};
 
@@ -76,7 +77,7 @@ pub(crate) fn user_json(
     let last_seen = if identity.last_seen > 0 {
         identity.last_seen * 1000
     } else {
-        now_ms()
+        now_millis()
     };
     let mut user = json!({
         "id": identity.id,
@@ -208,7 +209,7 @@ pub(crate) fn library_detail_json(library: &Library) -> Value {
             "seriesCount": series_counts.len(),
             "podcastCount": 0,
             "numIssues": 0,
-            "loadedAt": now_ms()
+            "loadedAt": now_millis()
         },
         "issues": 0,
         "numUserPlaylists": 0
@@ -665,13 +666,6 @@ fn codec_name(extension: &str) -> &'static str {
 
 fn cover_path(item: &Item) -> String {
     format!("/api/items/{}/cover", item.id)
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

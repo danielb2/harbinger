@@ -17,6 +17,11 @@ export const esc = (value) => {
 export const infoIconSvg = (size) =>
   `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 8h.01"/><path d="M12 12v4"/></svg>`;
 
+// The empty-state copy for the continue-watching shelf, shared by the Home
+// shelf and the card actions that empty the grid after the last card leaves.
+export const CONTINUE_EMPTY_MESSAGE =
+  "Nothing to resume yet. Start watching something and it will appear here.";
+
 // Keep a card menu dropdown inside the viewport: right-align it to the
 // trigger, flip it below when there is no room above (so it never tucks under
 // the top bar), and clamp it to the screen edges. It stays positioned relative
@@ -49,6 +54,21 @@ function positionCardMenu(menu) {
   items.style.top = `${top - menuRect.top}px`;
   items.style.right = "auto";
   items.style.bottom = "auto";
+}
+
+// Lazily create the error-status span inside a card menu and set its
+// message. Shared by every card-menu action that can fail.
+function menuStatus(anchor, message) {
+  const items = anchor.closest(".media-card-menu-items");
+  let status = items?.querySelector(".media-card-menu-status");
+  if (!status) {
+    status = document.createElement("span");
+    status.className = "media-card-menu-status";
+    status.setAttribute("role", "status");
+    status.style.cssText = "padding:.45rem .65rem;color:#fca5a5;font-size:.72rem";
+    items?.append(status);
+  }
+  status.textContent = message;
 }
 
 // ---------------------------------------------------------------------------
@@ -813,15 +833,7 @@ export function bindCardActions() {
       } catch (error) {
         refreshMetadataButton.disabled = false;
         refreshMetadataButton.textContent = originalLabel;
-        let status = refreshMetadataButton.closest(".media-card-menu-items")?.querySelector(".media-card-menu-status");
-        if (!status) {
-          status = document.createElement("span");
-          status.className = "media-card-menu-status";
-          status.setAttribute("role", "status");
-          status.style.cssText = "padding:.45rem .65rem;color:#fca5a5;font-size:.72rem";
-          refreshMetadataButton.closest(".media-card-menu-items")?.append(status);
-        }
-        status.textContent = error.message || "Could not refresh metadata. Try again.";
+        menuStatus(refreshMetadataButton, error.message || "Could not refresh metadata. Try again.");
       }
       return;
     }
@@ -902,15 +914,7 @@ export function bindCardActions() {
     const watchScope = button.dataset.watchScope || card?.dataset.watchScope;
     const watchKey = button.dataset.watchKey || card?.dataset.watchKey;
     const showFailure = () => {
-      let status = button.closest(".media-card-menu")?.querySelector(".media-card-menu-status");
-      if (!status) {
-        status = document.createElement("span");
-        status.className = "media-card-menu-status";
-        status.setAttribute("role", "status");
-        status.style.cssText = "padding:.45rem .65rem;color:#fca5a5;font-size:.72rem";
-        button.closest(".media-card-menu-items")?.append(status);
-      }
-      status.textContent = "Could not update watch status. Try again.";
+      menuStatus(button, "Could not update watch status. Try again.");
     };
     try {
       const response = await fetch("/web/watch-action", {
@@ -970,7 +974,7 @@ export function bindCardActions() {
       }
       const continueGrid = document.querySelector(".continue-grid");
       if (continueGrid && !continueGrid.querySelector(".media-card")) {
-        continueGrid.innerHTML = '<p class="note empty-state">Nothing to resume yet. Start watching something and it will appear here.</p>';
+        continueGrid.innerHTML = `<p class="note empty-state">${CONTINUE_EMPTY_MESSAGE}</p>`;
       }
       if (action === "watched" && continueGrid && window.__mplexRefresh) window.__mplexRefresh();
     } catch (_) {

@@ -27,15 +27,16 @@ const ICONS = {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/** POST form data with X-Mplex-Async; resolves { ok, message }. */
-async function postAsync(url, params) {
+/** POST form data (a URLSearchParams body or a plain record) with
+ *  X-Mplex-Async; resolves { ok, message }. */
+async function postAsync(url, body) {
   const response = await fetch(url, {
     method: "POST",
     headers: {
       "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
       "X-Mplex-Async": "1",
     },
-    body: new URLSearchParams(params),
+    body: body instanceof URLSearchParams ? body : new URLSearchParams(body),
     cache: "no-store",
     credentials: "same-origin",
   });
@@ -1078,7 +1079,7 @@ function wireGeneral(stack, json) {
     body.append("name", name);
     pathsList.forEach((path) => body.append("path[]", path));
     run(
-      postForm("/settings/libraries", body).then(() => {
+      postAsync("/settings/libraries", body).then(() => {
         closeModal(dialog);
         window.__mplexShellRefresh?.();
         return refresh();
@@ -1167,32 +1168,6 @@ function wireGeneral(stack, json) {
 function url_param(name) {
   const href = document.getElementById("app")?.dataset.href || location.href;
   return new URL(href, location.href).searchParams.get(name);
-}
-
-// POST with an explicit URLSearchParams body (multi-value keys).
-async function postForm(url, body) {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
-      "X-Mplex-Async": "1",
-    },
-    body,
-    cache: "no-store",
-    credentials: "same-origin",
-  });
-  if (response.status === 401) {
-    window.location.assign("/auth");
-    throw new Error("authentication required");
-  }
-  if (!response.ok) {
-    let message = "";
-    try {
-      message = (await response.text()).trim();
-    } catch (_) {}
-    return { ok: false, message: message || `Request failed (${response.status}).` };
-  }
-  return { ok: true, message: "" };
 }
 
 // ---------------------------------------------------------------------------

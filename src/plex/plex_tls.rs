@@ -220,7 +220,7 @@ async fn request_certificate(
     let identity_headers = |request: reqwest::RequestBuilder| {
         request
             .header("X-Plex-Product", "Plex Media Server")
-            .header("X-Plex-Version", "1.43.4.10903-e5521bd8c")
+            .header("X-Plex-Version", crate::plex::PMS_VERSION)
             .header("X-Plex-Platform", "MacOSX")
             .header("X-Plex-Platform-Version", std::env::consts::ARCH)
             .header("X-Plex-Device-Name", server_name)

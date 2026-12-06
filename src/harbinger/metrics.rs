@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use sysinfo::{
     CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind,
@@ -12,13 +12,6 @@ use tracing::warn;
 
 const MAX_SAMPLES: usize = 120;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-
-fn unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
-}
 
 fn safe_rate(bytes: u64, previous: Option<u64>, elapsed_seconds: f64) -> f64 {
     match previous {
@@ -135,7 +128,7 @@ impl Metrics {
         }
         inner.activities.insert(
             key,
-            (kind.into(), title.into(), detail.into(), unix_seconds()),
+            (kind.into(), title.into(), detail.into(), crate::clock::now_seconds()),
         );
         true
     }
@@ -154,7 +147,7 @@ impl Metrics {
         total: u64,
     ) {
         let key = key.into();
-        let now = unix_seconds();
+        let now = crate::clock::now_seconds();
         if let Ok(mut inner) = self.inner.lock() {
             inner.scans.insert(
                 key.clone(),
@@ -177,7 +170,7 @@ impl Metrics {
                 scan.phase = phase.to_owned();
                 scan.processed = processed.min(total.max(processed));
                 scan.total = total;
-                scan.updated_at = unix_seconds();
+                scan.updated_at = crate::clock::now_seconds();
             }
         }
     }
@@ -186,7 +179,7 @@ impl Metrics {
         if let Ok(mut inner) = self.inner.lock() {
             if let Some(scan) = inner.scans.get_mut(key) {
                 scan.phase = phase.to_owned();
-                scan.updated_at = unix_seconds();
+                scan.updated_at = crate::clock::now_seconds();
             }
         }
     }
@@ -201,7 +194,7 @@ impl Metrics {
         let Ok(inner) = self.inner.lock() else {
             return MetricsSnapshot::default();
         };
-        let now = unix_seconds();
+        let now = crate::clock::now_seconds();
         let activities = inner
             .activities
             .iter()
@@ -366,7 +359,7 @@ pub(crate) async fn run_sampler(metrics: Metrics) {
         let host_total = system.total_memory();
         let host_used = system.used_memory();
         let sample = MetricSample {
-            at: unix_seconds(),
+            at: crate::clock::now_seconds(),
             host_cpu_percent: system.global_cpu_usage(),
             process_cpu_percent: system
                 .process(pid)

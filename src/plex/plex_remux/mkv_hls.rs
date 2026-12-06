@@ -1,3 +1,4 @@
+use super::media_error;
 use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 pub(super) struct VideoTrack<'a> {
@@ -351,10 +352,6 @@ fn size_vint(value: u64, output: &mut Vec<u8>) -> Result<(), String> {
         }
     }
     Err("Matroska EBML element is too large".to_owned())
-}
-
-fn media_error(error: impl std::fmt::Display) -> String {
-    error.to_string()
 }
 
 #[cfg(test)]

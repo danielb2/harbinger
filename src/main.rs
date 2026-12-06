@@ -4,6 +4,8 @@
 mod audiobookshelf;
 #[path = "books/main.rs"]
 mod books;
+#[path = "clock.rs"]
+pub(crate) mod clock;
 #[path = "harbinger/main.rs"]
 mod harbinger;
 #[path = "immich/main.rs"]

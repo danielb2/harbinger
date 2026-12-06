@@ -146,6 +146,37 @@ pub(crate) fn series_index(value: &str) -> Option<f64> {
         .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
+/// Display label for a stored series entry: `"#2 · Name"`, or just the name
+/// when the label carries no sequence.
+pub(crate) fn series_label(value: &str) -> String {
+    let (name, sequence) = crate::audiobookshelf::scanner::split_series_label(value);
+    match sequence {
+        Some(sequence) => format!("#{sequence} · {name}"),
+        None => name.to_owned(),
+    }
+}
+
+/// Normalized base of a stored series label for matching and filtering:
+/// no `#sequence` suffix and no trailing `" Book <number>"`.
+pub(crate) fn series_base(value: &str) -> String {
+    let mut base = value.trim();
+    if let Some(index) = base.find('#') {
+        base = &base[..index];
+    }
+    let lower = base.to_lowercase();
+    if let Some(index) = lower.find(" book ") {
+        let tail = &base[index + 6..];
+        if tail
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_digit())
+        {
+            base = &base[..index];
+        }
+    }
+    base.trim().to_owned()
+}
+
 /// Order numbered series entries numerically. Unnumbered entries sort last.
 pub(crate) fn compare_series(left: Option<f64>, right: Option<f64>) -> Ordering {
     match (left, right) {

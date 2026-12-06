@@ -409,10 +409,7 @@ pub(crate) fn plex_device_jwk(signing_key: &SigningKey, kid: &str) -> serde_json
 
 pub(crate) fn plex_device_jwt(signing_key: &SigningKey, kid: &str, client_id: &str) -> String {
     let header = serde_json::json!({"alg": "EdDSA", "kid": kid, "typ": "JWT"});
-    let issued_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
+    let issued_at = crate::clock::now_seconds() as u64;
     let payload = serde_json::json!({
         "aud": "plex.tv",
         "iss": client_id,
@@ -664,14 +661,14 @@ pub(crate) async fn plex_account_id(
     let response = client
         .get("https://servers.plex.tv/api/v2/user")
         .query(&[("includeSubscriptions", "1"), ("includeProviders", "1")])
-        .header("User-Agent", "PlexMediaServer/1.43.4.10903-e5521bd8c")
+        .header("User-Agent", format!("PlexMediaServer/{}", crate::plex::PMS_VERSION))
         .header("Accept", "*/*")
         .header("Accept-Encoding", "gzip")
         .header(
             "X-Plex-Client-Identifier",
             state.machine_identifier.as_ref(),
         )
-        .header("X-Plex-Version", "1.43.4.10903-e5521bd8c")
+        .header("X-Plex-Version", crate::plex::PMS_VERSION)
         .header("X-Plex-Provides", "server")
         .header("X-Plex-Platform", "MacOSX")
         .header("X-Plex-Product", "Plex Media Server")
@@ -708,14 +705,14 @@ pub(crate) async fn plex_connectivity_check(
             ("X-Plex-Token", server_token),
             ("asyncIdentifier", async_identifier.as_str()),
         ])
-        .header("User-Agent", "PlexMediaServer/1.43.4.10903-e5521bd8c")
+        .header("User-Agent", format!("PlexMediaServer/{}", crate::plex::PMS_VERSION))
         .header("Accept", "*/*")
         .header("Accept-Encoding", "gzip")
         .header(
             "X-Plex-Client-Identifier",
             state.machine_identifier.as_ref(),
         )
-        .header("X-Plex-Version", "1.43.4.10903-e5521bd8c")
+        .header("X-Plex-Version", crate::plex::PMS_VERSION)
         .header("X-Plex-Provides", "server")
         .header("X-Plex-Platform", "MacOSX")
         .header("X-Plex-Product", "Plex Media Server")
@@ -826,11 +823,12 @@ pub(crate) fn plex_server_registration_xml(
     registration_date ^= (registration_date >> 3) & 0x38;
     registration_date ^= (registration_date >> 3) & 0x7;
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><MediaContainer size=\"{}\"><Server name=\"{}\" host=\"\" localAddresses=\"{}\" machineIdentifier=\"{}\" version=\"1.43.4.10903-e5521bd8c\" date=\"{}\" relay=\"0\" />{directories}</MediaContainer>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><MediaContainer size=\"{}\"><Server name=\"{}\" host=\"\" localAddresses=\"{}\" machineIdentifier=\"{}\" version=\"{}\" date=\"{}\" relay=\"0\" />{directories}</MediaContainer>",
         listed + 1,
         xml_escape(configured_server_name),
         xml_escape(&local_addresses),
         xml_escape(&state.machine_identifier),
+        crate::plex::PMS_VERSION,
         registration_date,
     ))
 }
@@ -2141,10 +2139,7 @@ pub(crate) fn plex_timeline(
     };
     let position = query.time.unwrap_or_default().max(0);
     let duration = query.duration.filter(|duration| *duration > 0);
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let updated_at = crate::clock::now_seconds();
     let watched =
         duration.is_some_and(|duration| plex_scrobble_threshold_reached(position, duration));
     let stored_position = if watched { 0 } else { position };
@@ -2205,10 +2200,7 @@ pub(crate) fn plex_scrobble(
     let Some(path) = plex_progress_path(state, &media_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let updated_at = crate::clock::now_seconds();
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -2265,10 +2257,7 @@ pub(crate) async fn plex_remove_from_continue_watching(
     let Some(path) = plex_progress_path(&state, &media_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let updated_at = crate::clock::now_seconds();
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -2474,10 +2463,7 @@ pub(crate) async fn plex_root(state: &AppState) -> Response {
         .iter()
         .map(|name| serde_json::json!({"count": 1, "key": name, "title": name}))
         .collect::<Vec<_>>();
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
+    let updated_at = crate::clock::now_seconds() as u64;
     plex_json(serde_json::json!({
         "MediaContainer": {
             "size": ROOT_DIRECTORIES.len(),
@@ -2525,7 +2511,7 @@ pub(crate) async fn plex_root(state: &AppState) -> Response {
             "transcoderVideo": true,
             "updatedAt": updated_at,
             "updater": false,
-            "version": "1.43.4.10903-e5521bd8c",
+            "version": crate::plex::PMS_VERSION,
             "voiceSearch": false,
             "Directory": root_directories_json
         }
@@ -2579,7 +2565,7 @@ pub(crate) async fn plex_identity(State(state): State<AppState>) -> Response {
             "claimed": claimed,
             "friendlyName": server_name(&state),
             "machineIdentifier": state.machine_identifier.as_ref(),
-            "version": "1.43.4.10903-e5521bd8c"
+            "version": crate::plex::PMS_VERSION
         }
     }))
 }
@@ -3449,7 +3435,7 @@ pub(crate) async fn plex_servers(State(state): State<AppState>) -> Response {
                 "address": host,
                 "port": bind,
                 "machineIdentifier": state.machine_identifier.as_ref(),
-                "version": "1.43.4.10903-e5521bd8c"
+                "version": crate::plex::PMS_VERSION
             }]
         }
     }))
@@ -3542,7 +3528,7 @@ pub(crate) async fn plex_media_providers(State(state): State<AppState>) -> Respo
             "transcoderVideo": true,
             "updatedAt": updated_at,
             "updater": false,
-            "version": "1.43.4.10903-e5521bd8c",
+            "version": crate::plex::PMS_VERSION,
             "voiceSearch": false,
             "MediaProvider": [{
                 "identifier": "com.plexapp.plugins.library",
@@ -6198,16 +6184,7 @@ pub(crate) async fn plex_section_first_character_items(
     );
     container["Metadata"] = serde_json::json!(items);
     container["viewGroup"] = serde_json::json!(plex_kind(&library.kind));
-    let mut response = plex_json(serde_json::json!({"MediaContainer": container}));
-    response.headers_mut().insert(
-        "X-Plex-Container-Start",
-        HeaderValue::from_str(&offset.to_string()).expect("numeric header value"),
-    );
-    response.headers_mut().insert(
-        "X-Plex-Container-Total-Size",
-        HeaderValue::from_str(&total.to_string()).expect("numeric header value"),
-    );
-    response
+    plex_paged_response(container, offset, total)
 }
 
 pub(crate) async fn plex_library_all(
@@ -6366,8 +6343,8 @@ pub(crate) async fn plex_library_all(
         .take(end.saturating_sub(offset))
         .collect::<Vec<_>>();
     let count = metadata.len();
-    let mut response = plex_json(serde_json::json!({
-        "MediaContainer": {
+    plex_paged_response(
+        serde_json::json!({
             "size": count,
             "totalSize": total,
             "offset": offset,
@@ -6377,17 +6354,10 @@ pub(crate) async fn plex_library_all(
             "title1": "Library",
             "title2": "All",
             "Metadata": metadata
-        }
-    }));
-    response.headers_mut().insert(
-        "X-Plex-Container-Start",
-        HeaderValue::from_str(&offset.to_string()).expect("numeric header value"),
-    );
-    response.headers_mut().insert(
-        "X-Plex-Container-Total-Size",
-        HeaderValue::from_str(&total.to_string()).expect("numeric header value"),
-    );
-    response
+        }),
+        offset,
+        total,
+    )
 }
 
 pub(crate) async fn plex_all(
@@ -6485,16 +6455,7 @@ pub(crate) async fn plex_all(
     let mut container =
         plex_library_media_container(&library, section, &uuid, count, offset, total);
     container["Metadata"] = serde_json::json!(metadata);
-    let mut response = plex_json(serde_json::json!({"MediaContainer": container}));
-    response.headers_mut().insert(
-        "X-Plex-Container-Start",
-        HeaderValue::from_str(&offset.to_string()).expect("numeric header value"),
-    );
-    response.headers_mut().insert(
-        "X-Plex-Container-Total-Size",
-        HeaderValue::from_str(&total.to_string()).expect("numeric header value"),
-    );
-    response
+    plex_paged_response(container, offset, total)
 }
 
 /// Contents of a photos section: listed directly from the filesystem,
@@ -6577,16 +6538,7 @@ pub(crate) async fn plex_photo_all(
     let mut container =
         plex_library_media_container(&library, section, &uuid, items.len(), offset, total);
     container["Metadata"] = serde_json::json!(items);
-    let mut response = plex_json(serde_json::json!({"MediaContainer": container}));
-    response.headers_mut().insert(
-        "X-Plex-Container-Start",
-        HeaderValue::from_str(&offset.to_string()).expect("numeric header value"),
-    );
-    response.headers_mut().insert(
-        "X-Plex-Container-Total-Size",
-        HeaderValue::from_str(&total.to_string()).expect("numeric header value"),
-    );
-    response
+    plex_paged_response(container, offset, total)
 }
 
 pub(crate) async fn plex_tv_all(
@@ -6638,16 +6590,7 @@ pub(crate) async fn plex_tv_all(
         total,
     );
     container["Metadata"] = serde_json::json!(items);
-    let mut response = plex_json(serde_json::json!({"MediaContainer": container}));
-    response.headers_mut().insert(
-        "X-Plex-Container-Start",
-        HeaderValue::from_str(&offset.to_string()).expect("numeric header value"),
-    );
-    response.headers_mut().insert(
-        "X-Plex-Container-Total-Size",
-        HeaderValue::from_str(&total.to_string()).expect("numeric header value"),
-    );
-    response
+    plex_paged_response(container, offset, total)
 }
 
 pub(crate) fn plex_tv_season_groups<'a>(
@@ -6947,6 +6890,22 @@ pub(crate) fn plex_library_children_container(
         plex_library_media_container(library, section, library_uuid, size, offset, total_size);
     container["viewGroup"] = serde_json::json!(view_group);
     container
+}
+
+/// Answer a paged collection route with a `MediaContainer`, echoing the
+/// page window in the `X-Plex-Container-*` headers. The single paged tail
+/// shared by every section-scoped collection route.
+fn plex_paged_response(container: serde_json::Value, offset: usize, total: usize) -> Response {
+    let mut response = plex_json(serde_json::json!({"MediaContainer": container}));
+    response.headers_mut().insert(
+        "X-Plex-Container-Start",
+        HeaderValue::from_str(&offset.to_string()).expect("numeric header value"),
+    );
+    response.headers_mut().insert(
+        "X-Plex-Container-Total-Size",
+        HeaderValue::from_str(&total.to_string()).expect("numeric header value"),
+    );
+    response
 }
 
 pub(crate) fn plex_container_page(headers: &HeaderMap, uri: &Uri) -> Option<(usize, usize)> {
@@ -7455,10 +7414,7 @@ pub(crate) async fn plex_create_collection(
         None if !libraries.is_empty() => 1,
         None => return StatusCode::NOT_FOUND.into_response(),
     };
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let updated_at = crate::clock::now_seconds();
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -7569,10 +7525,7 @@ pub(crate) async fn plex_add_collection_item(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let media_key = plex_rating_key(&media).to_string();
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let updated_at = crate::clock::now_seconds();
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -7641,10 +7594,7 @@ pub(crate) async fn plex_remove_collection_item(
     match result {
         Ok(0) => StatusCode::NOT_FOUND.into_response(),
         Ok(_) => {
-            let updated_at = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs() as i64)
-                .unwrap_or_default();
+            let updated_at = crate::clock::now_seconds();
             if connection
                 .execute(
                     "UPDATE collections SET updated_at = ?1 WHERE id = ?2",
@@ -7788,10 +7738,7 @@ pub(crate) async fn plex_create_playlist(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let updated_at = crate::clock::now_seconds();
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -7850,10 +7797,7 @@ pub(crate) async fn plex_update_playlist(
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let updated_at = crate::clock::now_seconds();
     if connection
         .execute(
             "UPDATE playlists SET title = ?1, updated_at = ?2 WHERE id = ?3",
@@ -7998,10 +7942,7 @@ pub(crate) async fn plex_add_playlist_item(
         Ok(position) => position,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let added_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let added_at = crate::clock::now_seconds();
     if connection
         .execute(
             "INSERT INTO playlist_items (playlist_id, media_key, position, added_at) VALUES (?1, ?2, ?3, ?4)",
@@ -8148,10 +8089,7 @@ pub(crate) fn plex_play_queue_response(
         .and_then(|item| item.get("ratingKey"))
         .cloned()
         .unwrap_or(serde_json::Value::Null);
-    let media_tag_version = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
+    let media_tag_version = crate::clock::now_seconds() as u64;
     let mut response = serde_json::json!({
         "MediaContainer": {
             "identifier": "com.plexapp.plugins.library",

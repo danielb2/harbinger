@@ -3,7 +3,7 @@ use std::{
     path::Path,
     process::Stdio,
     sync::{Mutex, OnceLock},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -416,10 +416,7 @@ pub(crate) fn record_marker_lookup(
             media_fingerprint,
             group_fingerprint,
             i64::from(found),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64
+            crate::clock::now_seconds()
         ],
     )?;
     Ok(())
@@ -437,10 +434,7 @@ fn insert_marker(
     group_fingerprint: &str,
     duration_ms: i64,
 ) -> Result<i64, rusqlite::Error> {
-    let created_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+    let created_at = crate::clock::now_seconds();
     connection.execute(
         "INSERT INTO media_markers
              (media_key, marker_type, start_ms, end_ms, final_marker, source,
@@ -624,10 +618,7 @@ pub(crate) fn replace_markers_from_sidecar(
         [media_key],
     )?;
     for marker in markers {
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let created_at = crate::clock::now_seconds();
         transaction.execute(
             "INSERT INTO media_markers
                  (media_key, marker_type, start_ms, end_ms, final_marker, source,
@@ -1485,8 +1476,8 @@ mod tests {
 
     #[test]
     fn marker_sidecar_round_trips_portable_markers() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let directory = std::env::temp_dir().join(format!("hbgr-marker-sidecar-{unique}"));

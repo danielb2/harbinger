@@ -550,10 +550,7 @@ pub(crate) fn load_cached_media(
     db: &Connection,
     config: &Config,
 ) -> Result<Vec<Media>, rusqlite::Error> {
-    let metadata_revision = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
+    let metadata_revision = crate::clock::now_seconds() as u64;
     let mut result = Vec::new();
     for (library_index, library) in config.libraries.iter().enumerate() {
         let folders = library
@@ -1824,12 +1821,10 @@ async fn run_gdm_responder(
 }
 
 fn gdm_message(prefix: &str, machine_identifier: &str, port: u16, name: &str) -> String {
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
+    let updated_at = crate::clock::now_seconds() as u64;
     format!(
-        "{prefix}\r\nContent-Type: plex/media-server\r\nResource-Identifier: {machine_identifier}\r\nName: {name}\r\nPort: {port}\r\nUpdated-At: {updated_at}\r\nVersion: 1.43.4.10903-e5521bd8c\r\n\r\n"
+        "{prefix}\r\nContent-Type: plex/media-server\r\nResource-Identifier: {machine_identifier}\r\nName: {name}\r\nPort: {port}\r\nUpdated-At: {updated_at}\r\nVersion: {version}\r\n\r\n",
+        version = crate::plex::PMS_VERSION
     )
 }
 
@@ -1867,10 +1862,7 @@ async fn scan_media(dir: &PathBuf, kind: &str) -> Result<Vec<Media>, Box<dyn std
     }
     paths.sort_by_key(|path| path.file_name().map(|name| name.to_ascii_lowercase()));
 
-    let metadata_revision = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
+    let metadata_revision = crate::clock::now_seconds() as u64;
     let mut result = Vec::with_capacity(paths.len());
     for (index, path) in paths.into_iter().enumerate() {
         let metadata = tokio::fs::metadata(&path).await?;
@@ -2409,10 +2401,7 @@ pub(crate) async fn scan_library_inventory(
                     "type": 1,
                     "title": media.title,
                     "state": 9,
-                    "updatedAt": SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs()
+                    "updatedAt": crate::clock::now_seconds() as u64
                 })
             })
             .collect::<Vec<_>>();
@@ -2600,7 +2589,7 @@ pub(crate) fn store_explicit_setting(state: &AppState, name: &str, value: &str) 
     let result = connection.execute(
         "INSERT INTO playback_preferences (key, value, updated_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-        params![explicit_setting_key(name), value, now_timestamp()],
+        params![explicit_setting_key(name), value, crate::clock::now_seconds()],
     );
     if result.is_err() {
         warn!(name, "Could not persist explicit setting");
@@ -3341,8 +3330,8 @@ fn browser_cues_to_srt(cues: &[BrowserSubtitleCue]) -> Result<String, String> {
     if cues.len() > 20_000 {
         return Err("Subtitle track contains too many cues".to_owned());
     }
-    let mut output = String::new();
-    for (index, cue) in cues.iter().enumerate() {
+    let mut normalized = Vec::with_capacity(cues.len());
+    for cue in cues {
         if !cue.start_ms.is_finite()
             || !cue.end_ms.is_finite()
             || cue.start_ms < 0.0
@@ -3354,15 +3343,13 @@ fn browser_cues_to_srt(cues: &[BrowserSubtitleCue]) -> Result<String, String> {
         if cue.text.len() > 16_384 {
             return Err("Embedded subtitle cue is too large".to_owned());
         }
-        output.push_str(&format!(
-            "{}\n{} --> {}\n{}\n\n",
-            index + 1,
-            srt_time(cue.start_ms.round() as u64),
-            srt_time(cue.end_ms.round() as u64),
-            cue.text
+        normalized.push((
+            cue.start_ms.round() as u64,
+            cue.end_ms.round() as u64,
+            cue.text.clone(),
         ));
     }
-    Ok(output)
+    Ok(cues_to_srt(&normalized))
 }
 
 fn subtitle_source_marker_path(path: &std::path::Path) -> PathBuf {
@@ -4240,13 +4227,6 @@ pub(crate) struct WebWatchActionUpdate {
     pub(crate) scope: Option<String>,
 }
 
-fn now_timestamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
-}
-
 fn stream_selection_media_key(media: &Media) -> String {
     media.path.to_string_lossy().to_string()
 }
@@ -4300,7 +4280,7 @@ pub(crate) fn save_plex_stream_selection(
                 stream_selection_media_key(media),
                 selection.audio_stream_id,
                 selection.subtitle_stream_id,
-                now_timestamp()
+                crate::clock::now_seconds()
             ],
         );
     }
@@ -4377,7 +4357,7 @@ pub(crate) async fn claim_and_publish_plex_server(
         .get("https://plex.tv/api/claim/token.json")
         .header("Accept", "application/json")
         .header("X-Plex-Product", "Plex Media Server")
-        .header("X-Plex-Version", "1.43.4.10903-e5521bd8c")
+        .header("X-Plex-Version", crate::plex::PMS_VERSION)
         .header("X-Plex-Platform", "MacOSX")
         .header("X-Plex-Platform-Version", std::env::consts::ARCH)
         .header("X-Plex-Device-Name", &configured_server_name)
@@ -4406,7 +4386,7 @@ pub(crate) async fn claim_and_publish_plex_server(
         .query(&[("token", claim.token.as_str())])
         .header("Accept", "application/xml")
         .header("X-Plex-Product", "Plex Media Server")
-        .header("X-Plex-Version", "1.43.4.10903-e5521bd8c")
+        .header("X-Plex-Version", crate::plex::PMS_VERSION)
         .header("X-Plex-Platform", "MacOSX")
         .header("X-Plex-Platform-Version", std::env::consts::ARCH)
         .header("X-Plex-Device-Name", &configured_server_name)
@@ -4473,12 +4453,12 @@ async fn publish_plex_connections(
     let registration_response = client
         .post(plex_server_registration_url())
         .query(&[("auth_token", server_token)])
-        .header("User-Agent", "PlexMediaServer/1.43.4.10903-e5521bd8c")
+        .header("User-Agent", format!("PlexMediaServer/{}", crate::plex::PMS_VERSION))
         .header("Accept", "*/*")
         .header("Accept-Encoding", "gzip")
         .header("Content-Type", "application/xml")
         .header("X-Plex-Product", "Plex Media Server")
-        .header("X-Plex-Version", "1.43.4.10903-e5521bd8c")
+        .header("X-Plex-Version", crate::plex::PMS_VERSION)
         .header("X-Plex-Platform", "MacOSX")
         .header("X-Plex-Platform-Version", std::env::consts::ARCH)
         .header("X-Plex-Device-Name", configured_server_name)
@@ -4600,14 +4580,14 @@ pub(crate) async fn run_plex_presence(
             .query(&[("X-Plex-Token", server_token)])
             .header(
                 "User-Agent",
-                "PlexMediaServer-EventSourceClient/1.43.4.10903-e5521bd8c",
+                format!("PlexMediaServer-EventSourceClient/{}", crate::plex::PMS_VERSION),
             )
             .header("Accept", "*/*")
             .header(
                 "X-Plex-Client-Identifier",
                 state.machine_identifier.as_ref(),
             )
-            .header("X-Plex-Version", "1.43.4.10903-e5521bd8c")
+            .header("X-Plex-Version", crate::plex::PMS_VERSION)
             .header("X-Plex-Provides", "server")
             .header("X-Plex-Platform", "MacOSX")
             .header("X-Plex-Product", "Plex Media Server")
@@ -4665,7 +4645,7 @@ async fn publish_plex_device(
     info!(urls = ?urls, "publishing Plex connection URLs");
     let https_enabled = state.plex_tls.hash().is_some();
     let query = plex_device_announce_query(&urls, https_enabled, server_token);
-    let version = "1.43.4.10903-e5521bd8c";
+    let version = crate::plex::PMS_VERSION;
     client
         .put(plex_device_announce_url(&state.machine_identifier))
         .query(&query)
@@ -6513,7 +6493,7 @@ pub(crate) fn technical_summary(info: &serde_json::Value) -> serde_json::Value {
         {
             summary.insert(
                 "Size".to_owned(),
-                serde_json::json!(format_file_size_short(size)),
+                serde_json::json!(format_file_size(size)),
             );
         }
         insert_technical_bitrate(&mut summary, general, "Overall bitrate");
@@ -6658,11 +6638,13 @@ pub(crate) async fn audio_technical_summary(path: &std::path::Path) -> Option<se
     Some(technical_summary(&info))
 }
 
-fn format_clock_ms(duration_ms: i64) -> String {
-    let seconds = duration_ms.max(0) / 1000;
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    let seconds = seconds % 60;
+/// Clock layout for elapsed time: `h:mm:ss` over an hour, `m:ss` below.
+/// The single implementation behind every duration label; callers convert
+/// their own time units before calling.
+pub(crate) fn format_clock_seconds(total_seconds: u64) -> String {
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds % 3600) / 60;
+    let seconds = total_seconds % 60;
     if hours > 0 {
         format!("{hours}:{minutes:02}:{seconds:02}")
     } else {
@@ -6670,19 +6652,23 @@ fn format_clock_ms(duration_ms: i64) -> String {
     }
 }
 
-fn format_file_size_short(bytes: u64) -> String {
+fn format_clock_ms(duration_ms: i64) -> String {
+    format_clock_seconds((duration_ms.max(0) / 1000) as u64)
+}
+
+/// File-size label: `123 B` below 1 KiB, one-decimal `KiB/MiB/GiB/TiB` above.
+pub(crate) fn format_file_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 pub(crate) fn find_media_part(state: &AppState, id: &str) -> Option<Media> {
@@ -8371,17 +8357,7 @@ fn extract_matroska_subtitle(
     if cues.is_empty() {
         return Err("The selected embedded subtitle track has no readable text cues".to_owned());
     }
-    let mut output = String::new();
-    for (index, (start, end, text)) in cues.iter().enumerate() {
-        output.push_str(&format!(
-            "{}\n{} --> {}\n{}\n\n",
-            index + 1,
-            srt_time(*start),
-            srt_time(*end),
-            text
-        ));
-    }
-    Ok(output)
+    Ok(cues_to_srt(&cues))
 }
 
 fn extract_mp4_mov_text_subtitle(
@@ -8443,17 +8419,7 @@ fn extract_mp4_mov_text_subtitle(
     if cues.is_empty() {
         return Err("The selected embedded subtitle track has no readable text cues".to_owned());
     }
-    let mut output = String::new();
-    for (index, (start, end, text)) in cues.iter().enumerate() {
-        output.push_str(&format!(
-            "{}\n{} --> {}\n{}\n\n",
-            index + 1,
-            srt_time(*start),
-            srt_time(*end),
-            text
-        ));
-    }
-    Ok(output)
+    Ok(cues_to_srt(&cues))
 }
 
 fn mov_text_sample_text(sample: &[u8]) -> Result<Option<String>, String> {
@@ -8519,6 +8485,23 @@ fn srt_time(milliseconds: u64) -> String {
     let seconds = (milliseconds / 1_000) % 60;
     let millis = milliseconds % 1_000;
     format!("{hours:02}:{minutes:02}:{seconds:02},{millis:03}")
+}
+
+/// Serialize `(start_ms, end_ms, text)` cues as indexed SRT. The single
+/// writer for every SRT output (browser captions, Matroska and MP4
+/// embedded-subtitle extraction).
+fn cues_to_srt(cues: &[(u64, u64, String)]) -> String {
+    let mut output = String::new();
+    for (index, (start, end, text)) in cues.iter().enumerate() {
+        output.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            index + 1,
+            srt_time(*start),
+            srt_time(*end),
+            text
+        ));
+    }
+    output
 }
 
 fn external_subtitle_label(video: &std::path::Path, subtitle: &std::path::Path) -> String {
@@ -9862,15 +9845,45 @@ pub(crate) struct AdminLoginForm {
     pub(crate) confirm_password: String,
 }
 
+/// The name of Harbinger's web session cookie, shared by every web surface
+/// that issues, reads, or clears it.
+pub(crate) const SESSION_COOKIE: &str = "harbinger_session";
+
+/// The web session token this request carries in its cookie, if any.
+pub(crate) fn session_cookie_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookie| {
+            cookie
+                .split(';')
+                .find_map(|part| part.trim().strip_prefix(SESSION_COOKIE).and_then(|rest| rest.strip_prefix('=')))
+        })
+}
+
+/// The key a web session token is stored under in `web_sessions`.
+pub(crate) fn hash_session_token(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+/// The `Set-Cookie` header value for the web session; `None` clears it.
+pub(crate) fn session_cookie_header(token: Option<&str>) -> String {
+    match token {
+        Some(token) => {
+            format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600")
+        }
+        None => {
+            format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+        }
+    }
+}
+
 fn issue_web_session(state: &AppState) -> Response {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     let token = URL_SAFE_NO_PAD.encode(bytes);
-    let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or_default();
+    let token_hash = hash_session_token(&token);
+    let now = crate::clock::now_seconds();
     if state.db.lock().ok().is_none_or(|db| {
         db.execute(
             "INSERT INTO web_sessions (token_hash, expires_at, user_id) VALUES (?1, ?2, 'admin')",
@@ -9881,29 +9894,17 @@ fn issue_web_session(state: &AppState) -> Response {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let mut response = Redirect::to("/").into_response();
-    if let Ok(value) = HeaderValue::from_str(&format!(
-        "harbinger_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600"
-    )) {
+    if let Ok(value) = HeaderValue::from_str(&session_cookie_header(Some(&token))) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
     response
 }
 
 fn refresh_web_session_cookie(headers: &HeaderMap, response: &mut Response) {
-    let Some(token) = headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|cookie| {
-            cookie
-                .split(';')
-                .find_map(|part| part.trim().strip_prefix("harbinger_session="))
-        })
-    else {
+    let Some(token) = session_cookie_token(headers) else {
         return;
     };
-    if let Ok(value) = HeaderValue::from_str(&format!(
-        "harbinger_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600"
-    )) {
+    if let Ok(value) = HeaderValue::from_str(&session_cookie_header(Some(&token))) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
 }
@@ -10201,7 +10202,7 @@ fn set_stored_sidecar_stamp(db: &Connection, path: &std::path::Path, stamp: Side
                  modified_ns = excluded.modified_ns,
                  len = excluded.len,
                  updated_at = excluded.updated_at",
-            params![path.as_ref(), modified_ns, len, now_timestamp()],
+            params![path.as_ref(), modified_ns, len, crate::clock::now_seconds()],
         ),
         SidecarStamp::Missing => db.execute(
             "DELETE FROM marker_sidecar_state WHERE path = ?1",

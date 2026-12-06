@@ -268,7 +268,7 @@ pub(crate) fn work_card_json(
             .as_deref()
             .filter(|series| !series.trim().is_empty())
         {
-            parts.push(series_card_label(series));
+            parts.push(crate::harbinger::library_sort::series_label(series));
         }
         if editions.len() > 1 {
             parts.push(format!("{} editions", editions.len()));
@@ -534,9 +534,9 @@ fn matches_filter(value: Option<&str>, filter: Option<&str>) -> bool {
         filter.is_empty()
             || value.is_some_and(|value| {
                 value.to_lowercase().contains(&filter)
-                    || series_base(value)
+                    || crate::harbinger::library_sort::series_base(value)
                         .to_lowercase()
-                        .contains(&series_base(&filter).to_lowercase())
+                        .contains(&crate::harbinger::library_sort::series_base(&filter).to_lowercase())
             })
     })
 }
@@ -568,33 +568,6 @@ fn book_matches_filters(
                 .any(|tag| tag.to_lowercase().contains(&genre))
     });
     author_ok && series_ok && genre_ok
-}
-
-pub(crate) fn series_card_label(value: &str) -> String {
-    let (name, sequence) = crate::audiobookshelf::scanner::split_series_label(value);
-    match sequence {
-        Some(sequence) => format!("#{sequence} · {name}"),
-        None => name.to_owned(),
-    }
-}
-
-pub(crate) fn series_base(value: &str) -> String {
-    let mut base = value.trim();
-    if let Some(index) = base.find('#') {
-        base = &base[..index];
-    }
-    let lower = base.to_lowercase();
-    if let Some(index) = lower.find(" book ") {
-        let tail = &base[index + 6..];
-        if tail
-            .chars()
-            .next()
-            .is_some_and(|character| character.is_ascii_digit())
-        {
-            base = &base[..index];
-        }
-    }
-    base.trim().to_owned()
 }
 
 pub(crate) fn library_cards(
@@ -708,7 +681,7 @@ fn book_card(
             .as_deref()
             .filter(|series| !series.trim().is_empty())
         {
-            parts.push(series_card_label(series));
+            parts.push(crate::harbinger::library_sort::series_label(series));
         }
         if edition_count > 1 {
             parts.push(format!("{edition_count} editions"));

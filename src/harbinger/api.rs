@@ -1166,10 +1166,7 @@ pub(crate) async fn update_web_progress(
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let updated_at = crate::clock::now_seconds();
     if connection
         .execute(
             "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at, finished_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, CASE WHEN ?5 THEN ?6 ELSE NULL END) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = excluded.position_ms, duration_ms = excluded.duration_ms, watched = excluded.watched, hidden_from_continue = 0, updated_at = excluded.updated_at, finished_at = CASE WHEN excluded.watched = 1 THEN COALESCE(watch_progress.finished_at, excluded.updated_at) ELSE NULL END",
@@ -1244,10 +1241,7 @@ pub(crate) async fn web_watch_action(
             Err(()) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
     };
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let updated_at = crate::clock::now_seconds();
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -2288,10 +2282,7 @@ pub(crate) async fn start_plex_auth(State(state): State<AppState>, headers: Head
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let created_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or_default();
+    let created_at = crate::clock::now_millis();
     if connection
         .execute(
             "DELETE FROM plex_auth WHERE created_at < ?1",
@@ -3407,21 +3398,46 @@ pub(crate) fn library_form_response(headers: &HeaderMap, message: &str) -> Respo
     }
 }
 
-pub(crate) async fn settings_browse(Query(query): Query<BrowseQuery>) -> Response {
-    let at_root = query.path.is_none();
-    let directory = query
-        .path
+/// One visible subfolder of a browsed directory.
+struct BrowseFolder {
+    name: String,
+    path: PathBuf,
+}
+
+/// Why a browse request could not be listed.
+enum BrowseError {
+    NotFound,
+    NotDirectory,
+    Forbidden,
+}
+
+fn browse_error_response(error: BrowseError) -> Response {
+    match error {
+        BrowseError::NotFound => (StatusCode::NOT_FOUND, "Directory does not exist").into_response(),
+        BrowseError::NotDirectory => (StatusCode::BAD_REQUEST, "Path is not a directory").into_response(),
+        BrowseError::Forbidden => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+/// Resolve a browse path (defaulting to the current directory) and list its
+/// visible subfolders, sorted case-insensitively by name. The single listing
+/// decision behind both the settings HTML browser and the `/api/web/browse`
+/// JSON surface; each surface renders the result in its own shape.
+async fn browse_listing(
+    path: Option<&str>,
+) -> Result<(PathBuf, Vec<BrowseFolder>), BrowseError> {
+    let directory = path
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
     let Ok(metadata) = tokio::fs::metadata(&directory).await else {
-        return (StatusCode::NOT_FOUND, "Directory does not exist").into_response();
+        return Err(BrowseError::NotFound);
     };
     if !metadata.is_dir() {
-        return (StatusCode::BAD_REQUEST, "Path is not a directory").into_response();
+        return Err(BrowseError::NotDirectory);
     }
     let mut entries = match tokio::fs::read_dir(&directory).await {
         Ok(entries) => entries,
-        Err(_) => return StatusCode::FORBIDDEN.into_response(),
+        Err(_) => return Err(BrowseError::Forbidden),
     };
     let mut folders = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
@@ -3431,18 +3447,29 @@ pub(crate) async fn settings_browse(Query(query): Query<BrowseQuery>) -> Respons
         }
         let path = entry.path();
         if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
-            folders.push((name, path));
+            folders.push(BrowseFolder { name, path });
         }
     }
-    folders.sort_by_key(|(name, _)| name.to_ascii_lowercase());
+    folders.sort_by(|left, right| {
+        left.name.to_ascii_lowercase().cmp(&right.name.to_ascii_lowercase())
+    });
+    Ok((directory, folders))
+}
+
+pub(crate) async fn settings_browse(Query(query): Query<BrowseQuery>) -> Response {
+    let at_root = query.path.is_none();
+    let (directory, folders) = match browse_listing(query.path.as_deref()).await {
+        Ok(listing) => listing,
+        Err(error) => return browse_error_response(error),
+    };
     let parent = directory.parent().unwrap_or(&directory);
     let items = folders
         .iter()
-        .map(|(name, path)| {
-            let encoded = url_encode(&path.to_string_lossy());
+        .map(|folder| {
+            let encoded = url_encode(&folder.path.to_string_lossy());
             format!(
                 "<li class=\"folder\"><span class=\"folder-name\">📁 {}</span><span><a class=\"open\" href=\"/settings/browse?path={}\">Open</a><a class=\"choose\" href=\"/settings?folder={}\">Choose</a></span></li>",
-                html(name), encoded, encoded
+                html(&folder.name), encoded, encoded
             )
         })
         .collect::<String>();
@@ -5769,10 +5796,10 @@ async fn web_client(
                             let series_ok = query.series.as_deref().is_none_or(|series| {
                                 series.trim().is_empty()
                                     || item.metadata.series.iter().any(|value| {
-                                        crate::books::api::series_base(value)
+                                        crate::harbinger::library_sort::series_base(value)
                                             .to_lowercase()
                                             .contains(
-                                                &crate::books::api::series_base(series)
+                                                &crate::harbinger::library_sort::series_base(series)
                                                     .to_lowercase(),
                                             )
                                     })
@@ -12340,19 +12367,11 @@ fn audiobook_series_sequence(
         .series
         .iter()
         .filter(|value| {
-            crate::books::api::series_base(value)
+            crate::harbinger::library_sort::series_base(value)
                 .to_lowercase()
-                .contains(&crate::books::api::series_base(series).to_lowercase())
+                .contains(&crate::harbinger::library_sort::series_base(series).to_lowercase())
         })
         .find_map(|value| crate::harbinger::library_sort::series_index(value))
-}
-
-fn series_display_label(value: &str) -> String {
-    let (name, sequence) = crate::audiobookshelf::scanner::split_series_label(value);
-    match sequence {
-        Some(sequence) => format!("#{sequence} · {name}"),
-        None => name.to_owned(),
-    }
 }
 
 fn audiobook_media_card(
@@ -12375,7 +12394,7 @@ fn audiobook_media_card(
             item.metadata
                 .series
                 .iter()
-                .map(|series| series_display_label(series))
+                .map(|series| crate::harbinger::library_sort::series_label(series))
                 .collect::<Vec<_>>()
                 .join(", "),
         );
@@ -12801,7 +12820,7 @@ fn audiobook_detail(
     if !book.series.is_empty() {
         byline.push(format!(
             r#"<span id="audiobook-byline-series"><a class="audiobook-link" data-spa-link href="/?library={library}&series={}">{}</a></span>"#,
-            html(&url_encode(&crate::books::api::series_base(&book.series[0]))),
+            html(&url_encode(&crate::harbinger::library_sort::series_base(&book.series[0]))),
             html(&book.series[0])
         ));
     }
@@ -13107,29 +13126,7 @@ fn image_icon() -> &'static str {
 }
 
 fn clock_duration(seconds: f64) -> String {
-    let seconds = seconds.max(0.0).round() as u64;
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    let remainder = seconds % 60;
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{remainder:02}")
-    } else {
-        format!("{minutes}:{remainder:02}")
-    }
-}
-
-fn format_file_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.1} {}", UNITS[unit])
+    crate::harbinger::format_clock_seconds(seconds.max(0.0).round() as u64)
 }
 
 fn web_media_type(path: &std::path::Path) -> Option<(&'static str, &'static str)> {
@@ -13345,10 +13342,7 @@ pub(crate) async fn web_ping() -> StatusCode {
 pub(crate) async fn dashboard_stats(State(state): State<AppState>) -> Response {
     let snapshot = state.metrics.snapshot();
     let current = snapshot.latest.clone().unwrap_or_default();
-    let generated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let generated_at = crate::clock::now_seconds();
     let config = state
         .config
         .lock()
@@ -13571,30 +13565,19 @@ pub(crate) fn admin_password_valid(state: &AppState, password: &str) -> bool {
 }
 
 pub(crate) fn web_session_valid(state: &AppState, headers: &HeaderMap) -> bool {
-    let token = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|cookie| {
-            cookie
-                .split(';')
-                .find_map(|part| part.trim().strip_prefix("harbinger_session="))
-        })
-        .or_else(|| {
-            headers
-                .get(header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "))
-                .map(str::trim)
-                .filter(|token| !token.is_empty())
-        });
+    let token = session_cookie_token(headers).or_else(|| {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+    });
     let Some(token) = token else {
         return false;
     };
-    let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or_default();
+    let token_hash = hash_session_token(&token);
+    let now = crate::clock::now_seconds();
     state
         .db
         .lock()
@@ -13749,16 +13732,8 @@ pub(crate) async fn auth_login(
 }
 
 pub(crate) async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(token) = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|cookie| {
-            cookie
-                .split(';')
-                .find_map(|part| part.trim().strip_prefix("harbinger_session="))
-        })
-    {
-        let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+    if let Some(token) = session_cookie_token(&headers) {
+        let token_hash = hash_session_token(&token);
         if let Ok(db) = state.db.lock() {
             let _ = db.execute(
                 "DELETE FROM web_sessions WHERE token_hash = ?1",
@@ -13767,10 +13742,9 @@ pub(crate) async fn auth_logout(State(state): State<AppState>, headers: HeaderMa
         }
     }
     let mut response = Redirect::to("/auth").into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("harbinger_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
-    );
+    if let Ok(value) = HeaderValue::from_str(&session_cookie_header(None)) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
     response
 }
 
@@ -14163,7 +14137,7 @@ fn audiobook_card_json(
             item.metadata
                 .series
                 .iter()
-                .map(|series| series_display_label(series))
+                .map(|series| crate::harbinger::library_sort::series_label(series))
                 .collect::<Vec<_>>()
                 .join(", "),
         );
@@ -14960,8 +14934,8 @@ async fn api_web_book_grid(
                 let Some(book_series) = book.series.as_deref() else {
                     return false;
                 };
-                let needle = crate::books::api::series_base(series).to_lowercase();
-                if !crate::books::api::series_base(book_series)
+                let needle = crate::harbinger::library_sort::series_base(series).to_lowercase();
+                if !crate::harbinger::library_sort::series_base(book_series)
                     .to_lowercase()
                     .contains(&needle)
                 {
@@ -15055,9 +15029,9 @@ async fn api_web_audiobook_grid(
             });
             let series_ok = series.is_none_or(|series| {
                 item.metadata.series.iter().any(|value| {
-                    crate::books::api::series_base(value)
+                    crate::harbinger::library_sort::series_base(value)
                         .to_lowercase()
-                        .contains(&crate::books::api::series_base(series).to_lowercase())
+                        .contains(&crate::harbinger::library_sort::series_base(series).to_lowercase())
                 })
             });
             let genre_ok = genre.is_none_or(|genre| {
@@ -15161,39 +15135,17 @@ pub(crate) async fn api_web_book(
 /// subdirectories to enter. Mirrors the read logic of `settings_browse` but
 /// returns JSON so the modal can navigate client-side.
 pub(crate) async fn api_web_browse(Query(query): Query<BrowseQuery>) -> Response {
-    let directory = query
-        .path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-    let Ok(metadata) = tokio::fs::metadata(&directory).await else {
-        return (StatusCode::NOT_FOUND, "Directory does not exist").into_response();
+    let (directory, folders) = match browse_listing(query.path.as_deref()).await {
+        Ok(listing) => listing,
+        Err(error) => return browse_error_response(error),
     };
-    if !metadata.is_dir() {
-        return (StatusCode::BAD_REQUEST, "Path is not a directory").into_response();
-    }
-    let mut entries = match tokio::fs::read_dir(&directory).await {
-        Ok(entries) => entries,
-        Err(_) => return StatusCode::FORBIDDEN.into_response(),
-    };
-    let mut folders = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
-            folders.push((name, path.to_string_lossy().into_owned()));
-        }
-    }
-    folders.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
     let parent = directory.parent().map(|p| p.to_string_lossy().into_owned());
     Json(serde_json::json!({
         "path": directory.to_string_lossy(),
         "parent": parent,
         "folders": folders
             .iter()
-            .map(|(name, path)| serde_json::json!({ "name": name, "path": path }))
+            .map(|folder| serde_json::json!({ "name": folder.name, "path": folder.path.to_string_lossy() }))
             .collect::<Vec<_>>(),
     }))
     .into_response()

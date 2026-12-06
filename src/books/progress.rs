@@ -1,10 +1,8 @@
+use crate::clock::now_seconds;
 use crate::harbinger::{AppState, USER_ID};
 use axum::http::{header, HeaderMap};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReadingProgress {
@@ -250,11 +248,4 @@ pub(crate) fn delete_bookmark(
         )
         .map(|_| ())
         .map_err(|_| ())
-}
-
-fn now_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
 }

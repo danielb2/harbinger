@@ -5,6 +5,7 @@ use super::{
         playback_session_json, user_json, PlaybackSession, UserIdentity,
     },
 };
+use crate::clock::{now_millis, now_seconds};
 use argon2::{password_hash::PasswordHash, Argon2, PasswordVerifier};
 use axum::{
     body::{to_bytes, Body},
@@ -28,7 +29,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 const TOKEN_TTL_SECONDS: i64 = 60 * 60 * 24 * 14;
@@ -885,7 +886,7 @@ async fn play(
         return StatusCode::NOT_FOUND.into_response();
     };
     let progress = read_progress(&state, item, &identity.id);
-    let now = now_ms();
+    let now = now_millis();
     let session = PlaybackSession {
         id: format!("play_{}", random_hex(16)),
         user_id: identity.id.clone(),
@@ -1075,7 +1076,7 @@ async fn create_bookmark(
     if title.is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let now = now_ms();
+    let now = now_millis();
     let existing = read_bookmark(&state, &identity.id, &item_id, time).is_some();
     let Ok(db) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -1133,7 +1134,7 @@ async fn update_bookmark(
     if read_bookmark(&state, &identity.id, &item_id, time).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let now = now_ms();
+    let now = now_millis();
     let Ok(db) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1407,7 +1408,7 @@ async fn sync_session(
     if let Some(time_listened) = payload.time_listened {
         updated.time_listened += time_listened.max(0.0);
     }
-    updated.updated_at = now_ms();
+    updated.updated_at = now_millis();
     if let Ok(mut sessions) = sessions().lock() {
         sessions.insert(id.clone(), updated.clone());
     }
@@ -1466,7 +1467,7 @@ async fn close_session(
     closed.current_time = current_time;
     closed.duration = duration;
     closed.time_listened += payload.time_listened.unwrap_or(0.0).max(0.0);
-    closed.updated_at = now_ms();
+    closed.updated_at = now_millis();
     if let Ok(mut sessions) = sessions().lock() {
         sessions.remove(&id);
     }
@@ -4531,18 +4532,4 @@ fn random_hex(bytes: usize) -> String {
 
 fn hash_token(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
-}
-
-fn now_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or_default()
 }

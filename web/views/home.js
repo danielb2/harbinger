@@ -1,5 +1,5 @@
 // Home view — rendered client-side from GET /api/web/home.
-import { renderItems, bindCardActions } from "./cards.js";
+import { renderItems, bindCardActions, CONTINUE_EMPTY_MESSAGE } from "./cards.js";
 
 function libraryCard(library) {
   const card = document.createElement("a");
@@ -197,7 +197,7 @@ window.__harbingerRegisterView(
 
     main.append(
       shelf("Continue watching", "home-continue-section", json.continueWatching || [],
-        "Nothing to resume yet. Start watching something and it will appear here."),
+        CONTINUE_EMPTY_MESSAGE),
       shelf("Continue listening", "home-listening-section", json.continueListening || [],
         "Nothing to resume yet. Start listening to an audiobook and it will appear here."),
       shelf("Continue reading", "home-reading-section", json.continueReading || [],

@@ -602,7 +602,7 @@ fn series_compatible(left: Option<&str>, right: &[String]) -> bool {
 }
 
 fn series_key(value: &str) -> String {
-    crate::books::catalog::normalize_work_text(&crate::books::api::series_base(value))
+    crate::books::catalog::normalize_work_text(&crate::harbinger::library_sort::series_base(value))
 }
 
 fn parse_year(value: &str) -> Option<u32> {
