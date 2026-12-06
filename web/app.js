@@ -1129,6 +1129,7 @@ const boot = async () => {
     import("./views/library.js"),
     import("./views/books.js"),
     import("./views/settings.js"),
+    import("./views/show.js"),
   ]);
   navigate(location.href);
 };

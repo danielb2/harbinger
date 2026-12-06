@@ -8,6 +8,7 @@ const VIEWS_HOME_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/w
 const VIEWS_LIBRARY_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/library.js"));
 const VIEWS_BOOKS_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/books.js"));
 const VIEWS_SETTINGS_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/settings.js"));
+const VIEWS_SHOW_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/show.js"));
 const SHELL_HTML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/index.html"));
 const SHELL_CSS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
 const SIDEBAR_MOBILE_CSS: &str = r#"
@@ -347,6 +348,10 @@ async fn web_views_settings_js() -> Response {
     js_module_response(VIEWS_SETTINGS_JS).await
 }
 
+async fn web_views_show_js() -> Response {
+    js_module_response(VIEWS_SHOW_JS).await
+}
+
 async fn js_module_response(source: &'static str) -> Response {
     (
         [
@@ -435,8 +440,10 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/web/views/library.js", get(web_views_library_js))
         .route("/web/views/books.js", get(web_views_books_js))
         .route("/web/views/settings.js", get(web_views_settings_js))
+        .route("/web/views/show.js", get(web_views_show_js))
         .route("/api/web/home", get(api_web_home))
         .route("/api/web/library", get(api_web_library))
+        .route("/api/web/show", get(api_web_show))
         .route("/api/web/books/:library/:item", get(api_web_book))
         .route("/api/web/settings", get(api_web_settings))
         .route("/api/web/browse", get(api_web_browse))
@@ -1219,6 +1226,51 @@ pub(crate) async fn web_watch_action(
                     .unwrap_or_else(|| vec![media_key.clone()])
             } else {
                 vec![media_key]
+            }
+        } else if update.scope.as_deref() == Some("season") {
+            // Every episode of the season the addressed episode belongs to —
+            // one request marks the whole season, never a per-episode storm.
+            let library_config = state
+                .config
+                .lock()
+                .ok()
+                .and_then(|config| config.libraries.get(address.library).cloned());
+            let show_folder = address
+                .relative
+                .components()
+                .next()
+                .map(|component| PathBuf::from(component.as_os_str()));
+            let season = media_for_nav_id(&state, &update.id)
+                .and_then(|media| tv_season_number(&address.root, &media.path));
+            match (
+                library_config.filter(|library| library.kind == "tv"),
+                show_folder,
+                season,
+            ) {
+                (Some(library_config), Some(show_folder), Some(season)) => {
+                    let keys = media_snapshot(&state)
+                        .iter()
+                        .filter(|item| media_in_library(item, &library_config))
+                        .filter(|item| {
+                            item.path
+                                .strip_prefix(&address.root)
+                                .is_ok_and(|relative| relative.starts_with(&show_folder))
+                                && tv_season_number(&address.root, &item.path) == Some(season)
+                        })
+                        .filter_map(|item| {
+                            item.path
+                                .strip_prefix(&address.root)
+                                .ok()
+                                .map(|relative| relative.to_string_lossy().into_owned())
+                        })
+                        .collect::<Vec<_>>();
+                    if keys.is_empty() {
+                        vec![media_key.clone()]
+                    } else {
+                        keys
+                    }
+                }
+                _ => vec![media_key],
             }
         } else {
             vec![media_key]
@@ -14863,6 +14915,345 @@ fn library_grid_response(
         offset,
         timeline,
     ))
+    .into_response()
+}
+
+/// `GET /api/web/show` — data for the unified TV show view (web/views/show.js):
+/// one answer carrying the show metadata plus every season and its episodes,
+/// so the client switches seasons in-page without navigating between a show
+/// page and season pages. The show is addressed by the id of any of its
+/// episodes (@rules.harbinger.media_artwork_ids). Episodes are deduplicated
+/// per (season, episode) (@rules.harbinger.no_doubles), watch state comes from
+/// the same section metadata the grids and cards read, and everything is
+/// answered from the in-memory index plus bounded sidecar/DB reads — no scan
+/// and no per-item fan-out (@rules.harbinger.interactive_priority).
+pub(crate) async fn api_web_show(
+    State(s): State<AppState>,
+    Query(query): Query<WebPath>,
+) -> Response {
+    if query.play.is_some()
+        || query.episode.is_some()
+        || query.chapter.is_some()
+        || query.at.is_some()
+        || query.char_offset.is_some()
+        || query.last.is_some()
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(id) = query.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(address) = video_media_address(&s, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(library) = s
+        .config
+        .lock()
+        .ok()
+        .and_then(|config| config.libraries.get(address.library).cloned())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if library.kind != "tv" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(show_component) = address.relative.components().next() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let show_folder = PathBuf::from(show_component.as_os_str());
+    let show_directory = address.root.join(&show_folder);
+    let folder_index = library
+        .folders
+        .iter()
+        .position(|folder| *folder == address.root)
+        .unwrap_or_default();
+
+    let media_index = media_snapshot(&s);
+    let section_metadata = plex_section_metadata(&s, address.library + 1);
+    let sidecar_mode = s
+        .config
+        .lock()
+        .is_ok_and(|config| config.metadata_storage == "media");
+
+    // The show's episodes, deduplicated per (season, episode) so an episode
+    // represented by multiple files appears once (@rules.harbinger.no_doubles),
+    // in a deterministic order.
+    let mut ordered: Vec<&Media> = media_index
+        .iter()
+        .filter(|media| {
+            media_in_library(media, &library)
+                && media
+                    .path
+                    .strip_prefix(&address.root)
+                    .is_ok_and(|relative| relative.starts_with(&show_folder))
+        })
+        .collect();
+    ordered.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut seen_episodes = std::collections::HashSet::new();
+    let mut episodes: Vec<&Media> = Vec::new();
+    for media in ordered {
+        let season = tv_season_number(&address.root, &media.path).unwrap_or(1);
+        let key = tv_episode_info(&address.root, &media.path)
+            .map(|info| format!("{season}:{}", info.episode))
+            .unwrap_or_else(|| format!("{season}:{}", media.id));
+        if seen_episodes.insert(key) {
+            episodes.push(media);
+        }
+    }
+    let mut seasons_by_number: BTreeMap<u32, Vec<&Media>> = BTreeMap::new();
+    for media in &episodes {
+        let season = tv_season_number(&address.root, &media.path).unwrap_or(1);
+        seasons_by_number.entry(season).or_default().push(media);
+    }
+    for season_episodes in seasons_by_number.values_mut() {
+        season_episodes.sort_by_key(|media| {
+            tv_episode_info(&address.root, &media.path)
+                .map(|info| info.episode)
+                .unwrap_or(u32::MAX)
+        });
+    }
+
+    let episode_watched = |media: &Media| {
+        section_metadata
+            .get(&media.id)
+            .and_then(|metadata| metadata.get("mplex_view_count"))
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|count| count > 0)
+    };
+    let total_episodes = episodes.len();
+    let watched_episodes = episodes.iter().filter(|media| episode_watched(media)).count();
+
+    let representative = episodes.first().copied();
+    let show_metadata = matched_tv_show_metadata(&s, &media_index, &show_directory);
+    let show_title = representative
+        .map(|media| tv_show_title(&address.root, &media.path))
+        .unwrap_or_else(|| {
+            show_folder.to_string_lossy().into_owned()
+        });
+    let show_year = show_metadata
+        .as_ref()
+        .and_then(|metadata| {
+            metadata
+                .get("year")
+                .or_else(|| metadata.get("release_date"))
+                .or_else(|| metadata.get("first_air_date"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .and_then(release_year)
+        .or_else(|| title_year(&show_title));
+    let show_year_end = show_metadata
+        .as_ref()
+        .and_then(|metadata| {
+            metadata
+                .get("last_episode_to_air")
+                .and_then(|air| air.get("air_date"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .and_then(release_year)
+        .filter(|year| show_year.is_none_or(|start| *year > start));
+    let show_genres: Vec<String> = show_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("genres"))
+        .and_then(serde_json::Value::as_array)
+        .map(|genres| {
+            genres
+                .iter()
+                .filter_map(|genre| {
+                    genre
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| genre.as_str())
+                })
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let show_network = show_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("networks"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|networks| networks.first())
+        .and_then(|network| {
+            network
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| network.as_str())
+        })
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let show_summary = show_metadata
+        .as_ref()
+        .and_then(|metadata| {
+            metadata
+                .get("mplex_show_description")
+                .or_else(|| metadata.get("overview"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .filter(|summary| !summary.is_empty())
+        .map(str::to_owned);
+    let show_cover = group_cover_exists(&s, &media_index, &show_directory)
+        .await
+        .then(|| representative_media_id(&media_index, &show_directory))
+        .flatten()
+        .map(|id| item_artwork_url(&id, "cover"));
+
+    // Intro/credits marker coverage for the whole series in one bounded query
+    // (the "Series files" dialog), never one query per episode.
+    let markers_indexed = match s.db.lock() {
+        Ok(connection) if !episodes.is_empty() => {
+            let keys = episodes
+                .iter()
+                .map(|media| media.id.as_str())
+                .collect::<Vec<_>>();
+            let placeholders = vec!["?"; keys.len()].join(", ");
+            connection
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(DISTINCT media_key) FROM media_markers WHERE media_key IN ({placeholders})"
+                    ),
+                    rusqlite::params_from_iter(keys.iter()),
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+                .unwrap_or(0)
+        }
+        _ => 0,
+    };
+
+    let mut season_json = Vec::new();
+    // Numbered seasons first in ascending order, Specials (season 0) last.
+    let ordered_seasons = seasons_by_number
+        .iter()
+        .filter(|(number, _)| **number > 0)
+        .map(|(number, season_episodes)| (*number, season_episodes.as_slice()))
+        .collect::<Vec<_>>();
+    let ordered_seasons = if let Some(specials) = seasons_by_number.get(&0) {
+        let mut with_specials = ordered_seasons;
+        with_specials.push((0, specials.as_slice()));
+        with_specials
+    } else {
+        ordered_seasons
+    };
+    for (number, season_episodes) in ordered_seasons {
+        let representative_path = season_episodes
+            .first()
+            .map(|media| media.path.clone())
+            .unwrap_or_else(|| show_directory.join(format!("Season {number:02}")));
+        // The season's own description only — a season without one omits the
+        // description instead of falling back to the show summary.
+        let mut description = None;
+        let mut season_year = None;
+        if sidecar_mode {
+            let season_directory = tv_season_directory(&show_directory, number, &representative_path);
+            if let Some(info) = read_sidecar_info(&season_directory).await {
+                let metadata = info.get("metadata_json");
+                description = metadata
+                    .and_then(|metadata| metadata.get("overview"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned);
+                season_year = metadata
+                    .and_then(|metadata| metadata.get("air_date"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(release_year)
+                    .map(|year| year.to_string());
+            }
+        }
+        if description.is_none() {
+            description = season_episodes.iter().find_map(|media| {
+                section_metadata
+                    .get(&media.id)
+                    .and_then(|metadata| metadata.get("mplex_season_description"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+            });
+        }
+        let episode_json = season_episodes
+            .iter()
+            .map(|media| {
+                let metadata = section_metadata.get(&media.id);
+                let episode_details = metadata.and_then(|metadata| {
+                    metadata.get("mplex_episode_metadata")
+                });
+                let (title, _) = tv_episode_card_labels(&address.root, &media.path, metadata);
+                serde_json::json!({
+                    "id": crate::media_store::short_id(&media.id),
+                    "mediaId": media.id,
+                    "number": tv_episode_info(&address.root, &media.path)
+                        .map(|info| info.episode),
+                    "title": title.unwrap_or_else(|| media.title.clone()),
+                    "overview": episode_details
+                        .and_then(|details| details.get("overview"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|text| !text.is_empty()),
+                    "airDate": episode_details
+                        .and_then(|details| details.get("air_date"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|text| !text.is_empty()),
+                    "runtime": episode_details
+                        .and_then(|details| details.get("runtime"))
+                        .and_then(serde_json::Value::as_u64),
+                    "progress": metadata.map(media_card_progress).unwrap_or_default(),
+                    "watched": episode_watched(media),
+                    "artwork": format!(
+                        "/web/episode-artwork/{}",
+                        url_encode(&media.id)
+                    ),
+                })
+            })
+            .collect::<Vec<_>>();
+        season_json.push(serde_json::json!({
+            "number": number,
+            "title": if number == 0 {
+                "Specials".to_owned()
+            } else {
+                format!("Season {number}")
+            },
+            "description": description,
+            "year": season_year,
+            "episodes": episode_json,
+        }));
+    }
+
+    let related = crate::harbinger::cross_reference::links_for(
+        &s,
+        &crate::harbinger::cross_reference::tv_identity(
+            address.library,
+            &show_folder.to_string_lossy(),
+            &show_title,
+            show_year,
+        ),
+    );
+
+    Json(serde_json::json!({
+        "view": "show",
+        "library": { "id": address.library, "name": library.name, "kind": library.kind },
+        "folder": folder_index,
+        "show": {
+            "id": representative.map(|media| crate::media_store::short_id(&media.id)),
+            "mediaId": representative.map(|media| media.id.clone()),
+            "title": show_title,
+            "path": show_folder.to_string_lossy(),
+            "rootPath": show_directory.to_string_lossy(),
+            "cover": show_cover,
+            "summary": show_summary,
+            "year": show_year,
+            "yearEnd": show_year_end,
+            "network": show_network,
+            "genres": show_genres,
+            "tmdbId": show_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("id"))
+                .and_then(serde_json::Value::as_i64),
+            "episodes": total_episodes,
+            "watched": watched_episodes,
+        },
+        "markersIndexed": markers_indexed,
+        "seasons": season_json,
+        "related": crate::harbinger::cross_reference::links_json(&related),
+    }))
     .into_response()
 }
 

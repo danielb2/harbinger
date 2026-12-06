@@ -16778,3 +16778,193 @@ async fn book_match_select_accepts_an_audiobook_id_without_path() {
     // 400 because the detail page sends no library/path.
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
 }
+
+#[tokio::test]
+async fn web_show_endpoint_answers_the_unified_show_view() {
+    let fixture = tv_fixture();
+    let nav = crate::media_store::short_id(&"tv-0");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/show?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["view"], "show");
+    assert_eq!(payload["library"]["name"], "Shows");
+    assert_eq!(payload["show"]["title"], "Example Show");
+    // The show and every episode are addressed by their 7-char media id
+    // (@rules.harbinger.media_id_format, @rules.harbinger.media_artwork_ids).
+    assert_eq!(payload["show"]["id"].as_str().unwrap().len(), 7);
+    let seasons = payload["seasons"].as_array().unwrap();
+    assert_eq!(seasons.len(), 1);
+    assert_eq!(seasons[0]["number"], 1);
+    assert_eq!(seasons[0]["title"], "Season 1");
+    let episodes = seasons[0]["episodes"].as_array().unwrap();
+    assert_eq!(episodes.len(), 2);
+    assert_eq!(episodes[0]["number"], 1);
+    assert_eq!(episodes[1]["number"], 2);
+    assert_eq!(episodes[0]["watched"], false);
+    assert_eq!(episodes[0]["progress"].as_f64(), Some(0.0));
+    assert_eq!(episodes[0]["artwork"], "/web/episode-artwork/tv-0");
+    for episode in episodes {
+        assert_eq!(episode["id"].as_str().unwrap().len(), 7);
+        assert!(episode["mediaId"].as_str().unwrap().starts_with("tv-"));
+    }
+}
+
+#[tokio::test]
+async fn web_show_endpoint_reports_web_watch_state() {
+    let fixture = tv_fixture();
+    let nav = crate::media_store::short_id(&"tv-0");
+    let mark = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/web/watch-action")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"id":"{nav}","action":"watched"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mark.status(), StatusCode::NO_CONTENT);
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/show?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let episodes = payload["seasons"][0]["episodes"].as_array().unwrap();
+    assert_eq!(episodes[0]["watched"], true);
+    assert_eq!(episodes[0]["progress"].as_f64(), Some(1.0));
+    assert_eq!(episodes[1]["watched"], false);
+}
+
+#[tokio::test]
+async fn web_watch_action_season_scope_marks_only_the_addressed_season() {
+    let fixture = tv_fixture();
+    let second = fixture
+        .root
+        .join("media/Example Show/Season 02/Example.Show.S02E01.Premiere.mkv");
+    std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+    std::fs::write(&second, b"0123456789abcdef").unwrap();
+    let mut media = fixture.state.media.read().unwrap().as_ref().clone();
+    let mut episode = media[0].clone();
+    episode.id = "tv-2".to_owned();
+    episode.title = "Premiere".to_owned();
+    episode.path = second;
+    media.push(episode);
+    *fixture.state.media.write().unwrap() = Arc::new(media);
+
+    let nav = crate::media_store::short_id(&"tv-0");
+    let mark = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/web/watch-action")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"id":"{nav}","action":"watched","scope":"season"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mark.status(), StatusCode::NO_CONTENT);
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/show?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let seasons = payload["seasons"].as_array().unwrap();
+    assert_eq!(seasons.len(), 2);
+    assert_eq!(seasons[0]["number"], 1);
+    for episode in seasons[0]["episodes"].as_array().unwrap() {
+        assert_eq!(episode["watched"], true);
+    }
+    assert_eq!(seasons[1]["number"], 2);
+    for episode in seasons[1]["episodes"].as_array().unwrap() {
+        assert_eq!(episode["watched"], false);
+    }
+}
+
+#[tokio::test]
+async fn web_show_endpoint_lists_each_episode_once() {
+    let fixture = tv_fixture();
+    // A second file for the same episode must not duplicate the row
+    // (@rules.harbinger.no_doubles).
+    let duplicate = fixture
+        .root
+        .join("media/Example Show/Season 01/Example.Show.S01E01.Duplicate.mkv");
+    std::fs::write(&duplicate, b"0123456789abcdef").unwrap();
+    let mut media = fixture.state.media.read().unwrap().as_ref().clone();
+    let mut episode = media[0].clone();
+    episode.id = "tv-3".to_owned();
+    episode.title = "Pilot (duplicate)".to_owned();
+    episode.path = duplicate;
+    media.push(episode);
+    *fixture.state.media.write().unwrap() = Arc::new(media);
+
+    let nav = crate::media_store::short_id(&"tv-0");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/show?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let episodes = payload["seasons"][0]["episodes"].as_array().unwrap();
+    assert_eq!(episodes.len(), 2);
+    let numbers: Vec<u64> = episodes
+        .iter()
+        .map(|episode| episode["number"].as_u64().unwrap())
+        .collect();
+    assert_eq!(numbers, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn web_show_endpoint_rejects_unknown_ids_and_missing_id() {
+    let fixture = tv_fixture();
+    let missing = send(&fixture.app, Method::GET, "/api/web/show", Body::empty()).await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let unknown = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/show?id=zzzzzzz",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+}
