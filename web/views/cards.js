@@ -471,13 +471,17 @@ export function bindCardActions() {
       : "Searching TMDB…";
     fixMatchSearchButton.disabled = true;
     try {
+      // The item id is the primary address (@rules.harbinger.media_artwork_ids);
+      // library/path are legacy context and are only sent when the surface has
+      // them — the audiobook/book detail pages carry the id alone, and an
+      // empty `library=` would be rejected by the query extractor.
       const params = new URLSearchParams({
-        library: fixMatchDialog.dataset.library,
         folder: fixMatchDialog.dataset.folder || "0",
-        path: fixMatchDialog.dataset.path,
         query,
       });
       if (fixMatchDialog.dataset.itemId) params.set("item_id", fixMatchDialog.dataset.itemId);
+      if (fixMatchDialog.dataset.library) params.set("library", fixMatchDialog.dataset.library);
+      if (fixMatchDialog.dataset.path) params.set("path", fixMatchDialog.dataset.path);
       if (isBook && fixMatchProvider) params.set("provider", fixMatchProvider.value);
       if (isBook && fixMatchAuthor?.value.trim()) params.set("author", fixMatchAuthor.value.trim());
       const endpoint = isBook ? "/web/book-match/search" : "/web/tv-match/search";
@@ -563,10 +567,15 @@ export function bindCardActions() {
       const endpoint = isBook ? "/web/book-match/select" : "/web/tv-match/select";
       const body = isBook
         ? {
-            library: Number(fixMatchDialog.dataset.library),
+            // The id is the primary address; library/path are legacy context
+            // and only sent when the surface has them (an empty dataset
+            // value would become a bogus `library: 0`).
+            library: fixMatchDialog.dataset.library
+              ? Number(fixMatchDialog.dataset.library)
+              : undefined,
             folder: Number(fixMatchDialog.dataset.folder || 0),
             item_id: fixMatchDialog.dataset.itemId || undefined,
-            path: fixMatchDialog.dataset.path,
+            path: fixMatchDialog.dataset.path || undefined,
             provider: select.dataset.matchProvider || fixMatchProvider?.value || "audible",
             keep_cover: Boolean(fixMatchKeepCover?.checked),
             id: select.dataset.matchBookId,

@@ -2680,12 +2680,24 @@ pub(crate) async fn book_match_search(
     Query(query): Query<BookMatchQuery>,
 ) -> Response {
     let catalog = crate::books::catalog::Catalog::load_async(&state).await;
-    let resolved = crate::books::api::resolve_book(
-        &catalog,
-        query.item_id.as_deref(),
-        query.library,
-        query.path.as_deref(),
-    );
+    let item_id = query
+        .item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let resolved =
+        crate::books::api::resolve_book(&catalog, item_id, query.library, query.path.as_deref());
+    // The item id is the address of a match request (@rules.harbinger.
+    // media_artwork_ids): an audiobook id — nav id or full stable id —
+    // resolves on its own, so the detail page, which carries the id alone,
+    // can search without a library index or a path.
+    if resolved.is_none() {
+        if let Some(id) = item_id {
+            if let Some((item, ..)) = audiobook_item_for_id(&state, id).await {
+                return audiobook_match_search_response(&item, &query).await;
+            }
+        }
+    }
     let Some(library_index) = resolved
         .as_ref()
         .map(|book| book.library_index)
@@ -2759,6 +2771,9 @@ pub(crate) async fn book_match_search(
         }))
         .into_response();
     }
+    // Legacy fallback: the audiobook addressed by library/folder/path. The id
+    // resolution above is the primary address; the path stays readable so
+    // pre-id callers keep working (@rules.bookorbit.book_identity).
     let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -2766,6 +2781,16 @@ pub(crate) async fn book_match_search(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    audiobook_match_search_response(&item, &query).await
+}
+
+/// The audiobook side of the match search: title/author overrides and the
+/// provider search. Shared by the id-based and the legacy path-based
+/// resolution so both addresses behave identically.
+async fn audiobook_match_search_response(
+    item: &crate::audiobookshelf::catalog::Item,
+    query: &BookMatchQuery,
+) -> Response {
     let title = query
         .query
         .as_deref()
@@ -2812,15 +2837,33 @@ pub(crate) async fn book_match_select(
     Json(selection): Json<BookMatchSelection>,
 ) -> Response {
     let catalog = crate::books::catalog::Catalog::load_async(&state).await;
+    let item_id = selection
+        .item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
     let resolved = crate::books::api::resolve_book(
         &catalog,
-        selection.item_id.as_deref(),
+        item_id,
         selection.library,
         selection.path.as_deref(),
     );
+    // The item id addresses an audiobook on its own, exactly as in the match
+    // search (@rules.harbinger.media_artwork_ids): the detail page's select
+    // carries the id without a library index or a path.
+    let audiobook = if resolved.is_none() {
+        if let Some(id) = item_id {
+            audiobook_item_for_id(&state, id).await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let Some(library_index) = resolved
         .as_ref()
         .map(|book| book.library_index)
+        .or(audiobook.as_ref().map(|(_, library, ..)| *library))
         .or(selection.library)
     else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -2905,13 +2948,19 @@ pub(crate) async fn book_match_select(
         );
         return Json(serde_json::json!({ "ok": true, "title": matched.title })).into_response();
     }
-    let Some(relative) = selection.path.as_deref().and_then(clean_relative_path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(item) =
-        audiobook_item_for_match(&state, library_index, selection.folder, &relative).await
-    else {
-        return StatusCode::NOT_FOUND.into_response();
+    let item = match audiobook {
+        Some((item, ..)) => item,
+        None => {
+            // Legacy fallback: the audiobook addressed by library/folder/path.
+            let Some(relative) = selection.path.as_deref().and_then(clean_relative_path) else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            match audiobook_item_for_match(&state, library_index, selection.folder, &relative).await
+            {
+                Some(item) => item,
+                None => return StatusCode::NOT_FOUND.into_response(),
+            }
+        }
     };
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -11358,13 +11407,17 @@ const searchTvMatches = async () => {
     : "Searching TMDB…";
   fixMatchSearchButton.disabled = true;
   try {
+    // The item id is the primary address (@rules.harbinger.media_artwork_ids);
+    // library/path are legacy context and are only sent when the surface has
+    // them — the audiobook/book detail pages carry the id alone, and an
+    // empty `library=` would be rejected by the query extractor.
     const params = new URLSearchParams({
-      library: fixMatchDialog.dataset.library,
       folder: fixMatchDialog.dataset.folder || "0",
-      path: fixMatchDialog.dataset.path,
       query
     });
     if (fixMatchDialog.dataset.itemId) params.set("item_id", fixMatchDialog.dataset.itemId);
+    if (fixMatchDialog.dataset.library) params.set("library", fixMatchDialog.dataset.library);
+    if (fixMatchDialog.dataset.path) params.set("path", fixMatchDialog.dataset.path);
     if (isBook && fixMatchProvider) params.set("provider", fixMatchProvider.value);
     if (isBook && fixMatchAuthor?.value.trim()) params.set("author", fixMatchAuthor.value.trim());
     const endpoint = isBook ? "/web/book-match/search" : "/web/tv-match/search";
@@ -11449,10 +11502,15 @@ bindCardAction(fixMatchResults, "click", async event => {
     const endpoint = isBook ? "/web/book-match/select" : "/web/tv-match/select";
     const body = isBook
       ? {
-          library: Number(fixMatchDialog.dataset.library),
+          // The id is the primary address; library/path are legacy context
+          // and only sent when the surface has them (an empty dataset
+          // value would become a bogus `library: 0`).
+          library: fixMatchDialog.dataset.library
+            ? Number(fixMatchDialog.dataset.library)
+            : undefined,
           folder: Number(fixMatchDialog.dataset.folder || 0),
           item_id: fixMatchDialog.dataset.itemId || undefined,
-          path: fixMatchDialog.dataset.path,
+          path: fixMatchDialog.dataset.path || undefined,
           provider: select.dataset.matchProvider || fixMatchProvider?.value || "audible",
           keep_cover: Boolean(fixMatchKeepCover?.checked),
           id: select.dataset.matchBookId

@@ -16663,3 +16663,118 @@ async fn tv_episode_page_keeps_breadcrumb_navigation() {
     );
     assert!(!body.contains("library-folder-header"));
 }
+
+// ---------------------------------------------------------------------------
+// Book/audiobook match search addressing (@rules.harbinger.media_artwork_ids):
+// the item id alone is the address; library/folder/path stay as the legacy
+// fallback. The match dialog on the audiobook detail page carries the id
+// only — an address-less or empty-parameter request must not be the shape the
+// server accepts.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn book_match_search_resolves_an_audiobook_by_id_alone() {
+    let fixture = audiobook_web_fixture("audiobooks-match-search-by-id");
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = &catalog.libraries[0].items[0];
+    let nav_id = crate::media_store::short_id(&item.id);
+    let rel_path = item.rel_path.clone();
+
+    // The detail-page request shape: the item id alone, with no
+    // library/folder/path. Before the id-first fix this answered 400.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/web/book-match/search?item_id={nav_id}&query=Book&provider=openlibrary"
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a match search addressed by the item id alone must resolve"
+    );
+
+    // The full stable id resolves identically to the nav id.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/web/book-match/search?item_id={}&query=Book&provider=openlibrary",
+            item.id
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // The legacy path addressing keeps working.
+    let encoded = rel_path.replace(' ', "%20");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/web/book-match/search?library=0&folder=0&path={encoded}&query=Book&provider=openlibrary"
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn book_match_search_still_requires_an_address() {
+    let fixture = audiobook_web_fixture("audiobooks-match-search-no-address");
+    // No item id, no library, no path: nothing to resolve.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/book-match/search?query=Book&provider=openlibrary",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // The old front-end shape (an empty `library=`) stays rejected by the
+    // query extractor — which is why the dialog omits empty parameters.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/book-match/search?library=&folder=0&query=Book&provider=openlibrary",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn book_match_select_accepts_an_audiobook_id_without_path() {
+    let fixture = audiobook_web_fixture("audiobooks-match-select-by-id");
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = &catalog.libraries[0].items[0];
+    let nav_id = crate::media_store::short_id(&item.id);
+    let body = serde_json::json!({
+        "item_id": nav_id,
+        "provider": "openlibrary",
+        "id": "NOTAVALIDOLID",
+    });
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/web/book-match/select")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // The id resolution must succeed: the bogus provider id then fails at
+    // the provider (502). Before the id-first fix this request died with a
+    // 400 because the detail page sends no library/path.
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
