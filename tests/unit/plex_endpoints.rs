@@ -13194,6 +13194,12 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("Hello world."));
     assert!(body.contains("Chapter One"));
     assert!(body.contains("data-chapter=\"0\""));
+    // The back arrow returns to this book's overview (an in-page SPA link),
+    // not the library grid.
+    assert!(body.contains(&format!(
+        r#"class="reader-back" data-spa-link href="/?id={book_id}&amp;view=overview""#
+    )));
+    assert!(!body.contains("Back to library"));
     assert!(body.contains("data-book-font-smaller"));
     assert!(body.contains("data-book-font-larger"));
     assert!(body.contains("data-book-line-height-smaller"));
