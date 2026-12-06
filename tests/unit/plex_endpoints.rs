@@ -17061,3 +17061,75 @@ async fn web_show_endpoint_derives_the_season_year_from_episode_air_dates() {
     assert_eq!(season["year"], "2023");
     assert!(season["description"].is_null());
 }
+
+#[tokio::test]
+async fn web_show_endpoint_watch_then_unwatch_round_trips() {
+    let fixture = tv_fixture();
+    let nav = crate::media_store::short_id(&"tv-0");
+    let media_key = "Example Show/Season 01/Example.Show.S01E01.Pilot.mkv";
+    // The episode already has real playback progress before anything is
+    // toggled.
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at, finished_at) VALUES ('admin', ?1, 5000, 60000, 0, 0, 100, NULL)",
+            [media_key],
+        )
+        .unwrap();
+
+    let show_uri = format!("/api/web/show?id={nav}");
+    let response = send(&fixture.app, Method::GET, &show_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let episode = payload["seasons"][0]["episodes"][0].as_object().unwrap().clone();
+    assert_eq!(episode["watched"], false);
+    assert!(episode["progress"].as_f64().unwrap() > 0.0);
+
+    let post_action = |action: String| {
+        let app = fixture.app.clone();
+        let nav = nav.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/web/watch-action")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            format!(r#"{{"id":"{nav}","action":"{action}"}}"#),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        }
+    };
+
+    post_action("watched".to_owned()).await;
+    let response = send(&fixture.app, Method::GET, &show_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let episode = payload["seasons"][0]["episodes"][0].as_object().unwrap().clone();
+    assert_eq!(episode["watched"], true);
+    assert_eq!(episode["progress"].as_f64(), Some(1.0));
+
+    post_action("unwatched".to_owned()).await;
+    let response = send(&fixture.app, Method::GET, &show_uri, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let episode = payload["seasons"][0]["episodes"][0].as_object().unwrap().clone();
+    assert_eq!(episode["watched"], false);
+    assert_eq!(episode["progress"].as_f64(), Some(0.0));
+}

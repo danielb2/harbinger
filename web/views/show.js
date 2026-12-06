@@ -14,27 +14,27 @@
 
 import { bindCardActions, esc } from "./cards.js";
 
-// The chronologically next episode to watch across the whole series:
-// 1. the first in-progress episode (progress > 0 and unwatched),
-// 2. otherwise the first unwatched episode of the numbered seasons,
-// 3. falling back to the first episode of the first numbered season.
+// The chronologically next episode to watch across the whole series: the
+// first unwatched episode of the numbered seasons (ascending), falling back
+// to the first episode of the first season when everything is watched.
+//
+// An episode with progress keeps its "Continue" label, but leftover
+// progress on a later episode must not pull the pill away from the first
+// unwatched episode: with a resume-first selection the pill jumped to the
+// later episode the moment the first unwatched one was marked watched, and
+// unwatching it could never pull the pill back (unwatch clears the
+// playhead, so the episode drops out of the resume set for good).
 function getNextToWatchEpisode(seasons) {
   const numbered = seasons
     .filter((season) => season.number > 0)
     .sort((left, right) => left.number - right.number);
   for (const season of numbered) {
-    const inProgress = season.episodes.find(
-      (episode) => !episode.watched && episode.progress > 0,
-    );
-    if (inProgress) return { season, episode: inProgress, isResume: true };
-  }
-  for (const season of numbered) {
     const unwatched = season.episodes.find((episode) => !episode.watched);
-    if (unwatched) return { season, episode: unwatched, isResume: false };
+    if (unwatched) return { season, episode: unwatched };
   }
   const fallback = numbered[0] || seasons[0];
   if (!fallback) return null;
-  return { season: fallback, episode: fallback.episodes[0], isResume: false };
+  return { season: fallback, episode: fallback.episodes[0] };
 }
 
 // "2022-02-18" → "Feb 18, 2022"; an unparseable value passes through raw.
