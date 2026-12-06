@@ -292,7 +292,7 @@ pub(crate) fn work_card_json(
         "actions": {
             "info": true,
             "watched": true,
-            "removeFromContinue": false,
+            "removeFromContinue": percent > 0.0 && !finished,
             "setCover": true,
             "match": "book",
             "metadata": null
@@ -1047,9 +1047,20 @@ pub(crate) async fn save_book_progress(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let chapter = update.chapter.min(book.chapters.len().saturating_sub(1));
-    let offset = update.offset.clamp(0.0, 1.0);
-    let percent = if update.finished == Some(true) {
+    // "Mark as unread" is a reset: a client that was at the last page still
+    // reports that position, so discard it instead of saving 100% with
+    // finished = false.
+    let reset = update.finished == Some(false);
+    let chapter = if reset {
+        0
+    } else {
+        update.chapter.min(book.chapters.len().saturating_sub(1))
+    };
+    let char_offset = if reset { 0 } else { update.char_offset };
+    let offset = if reset { 0.0 } else { update.offset.clamp(0.0, 1.0) };
+    let percent = if reset {
+        0.0
+    } else if update.finished == Some(true) {
         1.0
     } else {
         update
@@ -1069,7 +1080,7 @@ pub(crate) async fn save_book_progress(
         &user_id,
         &key,
         chapter,
-        update.char_offset,
+        char_offset,
         offset,
         percent,
         finished,

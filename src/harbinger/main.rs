@@ -2975,6 +2975,11 @@ fn open_database(
              updated_at INTEGER NOT NULL,
              UNIQUE (user_id, item_id, time)
          );
+         CREATE TABLE IF NOT EXISTS abs_hidden_series (
+             user_id TEXT NOT NULL,
+             series_id TEXT NOT NULL,
+             PRIMARY KEY (user_id, series_id)
+         );
          CREATE TABLE IF NOT EXISTS book_reading_progress (
              user_id TEXT NOT NULL,
              book_key TEXT NOT NULL,
@@ -2983,6 +2988,7 @@ fn open_database(
              offset_ratio REAL NOT NULL DEFAULT 0,
              percent REAL NOT NULL DEFAULT 0,
              finished INTEGER NOT NULL DEFAULT 0,
+             hidden_from_continue INTEGER NOT NULL DEFAULT 0,
              updated_at INTEGER NOT NULL,
              PRIMARY KEY (user_id, book_key)
          );
@@ -3058,6 +3064,12 @@ fn open_database(
     // assigned once (see the audiobook catalog) so renaming a library does not
     // invalidate clients that stored it.
     let _ = connection.execute("ALTER TABLE library_groups ADD COLUMN abs_id TEXT", []);
+    // Removing a book from Continue Reading shipped after the progress table:
+    // add the flag for existing databases (created earlier without it).
+    let _ = connection.execute(
+        "ALTER TABLE book_reading_progress ADD COLUMN hidden_from_continue INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
 
     connection.execute(
         "INSERT OR IGNORE INTO library_catalog_state (id, updated_at) VALUES (1, strftime('%s', 'now'))",
@@ -9389,8 +9401,13 @@ pub(crate) fn media_card_with_options(
     let card_style = "align-self:start;background:rgba(31,41,55,.3);padding:.7rem";
     let card_info_style = " style=\"box-sizing:border-box;height:4rem;padding-top:0;gap:0;grid-template-rows:1rem 1rem 1rem 1rem\"";
     let title_style = " style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\"";
+    let remove_label = match watch_scope {
+        "audiobook" => "Remove from Continue Listening",
+        "book" | "ebook" => "Remove from Continue Reading",
+        _ => "Remove from Continue Watching",
+    };
     let remove_action = format!(
-        r#"<button type="button" data-watch-action="remove_from_continue" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">Remove from Continue Watching</button>"#
+        r#"<button type="button" data-watch-action="remove_from_continue" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{remove_label}</button>"#
     );
     let fix_match_action = if allow_metadata_actions {
         let action_path = if tv_card || watch_scope == "show" {

@@ -22,6 +22,24 @@ export const infoIconSvg = (size) =>
 export const CONTINUE_EMPTY_MESSAGE =
   "Nothing to resume yet. Start watching something and it will appear here.";
 
+// Each continue shelf says what belongs there, including after the last card
+// is removed in-page.
+const SHELF_EMPTY_MESSAGES = {
+  "home-continue-section": CONTINUE_EMPTY_MESSAGE,
+  "home-listening-section":
+    "Nothing to resume yet. Start listening to an audiobook and it will appear here.",
+  "home-reading-section":
+    "Nothing to resume yet. Start a book and it will appear here.",
+};
+
+// "Remove from Continue Watching" is wrong on a book shelf: audiobooks use
+// Continue Listening and ebooks use Continue Reading.
+function removeFromContinueLabel(scope) {
+  if (scope === "audiobook") return "Remove from Continue Listening";
+  if (scope === "book" || scope === "ebook") return "Remove from Continue Reading";
+  return "Remove from Continue Watching";
+}
+
 // Keep a card menu dropdown inside the viewport: right-align it to the
 // trigger, flip it below when there is no room above (so it never tucks under
 // the top bar), and clamp it to the screen edges. It stays positioned relative
@@ -272,7 +290,7 @@ function cardElement(card) {
   if (actions.match === "book") menuItems.push(`<button type="button" data-ebook-match>Match book</button>`);
   if (actions.removeFromContinue) {
     menuItems.push(
-      `<button type="button" data-watch-action="remove_from_continue" data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-watch-scope="${esc(card.watchScope || "item")}" data-watch-key="${esc(card.watchKey || "")}">Remove from Continue Watching</button>`,
+      `<button type="button" data-watch-action="remove_from_continue" data-path="${esc(card.path || "")}" data-library="${card.library ?? 0}" data-watch-scope="${esc(card.watchScope || "item")}" data-watch-key="${esc(card.watchKey || "")}">${removeFromContinueLabel(card.watchScope)}</button>`,
     );
   }
   if (actions.metadata) {
@@ -937,6 +955,8 @@ export function bindCardActions() {
         watchScope === "show"
           ? item.dataset.watchKey === watchKey
           : item.dataset.itemId === itemId;
+      const isBookScope =
+        watchScope === "audiobook" || watchScope === "book" || watchScope === "ebook";
       if (action === "unwatched" || action === "watched") {
         const percentValue = action === "watched" ? "100" : "0";
         document.querySelectorAll(".media-card").forEach((item) => {
@@ -965,18 +985,26 @@ export function bindCardActions() {
               badge?.remove();
             }
           }
-          if (action === "watched" && item.closest(".continue-grid")) item.remove();
+          // A finished item leaves every continue shelf; an unread book (or
+          // audiobook) leaves Continue Reading/Listening just the same.
+          if (item.closest(".shelf") && (action === "watched" || isBookScope)) item.remove();
         });
       } else if (action === "remove_from_continue") {
-        document.querySelectorAll(".continue-grid .media-card").forEach((item) => {
+        document.querySelectorAll(".shelf .media-card").forEach((item) => {
           if (matchesItem(item)) item.remove();
         });
       }
-      const continueGrid = document.querySelector(".continue-grid");
-      if (continueGrid && !continueGrid.querySelector(".media-card")) {
-        continueGrid.innerHTML = `<p class="note empty-state">${CONTINUE_EMPTY_MESSAGE}</p>`;
-      }
-      if (action === "watched" && continueGrid && window.__mplexRefresh) window.__mplexRefresh();
+      document.querySelectorAll(".section.shelf").forEach((section) => {
+        const track = section.querySelector(".shelf-track");
+        if (!track || track.querySelector(".media-card")) return;
+        const message = SHELF_EMPTY_MESSAGES[section.id];
+        if (!message || section.querySelector(".empty-state")) return;
+        const empty = document.createElement("p");
+        empty.className = "note empty-state";
+        empty.textContent = message;
+        section.append(empty);
+      });
+      if (action === "watched" && window.__mplexRefresh) window.__mplexRefresh();
     } catch (_) {
       button.disabled = false;
       showFailure();

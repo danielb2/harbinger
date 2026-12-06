@@ -164,6 +164,11 @@ fn fixture() -> Fixture {
              created_at INTEGER NOT NULL,
              updated_at INTEGER NOT NULL,
              UNIQUE (user_id, item_id, time)
+         );
+         CREATE TABLE abs_hidden_series (
+             user_id TEXT NOT NULL,
+             series_id TEXT NOT NULL,
+             PRIMARY KEY (user_id, series_id)
          );",
     )
     .unwrap();
@@ -542,6 +547,181 @@ async fn login_uses_submitted_username_and_isolates_user_data() {
     assert_eq!(status, StatusCode::OK);
     let me: Value = serde_json::from_slice(&body).unwrap();
     assert!(me["mediaProgress"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn resetting_progress_persists_and_leaves_items_in_progress() {
+    let fixture = fixture();
+    let token = login(&fixture).await;
+    let progress_path = format!("/api/me/progress/{}", fixture.item_id);
+
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::PATCH,
+        &progress_path,
+        Some(&token),
+        Some(json!({"currentTime": 30.0, "duration": 100.0})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        "/api/me/items-in-progress",
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let in_progress: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(in_progress["results"].as_array().unwrap().len(), 1);
+
+    // Removing from Continue Listening keeps progress but hides the item from
+    // every in-progress/continue shelf (the ABS client reads this flag).
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        &format!("{progress_path}/remove-from-continue-listening"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let user: Value = serde_json::from_slice(&body).unwrap();
+    let progress = user["mediaProgress"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|progress| progress["libraryItemId"] == fixture.item_id)
+        .expect("saved progress in the user payload");
+    assert_eq!(progress["hideFromContinueListening"], true);
+    assert_eq!(progress["currentTime"], 30.0);
+
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        "/api/me/items-in-progress",
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let in_progress: Value = serde_json::from_slice(&body).unwrap();
+    assert!(in_progress["results"].as_array().unwrap().is_empty());
+
+    // Marking unread (the ABS client's reset progress) deletes the row.
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::DELETE,
+        &progress_path,
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::GET,
+        &progress_path,
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        "/api/me",
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let user: Value = serde_json::from_slice(&body).unwrap();
+    assert!(user["mediaProgress"].as_array().unwrap().is_empty());
+
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::DELETE,
+        &progress_path,
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn series_can_be_hidden_and_readded_to_continue_listening() {
+    let fixture = fixture();
+    let token = login(&fixture).await;
+    let library_id = catalog_library_id(&fixture, &token).await;
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/libraries/{library_id}/series"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let series: Value = serde_json::from_slice(&body).unwrap();
+    let series_id = series["results"][0]["id"].as_str().unwrap().to_owned();
+
+    let remove_path = format!("/api/me/series/{series_id}/remove-from-continue-listening");
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        &remove_path,
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let user: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        user["seriesHideFromContinueListening"],
+        json!([series_id.clone()])
+    );
+
+    let readd_path = format!("/api/me/series/{series_id}/readd-to-continue-listening");
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        &readd_path,
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let user: Value = serde_json::from_slice(&body).unwrap();
+    assert!(user["seriesHideFromContinueListening"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::GET,
+        "/api/me/series/missing/remove-from-continue-listening",
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

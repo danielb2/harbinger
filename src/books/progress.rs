@@ -125,6 +125,7 @@ pub(crate) fn save_progress(
              offset_ratio = excluded.offset_ratio,
              percent = excluded.percent,
              finished = COALESCE(?7, book_reading_progress.finished),
+             hidden_from_continue = 0,
              updated_at = excluded.updated_at",
         (
             user_id,
@@ -148,18 +149,46 @@ pub(crate) fn set_finished(
     finished: bool,
 ) -> Result<(), ()> {
     let db = state.db.lock().map_err(|_| ())?;
+    // Marking a book unread is a reset, matching the ABS client's "reset
+    // progress": the card must read 0% and the work must leave Continue
+    // Reading. Marking it read keeps its position and records 100%.
     db.execute(
         "INSERT INTO book_reading_progress
-             (user_id, book_key, chapter, char_offset, offset_ratio, percent, finished, updated_at)
-         VALUES (?1, ?2, 0, 0, 0, CASE WHEN ?3 THEN 1 ELSE 0 END, ?3, ?4)
+             (user_id, book_key, chapter, char_offset, offset_ratio, percent, finished, hidden_from_continue, updated_at)
+         VALUES (?1, ?2, 0, 0, 0, CASE WHEN ?3 THEN 1 ELSE 0 END, ?3, 0, ?4)
          ON CONFLICT(user_id, book_key) DO UPDATE SET
+             chapter = CASE WHEN excluded.finished = 1 THEN book_reading_progress.chapter ELSE 0 END,
+             char_offset = CASE WHEN excluded.finished = 1 THEN book_reading_progress.char_offset ELSE 0 END,
+             offset_ratio = CASE WHEN excluded.finished = 1 THEN book_reading_progress.offset_ratio ELSE 0 END,
              finished = excluded.finished,
-             percent = CASE WHEN excluded.finished = 1 THEN 1 ELSE book_reading_progress.percent END,
+             percent = CASE WHEN excluded.finished = 1 THEN 1 ELSE 0 END,
+             hidden_from_continue = 0,
              updated_at = excluded.updated_at",
         (user_id, book_key, finished, now_seconds()),
     )
     .map(|_| ())
     .map_err(|_| ())
+}
+
+/// Hide a started book from the Continue Reading shelf without changing its
+/// saved position (mirrors the video "Remove from Continue Watching" action).
+pub(crate) fn set_hidden_from_continue(
+    state: &AppState,
+    user_id: &str,
+    book_key: &str,
+    hidden: bool,
+) -> Result<(), ()> {
+    state
+        .db
+        .lock()
+        .map_err(|_| ())?
+        .execute(
+            "UPDATE book_reading_progress SET hidden_from_continue = ?3
+              WHERE user_id = ?1 AND book_key = ?2",
+            (user_id, book_key, hidden),
+        )
+        .map(|_| ())
+        .map_err(|_| ())
 }
 
 pub(crate) fn bookmarks(state: &AppState, user_id: &str, book_key: &str) -> Vec<Bookmark> {

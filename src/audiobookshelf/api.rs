@@ -133,16 +133,29 @@ pub(crate) fn router(state: crate::harbinger::AppState) -> Router {
         .route("/me/progress", get(all_progress))
         .route("/me/progress/batch/update", patch(batch_progress))
         .route(
+            "/me/progress/:id/remove-from-continue-listening",
+            get(remove_progress_from_continue),
+        )
+        .route(
             "/me/progress/:id",
             get(get_progress)
                 .patch(update_progress)
-                .post(update_progress),
+                .post(update_progress)
+                .delete(remove_progress),
         )
         .route(
             "/me/progress/:id/:episode",
             get(get_progress_with_episode)
                 .patch(update_progress_with_episode)
                 .post(update_progress_with_episode),
+        )
+        .route(
+            "/me/series/:id/remove-from-continue-listening",
+            get(remove_series_from_continue),
+        )
+        .route(
+            "/me/series/:id/readd-to-continue-listening",
+            get(readd_series_to_continue),
         )
         .route("/session/:id", get(session))
         .route("/session/:id/sync", post(sync_session))
@@ -384,6 +397,7 @@ async fn login(
         &default_library_id,
         progress_values(&state, &catalog, &identity.id),
         bookmark_values(&state, &identity.id),
+        hidden_series_values(&state, &identity.id),
         Some(&access_token),
         return_tokens.then_some(refresh_token.as_str()),
     );
@@ -440,6 +454,7 @@ async fn refresh(
         &default_library_id,
         progress_values(&state, &catalog, &identity.id),
         bookmark_values(&state, &identity.id),
+        hidden_series_values(&state, &identity.id),
         Some(&access_token),
         Some(&refresh_token),
     );
@@ -1013,6 +1028,22 @@ fn bookmark_values(state: &crate::harbinger::AppState, user_id: &str) -> Vec<Val
         .collect()
 }
 
+/// Series ids this user removed from Continue Listening/Series.
+fn hidden_series_values(state: &crate::harbinger::AppState, user_id: &str) -> Vec<String> {
+    state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| {
+            let mut statement = db
+                .prepare("SELECT series_id FROM abs_hidden_series WHERE user_id = ?1")
+                .ok()?;
+            let rows = statement.query_map(params![user_id], |row| row.get(0)).ok()?;
+            Some(rows.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default()
+}
+
 async fn all_bookmarks(
     State(state): State<crate::harbinger::AppState>,
     headers: HeaderMap,
@@ -1198,6 +1229,7 @@ async fn items_in_progress(
         .filter(|progress| {
             progress["isFinished"].as_bool() == Some(false)
                 && progress["hideFromContinueListening"].as_bool() == Some(false)
+                && progress["currentTime"].as_f64().unwrap_or(0.0) > 0.0
         })
         .collect::<Vec<_>>();
     results.truncate(limit);
@@ -1313,6 +1345,140 @@ async fn update_progress_impl(
     match save_progress(&state, item, &payload, &identity.id) {
         Ok(progress) => Json(progress).into_response(),
         Err(status) => status.into_response(),
+    }
+}
+
+/// DELETE /api/me/progress/:id — reset progress ("mark as unread"). The ABS
+/// client deletes the media-progress row, so the item leaves Continue
+/// Listening and its card reads 0%.
+async fn remove_progress(
+    State(state): State<crate::harbinger::AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let identity = match require_user(&state, &headers, &uri) {
+        Ok(identity) => identity,
+        Err(response) => return response,
+    };
+    let deleted = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .and_then(|db| {
+            db.execute(
+                "DELETE FROM watch_progress WHERE user_id = ?1 AND media_key = ?2",
+                params![identity.id, id],
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        });
+    match deleted {
+        Ok(0) => StatusCode::NOT_FOUND.into_response(),
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+/// GET /api/me/progress/:id/remove-from-continue-listening — hide a started
+/// item from Continue Listening without resetting its progress.
+async fn remove_progress_from_continue(
+    State(state): State<crate::harbinger::AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let token = match require_auth(&state, &headers, &uri) {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    let Some(identity) = session_user(&state, &token) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let updated = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .and_then(|db| {
+            db.execute(
+                "UPDATE watch_progress SET hidden_from_continue = 1
+                  WHERE user_id = ?1 AND media_key = ?2",
+                params![identity.id, id],
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        });
+    match updated {
+        Ok(0) => StatusCode::NOT_FOUND.into_response(),
+        Ok(_) => match current_user_json(&state, &token).await {
+            Some((user, _)) => Json(user).into_response(),
+            None => StatusCode::UNAUTHORIZED.into_response(),
+        },
+        Err(status) => status.into_response(),
+    }
+}
+
+fn series_exists(catalog: &Catalog, series_id: &str) -> bool {
+    catalog.libraries.iter().any(|library| {
+        series_groups(library)
+            .iter()
+            .any(|group| crate::audiobookshelf::dto::series_id(&group.name) == series_id)
+    })
+}
+
+async fn remove_series_from_continue(
+    State(state): State<crate::harbinger::AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let token = match require_auth(&state, &headers, &uri) {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    let Some(identity) = session_user(&state, &token) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let catalog = Catalog::load_async(&state).await;
+    if !series_exists(&catalog, &id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Ok(db) = state.db.lock() {
+        let _ = db.execute(
+            "INSERT OR IGNORE INTO abs_hidden_series (user_id, series_id) VALUES (?1, ?2)",
+            params![identity.id, id],
+        );
+    }
+    match current_user_json(&state, &token).await {
+        Some((user, _)) => Json(user).into_response(),
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+async fn readd_series_to_continue(
+    State(state): State<crate::harbinger::AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let token = match require_auth(&state, &headers, &uri) {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    let Some(identity) = session_user(&state, &token) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let catalog = Catalog::load_async(&state).await;
+    if !series_exists(&catalog, &id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Ok(db) = state.db.lock() {
+        let _ = db.execute(
+            "DELETE FROM abs_hidden_series WHERE user_id = ?1 AND series_id = ?2",
+            params![identity.id, id],
+        );
+    }
+    match current_user_json(&state, &token).await {
+        Some((user, _)) => Json(user).into_response(),
+        None => StatusCode::UNAUTHORIZED.into_response(),
     }
 }
 
@@ -1737,6 +1903,7 @@ async fn current_user_json(
         &default_library_id,
         progress_values(state, &catalog, &identity.id),
         bookmark_values(state, &identity.id),
+        hidden_series_values(state, &identity.id),
         None,
         None,
     );

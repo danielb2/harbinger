@@ -3641,6 +3641,101 @@ async fn web_watch_action_marks_audiobook_with_catalog_item_key() {
 }
 
 #[tokio::test]
+async fn audiobook_unread_and_remove_both_clear_continue_listening() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("audiobooks-web-continue-actions");
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = &catalog.libraries[0].items[0];
+    let item_id = item.id.clone();
+
+    let response = send_json(
+        &fixture.app,
+        "/web/progress",
+        serde_json::json!({
+            "id": item_id,
+            "position_ms": 30_000,
+            "duration_ms": 100_000,
+            "watched": false
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    let home: serde_json::Value =
+        serde_json::from_slice(&to_bytes(home.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let listening = home["continueListening"].as_array().unwrap();
+    assert_eq!(listening.len(), 1);
+    assert_eq!(listening[0]["actions"]["removeFromContinue"], true);
+
+    let response = send_json(
+        &fixture.app,
+        "/web/watch-action",
+        serde_json::json!({
+            "id": item_id,
+            "action": "remove_from_continue",
+            "scope": "audiobook"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    let home: serde_json::Value =
+        serde_json::from_slice(&to_bytes(home.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert!(home["continueListening"].as_array().unwrap().is_empty());
+    let progress = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/progress?id={item_id}"),
+        Body::empty(),
+    )
+    .await;
+    let progress: serde_json::Value =
+        serde_json::from_slice(&to_bytes(progress.into_body(), 100_000).await.unwrap()).unwrap();
+    assert_eq!(progress["positionMs"], 30_000);
+
+    // Resuming unhides the audiobook, then marking it unread resets progress
+    // to 0% and removes it from Continue Listening again.
+    let response = send_json(
+        &fixture.app,
+        "/web/progress",
+        serde_json::json!({
+            "id": item_id,
+            "position_ms": 30_000,
+            "duration_ms": 100_000,
+            "watched": false
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = send_json(
+        &fixture.app,
+        "/web/watch-action",
+        serde_json::json!({
+            "id": item_id,
+            "action": "unwatched",
+            "scope": "audiobook"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let progress = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/progress?id={item_id}"),
+        Body::empty(),
+    )
+    .await;
+    let progress: serde_json::Value =
+        serde_json::from_slice(&to_bytes(progress.into_body(), 100_000).await.unwrap()).unwrap();
+    assert_eq!(progress["positionMs"], 0);
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    let home: serde_json::Value =
+        serde_json::from_slice(&to_bytes(home.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert!(home["continueListening"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn web_library_book_folder_renders_audiobook_player() {
     let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-player");
@@ -13585,6 +13680,282 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
     assert!(!String::from_utf8_lossy(&body).contains("Ebooks"));
+}
+
+#[tokio::test]
+async fn book_unread_resets_progress_and_both_book_shelves_remove_cards() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/unread-books");
+    write_test_epub_named(
+        &books_dir.join("Author/Unread Book.epub"),
+        "Unread Book",
+        "Author One",
+    );
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    let book_id = crate::books::catalog::Catalog::load_async(&fixture.state)
+        .await
+        .find(1, "Author/Unread Book.epub")
+        .unwrap()
+        .id
+        .clone();
+
+    let response = send_json(
+        &fixture.app,
+        "/web/book-progress",
+        serde_json::json!({
+            "library": 1,
+            "path": "Author/Unread Book.epub",
+            "chapter": 1,
+            "offset": 0.5,
+            "percent": 0.5
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    let home: serde_json::Value =
+        serde_json::from_slice(&to_bytes(home.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let reading = home["continueReading"].as_array().unwrap();
+    assert_eq!(reading.len(), 1);
+    assert_eq!(reading[0]["key"], book_id);
+    // Every continue card can be removed.
+    assert_eq!(reading[0]["actions"]["removeFromContinue"], true);
+
+    // Mark as unread: the card reads 0% and the work leaves Continue Reading.
+    let response = send_json(
+        &fixture.app,
+        "/web/watch-action",
+        serde_json::json!({
+            "id": book_id,
+            "action": "unwatched",
+            "scope": "ebook"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (percent, finished): (f64, bool) = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT percent, finished FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            [book_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(percent, 0.0);
+    assert!(!finished);
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    let home: serde_json::Value =
+        serde_json::from_slice(&to_bytes(home.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert!(home["continueReading"].as_array().unwrap().is_empty());
+
+    // The reader's read toggle reports its current page even when unmarking;
+    // the server must still reset the saved position to 0%.
+    let response = send_json(
+        &fixture.app,
+        "/web/book-progress",
+        serde_json::json!({
+            "library": 1,
+            "path": "Author/Unread Book.epub",
+            "chapter": 1,
+            "offset": 1.0,
+            "percent": 1.0,
+            "finished": false
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (chapter, offset, percent): (i64, f64, f64) = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT chapter, offset_ratio, percent FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            [book_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(chapter, 0);
+    assert_eq!(offset, 0.0);
+    assert_eq!(percent, 0.0);
+
+    let response = send_json(
+        &fixture.app,
+        "/web/book-progress",
+        serde_json::json!({
+            "library": 1,
+            "path": "Author/Unread Book.epub",
+            "chapter": 1,
+            "offset": 0.5,
+            "percent": 0.5
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    // Remove from Continue Reading hides the work without clearing progress.
+    let response = send_json(
+        &fixture.app,
+        "/web/watch-action",
+        serde_json::json!({
+            "id": book_id,
+            "action": "remove_from_continue",
+            "scope": "ebook"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (percent, hidden): (f64, bool) = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT percent, hidden_from_continue FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            [book_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!((percent - 0.5).abs() < 0.0001);
+    assert!(hidden);
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    let home: serde_json::Value =
+        serde_json::from_slice(&to_bytes(home.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert!(home["continueReading"].as_array().unwrap().is_empty());
+
+    // Resuming reading puts the work back on the shelf.
+    let response = send_json(
+        &fixture.app,
+        "/web/book-progress",
+        serde_json::json!({
+            "library": 1,
+            "path": "Author/Unread Book.epub",
+            "chapter": 1,
+            "offset": 0.6,
+            "percent": 0.6
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (percent, hidden): (f64, bool) = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT percent, hidden_from_continue FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            [book_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!((percent - 0.6).abs() < 0.0001);
+    assert!(!hidden);
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    let home: serde_json::Value =
+        serde_json::from_slice(&to_bytes(home.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(home["continueReading"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn removing_a_book_edition_hides_the_whole_work_until_it_is_reopened() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/edition-books");
+    write_test_epub_named(&books_dir.join("Author/Duplicate.epub"), "Duplicate", "Author One");
+    write_test_epub_named(
+        &books_dir.join("Author/Duplicate Copy.epub"),
+        "Duplicate",
+        "Author One",
+    );
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let first = catalog.find(1, "Author/Duplicate.epub").unwrap();
+    let keys = catalog
+        .editions_of(first)
+        .iter()
+        .map(|edition| edition.key.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 2);
+
+    for key in &keys {
+        let book = catalog
+            .books
+            .iter()
+            .find(|book| &book.key == key)
+            .unwrap();
+        let response = send_json(
+            &fixture.app,
+            "/web/book-progress",
+            serde_json::json!({
+                "library": 1,
+                "path": book.rel_path,
+                "chapter": 0,
+                "offset": 0.5,
+                "percent": 0.5
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    let home: serde_json::Value =
+        serde_json::from_slice(&to_bytes(home.into_body(), 1_000_000).await.unwrap()).unwrap();
+    let reading = home["continueReading"].as_array().unwrap();
+    assert_eq!(reading.len(), 1);
+    let card_key = reading[0]["key"].as_str().unwrap().to_owned();
+    assert_eq!(reading[0]["actions"]["removeFromContinue"], true);
+
+    let response = send_json(
+        &fixture.app,
+        "/web/watch-action",
+        serde_json::json!({
+            "id": card_key,
+            "action": "remove_from_continue",
+            "scope": "ebook"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let hidden: i64 = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM book_reading_progress
+              WHERE user_id = 'admin' AND hidden_from_continue = 1
+                AND book_key IN (?1, ?2)",
+            [keys[0].as_str(), keys[1].as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(hidden, 2, "every edition must leave Continue Reading");
+
+    // This is the reload path: the work must stay gone until an edition is
+    // opened (progress saved) again.
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    let home: serde_json::Value =
+        serde_json::from_slice(&to_bytes(home.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert!(home["continueReading"].as_array().unwrap().is_empty());
+
+    let response = send_json(
+        &fixture.app,
+        "/web/book-progress",
+        serde_json::json!({
+            "library": 1,
+            "path": "Author/Duplicate.epub",
+            "chapter": 0,
+            "offset": 0.6,
+            "percent": 0.6
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let home = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
+    let home: serde_json::Value =
+        serde_json::from_slice(&to_bytes(home.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(home["continueReading"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

@@ -1194,6 +1194,7 @@ pub(crate) async fn web_watch_action(
     // Resolve the 7-char item id to its media kind. Video is an in-memory
     // lookup; audiobooks resolve through their catalog; otherwise the id is
     // an ebook.
+    let mut audiobook_scope = false;
     let media_keys = if let Some(address) = video_media_address(&state, &update.id) {
         let media_key = address.relative.to_string_lossy().into_owned();
         if update.scope.as_deref() == Some("show") {
@@ -1276,6 +1277,7 @@ pub(crate) async fn web_watch_action(
             vec![media_key]
         }
     } else if let Some((item, ..)) = audiobook_item_for_id(&state, &update.id).await {
+        audiobook_scope = true;
         vec![item.id]
     } else {
         let catalog = crate::books::catalog::Catalog::load_async(&state).await;
@@ -1283,12 +1285,34 @@ pub(crate) async fn web_watch_action(
             return StatusCode::NOT_FOUND.into_response();
         };
         let user_id = crate::books::progress::web_user_id(&state, &headers);
-        let finished = match update.action.as_str() {
-            "watched" => true,
-            "unwatched" => false,
+        // A card represents a work, and Continue Reading groups every edition
+        // of that work. Apply read/unread/remove to all editions, otherwise a
+        // second edition's progress row brings the card straight back after a
+        // reload.
+        let mut keys = catalog
+            .editions_of(&book)
+            .into_iter()
+            .map(|edition| edition.key.clone())
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            keys.push(book.key.clone());
+        }
+        let result = match update.action.as_str() {
+            // Marking a book unread is a full reset: the card returns to 0%
+            // and the work leaves Continue Reading. Remove from Continue
+            // Reading hides it without touching the saved position.
+            "watched" => keys.iter().try_for_each(|key| {
+                crate::books::progress::set_finished(&state, &user_id, key, true)
+            }),
+            "unwatched" => keys.iter().try_for_each(|key| {
+                crate::books::progress::set_finished(&state, &user_id, key, false)
+            }),
+            "remove_from_continue" => keys.iter().try_for_each(|key| {
+                crate::books::progress::set_hidden_from_continue(&state, &user_id, key, true)
+            }),
             _ => return StatusCode::BAD_REQUEST.into_response(),
         };
-        return match crate::books::progress::set_finished(&state, &user_id, &book.key, finished) {
+        return match result {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(()) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
@@ -1299,6 +1323,9 @@ pub(crate) async fn web_watch_action(
     };
     let sql = match update.action.as_str() {
         "watched" => "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at, finished_at) VALUES (?1, ?2, 0, NULL, 1, 0, ?3, ?3) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = 0, watched = 1, hidden_from_continue = 0, updated_at = excluded.updated_at, finished_at = COALESCE(watch_progress.finished_at, excluded.updated_at)",
+        // An audiobook marked unread returns to 0% and leaves Continue
+        // Listening, matching the ABS client's reset-progress action.
+        "unwatched" if audiobook_scope => "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at, finished_at) VALUES (?1, ?2, 0, NULL, 0, 1, ?3, NULL) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = 0, watched = 0, hidden_from_continue = 1, updated_at = excluded.updated_at, finished_at = NULL",
         "unwatched" => "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at, finished_at) VALUES (?1, ?2, 0, NULL, 0, 0, ?3, NULL) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = 0, watched = 0, hidden_from_continue = 0, updated_at = excluded.updated_at, finished_at = NULL",
         "remove_from_continue" => "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES (?1, ?2, 0, NULL, 0, 1, ?3) ON CONFLICT(user_id, media_key) DO UPDATE SET hidden_from_continue = 1, updated_at = excluded.updated_at",
         _ => return StatusCode::BAD_REQUEST.into_response(),
@@ -4390,7 +4417,8 @@ fn home_book_continue_shelves(
                           WHERE user_id = ?1
                             AND media_key LIKE 'li_%'
                             AND watched = 0
-                            AND hidden_from_continue = 0",
+                            AND hidden_from_continue = 0
+                            AND position_ms > 0",
                     )
                     .ok()?;
                 let rows = statement
@@ -4465,7 +4493,8 @@ fn home_book_continue_shelves(
                 let mut statement = db
                     .prepare(
                         "SELECT book_key, updated_at FROM book_reading_progress
-                          WHERE user_id = ?1 AND finished = 0",
+                          WHERE user_id = ?1 AND finished = 0
+                            AND percent > 0 AND hidden_from_continue = 0",
                     )
                     .ok()?;
                 let rows = statement
@@ -11921,6 +11950,7 @@ bindCardAction(document, "click", async event => {
     const matchesItem = item => watchScope === "show"
       ? item.dataset.watchKey === watchKey
       : item.dataset.itemId === itemId;
+    const isBookScope = watchScope === "audiobook" || watchScope === "book" || watchScope === "ebook";
     if (action === "unwatched" || action === "watched") {
       const percentValue = action === "watched" ? "100" : "0";
       document.querySelectorAll(".media-card").forEach(item => {
@@ -11949,18 +11979,31 @@ bindCardAction(document, "click", async event => {
             badge?.remove();
           }
         }
-        if (action === "watched" && item.closest(".continue-grid")) item.remove();
+        // A finished item leaves every continue shelf; an unread book (or
+        // audiobook) leaves Continue Reading/Listening just the same.
+        if (item.closest(".shelf") && (action === "watched" || isBookScope)) item.remove();
       });
     } else if (action === "remove_from_continue") {
-      document.querySelectorAll(".continue-grid .media-card").forEach(item => {
+      document.querySelectorAll(".shelf .media-card").forEach(item => {
         if (matchesItem(item)) item.remove();
       });
     }
-    const continueGrid = document.querySelector(".continue-grid");
-    if (continueGrid && !continueGrid.querySelector(".media-card")) {
-      continueGrid.innerHTML = '<p class="note empty-state">Nothing to resume yet. Start watching something and it will appear here.</p>';
-    }
-    if (action === "watched" && continueGrid && window.__mplexRefresh) window.__mplexRefresh();
+    const shelfEmptyMessages = {
+      "home-continue-section": "Nothing to resume yet. Start watching something and it will appear here.",
+      "home-listening-section": "Nothing to resume yet. Start listening to an audiobook and it will appear here.",
+      "home-reading-section": "Nothing to resume yet. Start a book and it will appear here."
+    };
+    document.querySelectorAll(".section.shelf").forEach(section => {
+      const track = section.querySelector(".shelf-track");
+      if (!track || track.querySelector(".media-card")) return;
+      const message = shelfEmptyMessages[section.id];
+      if (!message || section.querySelector(".empty-state")) return;
+      const empty = document.createElement("p");
+      empty.className = "note empty-state";
+      empty.textContent = message;
+      section.append(empty);
+    });
+    if (action === "watched" && window.__mplexRefresh) window.__mplexRefresh();
   } catch (_) {
     button.disabled = false;
     showFailure();
@@ -14241,7 +14284,7 @@ fn audiobook_card_json(
         "actions": {
             "info": true,
             "watched": true,
-            "removeFromContinue": false,
+            "removeFromContinue": !watched && position > 0,
             "setCover": true,
             "match": "audiobook",
             "metadata": null,

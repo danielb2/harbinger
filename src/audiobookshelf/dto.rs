@@ -71,6 +71,7 @@ pub(crate) fn user_json(
     default_library_id: &str,
     media_progress: Vec<Value>,
     bookmarks: Vec<Value>,
+    hidden_series: Vec<String>,
     access_token: Option<&str>,
     refresh_token: Option<&str>,
 ) -> Value {
@@ -86,7 +87,7 @@ pub(crate) fn user_json(
         "type": identity.audiobookshelf_type(),
         "token": token,
         "mediaProgress": media_progress,
-        "seriesHideFromContinueListening": [],
+        "seriesHideFromContinueListening": hidden_series,
         "bookmarks": bookmarks,
         "isActive": true,
         "isLocked": false,
