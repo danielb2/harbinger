@@ -18,7 +18,7 @@ const ICONS = {
   skip: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 4l10 8-10 8V4zM19 5v14"/></svg>',
   scan: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>',
   plus: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4"/></svg>',
-  chevron: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/></svg>',
+  chevron: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 6l6 6-6 6"/></svg>',
   folder: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>',
   gear: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"/></svg>',
 };
@@ -352,14 +352,16 @@ function plexSection(json) {
         <div class="plex-status-card" id="plex-section-content">
           <div class="plex-status-copy" id="plex-status-copy">${status}</div>
           <div class="plex-status-actions" id="plex-actions">${actions.join("")}</div>
-          <form method="post" action="/settings/plex/claim" class="hb-field-row" id="plex-claim-form" data-spa-native>
-            <label class="field" id="plex-claim-field"><span id="plex-claim-label">Claim code</span><input id="plex-claim-input" name="claim_code" type="text" placeholder="claim-…" autocomplete="off" required><small class="note" id="plex-claim-note">Get a code at <a href="https://plex.tv/claim" target="_blank" rel="noopener noreferrer" id="plex-claim-link">plex.tv/claim</a> while signed in to the account that should own this server, then paste it here.</small></label>
-            <div><button class="button-secondary" id="plex-claim-button" type="submit">Claim server</button></div>
-          </form>
         </div>
-        <form method="post" action="/settings/server-name" class="hb-field-row" id="server-name-form" data-spa-native>
-          <label class="field" id="server-name-field"><span id="server-name-label">Server display name</span><input id="server-name-input" name="server_name" type="text" value="${esc(server.name)}" maxlength="64" required><small class="note" id="server-name-note">This is the name Plex clients see. It defaults to harbinger.</small></label>
-          <div><button class="button-secondary" id="server-name-save" type="submit">Save name</button></div>
+        <form method="post" action="/settings/plex/claim" class="hb-field-row hb-form-divider" id="plex-claim-form" data-spa-native>
+          <label class="field" id="plex-claim-field"><span id="plex-claim-label">Claim code${plex.claimed ? ' <span class="hb-badge hb-badge-status is-connected" id="plex-claim-badge">Claimed</span>' : ""}</span><input id="plex-claim-input" name="claim_code" type="text" placeholder="claim-…" autocomplete="off" required${plex.claimed ? " disabled" : ""}></label>
+          <button class="button-secondary" id="plex-claim-button" type="submit"${plex.claimed ? " disabled" : ""}>Claim server</button>
+          <small class="note hb-field-note" id="plex-claim-note">Get a code at <a href="https://plex.tv/claim" target="_blank" rel="noopener noreferrer" id="plex-claim-link">plex.tv/claim</a> while signed in to the account that should own this server, then paste it here.</small>
+        </form>
+        <form method="post" action="/settings/server-name" class="hb-field-row hb-form-divider" id="server-name-form" data-spa-native>
+          <label class="field" id="server-name-field"><span id="server-name-label">Server display name</span><input id="server-name-input" name="server_name" type="text" value="${esc(server.name)}" maxlength="64" required></label>
+          <button class="button-secondary" id="server-name-save" type="submit">Save name</button>
+          <small class="note hb-field-note" id="server-name-note">This is the name Plex clients see. It defaults to harbinger.</small>
         </form>
       </div>
     </details>`;
@@ -864,8 +866,8 @@ function generalTab(json, { url }) {
         <a href="#playback-section" class="settings-jump-pill" data-jump="playback-section">Playback</a>
       </nav>
     </header>
-    <section class="settings-libraries-section" id="libraries-section" data-section="libraries" aria-labelledby="libraries-heading">
-      <div class="settings-section-header" id="libraries-section-header">
+    <details class="hb-accordion settings-libraries-section" id="libraries-section" data-section="libraries" aria-labelledby="libraries-heading">
+      <summary class="hb-accordion-summary settings-section-header" id="libraries-section-header">
         <div class="settings-section-heading" id="libraries-section-heading">
           <div class="settings-section-title-row">
             <h2 id="libraries-heading">Media Libraries</h2>
@@ -885,7 +887,8 @@ function generalTab(json, { url }) {
           </form>
           <button type="button" class="settings-primary-button" id="open-add-library">${ICONS.plus}<span>Add library</span></button>
         </div>
-      </div>
+        <span class="hb-chevron" id="libraries-section-chevron" aria-hidden="true">${ICONS.chevron}</span>
+      </summary>
       <div class="library-master-detail" id="library-master-detail">
         <div class="library-rail" id="library-rail">
           <div class="library-rail-filter">
@@ -896,7 +899,7 @@ function generalTab(json, { url }) {
         </div>
         <div id="library-detail-pane" class="library-detail-pane" aria-live="polite"></div>
       </div>
-    </section>
+    </details>
     <div id="system-section" data-section="server">
       <div class="settings-group-label" id="system-section-label">Server &amp; Metadata</div>
       ${plexSection(json)}
