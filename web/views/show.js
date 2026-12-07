@@ -184,7 +184,7 @@ window.__harbingerRegisterView(
     const chips = [];
     if (show.tmdbId != null) {
       chips.push(
-        '<span class="show-chip show-chip-matched" id="show-chip-matched"><span class="show-chip-dot"></span>Matched · TMDB</span>',
+        `<a class="show-chip show-chip-matched" id="show-chip-matched" href="https://www.themoviedb.org/tv/${encodeURIComponent(show.tmdbId)}" target="_blank" rel="noopener" title="Open this show on TMDB"><span class="show-chip-dot"></span>Matched · TMDB</a>`,
       );
     }
     if (yearsLabel) {

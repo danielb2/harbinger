@@ -2037,12 +2037,15 @@ fn video_cover_directory(
         .is_some_and(|config| config.metadata_storage == "config");
     if config_mode {
         let media_index = media_snapshot(state);
+        // Match the TMDB artwork writer's group representative (earliest path)
+        // so the user-cover marker lands in the same config object directory.
         let representative = media_index
             .iter()
-            .find(|candidate| {
+            .filter(|candidate| {
                 media_in_library(candidate, library)
                     && metadata_group_path(root, &candidate.path, &library.kind) == group_path
             })
+            .min_by(|left, right| left.path.cmp(&right.path))
             .unwrap_or(media);
         let key = database_media_key(library_index + 1, &representative.id);
         return config_metadata_sidecar_path(state, &key)
@@ -2136,6 +2139,12 @@ async fn save_video_cover(
     }
     if tokio::fs::rename(&temporary, &target).await.is_err() {
         let _ = tokio::fs::remove_file(&temporary).await;
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if tokio::fs::write(user_cover_marker(&directory), b"")
+        .await
+        .is_err()
+    {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     info!(

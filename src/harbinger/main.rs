@@ -5980,7 +5980,7 @@ pub(crate) fn tv_episode_info(root: &PathBuf, media: &std::path::Path) -> Option
     })
 }
 
-fn media_has_season_directory(root: &PathBuf, media: &std::path::Path) -> bool {
+fn media_has_season_directory(root: &std::path::Path, media: &std::path::Path) -> bool {
     let Ok(relative) = media.strip_prefix(root) else {
         return false;
     };
@@ -7175,6 +7175,15 @@ fn json_i64(value: &serde_json::Value, key: &str) -> Option<i64> {
     value.get(key).and_then(|value| value.as_i64())
 }
 
+/// Marker written beside a user-uploaded cover. Provider artwork refreshes
+/// must never replace a cover the user picked, even when they replace other
+/// metadata fields.
+pub(crate) const USER_COVER_MARKER: &str = "cover.user";
+
+pub(crate) fn user_cover_marker(artwork: &std::path::Path) -> PathBuf {
+    artwork.join(USER_COVER_MARKER)
+}
+
 async fn download_tmdb_artwork(
     client: &reqwest::Client,
     token: &str,
@@ -7210,6 +7219,11 @@ async fn download_tmdb_artwork(
             info!(artwork = kind, "TMDB match has no artwork path");
             continue;
         };
+        // A cover the user uploaded is authoritative: metadata refreshes may
+        // update text fields but must leave that image alone.
+        if kind == "cover" && tokio::fs::metadata(user_cover_marker(&artwork)).await.is_ok() {
+            continue;
+        }
         let local = artwork.join(format!("{kind}.jpg"));
         if !replace_existing && tokio::fs::metadata(&local).await.is_ok() {
             continue;
@@ -7222,7 +7236,7 @@ async fn download_tmdb_artwork(
             "TMDB artwork request started"
         );
         let response = match client
-            .get(format!("https://image.tmdb.org/t/p/w780{}", path))
+            .get(endpoint(&format!("https://image.tmdb.org/t/p/w780{}", path)))
             .bearer_auth(token)
             .send()
             .await
@@ -7307,7 +7321,7 @@ async fn download_tmdb_season_artwork(
         return Ok(());
     };
     let image = client
-        .get(format!("https://image.tmdb.org/t/p/w780{path}"))
+        .get(endpoint(&format!("https://image.tmdb.org/t/p/w780{path}")))
         .bearer_auth(token)
         .send()
         .await?;
@@ -7512,15 +7526,87 @@ fn tmdb_episode_details_not_found(metadata: &serde_json::Value) -> bool {
         == Some(true)
 }
 
+/// Map an implicit absolute episode number (no `SxxExx` and no season folder,
+/// as many anime libraries use) onto TMDB's season/episode coordinates using
+/// the matched show's per-season episode counts. An explicit season marker
+/// always wins over this mapping.
+fn tmdb_season_episode_for_absolute(
+    show_metadata: &serde_json::Value,
+    absolute: u32,
+) -> Option<(u32, u32)> {
+    if absolute == 0 {
+        return None;
+    }
+    let seasons = show_metadata
+        .get("seasons")
+        .or_else(|| {
+            show_metadata
+                .get("metadata_json")
+                .and_then(|metadata| metadata.get("seasons"))
+        })
+        .and_then(serde_json::Value::as_array)?;
+    let mut counts = seasons
+        .iter()
+        .filter_map(|season| {
+            let number = season
+                .get("season_number")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|number| u32::try_from(number).ok())?;
+            if number == 0 {
+                return None;
+            }
+            let count = season
+                .get("episode_count")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|count| u32::try_from(count).ok())
+                .filter(|count| *count > 0)?;
+            Some((number, count))
+        })
+        .collect::<Vec<_>>();
+    counts.sort_by_key(|(number, _)| *number);
+    let mut remaining = absolute;
+    for (season, count) in counts {
+        if remaining <= count {
+            return Some((season, remaining));
+        }
+        remaining -= count;
+    }
+    None
+}
+
+fn tv_episode_has_explicit_season(root: &std::path::Path, media: &std::path::Path) -> bool {
+    let season_in_name = media
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(tv_episode_marker)
+        .is_some_and(|(season, ..)| season.is_some());
+    season_in_name || media_has_season_directory(root, media)
+}
+
+fn tmdb_episode_coordinates(
+    show_metadata: &serde_json::Value,
+    root: &std::path::Path,
+    media: &std::path::Path,
+    episode: &TvEpisodeInfo,
+) -> (u32, u32) {
+    if !tv_episode_has_explicit_season(root, media) {
+        if let Some((season, number)) =
+            tmdb_season_episode_for_absolute(show_metadata, episode.episode)
+        {
+            return (season, number);
+        }
+    }
+    (episode.season, episode.episode)
+}
+
 fn tmdb_episode_request_needed(
     show_metadata: &serde_json::Value,
-    episode: &TvEpisodeInfo,
+    season: u32,
+    episode: u32,
     stored_metadata: Option<&serde_json::Value>,
     replace_existing: bool,
 ) -> bool {
-    if tmdb_season_episode_count(show_metadata, episode.season)
-        .is_some_and(|count| episode.episode > count)
-    {
+    if tmdb_season_episode_count(show_metadata, season).is_some_and(|count| episode > count) {
         return false;
     }
     if !replace_existing
@@ -7635,6 +7721,8 @@ async fn download_tmdb_episode_metadata(
         let Some(episode) = tv_episode_info(&root.to_path_buf(), &media.path) else {
             continue;
         };
+        let (tmdb_season, tmdb_episode) =
+            tmdb_episode_coordinates(show_metadata, root, &media.path, &episode);
         let media_key = database_media_key(library_key, &media.id);
         let stored_metadata = if sidecar_mode {
             read_tv_episode_sidecar_metadata(root, media)
@@ -7659,7 +7747,8 @@ async fn download_tmdb_episode_metadata(
         };
         if !tmdb_episode_request_needed(
             show_metadata,
-            &episode,
+            tmdb_season,
+            tmdb_episode,
             stored_metadata.as_ref(),
             replace_existing,
         ) {
@@ -7667,6 +7756,8 @@ async fn download_tmdb_episode_metadata(
                 show_id,
                 season = episode.season,
                 episode = episode.episode,
+                tmdb_season,
+                tmdb_episode,
                 "TMDB episode details request skipped"
             );
             continue;
@@ -7685,8 +7776,7 @@ async fn download_tmdb_episode_metadata(
         let response = match client
             .get(
                 endpoint(&format!(
-                    "https://api.themoviedb.org/3/tv/{show_id}/season/{}/episode/{}",
-                    episode.season, episode.episode
+                    "https://api.themoviedb.org/3/tv/{show_id}/season/{tmdb_season}/episode/{tmdb_episode}"
                 ))
                 .as_str(),
             )
@@ -7757,16 +7847,18 @@ async fn download_tmdb_episode_metadata(
         let matches_requested_episode = episode_metadata
             .get("season_number")
             .and_then(serde_json::Value::as_u64)
-            .is_none_or(|season| season == episode.season as u64)
+            .is_none_or(|season| season == tmdb_season as u64)
             && episode_metadata
                 .get("episode_number")
                 .and_then(serde_json::Value::as_u64)
-                .is_none_or(|number| number == episode.episode as u64);
+                .is_none_or(|number| number == tmdb_episode as u64);
         if !matches_requested_episode {
             warn!(
                 show_id,
                 season = episode.season,
                 episode = episode.episode,
+                tmdb_season,
+                tmdb_episode,
                 "TMDB returned details for a different episode"
             );
             continue;
@@ -7801,7 +7893,7 @@ async fn download_tmdb_episode_metadata(
             continue;
         }
         let image = match client
-            .get(format!("https://image.tmdb.org/t/p/w780{still_path}"))
+            .get(endpoint(&format!("https://image.tmdb.org/t/p/w780{still_path}")))
             .bearer_auth(token)
             .send()
             .await

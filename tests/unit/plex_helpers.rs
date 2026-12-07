@@ -21,7 +21,8 @@ use super::{
     plex_webhook_event_for_transition, render_metadata_info_panel, render_season_description_panel,
     render_toml_details, render_tv_show_metadata_details, sidebar_nav_with_library_links,
     sidebar_nav_with_settings, srt_to_vtt, technical_duration_ms, technical_tracks,
-    tv_metadata_with_season_details, tv_show_title, unwatched_episode_count, vtt_to_srt,
+    tmdb_season_episode_for_absolute, tv_metadata_with_season_details, tv_show_title,
+    unwatched_episode_count, vtt_to_srt,
     web_title_sort_key, ConfigLibrary, HeaderMap, HeaderValue, Media, PathBuf, PlexBilingualStream,
     PlexStreamSelection, TvEpisodeInfo, Uri,
 };
@@ -750,6 +751,31 @@ fn tv_season_metadata_persists_episode_details_as_json() {
     assert_eq!(stored["mplex_episode_metadata"]["name"], "Next");
     assert_eq!(stored["mplex_episode_metadata"]["overview"], "Next summary");
     assert!(stored["mplex_episode_metadata"].is_object());
+}
+
+#[test]
+fn absolute_episode_numbers_map_onto_tmdb_season_counts() {
+    let show = serde_json::json!({
+        "seasons": [
+            {"season_number": 0, "episode_count": 5},
+            {"season_number": 1, "episode_count": 25},
+            {"season_number": 2, "episode_count": 41},
+            {"season_number": 3, "episode_count": 28},
+            {"season_number": 4, "episode_count": 18}
+        ]
+    });
+    assert_eq!(tmdb_season_episode_for_absolute(&show, 1), Some((1, 1)));
+    assert_eq!(tmdb_season_episode_for_absolute(&show, 25), Some((1, 25)));
+    assert_eq!(tmdb_season_episode_for_absolute(&show, 26), Some((2, 1)));
+    // Yu Yu Hakusho's 57th file is The Dark Tournament's 32nd episode.
+    assert_eq!(tmdb_season_episode_for_absolute(&show, 57), Some((2, 32)));
+    assert_eq!(tmdb_season_episode_for_absolute(&show, 112), Some((4, 18)));
+    assert_eq!(tmdb_season_episode_for_absolute(&show, 113), None);
+    assert_eq!(tmdb_season_episode_for_absolute(&show, 0), None);
+    assert_eq!(
+        tmdb_season_episode_for_absolute(&serde_json::json!({}), 1),
+        None
+    );
 }
 
 #[test]

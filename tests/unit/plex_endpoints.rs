@@ -1845,6 +1845,11 @@ async fn other_video_cover_upload_overrides_artwork() {
         std::fs::read(fixture.root.join("media/.hbgr/1-1/cover.jpg")).unwrap(),
         cover
     );
+    assert!(fixture
+        .root
+        .join("media/.hbgr/1-1")
+        .join(super::USER_COVER_MARKER)
+        .exists());
     assert!(!fixture.root.join("media/.hbgr/cover.jpg").exists());
 
     let artwork = send(
@@ -1883,7 +1888,8 @@ async fn other_video_cover_upload_respects_config_storage_mode() {
         .parent()
         .unwrap()
         .join("cover.jpg");
-    assert_eq!(std::fs::read(config_cover).unwrap(), cover);
+    assert_eq!(std::fs::read(&config_cover).unwrap(), cover);
+    assert!(super::user_cover_marker(config_cover.parent().unwrap()).exists());
 
     let artwork = send(
         &fixture.app,
@@ -1895,6 +1901,61 @@ async fn other_video_cover_upload_respects_config_storage_mode() {
     assert_eq!(artwork.status(), StatusCode::OK);
     let body = to_bytes(artwork.into_body(), usize::MAX).await.unwrap();
     assert_eq!(body.as_ref(), cover.as_slice());
+}
+
+#[tokio::test]
+async fn tmdb_artwork_never_overwrites_a_user_cover() {
+    let _prompt = provider_mock_context().await;
+    let fixture = fixture();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/t/p/w780/poster.jpg"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_raw(b"tmdb".to_vec(), "image/jpeg"),
+        )
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://image.tmdb.org", &server.uri());
+
+    let media_root = fixture.root.join("media");
+    let cover = media_root.join(".hbgr/cover.jpg");
+    std::fs::write(&cover, b"user").unwrap();
+    let marker = super::user_cover_marker(cover.parent().unwrap());
+    std::fs::write(&marker, b"").unwrap();
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let metadata = serde_json::json!({"poster_path": "/poster.jpg"});
+    let client = reqwest::Client::new();
+
+    super::download_tmdb_artwork(
+        &client,
+        "token",
+        &media_root,
+        &media.path,
+        "1-1",
+        &metadata,
+        &fixture.state,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&cover).unwrap(), b"user");
+    assert!(marker.exists());
+
+    // Without the user marker a metadata refresh may replace provider art.
+    std::fs::remove_file(&marker).unwrap();
+    super::download_tmdb_artwork(
+        &client,
+        "token",
+        &media_root,
+        &media.path,
+        "1-1",
+        &metadata,
+        &fixture.state,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&cover).unwrap(), b"tmdb");
 }
 
 #[tokio::test]
@@ -4529,54 +4590,34 @@ fn tmdb_episode_requests_skip_numbers_outside_known_season_range() {
             "seasons": [{ "season_number": 1, "episode_count": 47 }]
         }
     });
-    let episode = |number| super::TvEpisodeInfo {
-        season: 1,
-        episode: number,
-        episode_end: None,
-        episode_title: None,
-    };
-
     assert!(!super::tmdb_episode_request_needed(
-        &show,
-        &episode(96),
-        None,
-        true
+        &show, 1, 96, None, true
     ));
     assert!(!super::tmdb_episode_request_needed(
-        &nested_show,
-        &episode(100),
-        None,
-        false
+        &nested_show, 1, 100, None, false
     ));
     assert!(super::tmdb_episode_request_needed(
-        &show,
-        &episode(16),
-        None,
-        false
+        &show, 1, 16, None, false
     ));
 }
 
 #[test]
 fn tmdb_404_cache_prevents_repeated_requests_until_forced() {
     let show = serde_json::json!({});
-    let episode = super::TvEpisodeInfo {
-        season: 1,
-        episode: 96,
-        episode_end: None,
-        episode_title: None,
-    };
     let cached = super::tmdb_episode_not_found_metadata();
 
     assert!(super::tmdb_episode_details_not_found(&cached));
     assert!(!super::tmdb_episode_request_needed(
         &show,
-        &episode,
+        1,
+        96,
         Some(&cached),
         false
     ));
     assert!(super::tmdb_episode_request_needed(
         &show,
-        &episode,
+        1,
+        96,
         Some(&cached),
         true
     ));
@@ -15880,6 +15921,7 @@ async fn web_view_modules_are_served_as_javascript() {
         "/web/views/library.js",
         "/web/views/books.js",
         "/web/views/settings.js",
+        "/web/views/show.js",
     ] {
         let response = send(&fixture.app, Method::GET, path, Body::empty()).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
@@ -15898,6 +15940,12 @@ async fn web_view_modules_are_served_as_javascript() {
             assert!(body.contains("export function renderItems"), "{path} lost the card API");
         } else {
             assert!(body.contains("__harbingerRegisterView"), "{path} did not register a view");
+        }
+        if path == "/web/views/show.js" {
+            assert!(
+                body.contains("https://www.themoviedb.org/tv/"),
+                "matched show chip must link to TMDB"
+            );
         }
     }
 }
@@ -17107,6 +17155,74 @@ async fn tv_episode_page_keeps_breadcrumb_navigation() {
 // only — an address-less or empty-parameter request must not be the shape the
 // server accepts.
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn absolute_episode_numbers_fetch_the_matching_tmdb_episode() {
+    let _prompt = provider_mock_context().await;
+    let fixture = tv_fixture();
+    let media_root = fixture.root.join("media");
+    let path = media_root
+        .join("Yu Yu Hakusho")
+        .join("YuuYuuHakusho_057.mp4");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"0123456789abcdef").unwrap();
+    let media = Media {
+        id: "tv-57".to_owned(),
+        title: "YuuYuuHakusho_057".to_owned(),
+        path,
+        size: 16,
+        container: "mp4".to_owned(),
+        mime: "video/mp4".to_owned(),
+        metadata_revision: 0,
+    };
+
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(
+            "/3/tv/30669/season/2/episode/32",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({
+                "season_number": 2,
+                "episode_number": 32,
+                "name": "The Toguro Brothers",
+                "overview": "Yusuke faces the Toguro brothers."
+            }),
+        ))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+
+    let show = serde_json::json!({
+        "id": 30669,
+        "seasons": [
+            {"season_number": 1, "episode_count": 25},
+            {"season_number": 2, "episode_count": 41},
+            {"season_number": 3, "episode_count": 28},
+            {"season_number": 4, "episode_count": 18}
+        ]
+    });
+    let client = reqwest::Client::new();
+    super::download_tmdb_episode_metadata(
+        &client,
+        "token",
+        &show,
+        &media_root,
+        &[&media],
+        1,
+        &fixture.state,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let sidecar = super::read_tv_episode_sidecar_metadata(&media_root, &media)
+        .expect("episode metadata sidecar");
+    assert_eq!(sidecar["name"], "The Toguro Brothers");
+    assert_eq!(sidecar["season_number"], 2);
+    assert_eq!(sidecar["episode_number"], 32);
+}
 
 #[tokio::test]
 async fn book_match_search_resolves_an_audiobook_by_id_alone() {

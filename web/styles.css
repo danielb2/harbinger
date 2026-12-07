@@ -1001,6 +1001,8 @@ a { color: #93c5fd; }
 .show-chip { display: inline-flex; align-items: center; gap: .35rem; padding: .1rem .55rem; border: 1px solid var(--hb-border); border-radius: .35rem; color: var(--hb-text-secondary); background: var(--hb-bg-elevated); font-size: .68rem; }
 .show-chip-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .show-chip-matched { border-color: rgba(52, 211, 153, .35); color: #6ee7b7; background: rgba(16, 185, 129, .12); font-weight: 600; }
+a.show-chip-matched { text-decoration: none; }
+a.show-chip-matched:hover, a.show-chip-matched:focus-visible { border-color: rgba(110, 231, 183, .65); background: rgba(16, 185, 129, .2); }
 .show-chip-dot { width: .35rem; height: .35rem; border-radius: 999px; background: #34d399; }
 .show-hero-title { margin: 0; color: var(--hb-text); font-size: 1.5rem; font-weight: 800; letter-spacing: -.02em; line-height: 1.2; }
 @media (min-width: 640px) { .show-hero-title { font-size: 1.85rem; } }
