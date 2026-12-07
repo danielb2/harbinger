@@ -32,6 +32,26 @@ Harbinger reads its settings from `./config/config.toml` and creates its state d
 
 Open `http://<server>:4826/` in a browser on your network. Use **Settings** to create a library and add a folder on the server. Choose **Audiobooks** or **Books** as the content type for audiobook or ebook libraries. Run **Scan all libraries** to index the files, or leave automatic scanning enabled.
 
+### Standalone binaries
+
+GitHub releases provide standalone archives for `linux-x86_64`, `linux-aarch64`, `linux-x86_64-musl`, `linux-aarch64-musl`, `macos-aarch64`, and `macos-x86_64`. The musl archives are statically linked for glibc-free Linux systems. Each archive contains the `harbinger` binary and this readme. Download the archive for your platform, extract it, and run:
+
+```sh
+./harbinger --config /path/to/config --bind 0.0.0.0:32400
+```
+
+**FFmpeg and FFprobe are required to run the standalone binaries.** Install both and make sure they are available on `PATH`:
+
+```sh
+# Debian/Ubuntu
+sudo apt install ffmpeg
+
+# macOS
+brew install ffmpeg
+```
+
+If the binaries live elsewhere, set `HARBINGER_FFMPEG` and `HARBINGER_FFPROBE` to their full paths.
+
 ### Reset the web admin password
 
 Stop Harbinger, then remove the admin account and its login sessions from the SQLite state database:
