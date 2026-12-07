@@ -4,7 +4,7 @@
    per-request <style> injection. */
 
 /* App shell base layout */
-:root { color-scheme: dark; }
+:root { color-scheme: dark; interpolate-size: allow-keywords; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body { margin: 0; background: #111827; color: #f9fafb; }
 a, button, summary, select { touch-action: manipulation; }
@@ -51,7 +51,6 @@ main { min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; mar
 .sidebar-version-commit { color: #94a3b8; }
 .sidebar-icon { display: inline-flex; align-items: center; justify-content: center; }
 .sidebar-icon svg { display: block; width: 1rem; height: 1rem; }
-.sidebar-settings-group > summary::before { content: none; }
 .harbinger-build-info { display: none !important; }
 .sidebar-chevron { margin-left: auto; color: #7f8ea3; transition: transform .15s ease; }
 .sidebar-settings-group[open] > summary .sidebar-chevron { transform: rotate(90deg); }
@@ -181,7 +180,7 @@ body { margin: 0; min-height: 100vh; background: var(--hb-bg-canvas); color: var
 .sidebar-collapsed .sidebar-link { justify-content: center; padding: 9px; }
 .sidebar-settings-group { margin-top: 4px; }
 .sidebar-settings-group > summary { list-style: none; cursor: pointer; }
-.sidebar-settings-group > summary::before, .sidebar-settings-group > summary::-webkit-details-marker { content: none; display: none; }
+.sidebar-settings-group > summary::-webkit-details-marker { display: none; }
 .sidebar-settings-group[open] > summary .sidebar-chevron { transform: rotate(90deg); }
 .sidebar-chevron { margin-left: auto; color: #7f8ea3; transition: transform .15s ease; }
 .sidebar-subnav { display: grid; gap: 2px; margin: .2rem 0 .35rem 1.15rem; padding-left: .65rem; border-left: 1px solid #263244; }
@@ -605,7 +604,6 @@ a { color: #93c5fd; }
 .settings-page .hb-accordion { overflow: hidden; border: 1px solid rgba(148, 163, 184, .15); border-radius: .8rem; background: #0f131c; }
 .settings-page .hb-accordion-summary { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: .9rem; padding: .9rem 1rem; border: 0; border-radius: 0; background: transparent; text-align: left; list-style: none; cursor: pointer; transition: background .15s; }
 .settings-page .hb-accordion-summary::-webkit-details-marker { display: none; }
-.settings-page .hb-accordion-summary::before { content: none; }
 .settings-page .hb-accordion-summary::marker { content: ""; }
 .settings-page .hb-accordion-summary:hover { background: rgba(21, 27, 40, .6); }
 .settings-page .hb-accordion-icon { display: inline-flex; width: 2rem; height: 2rem; flex: 0 0 auto; align-items: center; justify-content: center; border: 1px solid rgba(148, 163, 184, .14); border-radius: .55rem; background: #151b28; }
@@ -655,8 +653,23 @@ a { color: #93c5fd; }
    them identical box metrics so neither looks smaller or misaligned. */
 .settings-page .plex-status-actions .button-secondary, .settings-page .plex-status-actions .settings-primary-button { min-height: 2.65rem; padding: .65rem .95rem; font-size: .87rem; font-weight: 600; }
 .settings-page summary { display: inline-flex; align-items: center; gap: .5rem; padding: .48rem .68rem; border: 1px solid #394a63; border-radius: .55rem; color: #bfcee2; background: #172337; font-size: .82rem; font-weight: 650; cursor: pointer; list-style: none; }
-.settings-page summary::before { content: "+"; color: #83b4ff; font-size: 1rem; }
-.settings-page details[open] summary::before { content: "−"; }
+/* Disclosure animation: modern browsers animate the details body through
+   ::details-content (interpolate-size makes 0 <-> auto interpolable);
+   older browsers just toggle instantly. Covers the settings sections and
+   the sidebar settings group. No +/− markers: the chevrons carry the
+   open/closed state. */
+.settings-page details::details-content,
+.sidebar-settings-group::details-content {
+  block-size: 0;
+  overflow: clip;
+  content-visibility: hidden;
+  transition: block-size .25s ease-out, content-visibility .25s allow-discrete;
+}
+.settings-page details[open]::details-content,
+.sidebar-settings-group[open]::details-content {
+  block-size: auto;
+  content-visibility: visible;
+}
 .settings-page summary::-webkit-details-marker { display: none; }
 
 /* Metadata storage options (design v3 option cards) */
@@ -865,7 +878,6 @@ a { color: #93c5fd; }
 .settings-page .user-card:hover { border-color: #3a4d69; }
 .settings-page .user-card[open] { border-color: #3d5577; background: rgba(13, 22, 38, .72); }
 .settings-page .user-summary { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: .9rem; width: 100%; padding: .95rem 1rem; border: 0; border-radius: 0; color: inherit; background: transparent; cursor: pointer; list-style: none; }
-.settings-page .user-summary::before { content: none !important; }
 .settings-page .user-summary::-webkit-details-marker { display: none; }
 .settings-page .user-avatar { display: grid; place-items: center; width: 2.7rem; height: 2.7rem; border: 1px solid #3d5577; border-radius: .8rem; color: #dbeafe; background: linear-gradient(145deg, #244a80, #16243a); font-size: 1.05rem; font-weight: 800; text-transform: uppercase; }
 .settings-page .user-identity { display: grid; gap: .28rem; min-width: 0; }

@@ -368,8 +368,6 @@ const updateChrome = (url) => {
     link.classList.toggle("active", active);
   });
   document.querySelector(".sidebar-settings")?.classList.toggle("active", isSettings);
-  const settingsGroup = document.querySelector(".sidebar-settings-group");
-  if (settingsGroup && isSettings) settingsGroup.open = true;
 
   updateTopbarSort(url);
   const search = document.getElementById("global-media-search");
