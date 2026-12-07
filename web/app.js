@@ -704,7 +704,7 @@ window.__mplexShowConnectionLost = (message) =>
   );
 // Connection recovery only dismisses a connection-lost banner. A request
 // banner (HTTP error, render failure) stays until its Retry succeeds, so a
-// healthy /web/ping never swallows an actionable failure.
+// healthy data fetch never swallows an actionable failure.
 window.__mplexShowConnected = () => {
   const element = document.getElementById("spa-status");
   if (element?.classList.contains("is-connection")) clearStatus();

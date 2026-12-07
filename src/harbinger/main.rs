@@ -1636,7 +1636,6 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
     // Artwork and favicon requests are high-volume and rarely useful at the
     // default level; keep them available when debug logging is enabled.
     let noisy = path == "/favicon.ico"
-        || path == "/web/ping"
         || path == "/web/artwork"
         || path.starts_with("/web/artwork/")
         || path.starts_with("/web/episode-artwork/");

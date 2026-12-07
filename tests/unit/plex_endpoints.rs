@@ -754,9 +754,9 @@ async fn web_ui_requires_admin_session_while_plex_api_remains_available() {
         assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
         assert_eq!(response.headers()[header::LOCATION], "/auth");
     }
-    // Fetch-based callers must not be redirected to the sign-in page:
-    // fetch() silently follows a 303, so the connection probe polling
-    // /web/ping would turn every poll into a GET /auth hit.
+    // The retired connection probe must reach the router's 404 (which makes
+    // stale tabs clear their polling timer), never a redirect to the sign-in
+    // page that fetch() would silently follow.
     let ping = app
         .clone()
         .oneshot(
@@ -767,7 +767,7 @@ async fn web_ui_requires_admin_session_while_plex_api_remains_available() {
         )
         .await
         .unwrap();
-    assert_eq!(ping.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(ping.status(), StatusCode::NOT_FOUND);
     assert!(!ping.headers().contains_key(header::LOCATION));
     let spoofed = app
         .clone()
@@ -3487,13 +3487,13 @@ async fn audiobook_grid_answers_preparing_instead_of_waiting_for_a_cold_catalog(
 }
 
 #[tokio::test]
-async fn web_connection_check_uses_a_lightweight_ping() {
+async fn connection_probe_is_removed() {
     let fixture = fixture();
-    let response = send(&fixture.app, Method::GET, "/web/ping", Body::empty()).await;
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-
-    // The SPA shell detects connectivity from its data fetches; the remaining
-    // server-rendered pages (watch/TV/reader) still run the lightweight ping.
+    // The SPA shell detects connectivity from its data fetches; the
+    // lightweight /web/ping probe and its route are gone, so no page polls
+    // in the background.
+    let ping = send(&fixture.app, Method::GET, "/web/ping", Body::empty()).await;
+    assert_eq!(ping.status(), StatusCode::NOT_FOUND);
     let watch = send(
         &fixture.app,
         Method::GET,
@@ -3503,8 +3503,8 @@ async fn web_connection_check_uses_a_lightweight_ping() {
     .await;
     assert_eq!(watch.status(), StatusCode::OK);
     let page = body_string(watch).await;
-    assert!(page.contains("fetch(\"/web/ping\", { cache: \"no-store\" })"));
-    assert!(!page.contains("fetch(\"/\", { cache: \"no-store\" })"));
+    assert!(!page.contains("/web/ping"));
+    assert!(!page.contains("__mplexConnectionCheckTimer"));
     let shell = send(&fixture.app, Method::GET, "/", Body::empty()).await;
     assert_eq!(shell.status(), StatusCode::OK);
     assert!(!body_string(shell).await.contains("/web/ping"));

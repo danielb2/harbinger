@@ -452,7 +452,6 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/auth/login", post(auth_login))
         .route("/auth/logout", post(auth_logout))
         .route("/web/dashboard/stats", get(dashboard_stats))
-        .route("/web/ping", get(web_ping))
         .route("/web/search", get(web_search))
         .route("/web/stream", any(web_stream))
         .route("/web/index.html", get(web_index_redirect))
@@ -12177,36 +12176,6 @@ bindCardAction(document, "click", async event => {
   }
 });
 window.__mplexCardActionsCleanup = () => cardActionListeners.splice(0).forEach(remove => remove());
-// Connection probe: only reports transitions. A lost banner appears on the
-// first failed ping and is cleared (by the shell's recovery-only
-// __mplexShowConnected) when a ping succeeds again — a steady stream of
-// healthy pings never touches an actionable request banner.
-let checkingConnection = false;
-let connectionLost = false;
-if (window.__mplexConnectionCheckTimer) clearInterval(window.__mplexConnectionCheckTimer);
-window.__mplexConnectionCheckTimer = window.setInterval(async () => {
-  if (checkingConnection) return;
-  checkingConnection = true;
-  try {
-    const response = await fetch("/web/ping", { cache: "no-store" });
-    if (response.status === 404) {
-      clearInterval(window.__mplexConnectionCheckTimer);
-      window.__mplexConnectionCheckTimer = null;
-    }
-    await response.body?.cancel();
-    if (connectionLost) {
-      connectionLost = false;
-      window.__mplexShowConnected?.();
-    }
-  } catch (_) {
-    if (!connectionLost) {
-      connectionLost = true;
-      window.__mplexShowConnectionLost?.("Lost connection to Harbinger.");
-    }
-  } finally {
-    checkingConnection = false;
-  }
-}, 5000);
 const mediaInfoDialog = document.getElementById("media-info-dialog");
 const mediaInfoContent = document.getElementById("media-info-content");
 const addMediaInfoRow = (parent, key, item) => {
@@ -13603,10 +13572,6 @@ pub(crate) fn contains_hidden_component(path: &std::path::Path) -> bool {
     })
 }
 
-pub(crate) async fn web_ping() -> StatusCode {
-    StatusCode::NO_CONTENT
-}
-
 pub(crate) async fn dashboard_stats(State(state): State<AppState>) -> Response {
     let snapshot = state.metrics.snapshot();
     let current = snapshot.latest.clone().unwrap_or_default();
@@ -13887,11 +13852,18 @@ pub(crate) async fn web_auth_gate(
     if !web_page || (path == "/" && plex_client) || path.starts_with("/auth") {
         return next.run(request).await;
     }
+    // The retired connection probe lives in stale tabs from old builds and
+    // polls /web/ping every 5 seconds; it clears its timer permanently on a
+    // 404. Falling through to the router's 404 (instead of a 303 to /auth,
+    // which fetch() would follow into sign-in-page spam) lets those tabs
+    // silence themselves.
+    if path == "/web/ping" {
+        return next.run(request).await;
+    }
     if users_exist(&state) && !web_session_valid(&state, request.headers()) {
-        // Fetch-based callers (the connection probe polls /web/ping, the SPA
-        // polls the API) get a plain 401: a 303 to /auth would be silently
-        // followed by fetch() and turn every poll into a sign-in-page hit.
-        if path == "/api" || path.starts_with("/api/") || path == "/web/ping" {
+        // Fetch-based callers (the SPA polls the API) get a plain 401:
+        // a 303 to /auth would be silently followed by fetch().
+        if path == "/api" || path.starts_with("/api/") {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         return Redirect::to("/auth").into_response();
