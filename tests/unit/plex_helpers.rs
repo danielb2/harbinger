@@ -21,7 +21,7 @@ use super::{
     plex_webhook_event_for_transition, render_metadata_info_panel, render_season_description_panel,
     render_toml_details, render_tv_show_metadata_details, sidebar_nav_with_library_links,
     sidebar_nav_with_settings, srt_to_vtt, technical_duration_ms, technical_tracks,
-    tmdb_season_episode_for_absolute, tv_metadata_with_season_details, tv_show_title,
+    tmdb_season_episode_for_absolute, tv_show_title,
     unwatched_episode_count, vtt_to_srt,
     web_title_sort_key, ConfigLibrary, HeaderMap, HeaderValue, Media, PathBuf, PlexBilingualStream,
     PlexStreamSelection, TvEpisodeInfo, Uri,
@@ -612,20 +612,69 @@ fn tv_metadata_matching_keeps_tmdb_order_for_equal_title_scores() {
 }
 
 #[test]
-fn tv_metadata_matching_replaces_stale_episode_fields() {
-    let root = std::path::PathBuf::from("/library");
-    let media = root.join("Example Show/Season 01/Example.Show.S01E03.New.mkv");
-    let metadata = serde_json::json!({
-        "id": 7,
-        "mplex_season": 9,
-        "mplex_episode": 99,
-        "mplex_episode_end": 100,
-        "mplex_episode_title": "Stale title"
-    });
-    let enriched = super::tv_metadata_for_media(&metadata, &root, &media, "tv");
-    assert_eq!(enriched["mplex_season"], 1);
-    assert_eq!(enriched["mplex_episode"], 3);
-    assert_eq!(enriched["mplex_episode_title"], "New");
+fn show_record_applies_tmdb_details_and_episode_overrides() {
+    use crate::harbinger::metadata_records::{
+        episode_metadata_json, EpisodeFact, EpisodeOverrides, ShowRecord,
+    };
+    let mut record = ShowRecord::new("abc1234".to_owned(), "Folder Name".to_owned());
+    record.apply_tmdb_show(&serde_json::json!({
+        "id": 42,
+        "name": "Example Show",
+        "original_name": "Example Show Original",
+        "overview": "Show summary",
+        "first_air_date": "2020-01-01",
+        "last_air_date": "2024-01-01",
+        "vote_average": 8.5,
+        "genres": [{"id": 1, "name": "Drama"}],
+        "networks": [{"name": "NBC"}],
+        "content_ratings": {"results": [{"iso_3166_1": "US", "rating": "TV-PG"}]},
+        "seasons": [{
+            "season_number": 1,
+            "overview": "Season summary",
+            "air_date": "2020-01-02",
+            "episode_count": 2
+        }]
+    }));
+    assert_eq!(record.tmdb_id, Some(42));
+    assert_eq!(record.title, "Example Show");
+    assert_eq!(record.content_rating.as_deref(), Some("TV-PG"));
+    let season = record.season_record(1).expect("season summary applied");
+    assert_eq!(season.overview, "Season summary");
+    let json = record.to_metadata_json();
+    assert_eq!(json["id"], 42);
+    assert_eq!(json["name"], "Example Show");
+    assert_eq!(json["genres"][0]["name"], "Drama");
+    assert_eq!(json["content_ratings"]["results"][0]["rating"], "TV-PG");
+    assert_eq!(json["seasons"][0]["season_number"], 1);
+    assert_eq!(json["seasons"][0]["overview"], "Season summary");
+
+    let fact = EpisodeFact {
+        season: 1,
+        number: 2,
+        number_end: None,
+        title: Some("Next".to_owned()),
+        overview: Some("Next summary".to_owned()),
+        air_date: Some("2020-01-16".to_owned()),
+        runtime: Some(42),
+        fetched: true,
+        not_found: false,
+        still_path: None,
+        files: Vec::new(),
+    };
+    let details = episode_metadata_json(&fact, None);
+    assert_eq!(details["name"], "Next");
+    assert_eq!(details["overview"], "Next summary");
+    assert_eq!(details["episode_number"], 2);
+    assert_eq!(details["runtime"], 42);
+    let overridden = episode_metadata_json(
+        &fact,
+        Some(&EpisodeOverrides {
+            title: Some("Custom".to_owned()),
+            overview: None,
+        }),
+    );
+    assert_eq!(overridden["name"], "Custom");
+    assert_eq!(overridden["overview"], "Next summary");
 }
 
 #[test]
@@ -733,49 +782,22 @@ fn sidecar_metadata_renders_movie_and_episode_information() {
 }
 
 #[test]
-fn tv_season_metadata_persists_episode_details_as_json() {
-    let show = serde_json::json!({"id": 42, "overview": "Show summary"});
-    let season = serde_json::json!({
-        "overview": "Season summary",
-        "episodes": [
-            {"episode_number": 1, "name": "Pilot", "overview": "Pilot summary"},
-            {"episode_number": 2, "name": "Next", "overview": "Next summary"}
-        ]
-    });
-    let stored = tv_metadata_with_season_details(&show, &season, Some(2));
-    assert_eq!(
-        stored["mplex_season_description"],
-        serde_json::json!("Season summary")
-    );
-    assert_eq!(stored["mplex_season_metadata_fetched"], true);
-    assert_eq!(stored["mplex_episode_metadata"]["name"], "Next");
-    assert_eq!(stored["mplex_episode_metadata"]["overview"], "Next summary");
-    assert!(stored["mplex_episode_metadata"].is_object());
-}
-
-#[test]
 fn absolute_episode_numbers_map_onto_tmdb_season_counts() {
-    let show = serde_json::json!({
-        "seasons": [
-            {"season_number": 0, "episode_count": 5},
-            {"season_number": 1, "episode_count": 25},
-            {"season_number": 2, "episode_count": 41},
-            {"season_number": 3, "episode_count": 28},
-            {"season_number": 4, "episode_count": 18}
-        ]
-    });
-    assert_eq!(tmdb_season_episode_for_absolute(&show, 1), Some((1, 1)));
-    assert_eq!(tmdb_season_episode_for_absolute(&show, 25), Some((1, 25)));
-    assert_eq!(tmdb_season_episode_for_absolute(&show, 26), Some((2, 1)));
+    use crate::harbinger::metadata_records::ShowRecord;
+    let mut record = ShowRecord::new("abc1234".to_owned(), "Example Show".to_owned());
+    for (number, count) in [(0, 5), (1, 25), (2, 41), (3, 28), (4, 18)] {
+        record.ensure_season(number).episode_count = count;
+    }
+    assert_eq!(tmdb_season_episode_for_absolute(&record, 1), Some((1, 1)));
+    assert_eq!(tmdb_season_episode_for_absolute(&record, 25), Some((1, 25)));
+    assert_eq!(tmdb_season_episode_for_absolute(&record, 26), Some((2, 1)));
     // Yu Yu Hakusho's 57th file is The Dark Tournament's 32nd episode.
-    assert_eq!(tmdb_season_episode_for_absolute(&show, 57), Some((2, 32)));
-    assert_eq!(tmdb_season_episode_for_absolute(&show, 112), Some((4, 18)));
-    assert_eq!(tmdb_season_episode_for_absolute(&show, 113), None);
-    assert_eq!(tmdb_season_episode_for_absolute(&show, 0), None);
-    assert_eq!(
-        tmdb_season_episode_for_absolute(&serde_json::json!({}), 1),
-        None
-    );
+    assert_eq!(tmdb_season_episode_for_absolute(&record, 57), Some((2, 32)));
+    assert_eq!(tmdb_season_episode_for_absolute(&record, 112), Some((4, 18)));
+    assert_eq!(tmdb_season_episode_for_absolute(&record, 113), None);
+    assert_eq!(tmdb_season_episode_for_absolute(&record, 0), None);
+    let empty = ShowRecord::new("abc1234".to_owned(), "Example Show".to_owned());
+    assert_eq!(tmdb_season_episode_for_absolute(&empty, 1), None);
 }
 
 #[test]
@@ -1508,6 +1530,63 @@ fn plex_play_queue_source_and_response_follow_pms_shape() {
         .get("directPlayDecisionCode")
         .is_none());
     assert!(queue["MediaContainer"].get("generalDecisionCode").is_none());
+}
+
+#[test]
+fn plex_episode_title_summary_and_air_date_come_from_the_matched_facts() {
+    let media = Media {
+        id: "1-57".to_owned(),
+        title: "YuYuHakusho_057".to_owned(),
+        path: PathBuf::from("/media/Yu Yu Hakusho/YuYuHakusho_057.mkv"),
+        size: 9_000_000,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+    };
+    let library = ConfigLibrary {
+        name: "Shows".to_owned(),
+        kind: "tv".to_owned(),
+        enabled: true,
+        folders: Vec::new(),
+        show_recently_added: true,
+        show_continue_watching: true,
+        scan_enabled: true,
+        scan_interval_value: 5,
+        scan_interval_unit: "minutes".to_owned(),
+        plex_agent: None,
+        plex_scanner: None,
+        plex_language: None,
+        metadata_agent_provider_group_id: None,
+        plex_preferences: None,
+    };
+    // The section-metadata shape assembled from the show record: show-level
+    // fields, the episode fact with the matched name (its overview already
+    // promoted to the item summary), and the filename-derived label.
+    let metadata = serde_json::json!({
+        "id": 30669,
+        "name": "Yu Yu Hakusho",
+        "overview": "Yusuke faces the Toguro brothers.",
+        "mplex_season": 1,
+        "mplex_episode": 57,
+        "mplex_episode_title": "Episode 57",
+        "mplex_episode_metadata": {
+            "name": "The Toguro Brothers",
+            "overview": "Yusuke faces the Toguro brothers.",
+            "air_date": "1994-06-18",
+            "runtime": 25
+        }
+    });
+    let item = plex_video_json(&media, 1, &library, Some(&metadata));
+    // The matched episode name outranks the filename label; clients no
+    // longer show "Episode 57" for a matched episode.
+    assert_eq!(item["title"], "The Toguro Brothers");
+    assert_eq!(item["summary"], "Yusuke faces the Toguro brothers.");
+    assert_eq!(item["originallyAvailableAt"], "1994-06-18");
+    assert_eq!(item["year"], 1994);
+    // Without matched facts the filename-derived label still serves.
+    let bare = serde_json::json!({"name": "Yu Yu Hakusho", "mplex_episode_title": "Episode 57"});
+    let item = plex_video_json(&media, 1, &library, Some(&bare));
+    assert_eq!(item["title"], "Episode 57");
 }
 
 #[test]

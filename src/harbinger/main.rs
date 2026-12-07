@@ -10,6 +10,7 @@ pub(crate) mod introdb;
 #[path = "library_sort.rs"]
 pub(crate) mod library_sort;
 pub(crate) mod markers;
+pub(crate) mod metadata_records;
 pub(crate) mod metrics;
 mod subtitles;
 
@@ -24,8 +25,9 @@ pub(crate) use api::{
 pub(crate) use api::{
     contains_hidden_component, manual_search_author, media_card, ordered_continue_paths,
     render_metadata_info_panel, render_season_description_panel, render_toml_details,
-    render_tv_show_metadata_details, sidebar_nav_with_library_links, sidebar_nav_with_settings,
-    unwatched_episode_count,
+    render_tv_show_metadata_details, schedule_tv_show_recovery,
+    show_page_rematch_attempts, show_page_rematch_in_flight, sidebar_nav_with_library_links,
+    sidebar_nav_with_settings, unwatched_episode_count, SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
 };
 
 pub(crate) use crate::plex::api::{
@@ -4867,6 +4869,13 @@ pub(crate) async fn scan_library_metadata_locked(
         .filter(|token| !token.is_empty());
     let sidecar_mode = config.metadata_storage == "media";
     let kind = if library.kind == "tv" { "tv" } else { "movie" };
+    // The recovery ledger: shows matched at some point, so a deleted record
+    // can be re-matched by routine scans.
+    let tv_matched_keys: std::collections::HashSet<String> = if kind == "tv" {
+        tv_show_matched_keys(&state, library_id + 1)
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut matched = 0;
     let mut technical_items = Vec::<(usize, PathBuf, String, Media)>::new();
     let indexed_ids = media_snapshot(&state)
@@ -4953,6 +4962,45 @@ pub(crate) async fn scan_library_metadata_locked(
                 matched += 1;
                 continue;
             }
+            if kind == "tv" {
+                // A show whose record went missing after it matched is
+                // re-matched even on routine (assets-only) scans; the ledger
+                // keeps that recoverable state.
+                let previously_matched = tv_group_show_directory(&group_path)
+                    .and_then(|directory| {
+                        let relative = directory.strip_prefix(folder.as_path()).ok()?;
+                        Some(tv_matched_keys.contains(&relative.to_string_lossy().into_owned()))
+                    })
+                    .unwrap_or(false);
+                // TV groups are matched through the normalized show record
+                // (@rules.harbinger.metadata normalization); movies keep the
+                // sidecar/config path below.
+                match scan_tv_group(
+                    &state,
+                    &client,
+                    token,
+                    folder,
+                    &group_path,
+                    &group_title,
+                    &group,
+                    library_id + 1,
+                    sidecar_mode,
+                    assets_only,
+                    previously_matched,
+                    forced,
+                    manual,
+                )
+                .await
+                {
+                    Ok(is_matched) => {
+                        if is_matched {
+                            matched += 1;
+                        }
+                    }
+                    Err(error) => return settings_error(&error),
+                }
+                continue;
+            }
             let media_key = database_media_key(library_id + 1, &group[0].id);
             let selected = read_metadata_sidecar(&state, &media_key, &group_path);
             let stored_match = selected
@@ -4962,52 +5010,9 @@ pub(crate) async fn scan_library_metadata_locked(
                 continue;
             }
             if !forced || stored_match {
-                if let Some(mut metadata) = selected.filter(|metadata| metadata.get("id").is_some())
-                {
-                    if kind == "tv"
-                        && (metadata.get("genres").is_none()
-                            || metadata.get("content_ratings").is_none())
-                    {
-                        if let Some(token) = token {
-                            if let Some(details) =
-                                tmdb_tv_show_details(&client, token, &metadata).await
-                            {
-                                metadata = merge_tv_show_details(&metadata, &details);
-                                if sidecar_mode {
-                                    if store_metadata_sidecar(
-                                        folder,
-                                        &group_path,
-                                        &group_title,
-                                        &group[0],
-                                        &metadata,
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        return settings_error(
-                                            "Could not update TV show details in the media-folder sidecar",
-                                        );
-                                    }
-                                } else {
-                                    for media in &group {
-                                        let metadata = tv_metadata_for_media(
-                                            &metadata,
-                                            folder,
-                                            &media.path,
-                                            kind,
-                                        );
-                                        let key = database_media_key(library_id + 1, &media.id);
-                                        if !write_config_metadata(&state, &key, &metadata) {
-                                            return StatusCode::INTERNAL_SERVER_ERROR
-                                                .into_response();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if let Some(metadata) = selected.filter(|metadata| metadata.get("id").is_some()) {
                     if sidecar_mode {
-                        if (kind == "tv" || !metadata_sidecar_info_path(&group_path).is_file())
+                        if !metadata_sidecar_info_path(&group_path).is_file()
                             && store_metadata_sidecar(
                                 folder,
                                 &group_path,
@@ -5032,8 +5037,6 @@ pub(crate) async fn scan_library_metadata_locked(
                             {
                                 continue;
                             }
-                            let metadata =
-                                tv_metadata_for_media(&metadata, folder, &media.path, kind);
                             if !write_config_metadata(&state, &key, &metadata) {
                                 warn!(library = %library.name, path = %media.path.display(), "existing match could not be applied to newly found media");
                                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -5059,90 +5062,6 @@ pub(crate) async fn scan_library_metadata_locked(
                     }
 
                     matched += 1;
-                    if kind == "tv" {
-                        if let Some(token) = token {
-                            if let Err(error) = ensure_tv_season_metadata(
-                                &client,
-                                token,
-                                folder,
-                                &group,
-                                library_id + 1,
-                                &metadata,
-                                sidecar_mode,
-                                &state,
-                                false,
-                                manual,
-                            )
-                            .await
-                            {
-                                warn!(tag = "match", library = %library.name, title = %group_title, error = %error, "TV season metadata scan failed");
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let previous = read_metadata_sidecar(&state, &media_key, &group_path);
-                if let Some(metadata) = previous.filter(|metadata| metadata.get("id").is_some()) {
-                    if sidecar_mode {
-                        let representative = &group[0];
-                        if store_metadata_sidecar(
-                            folder,
-                            &group_path,
-                            &group_title,
-                            representative,
-                            &metadata,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            return settings_error(
-                                "Could not move matched metadata to the media-folder sidecar",
-                            );
-                        }
-                        if let Some(token) = token {
-                            let _ = download_tmdb_artwork(
-                                &client,
-                                token,
-                                folder,
-                                &group_path,
-                                &media_key,
-                                &metadata,
-                                &state,
-                                true,
-                            )
-                            .await;
-                        }
-                    } else {
-                        for media in &group {
-                            let metadata =
-                                tv_metadata_for_media(&metadata, folder, &media.path, kind);
-                            let key = database_media_key(library_id + 1, &media.id);
-                            if !write_config_metadata(&state, &key, &metadata) {
-                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                            }
-                        }
-                    }
-                    matched += 1;
-                    if kind == "tv" {
-                        if let Some(token) = token {
-                            if let Err(error) = ensure_tv_season_metadata(
-                                &client,
-                                token,
-                                folder,
-                                &group,
-                                library_id + 1,
-                                &metadata,
-                                sidecar_mode,
-                                &state,
-                                false,
-                                manual,
-                            )
-                            .await
-                            {
-                                warn!(tag = "match", library = %library.name, title = %group_title, error = %error, "TV season metadata scan failed");
-                            }
-                        }
-                    }
                     continue;
                 }
             }
@@ -5192,30 +5111,21 @@ pub(crate) async fn scan_library_metadata_locked(
                 info!(tag = "match", library = %library.name, title = %group_title, search = %title, result_count = results.len(), "TMDB results had no confident title match");
                 continue;
             };
-            let full_result = if kind == "tv" {
-                if let Some(details) = tmdb_tv_show_details(&client, token, result).await {
-                    merge_tv_show_details(result, &details)
-                } else {
-                    result.clone()
-                }
-            } else {
-                result.clone()
-            };
+            let full_result = result.clone();
             let result = &full_result;
             info!(tag = "match",
                 library = %library.name,
                 title = %group_title,
                 match_score,
-                matched_title = ?result.get(if kind == "tv" { "name" } else { "title" }),
+                matched_title = ?result.get("title"),
                 tmdb_id = ?result.get("id"),
                 poster_available = result.get("poster_path").and_then(serde_json::Value::as_str).is_some(),
                 "TMDB metadata matched"
             );
-            for media in &group {
-                let media_metadata = tv_metadata_for_media(result, folder, &media.path, kind);
-                if !sidecar_mode {
+            if !sidecar_mode {
+                for media in &group {
                     let media_key = database_media_key(library_id + 1, &media.id);
-                    if !write_config_metadata(&state, &media_key, &media_metadata) {
+                    if !write_config_metadata(&state, &media_key, result) {
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
                 }
@@ -5227,7 +5137,7 @@ pub(crate) async fn scan_library_metadata_locked(
                     &group_path,
                     &group_title,
                     representative,
-                    &tv_metadata_for_media(result, folder, &representative.path, kind),
+                    result,
                 )
                 .await
                 .is_err()
@@ -5236,59 +5146,24 @@ pub(crate) async fn scan_library_metadata_locked(
                         "Could not write matched metadata to the media-folder sidecar",
                     );
                 }
-                let media_key = database_media_key(library_id + 1, &representative.id);
-                if let Err(error) = download_tmdb_artwork(
-                    &client,
-                    token,
-                    folder,
-                    &group_path,
-                    &media_key,
-                    result,
-                    &state,
-                    true,
-                )
-                .await
-                {
-                    warn!(library = %library.name, title = %group_title, error = %error, "TMDB artwork download failed");
-                }
             }
-            if !sidecar_mode {
-                let representative = &group[0];
-                let media_key = database_media_key(library_id + 1, &representative.id);
-                if let Err(error) = download_tmdb_artwork(
-                    &client,
-                    token,
-                    folder,
-                    &group_path,
-                    &media_key,
-                    result,
-                    &state,
-                    true,
-                )
-                .await
-                {
-                    warn!(library = %library.name, title = %group_title, error = %error, "TMDB artwork download failed");
-                }
+            let representative = &group[0];
+            let media_key = database_media_key(library_id + 1, &representative.id);
+            if let Err(error) = download_tmdb_artwork(
+                &client,
+                token,
+                folder,
+                &group_path,
+                &media_key,
+                result,
+                &state,
+                true,
+            )
+            .await
+            {
+                warn!(library = %library.name, title = %group_title, error = %error, "TMDB artwork download failed");
             }
             matched += 1;
-            if kind == "tv" {
-                if let Err(error) = ensure_tv_season_metadata(
-                    &client,
-                    token,
-                    folder,
-                    &group,
-                    library_id + 1,
-                    result,
-                    sidecar_mode,
-                    &state,
-                    forced,
-                    manual,
-                )
-                .await
-                {
-                    warn!(tag = "match", library = %library.name, title = %group_title, error = %error, "TV season metadata scan failed");
-                }
-            }
         }
     }
     if !technical_items.is_empty() {
@@ -5317,6 +5192,289 @@ pub(crate) async fn scan_library_metadata_locked(
     Redirect::to(&format!("/settings?metadata_matched={matched}{suffix}")).into_response()
 }
 
+/// The show directory owning a scan group. TV groups key on the show folder,
+/// but a flat library makes the group path the episode file itself.
+fn tv_group_show_directory(
+    group_path: &std::path::Path,
+) -> Option<PathBuf> {
+    if group_path.is_file() {
+        group_path.parent().map(|parent| parent.to_path_buf())
+    } else {
+        Some(group_path.to_path_buf())
+    }
+}
+
+/// Give every episode file in the group its canonical fact, seeded from the
+/// filename, and reference the file from that fact. Existing facts (fetch
+/// state, provider details, user-driven values) are preserved.
+fn apply_group_episodes(record: &mut crate::harbinger::metadata_records::ShowRecord, folder: &PathBuf, group: &[Media]) {
+    for media in group {
+        let Some(info) = tv_episode_info(folder, &media.path) else {
+            continue;
+        };
+        let fact = record.ensure_episode(info.season, info.episode);
+        if fact.number_end.is_none() {
+            fact.number_end = info.episode_end;
+        }
+        if fact.title.is_none() {
+            fact.title = info.episode_title.filter(|title| !title.is_empty());
+        }
+        if !fact.files.contains(&media.id) {
+            fact.files.push(media.id.clone());
+        }
+    }
+}
+
+/// The artwork payload for a show record: `download_tmdb_artwork` only needs
+/// the two TMDB image paths the record owns.
+fn record_artwork_payload(record: &crate::harbinger::metadata_records::ShowRecord) -> serde_json::Value {
+    serde_json::json!({
+        "poster_path": record.poster_path,
+        "backdrop_path": record.backdrop_path,
+    })
+}
+
+/// Match or re-use one TV group through the normalized show record. The
+/// record is the single source of truth for the series — overall info, season
+/// descriptions, and the canonical episode list — and episode files keep
+/// only file-scoped records (@rules.dry, @rules.harbinger.no_doubles).
+/// Remember that a show folder was matched, so a show record deleted after
+/// matching is re-matched by routine scans instead of vanishing forever.
+/// The record file stays the source of truth; this ledger is only a
+/// recovery hint.
+fn mark_tv_show_matched(
+    state: &AppState,
+    section: usize,
+    show_relative: &std::path::Path,
+    title: &str,
+) {
+    let Ok(connection) = state.db.lock() else {
+        return;
+    };
+    let _ = connection.execute(
+        "INSERT INTO tv_show_identity (show_id, library_section, relative_path, title)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(library_section, relative_path)
+         DO UPDATE SET show_id = excluded.show_id, title = excluded.title",
+        rusqlite::params![
+            crate::harbinger::metadata_records::show_id_for(section, show_relative),
+            section as i64,
+            show_relative.to_string_lossy(),
+            title,
+        ],
+    );
+}
+
+/// The show folders of one section that were matched at some point (the
+/// recovery ledger behind `mark_tv_show_matched`).
+fn tv_show_matched_keys(state: &AppState, section: usize) -> std::collections::HashSet<String> {
+    let mut keys = std::collections::HashSet::new();
+    let Ok(connection) = state.db.lock() else {
+        return keys;
+    };
+    let Ok(mut statement) = connection.prepare(
+        "SELECT relative_path FROM tv_show_identity WHERE library_section = ?1",
+    ) else {
+        return keys;
+    };
+    let Ok(rows) =
+        statement.query_map([section as i64], |row| row.get::<_, String>(0))
+    else {
+        return keys;
+    };
+    keys.extend(rows.filter_map(Result::ok));
+    keys
+}
+
+async fn scan_tv_group(
+    state: &AppState,
+    client: &reqwest::Client,
+    token: Option<&str>,
+    folder: &PathBuf,
+    group_path: &std::path::Path,
+    group_title: &str,
+    group: &[Media],
+    section: usize,
+    sidecar_mode: bool,
+    assets_only: bool,
+    previously_matched: bool,
+    forced: bool,
+    manual: bool,
+) -> Result<bool, String> {
+    use crate::harbinger::metadata_records::{
+        read_show_record, show_id_for, write_show_record, ShowRecord,
+    };
+    let Some(show_directory) = tv_group_show_directory(group_path) else {
+        return Ok(false);
+    };
+    let Ok(show_relative) = show_directory.strip_prefix(folder.as_path()) else {
+        return Ok(false);
+    };
+    let mut record = read_show_record(state, section, folder, &show_directory)
+        .unwrap_or_else(|| ShowRecord::new(show_id_for(section, show_relative), group_title.to_owned()));
+    let stored_match = record.tmdb_id.is_some();
+    if assets_only && !stored_match {
+        // Never-matched shows stay skipped so routine scans never flood TMDB
+        // with unmatched noise. A show whose record went missing after it
+        // matched (the recovery ledger) is re-matched instead: the state of
+        // things must be recoverable, not vanish forever.
+        if !previously_matched {
+            return Ok(false);
+        }
+        if token.is_none() {
+            return Ok(false);
+        }
+        info!(library_title = %group_title, "re-matching a show whose record is missing");
+    }
+    if stored_match {
+        // Keep the record's facts aligned with the files on disk, then
+        // refresh provider details, artwork, and season/episode facts.
+        apply_group_episodes(&mut record, folder, group);
+        if let Some(token) = token {
+            if record.genres.is_empty() || record.content_rating.is_none() {
+                let payload = serde_json::json!({ "id": record.tmdb_id });
+                if let Some(details) = tmdb_tv_show_details(client, token, &payload).await {
+                    record.apply_tmdb_show(&details);
+                }
+            }
+        }
+        write_show_record(state, section, folder, &show_directory, &record)
+            .map_err(|error| format!("Could not save the show record: {error}"))?;
+        mark_tv_show_matched(state, section, show_relative, &record.title);
+        if let Some(token) = token {
+            let media_key = database_media_key(section, &group[0].id);
+            if let Err(error) = download_tmdb_artwork(
+                client,
+                token,
+                folder,
+                group_path,
+                &media_key,
+                &record_artwork_payload(&record),
+                state,
+                false,
+            )
+            .await
+            {
+                warn!(library_title = %group_title, error = %error, "TMDB artwork refresh failed");
+            }
+            if let Err(error) = ensure_tv_season_metadata(
+                state,
+                client,
+                token,
+                folder,
+                &show_directory,
+                group,
+                section,
+                &mut record,
+                sidecar_mode,
+                false,
+                manual,
+            )
+            .await
+            {
+                warn!(library_title = %group_title, error = %error, "TV season metadata scan failed");
+            }
+        }
+        return Ok(true);
+    }
+    let Some(token) = token else {
+        warn!(tag = "match", library_title = %group_title, "metadata matching skipped because no TMDB bearer token is configured");
+        return Err(
+            "Add a TMDB bearer token before matching media without stored metadata".to_owned(),
+        );
+    };
+    let title = metadata_search_title(group_title);
+    info!(tag = "match", library_title = %group_title, media_kind = "tv", "TMDB metadata search started");
+    let response = client
+        .get(endpoint("https://api.themoviedb.org/3/search/tv"))
+        .bearer_auth(token)
+        .query(&[
+            ("query", title.as_str()),
+            ("include_adult", "false"),
+            ("language", "en-US"),
+        ])
+        .send()
+        .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            warn!(tag = "match", library_title = %group_title, error = %error, "TMDB metadata search request failed");
+            return Ok(false);
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        warn!(tag = "match", library_title = %group_title, status = status.as_u16(), "TMDB metadata search returned an error status");
+        return Ok(false);
+    }
+    let payload = match response.json::<serde_json::Value>().await {
+        Ok(payload) => payload,
+        Err(error) => {
+            warn!(tag = "match", library_title = %group_title, error = %error, "TMDB metadata response could not be parsed");
+            return Ok(false);
+        }
+    };
+    let Some(results) = payload.get("results").and_then(serde_json::Value::as_array) else {
+        info!(tag = "match", library_title = %group_title, search = %title, "TMDB metadata search returned no results");
+        return Ok(false);
+    };
+    let Some((result, match_score)) = best_metadata_result(results, group_title, "tv") else {
+        info!(tag = "match", library_title = %group_title, search = %title, result_count = results.len(), "TMDB results had no confident title match");
+        return Ok(false);
+    };
+    let full_result = if let Some(details) = tmdb_tv_show_details(client, token, result).await {
+        merge_tv_show_details(result, &details)
+    } else {
+        result.clone()
+    };
+    info!(tag = "match",
+        library_title = %group_title,
+        match_score,
+        matched_title = ?full_result.get("name"),
+        tmdb_id = ?full_result.get("id"),
+        poster_available = full_result.get("poster_path").and_then(serde_json::Value::as_str).is_some(),
+        "TMDB metadata matched"
+    );
+    record.apply_tmdb_show(&full_result);
+    apply_group_episodes(&mut record, folder, group);
+    write_show_record(state, section, folder, &show_directory, &record)
+        .map_err(|error| format!("Could not save the matched show record: {error}"))?;
+    mark_tv_show_matched(state, section, show_relative, &record.title);
+    let media_key = database_media_key(section, &group[0].id);
+    if let Err(error) = download_tmdb_artwork(
+        client,
+        token,
+        folder,
+        group_path,
+        &media_key,
+        &full_result,
+        state,
+        true,
+    )
+    .await
+    {
+        warn!(library_title = %group_title, error = %error, "TMDB artwork download failed");
+    }
+    if let Err(error) = ensure_tv_season_metadata(
+        state,
+        client,
+        token,
+        folder,
+        &show_directory,
+        group,
+        section,
+        &mut record,
+        sidecar_mode,
+        forced,
+        manual,
+    )
+    .await
+    {
+        warn!(tag = "match", library_title = %group_title, error = %error, "TV season metadata scan failed");
+    }
+    Ok(true)
+}
+
 async fn refresh_matched_metadata(
     state: &AppState,
     client: &reqwest::Client,
@@ -5330,6 +5488,21 @@ async fn refresh_matched_metadata(
     sidecar_mode: bool,
     manual: bool,
 ) -> Result<(), String> {
+    if kind == "tv" {
+        return refresh_tv_matched_metadata(
+            state,
+            client,
+            token,
+            folder,
+            group_path,
+            group_title,
+            group,
+            library_id + 1,
+            sidecar_mode,
+            manual,
+        )
+        .await;
+    }
     let media_key = database_media_key(library_id + 1, &group[0].id);
     let metadata = read_metadata_sidecar(state, &media_key, group_path)
         .filter(|metadata| {
@@ -5341,11 +5514,7 @@ async fn refresh_matched_metadata(
         .ok_or_else(|| "Refresh requires an existing metadata match".to_owned())?;
     let token =
         token.ok_or_else(|| "Add a TMDB bearer token before refreshing metadata".to_owned())?;
-    let details = if kind == "tv" {
-        tmdb_tv_show_details(client, token, &metadata)
-            .await
-            .ok_or_else(|| "Could not refresh the matched TV show from TMDB".to_owned())?
-    } else {
+    let details = {
         let id = metadata["id"].as_i64().unwrap_or_default();
         let response = client
             .get(endpoint(&format!("https://api.themoviedb.org/3/movie/{id}")).as_str())
@@ -5374,9 +5543,8 @@ async fn refresh_matched_metadata(
             .map_err(|_| "Could not save refreshed metadata sidecar".to_owned())?;
     } else {
         for media in group {
-            let item_metadata = tv_metadata_for_media(&refreshed, folder, &media.path, kind);
             let key = database_media_key(library_id + 1, &media.id);
-            if !write_config_metadata(state, &key, &item_metadata) {
+            if !write_config_metadata(state, &key, &refreshed) {
                 return Err("Could not save refreshed metadata".to_owned());
             }
         }
@@ -5388,23 +5556,76 @@ async fn refresh_matched_metadata(
     {
         warn!(title = %group_title, error = %error, "TMDB artwork refresh failed");
     }
-    if kind == "tv" {
-        if let Err(error) = ensure_tv_season_metadata(
-            client,
-            token,
-            folder,
-            group,
-            library_id + 1,
-            &refreshed,
-            sidecar_mode,
-            state,
-            true,
-            manual,
-        )
+    Ok(())
+}
+
+/// Refresh one matched TV show through its record: re-fetch the TMDB
+/// details, apply them to the single source of truth, and refresh artwork
+/// and season/episode facts.
+async fn refresh_tv_matched_metadata(
+    state: &AppState,
+    client: &reqwest::Client,
+    token: Option<&str>,
+    folder: &PathBuf,
+    group_path: &std::path::Path,
+    group_title: &str,
+    group: &[Media],
+    section: usize,
+    sidecar_mode: bool,
+    manual: bool,
+) -> Result<(), String> {
+    use crate::harbinger::metadata_records::{read_show_record, write_show_record};
+    let Some(show_directory) = tv_group_show_directory(group_path) else {
+        return Err("Refresh requires an existing metadata match".to_owned());
+    };
+    let Some(mut record) = read_show_record(state, section, folder, &show_directory)
+        .filter(|record| record.tmdb_id.is_some())
+    else {
+        return Err("Refresh requires an existing metadata match".to_owned());
+    };
+    let token =
+        token.ok_or_else(|| "Add a TMDB bearer token before refreshing metadata".to_owned())?;
+    let details = tmdb_tv_show_details(client, token, &record.to_metadata_json())
         .await
-        {
-            warn!(title = %group_title, error = %error, "TV season metadata refresh failed");
-        }
+        .ok_or_else(|| "Could not refresh the matched TV show from TMDB".to_owned())?;
+    if details.get("id").and_then(serde_json::Value::as_i64) != record.tmdb_id {
+        return Err("TMDB returned details for a different match".to_owned());
+    }
+    record.apply_tmdb_show(&details);
+    apply_group_episodes(&mut record, folder, group);
+    write_show_record(state, section, folder, &show_directory, &record)
+        .map_err(|_| "Could not save refreshed metadata".to_owned())?;
+    let media_key = database_media_key(section, &group[0].id);
+    if let Err(error) = download_tmdb_artwork(
+        client,
+        token,
+        folder,
+        group_path,
+        &media_key,
+        &record_artwork_payload(&record),
+        state,
+        true,
+    )
+    .await
+    {
+        warn!(title = %group_title, error = %error, "TMDB artwork refresh failed");
+    }
+    if let Err(error) = ensure_tv_season_metadata(
+        state,
+        client,
+        token,
+        folder,
+        &show_directory,
+        group,
+        section,
+        &mut record,
+        sidecar_mode,
+        true,
+        manual,
+    )
+    .await
+    {
+        warn!(title = %group_title, error = %error, "TV season metadata refresh failed");
     }
     Ok(())
 }
@@ -5602,28 +5823,30 @@ fn read_config_info(state: &AppState, media_key: &str) -> Option<serde_json::Val
 
 fn sidecar_media_info(state: &AppState, media: &Media) -> Option<serde_json::Value> {
     let (section, library) = media_library(state, media)?;
-    let media_key = database_media_key(section, &media.id);
     let root = library
         .folders
         .iter()
         .find(|folder| media.path.starts_with(folder))?;
+    if library.kind == "tv" {
+        // TV episode records own the file-scoped technical data; there is no
+        // sidecar fallback chain to walk.
+        return crate::harbinger::metadata_records::read_episode_record(state, section, root, media)
+            .and_then(|record| record.technical)
+            .filter(|technical| !technical.is_null());
+    }
+    let media_key = database_media_key(section, &media.id);
     let group_path = metadata_group_path(root, &media.path, &library.kind);
     let config_info = read_config_info(state, &media_key);
     let group_info = read_info_file(&metadata_sidecar_info_path(&group_path));
-    let episode_info =
-        tv_episode_sidecar_metadata_path(root, media).and_then(|path| read_info_file(&path));
     let media_info = media
         .path
         .parent()
         .and_then(|directory| read_info_file(&directory.join(".hbgr/data.json")));
-    let config_mode = state
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "config");
+    let config_mode = metadata_records::config_mode(state);
     let candidates = if config_mode {
-        vec![config_info, episode_info, group_info, media_info]
+        vec![config_info, group_info, media_info]
     } else {
-        vec![episode_info, media_info, group_info, config_info]
+        vec![media_info, group_info, config_info]
     };
     candidates
         .into_iter()
@@ -5683,19 +5906,46 @@ async fn persist_media_technical_info(
     let technical = inspect_media(&media.path)
         .await
         .ok_or_else(|| format!("Could not inspect {}", media.path.display()))?;
-    let config_mode = state
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "config");
-    let path = if config_mode {
-        config_metadata_sidecar_path(state, &database_media_key(section, &media.id))
-    } else if kind == "tv" {
-        tv_episode_sidecar_metadata_path(root, media).ok_or_else(|| {
-            format!(
+    if kind == "tv" {
+        // TV episodes carry only file-scoped facts: the probe result lands in
+        // the episode record, never in an echo of the show metadata.
+        use crate::harbinger::metadata_records::{
+            read_episode_record, show_directory_for_media, show_id_for, write_episode_record,
+            EpisodeRecord, RECORD_VERSION,
+        };
+        let Some(info) = tv_episode_info(root, &media.path) else {
+            return Err(format!(
+                "Could not parse episode info for {}",
+                media.path.display()
+            ));
+        };
+        let Some(show_directory) = show_directory_for_media(root, &media.path) else {
+            return Err(format!(
                 "Could not build episode technical path for {}",
                 media.path.display()
-            )
-        })?
+            ));
+        };
+        let show_relative = show_directory
+            .strip_prefix(root)
+            .map_err(|_| format!("Episode is outside its library root: {}", media.path.display()))?
+            .to_path_buf();
+        let mut record =
+            read_episode_record(state, section, root, media).unwrap_or(EpisodeRecord {
+                version: RECORD_VERSION,
+                show_id: show_id_for(section, &show_relative),
+                season: info.season,
+                number: info.episode,
+                overrides: None,
+                technical: None,
+            });
+        record.technical = Some(technical.clone());
+        write_episode_record(state, section, root, media, &record)
+            .map_err(|error| format!("Could not save technical metadata: {error}"))?;
+        store_media_info(state, media, technical);
+        return Ok(true);
+    }
+    let path = if metadata_records::config_mode(state) {
+        config_metadata_sidecar_path(state, &database_media_key(section, &media.id))
     } else {
         metadata_sidecar_info_path(&metadata_group_path(root, &media.path, kind))
     };
@@ -5915,50 +6165,6 @@ fn merge_tv_show_details(
         target.extend(details.clone());
     }
     metadata
-}
-
-fn tv_metadata_for_media(
-    metadata: &serde_json::Value,
-    root: &PathBuf,
-    media: &std::path::Path,
-    kind: &str,
-) -> serde_json::Value {
-    if kind != "tv" {
-        return metadata.clone();
-    }
-    let mut enriched = metadata.clone();
-    let Some(object) = enriched.as_object_mut() else {
-        return enriched;
-    };
-    for key in [
-        "mplex_season",
-        "mplex_episode",
-        "mplex_episode_end",
-        "mplex_episode_title",
-    ] {
-        object.remove(key);
-    }
-    let Some(episode) = tv_episode_info(root, media) else {
-        return enriched;
-    };
-    object.insert(
-        "mplex_season".to_owned(),
-        serde_json::Value::from(episode.season),
-    );
-    object.insert(
-        "mplex_episode".to_owned(),
-        serde_json::Value::from(episode.episode),
-    );
-    if let Some(end) = episode.episode_end {
-        object.insert("mplex_episode_end".to_owned(), serde_json::Value::from(end));
-    }
-    if let Some(title) = episode.episode_title {
-        object.insert(
-            "mplex_episode_title".to_owned(),
-            serde_json::Value::from(title),
-        );
-    }
-    enriched
 }
 
 pub(crate) fn tv_episode_info(root: &PathBuf, media: &std::path::Path) -> Option<TvEpisodeInfo> {
@@ -6264,14 +6470,6 @@ struct MediaInfo {
     technical: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     show_id: Option<String>,
-}
-
-#[derive(Serialize)]
-struct SeasonInfo {
-    title: String,
-    description: String,
-    season: u32,
-    metadata_json: serde_json::Value,
 }
 
 pub(crate) async fn inspect_media(path: &std::path::Path) -> Option<serde_json::Value> {
@@ -7269,67 +7467,38 @@ async fn download_tmdb_artwork(
     Ok(())
 }
 
-async fn download_tmdb_season_artwork(
+/// The season poster beside the season directory (media mode only — the
+/// season description itself lives in the show record). Uses the poster path
+/// the season fetch already stored, so no extra TMDB request is made.
+async fn download_tmdb_season_cover(
     client: &reqwest::Client,
     token: &str,
     season_directory: &std::path::Path,
-    show_metadata: &serde_json::Value,
-    season: u32,
+    poster_path: Option<&str>,
     replace_existing: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if !replace_existing
-        && read_sidecar_info(season_directory)
-            .await
-            .and_then(|info| info.get("metadata_json").cloned())
-            .is_some_and(|metadata| metadata.is_object())
-    {
-        return Ok(());
-    }
-
-    let Some(show_id) = show_metadata.get("id").and_then(|value| value.as_i64()) else {
-        return Ok(());
-    };
-    let response = client
-        .get(
-            endpoint(&format!(
-                "https://api.themoviedb.org/3/tv/{show_id}/season/{season}"
-            ))
-            .as_str()
-        )
-        .bearer_auth(token)
-        .query(&[("language", "en-US")])
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        return Ok(());
-    }
-    let metadata = response.json::<serde_json::Value>().await?;
+) -> Result<(), String> {
     let artwork = season_directory.join(".hbgr");
-    tokio::fs::create_dir_all(&artwork).await?;
-    let info = SeasonInfo {
-        title: format!("Season {season:02}"),
-        description: json_string(&metadata, "overview"),
-        season,
-        metadata_json: metadata.clone(),
-    };
-    tokio::fs::write(
-        artwork.join("data.json"),
-        serde_json::to_string_pretty(&info)?,
-    )
-    .await?;
-    let Some(path) = metadata.get("poster_path").and_then(|value| value.as_str()) else {
+    if !replace_existing && artwork.join("cover.jpg").is_file() {
+        return Ok(());
+    }
+    let Some(path) = poster_path.filter(|path| !path.is_empty()) else {
         return Ok(());
     };
     let image = client
         .get(endpoint(&format!("https://image.tmdb.org/t/p/w780{path}")))
         .bearer_auth(token)
         .send()
-        .await?;
+        .await
+        .map_err(|error| error.to_string())?;
     if !image.status().is_success() {
         return Ok(());
     }
-    let local = artwork.join("cover.jpg");
-    tokio::fs::write(&local, image.bytes().await?).await?;
+    tokio::fs::create_dir_all(&artwork)
+        .await
+        .map_err(|error| error.to_string())?;
+    tokio::fs::write(artwork.join("cover.jpg"), image.bytes().await.map_err(|error| error.to_string())?)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -7344,21 +7513,19 @@ fn season_404_attempts() -> &'static Mutex<HashMap<(i64, u32), u32>> {
     SEASON_404_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-async fn download_tmdb_season_metadata(
+/// Fetch one season's own info (description, air date, episode count, poster
+/// path) into the show record. A 404 season is retried under the same bounded
+/// budget as before and is not marked fetched.
+async fn fetch_tv_season_details(
     client: &reqwest::Client,
     token: &str,
-    folder: &PathBuf,
-    show_metadata: &serde_json::Value,
+    show_id: i64,
     season: u32,
+    record: &mut crate::harbinger::metadata_records::ShowRecord,
+    folder: &PathBuf,
     episodes: &[&Media],
-    library_key: usize,
-    state: &AppState,
-    replace_existing: bool,
     manual: bool,
-) -> Result<(), String> {
-    let Some(show_id) = show_metadata.get("id").and_then(serde_json::Value::as_i64) else {
-        return Ok(());
-    };
+) -> Result<bool, String> {
     // A 404 season (the matched TMDB entry has no such season) is retried a
     // bounded number of times — the season may be added to TMDB later — then
     // the lookups stop for the life of the process: a restart or a manual
@@ -7376,25 +7543,14 @@ async fn download_tmdb_season_metadata(
         .is_some_and(|attempts| attempts >= SEASON_404_MAX_ATTEMPTS)
     {
         // Budget exhausted: stay quiet until a restart or manual scan.
-        return Ok(());
-    }
-    // Skip seasons already resolved (fetched) so routine scans make no
-    // repeated season requests.
-    let season_resolved = |media: &&Media| {
-        read_config_metadata(state, &database_media_key(library_key, &media.id))
-            .and_then(|metadata| metadata.get("mplex_season_metadata_fetched").cloned())
-            .and_then(|value| value.as_bool())
-            == Some(true)
-    };
-    if !replace_existing && episodes.iter().all(season_resolved) {
-        return Ok(());
+        return Ok(false);
     }
     let response = client
         .get(
             endpoint(&format!(
                 "https://api.themoviedb.org/3/tv/{show_id}/season/{season}"
             ))
-            .as_str()
+            .as_str(),
         )
         .bearer_auth(token)
         .query(&[("language", "en-US")])
@@ -7409,7 +7565,6 @@ async fn download_tmdb_season_metadata(
                     attempts.insert(season_key, 1);
                 }
                 warn!(
-                    tag = "match",
                     show_id,
                     season,
                     attempt = 1,
@@ -7428,7 +7583,6 @@ async fn download_tmdb_season_metadata(
                     .unwrap_or(1);
                 if attempt >= SEASON_404_MAX_ATTEMPTS {
                     info!(
-                        tag = "match",
                         show_id,
                         season,
                         attempts = attempt,
@@ -7436,7 +7590,6 @@ async fn download_tmdb_season_metadata(
                     );
                 } else {
                     warn!(
-                        tag = "match",
                         show_id,
                         season,
                         attempt,
@@ -7446,7 +7599,7 @@ async fn download_tmdb_season_metadata(
                 }
             }
             // The scan keeps going; only this season is skipped.
-            return Ok(());
+            return Ok(false);
         }
         return Err(format!(
             "TMDB returned {} for season {season}",
@@ -7460,108 +7613,123 @@ async fn download_tmdb_season_metadata(
         .json::<serde_json::Value>()
         .await
         .map_err(|error| format!("TMDB returned invalid details for season {season}: {error}"))?;
-    for media in episodes {
-        let key = database_media_key(library_key, &media.id);
-        let metadata = read_config_metadata(state, &key)
-            .unwrap_or_else(|| tv_metadata_for_media(show_metadata, folder, &media.path, "tv"));
-        let metadata = tv_metadata_with_season_details(
-            &metadata,
-            &season_metadata,
-            tv_episode_info(folder, &media.path).map(|episode| episode.episode),
-        );
-        if !write_config_metadata(state, &key, &metadata) {
-            return Err(format!(
-                "Could not save season {season} details for {}",
-                media.path.display()
-            ));
+    let season_record = record.ensure_season(season);
+    season_record.overview = json_string(&season_metadata, "overview");
+    season_record.air_date = season_metadata
+        .get("air_date")
+        .and_then(serde_json::Value::as_str)
+        .filter(|date| !date.is_empty())
+        .map(str::to_owned);
+    season_record.episode_count = season_metadata
+        .get("episode_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| {
+            season_metadata
+                .get("episodes")
+                .and_then(serde_json::Value::as_array)
+                .map(|episodes| episodes.len() as u64)
+                .unwrap_or_default()
+        }) as u32;
+    season_record.poster_path = season_metadata
+        .get("poster_path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned);
+    season_record.fetched = true;
+    // The season response already lists every episode of the season. Seed the
+    // canonical facts for files whose coordinates are explicit (`SxxExx` or a
+    // season folder), so those episodes never need their own request.
+    // Absolute-numbered files keep per-episode fetches: their filename
+    // coordinates do not match TMDB's episode numbers.
+    if let Some(list) = season_metadata
+        .get("episodes")
+        .and_then(serde_json::Value::as_array)
+    {
+        for media in episodes {
+            let Some(info) = tv_episode_info(folder, &media.path) else {
+                continue;
+            };
+            if info.season != season || !tv_episode_has_explicit_season(folder, &media.path) {
+                continue;
+            }
+            let Some(entry) = list.iter().find(|entry| {
+                entry
+                    .get("episode_number")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(info.episode as u64)
+            }) else {
+                continue;
+            };
+            let fact = record.ensure_episode(info.season, info.episode);
+            if let Some(name) = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+            {
+                fact.title = Some(name.to_owned());
+            }
+            if let Some(overview) = entry
+                .get("overview")
+                .and_then(serde_json::Value::as_str)
+                .filter(|overview| !overview.is_empty())
+            {
+                fact.overview = Some(overview.to_owned());
+            }
+            fact.air_date = entry
+                .get("air_date")
+                .and_then(serde_json::Value::as_str)
+                .filter(|date| !date.is_empty())
+                .map(str::to_owned);
+            fact.runtime = entry
+                .get("runtime")
+                .or_else(|| entry.get("episode_run_time"))
+                .and_then(serde_json::Value::as_u64);
+            fact.still_path = entry
+                .get("still_path")
+                .and_then(serde_json::Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned);
+            fact.fetched = true;
+            fact.not_found = false;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
-fn tv_metadata_with_episode_details(
-    metadata: &serde_json::Value,
-    episode_metadata: &serde_json::Value,
-) -> serde_json::Value {
-    let mut metadata = metadata.clone();
-    if let Some(object) = metadata.as_object_mut() {
-        object.insert(
-            "mplex_episode_metadata".to_owned(),
-            episode_metadata.clone(),
-        );
-        object.insert(
-            "mplex_episode_details_fetched".to_owned(),
-            serde_json::Value::Bool(true),
-        );
-    }
-    metadata
+
+fn tv_episode_has_explicit_season(root: &std::path::Path, media: &std::path::Path) -> bool {
+    let season_in_name = media
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(tv_episode_marker)
+        .is_some_and(|(season, ..)| season.is_some());
+    season_in_name || media_has_season_directory(root, media)
 }
 
-fn tmdb_season_episode_count(show_metadata: &serde_json::Value, season: u32) -> Option<u32> {
-    let seasons = show_metadata
-        .get("seasons")
-        .or_else(|| {
-            show_metadata
-                .get("metadata_json")
-                .and_then(|metadata| metadata.get("seasons"))
-        })
-        .and_then(serde_json::Value::as_array)?;
-    seasons
-        .iter()
-        .find(|entry| {
-            entry
-                .get("season_number")
-                .and_then(serde_json::Value::as_u64)
-                == Some(season as u64)
-        })
-        .and_then(|entry| entry.get("episode_count"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|count| u32::try_from(count).ok())
-}
-
-fn tmdb_episode_details_not_found(metadata: &serde_json::Value) -> bool {
-    metadata
-        .get("mplex_episode_details_not_found")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
+/// How many episodes TMDB lists for one season of the matched show.
+fn tmdb_season_episode_count(record: &crate::harbinger::metadata_records::ShowRecord, season: u32) -> Option<u32> {
+    record
+        .season_record(season)
+        .map(|season| season.episode_count)
+        .filter(|count| *count > 0)
 }
 
 /// Map an implicit absolute episode number (no `SxxExx` and no season folder,
 /// as many anime libraries use) onto TMDB's season/episode coordinates using
-/// the matched show's per-season episode counts. An explicit season marker
+/// the show record's per-season episode counts. An explicit season marker
 /// always wins over this mapping.
 fn tmdb_season_episode_for_absolute(
-    show_metadata: &serde_json::Value,
+    record: &crate::harbinger::metadata_records::ShowRecord,
     absolute: u32,
 ) -> Option<(u32, u32)> {
     if absolute == 0 {
         return None;
     }
-    let seasons = show_metadata
-        .get("seasons")
-        .or_else(|| {
-            show_metadata
-                .get("metadata_json")
-                .and_then(|metadata| metadata.get("seasons"))
-        })
-        .and_then(serde_json::Value::as_array)?;
-    let mut counts = seasons
+    let mut counts = record
+        .seasons
         .iter()
-        .filter_map(|season| {
-            let number = season
-                .get("season_number")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|number| u32::try_from(number).ok())?;
-            if number == 0 {
-                return None;
-            }
-            let count = season
-                .get("episode_count")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|count| u32::try_from(count).ok())
-                .filter(|count| *count > 0)?;
-            Some((number, count))
-        })
+        .filter(|season| season.number != 0 && season.episode_count > 0)
+        .map(|season| (season.number, season.episode_count))
         .collect::<Vec<_>>();
     counts.sort_by_key(|(number, _)| *number);
     let mut remaining = absolute;
@@ -7574,24 +7742,16 @@ fn tmdb_season_episode_for_absolute(
     None
 }
 
-fn tv_episode_has_explicit_season(root: &std::path::Path, media: &std::path::Path) -> bool {
-    let season_in_name = media
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .and_then(tv_episode_marker)
-        .is_some_and(|(season, ..)| season.is_some());
-    season_in_name || media_has_season_directory(root, media)
-}
-
+/// The TMDB season/episode coordinates to request for one episode file.
 fn tmdb_episode_coordinates(
-    show_metadata: &serde_json::Value,
+    record: &crate::harbinger::metadata_records::ShowRecord,
     root: &std::path::Path,
     media: &std::path::Path,
     episode: &TvEpisodeInfo,
 ) -> (u32, u32) {
     if !tv_episode_has_explicit_season(root, media) {
         if let Some((season, number)) =
-            tmdb_season_episode_for_absolute(show_metadata, episode.episode)
+            tmdb_season_episode_for_absolute(record, episode.episode)
         {
             return (season, number);
         }
@@ -7599,74 +7759,8 @@ fn tmdb_episode_coordinates(
     (episode.season, episode.episode)
 }
 
-fn tmdb_episode_request_needed(
-    show_metadata: &serde_json::Value,
-    season: u32,
-    episode: u32,
-    stored_metadata: Option<&serde_json::Value>,
-    replace_existing: bool,
-) -> bool {
-    if tmdb_season_episode_count(show_metadata, season).is_some_and(|count| episode > count) {
-        return false;
-    }
-    if !replace_existing
-        && stored_metadata.is_some_and(|metadata| tmdb_episode_details_not_found(metadata))
-    {
-        return false;
-    }
-    true
-}
-
-fn tmdb_episode_not_found_metadata() -> serde_json::Value {
-    serde_json::json!({ "mplex_episode_details_not_found": true })
-}
-
-fn write_tv_episode_sidecar_metadata(
-    root: &std::path::Path,
-    media: &Media,
-    metadata: &serde_json::Value,
-) -> Result<(), String> {
-    let metadata_path = tv_episode_sidecar_metadata_path(root, media).ok_or_else(|| {
-        format!(
-            "Could not build episode metadata path for {}",
-            media.path.display()
-        )
-    })?;
-    let Some(directory) = metadata_path.parent() else {
-        return Err(format!(
-            "Could not build episode metadata directory for {}",
-            media.path.display()
-        ));
-    };
-    std::fs::create_dir_all(directory)
-        .map_err(|error| format!("Could not create episode metadata directory: {error}"))?;
-    let technical = read_info_file(&metadata_path)
-        .and_then(|info| info.get("technical").cloned())
-        .filter(|technical| !technical.is_null());
-    let mut value = metadata.clone();
-    if let (Some(object), Some(technical)) = (value.as_object_mut(), technical) {
-        object.insert("technical".to_owned(), technical);
-    }
-    std::fs::write(
-        &metadata_path,
-        serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| format!("Could not save episode metadata: {error}"))
-}
-
 fn tv_episode_cache_stem(episode: &TvEpisodeInfo) -> String {
     format!("s{:02}e{:02}", episode.season, episode.episode)
-}
-
-fn tv_episode_sidecar_metadata_path(root: &std::path::Path, media: &Media) -> Option<PathBuf> {
-    let episode = tv_episode_info(&root.to_path_buf(), &media.path)?;
-    Some(
-        media
-            .path
-            .parent()?
-            .join(".hbgr/episodes")
-            .join(format!("{}.json", tv_episode_cache_stem(&episode))),
-    )
 }
 
 fn tv_episode_artwork_path(
@@ -7695,346 +7789,346 @@ fn tv_episode_artwork_path(
     }
 }
 
-pub(crate) fn read_tv_episode_sidecar_metadata(
-    root: &std::path::Path,
-    media: &Media,
-) -> Option<serde_json::Value> {
-    let path = tv_episode_sidecar_metadata_path(root, media)?;
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+/// Whether one episode file needs a TMDB details request: the episode must
+/// exist within its TMDB season's known range, and a fetched or cached-404
+/// episode is not re-requested unless the caller forces a refresh. A missing
+/// still is fetched straight from the stored still path — it never needs a
+/// details request.
+fn tv_episode_request_needed(
+    record: &crate::harbinger::metadata_records::ShowRecord,
+    tmdb_season: u32,
+    tmdb_episode: u32,
+    fact: &crate::harbinger::metadata_records::EpisodeFact,
+    replace_existing: bool,
+) -> bool {
+    if tmdb_season_episode_count(record, tmdb_season).is_some_and(|count| tmdb_episode > count) {
+        return false;
+    }
+    if !replace_existing && (fact.not_found || fact.fetched) {
+        return false;
+    }
+    true
 }
 
-async fn download_tmdb_episode_metadata(
+/// Download one episode's TMDB still to its file-scoped artwork path. Image
+/// request failures are non-fatal (logged); storage failures propagate.
+async fn download_episode_still(
+    state: &AppState,
     client: &reqwest::Client,
     token: &str,
-    show_metadata: &serde_json::Value,
-    root: &std::path::Path,
-    episodes: &[&Media],
-    library_key: usize,
-    state: &AppState,
+    show_id: i64,
+    info: &TvEpisodeInfo,
+    folder: &PathBuf,
+    media: &Media,
+    section: usize,
     sidecar_mode: bool,
     replace_existing: bool,
+    still_path: &str,
 ) -> Result<(), String> {
-    let Some(show_id) = show_metadata.get("id").and_then(serde_json::Value::as_i64) else {
+    let Some(artwork_path) = tv_episode_artwork_path(state, section, folder, media, sidecar_mode)
+    else {
         return Ok(());
     };
-    for media in episodes {
-        let Some(episode) = tv_episode_info(&root.to_path_buf(), &media.path) else {
-            continue;
-        };
-        let (tmdb_season, tmdb_episode) =
-            tmdb_episode_coordinates(show_metadata, root, &media.path, &episode);
-        let media_key = database_media_key(library_key, &media.id);
-        let stored_metadata = if sidecar_mode {
-            read_tv_episode_sidecar_metadata(root, media)
-        } else {
-            read_config_metadata(state, &media_key)
-        };
-        let cached_episode_metadata = if sidecar_mode {
-            stored_metadata.clone()
-        } else {
-            stored_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("mplex_episode_metadata").cloned())
-        };
-        let details_cached = if sidecar_mode {
-            cached_episode_metadata.is_some()
-        } else {
-            stored_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("mplex_episode_details_fetched").cloned())
-                .and_then(|value| value.as_bool())
-                == Some(true)
-        };
-        if !tmdb_episode_request_needed(
-            show_metadata,
-            tmdb_season,
-            tmdb_episode,
-            stored_metadata.as_ref(),
-            replace_existing,
-        ) {
-            debug!(
-                show_id,
-                season = episode.season,
-                episode = episode.episode,
-                tmdb_season,
-                tmdb_episode,
-                "TMDB episode details request skipped"
-            );
-            continue;
-        }
-        let artwork_cached = tv_episode_artwork_path(state, library_key, root, media, sidecar_mode)
-            .is_some_and(|path| path.is_file());
-        let no_episode_still = cached_episode_metadata.as_ref().is_some_and(|metadata| {
-            metadata
-                .get("still_path")
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(str::is_empty)
-        });
-        if details_cached && !replace_existing && (no_episode_still || artwork_cached) {
-            continue;
-        }
-        let response = match client
-            .get(
-                endpoint(&format!(
-                    "https://api.themoviedb.org/3/tv/{show_id}/season/{tmdb_season}/episode/{tmdb_episode}"
-                ))
-                .as_str(),
-            )
-            .bearer_auth(token)
-            .query(&[("language", "en-US")])
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => response,
-            Ok(response) => {
-                let status = response.status();
-                warn!(
-                    show_id,
-                    season = episode.season,
-                    episode = episode.episode,
-                    status = status.as_u16(),
-                    "TMDB episode details request returned an error status"
-                );
-                if status == reqwest::StatusCode::NOT_FOUND {
-                    let cached = if sidecar_mode {
-                        write_tv_episode_sidecar_metadata(
-                            root,
-                            media,
-                            &tmdb_episode_not_found_metadata(),
-                        )
-                    } else {
-                        let mut metadata = stored_metadata.clone().unwrap_or_else(|| {
-                            tv_metadata_for_media(
-                                show_metadata,
-                                &root.to_path_buf(),
-                                &media.path,
-                                "tv",
-                            )
-                        });
-                        if let Some(object) = metadata.as_object_mut() {
-                            object.insert(
-                                "mplex_episode_details_not_found".to_owned(),
-                                serde_json::Value::Bool(true),
-                            );
-                        }
-                        if write_config_metadata(state, &media_key, &metadata) {
-                            Ok(())
-                        } else {
-                            Err(format!(
-                                "Could not save episode metadata for {}",
-                                media.path.display()
-                            ))
-                        }
-                    };
-                    if let Err(error) = cached {
-                        warn!(show_id, season = episode.season, episode = episode.episode, error = %error, "Could not cache TMDB episode 404");
-                    }
-                }
-                continue;
-            }
-            Err(error) => {
-                warn!(show_id, season = episode.season, episode = episode.episode, error = %error, "TMDB episode details request failed");
-                continue;
-            }
-        };
-        let episode_metadata = match response.json::<serde_json::Value>().await {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                warn!(show_id, season = episode.season, episode = episode.episode, error = %error, "TMDB episode details response was invalid");
-                continue;
-            }
-        };
-        let matches_requested_episode = episode_metadata
-            .get("season_number")
-            .and_then(serde_json::Value::as_u64)
-            .is_none_or(|season| season == tmdb_season as u64)
-            && episode_metadata
-                .get("episode_number")
-                .and_then(serde_json::Value::as_u64)
-                .is_none_or(|number| number == tmdb_episode as u64);
-        if !matches_requested_episode {
+    if !replace_existing && artwork_path.is_file() {
+        return Ok(());
+    }
+    let image = match client
+        .get(endpoint(&format!("https://image.tmdb.org/t/p/w780{still_path}")))
+        .bearer_auth(token)
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
             warn!(
                 show_id,
-                season = episode.season,
-                episode = episode.episode,
-                tmdb_season,
-                tmdb_episode,
-                "TMDB returned details for a different episode"
+                season = info.season,
+                episode = info.episode,
+                status = response.status().as_u16(),
+                "TMDB episode still request returned an error status"
             );
-            continue;
+            return Ok(());
         }
-        if sidecar_mode {
-            write_tv_episode_sidecar_metadata(root, media, &episode_metadata)?;
-        } else {
-            let metadata = read_config_metadata(state, &media_key).unwrap_or_else(|| {
-                tv_metadata_for_media(show_metadata, &root.to_path_buf(), &media.path, "tv")
-            });
-            let metadata = tv_metadata_with_episode_details(&metadata, &episode_metadata);
-            if !write_config_metadata(state, &media_key, &metadata) {
-                return Err(format!(
-                    "Could not save episode metadata for {}",
-                    media.path.display()
-                ));
-            }
+        Err(error) => {
+            warn!(show_id, season = info.season, episode = info.episode, error = %error, "TMDB episode still request failed");
+            return Ok(());
         }
-        let Some(still_path) = episode_metadata
-            .get("still_path")
-            .and_then(serde_json::Value::as_str)
-            .filter(|path| !path.is_empty())
-        else {
-            continue;
-        };
-        let Some(artwork_path) =
-            tv_episode_artwork_path(state, library_key, root, media, sidecar_mode)
-        else {
-            continue;
-        };
-        if !replace_existing && artwork_path.is_file() {
-            continue;
-        }
-        let image = match client
-            .get(endpoint(&format!("https://image.tmdb.org/t/p/w780{still_path}")))
-            .bearer_auth(token)
-            .send()
+    };
+    let bytes = image
+        .bytes()
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(directory) = artwork_path.parent() {
+        tokio::fs::create_dir_all(directory)
             .await
-        {
-            Ok(response) if response.status().is_success() => response,
-            Ok(response) => {
-                warn!(
-                    show_id,
-                    season = episode.season,
-                    episode = episode.episode,
-                    status = response.status().as_u16(),
-                    "TMDB episode still request returned an error status"
-                );
-                continue;
-            }
-            Err(error) => {
-                warn!(show_id, season = episode.season, episode = episode.episode, error = %error, "TMDB episode still request failed");
-                continue;
-            }
-        };
-        let bytes = image.bytes().await.map_err(|error| error.to_string())?;
-        if let Some(directory) = artwork_path.parent() {
-            tokio::fs::create_dir_all(directory)
-                .await
-                .map_err(|error| format!("Could not create episode artwork directory: {error}"))?;
-        }
-        tokio::fs::write(artwork_path, bytes)
-            .await
-            .map_err(|error| format!("Could not save episode still: {error}"))?;
+            .map_err(|error| format!("Could not create episode artwork directory: {error}"))?;
     }
+    tokio::fs::write(&artwork_path, bytes)
+        .await
+        .map_err(|error| format!("Could not save episode still: {error}"))?;
     Ok(())
 }
 
-fn tv_metadata_with_season_details(
-    metadata: &serde_json::Value,
-    season_metadata: &serde_json::Value,
-    episode_number: Option<u32>,
-) -> serde_json::Value {
-    let mut metadata = metadata.clone();
-    let Some(object) = metadata.as_object_mut() else {
-        return metadata;
+/// Fetch one episode's TMDB details into its canonical fact and download its
+/// still. Returns whether the record changed. Skip rules live in
+/// `tv_episode_request_needed` so scans stay bounded (@rules.harbinger.no_request_storms).
+async fn fetch_tv_episode_details(
+    state: &AppState,
+    client: &reqwest::Client,
+    token: &str,
+    record: &mut crate::harbinger::metadata_records::ShowRecord,
+    folder: &PathBuf,
+    media: &Media,
+    section: usize,
+    sidecar_mode: bool,
+    replace_existing: bool,
+) -> Result<bool, String> {
+    let Some(info) = tv_episode_info(folder, &media.path) else {
+        return Ok(false);
     };
-    object.insert(
-        "mplex_season_description".to_owned(),
-        serde_json::Value::String(json_string(season_metadata, "overview")),
-    );
-    object.insert(
-        "mplex_season_metadata_fetched".to_owned(),
-        serde_json::Value::Bool(true),
-    );
-    object.remove("mplex_episode_metadata");
-    object.remove("mplex_episode_details_fetched");
-    if let Some(episode_number) = episode_number {
-        if let Some(details) = season_metadata
-            .get("episodes")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|items| {
-                items.iter().find(|item| {
-                    item.get("episode_number")
-                        .and_then(serde_json::Value::as_u64)
-                        == Some(episode_number as u64)
-                })
-            })
-        {
-            object.insert("mplex_episode_metadata".to_owned(), details.clone());
+    let Some(show_id) = record.tmdb_id else {
+        return Ok(false);
+    };
+    let (tmdb_season, tmdb_episode) =
+        tmdb_episode_coordinates(record, folder, &media.path, &info);
+    let needs_request = {
+        record.ensure_episode(info.season, info.episode);
+        let Some(fact) = record.episode(info.season, info.episode) else {
+            return Ok(false);
+        };
+        tv_episode_request_needed(record, tmdb_season, tmdb_episode, fact, replace_existing)
+    };
+    if !needs_request {
+        // Details are already cached (or a cached 404 / out of range). If the
+        // still is missing on disk, fetch it straight from the stored path —
+        // never with a details request.
+        if !replace_existing {
+            let still = record
+                .episode(info.season, info.episode)
+                .and_then(|fact| fact.still_path.clone());
+            if let Some(still_path) = still {
+                download_episode_still(
+                    state,
+                    client,
+                    token,
+                    show_id,
+                    &info,
+                    folder,
+                    media,
+                    section,
+                    sidecar_mode,
+                    replace_existing,
+                    &still_path,
+                )
+                .await?;
+            }
         }
+        debug!(
+            show_id,
+            season = info.season,
+            episode = info.episode,
+            tmdb_season,
+            tmdb_episode,
+            "TMDB episode details request skipped"
+        );
+        return Ok(false);
     }
-    metadata
+    let fact = record.ensure_episode(info.season, info.episode);
+    let response = match client
+        .get(
+            endpoint(&format!(
+                "https://api.themoviedb.org/3/tv/{show_id}/season/{tmdb_season}/episode/{tmdb_episode}"
+            ))
+            .as_str(),
+        )
+        .bearer_auth(token)
+        .query(&[("language", "en-US")])
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            let status = response.status();
+            warn!(
+                show_id,
+                season = info.season,
+                episode = info.episode,
+                status = status.as_u16(),
+                "TMDB episode details request returned an error status"
+            );
+            if status == reqwest::StatusCode::NOT_FOUND {
+                fact.not_found = true;
+                fact.fetched = true;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        Err(error) => {
+            warn!(show_id, season = info.season, episode = info.episode, error = %error, "TMDB episode details request failed");
+            return Ok(false);
+        }
+    };
+    let episode_metadata = match response.json::<serde_json::Value>().await {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            warn!(show_id, season = info.season, episode = info.episode, error = %error, "TMDB episode details response was invalid");
+            return Ok(false);
+        }
+    };
+    let matches_requested_episode = episode_metadata
+        .get("season_number")
+        .and_then(serde_json::Value::as_u64)
+        .is_none_or(|season| season == tmdb_season as u64)
+        && episode_metadata
+            .get("episode_number")
+            .and_then(serde_json::Value::as_u64)
+            .is_none_or(|number| number == tmdb_episode as u64);
+    if !matches_requested_episode {
+        warn!(
+            show_id,
+            season = info.season,
+            episode = info.episode,
+            tmdb_season,
+            tmdb_episode,
+            "TMDB returned details for a different episode"
+        );
+        return Ok(false);
+    }
+    if let Some(name) = episode_metadata
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+    {
+        fact.title = Some(name.to_owned());
+    }
+    if let Some(overview) = episode_metadata
+        .get("overview")
+        .and_then(serde_json::Value::as_str)
+        .filter(|overview| !overview.is_empty())
+    {
+        fact.overview = Some(overview.to_owned());
+    }
+    fact.air_date = episode_metadata
+        .get("air_date")
+        .and_then(serde_json::Value::as_str)
+        .filter(|date| !date.is_empty())
+        .map(str::to_owned);
+    fact.runtime = episode_metadata
+        .get("runtime")
+        .or_else(|| episode_metadata.get("episode_run_time"))
+        .and_then(serde_json::Value::as_u64);
+    fact.still_path = episode_metadata
+        .get("still_path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned);
+    fact.fetched = true;
+    fact.not_found = false;
+    let Some(still_path) = fact.still_path.clone() else {
+        return Ok(true);
+    };
+    download_episode_still(
+        state,
+        client,
+        token,
+        show_id,
+        &info,
+        folder,
+        media,
+        section,
+        sidecar_mode,
+        replace_existing,
+        &still_path,
+    )
+    .await?;
+    Ok(true)
 }
 
+/// Refresh one show's season and episode facts into its record: season info
+/// first (skipped when already fetched), then each episode file's own
+/// details, then the media-mode season cover. One record write at the end —
+/// never a write per episode file.
 async fn ensure_tv_season_metadata(
+    state: &AppState,
     client: &reqwest::Client,
     token: &str,
     folder: &PathBuf,
+    show_directory: &std::path::Path,
     group: &[Media],
-    library_key: usize,
-    show_metadata: &serde_json::Value,
+    section: usize,
+    record: &mut crate::harbinger::metadata_records::ShowRecord,
     sidecar_mode: bool,
-    state: &AppState,
     replace_existing: bool,
     manual: bool,
 ) -> Result<(), String> {
+    let Some(show_id) = record.tmdb_id else {
+        return Ok(());
+    };
+    apply_group_episodes(record, folder, group);
     let mut seasons = BTreeMap::<u32, Vec<&Media>>::new();
     for media in group {
         if let Some(season) = tv_season_number(folder, &media.path) {
             seasons.entry(season).or_default().push(media);
         }
     }
+    let mut dirty = false;
     for (season, episodes) in seasons {
         let Some(episode_path) = episodes.first().map(|media| media.path.as_path()) else {
             continue;
         };
-        let Some(show_name) = episode_path
-            .strip_prefix(folder)
-            .ok()
-            .and_then(|path| path.components().next())
-        else {
-            continue;
-        };
-        let show_directory = folder.join(show_name.as_os_str());
-        let season_directory = tv_season_directory(&show_directory, season, episode_path);
-        let result = if sidecar_mode {
-            download_tmdb_season_artwork(
+        // Season-level info: description, air date, episode count, poster.
+        let season_fetched = record
+            .season_record(season)
+            .is_some_and(|season| season.fetched);
+        if (replace_existing || !season_fetched)
+            && fetch_tv_season_details(client, token, show_id, season, record, folder, &episodes, manual)
+                .await?
+        {
+            dirty = true;
+        }
+        if sidecar_mode {
+            let season_directory = tv_season_directory(show_directory, season, episode_path);
+            let poster = record
+                .season_record(season)
+                .and_then(|season| season.poster_path.clone());
+            download_tmdb_season_cover(
                 client,
                 token,
                 &season_directory,
-                show_metadata,
-                season,
+                poster.as_deref(),
                 replace_existing,
             )
-            .await
-            .map_err(|error| error.to_string())
-        } else {
-            download_tmdb_season_metadata(
+            .await?;
+            dirty = true;
+        }
+        // Per-episode details, each file at its own TMDB coordinates.
+        for media in episodes {
+            if fetch_tv_episode_details(
+                state,
                 client,
                 token,
+                record,
                 folder,
-                show_metadata,
-                season,
-                &episodes,
-                library_key,
-                state,
+                media,
+                section,
+                sidecar_mode,
                 replace_existing,
-                manual,
             )
-            .await
-        };
-        result?;
-
-        download_tmdb_episode_metadata(
-            client,
-            token,
-            show_metadata,
-            folder,
-            &episodes,
-            library_key,
+            .await?
+            {
+                dirty = true;
+            }
+        }
+    }
+    if dirty {
+        crate::harbinger::metadata_records::write_show_record(
             state,
-            sidecar_mode,
-            replace_existing,
+            section,
+            folder,
+            show_directory,
+            record,
         )
-        .await?;
+        .map_err(|error| format!("Could not save the show record: {error}"))?;
     }
     Ok(())
 }
@@ -9183,9 +9277,14 @@ fn matched_tv_show_metadata(
                 .folders
                 .iter()
                 .find(|folder| media.path.starts_with(folder))?;
-            let media_key = database_media_key(library_id, &media.id);
-            let group_path = metadata_group_path(root, &media.path, &library.kind);
-            read_metadata_sidecar(state, &media_key, &group_path)
+            // The show record is the single source of truth; its TMDB-shaped
+            // view is the one conversion every consumer reads (@rules.dry).
+            let record =
+                metadata_records::read_show_record(state, library_id, root, show_directory)?;
+            record
+                .tmdb_id
+                .is_some()
+                .then(|| record.to_metadata_json())
         })
 }
 

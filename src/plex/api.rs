@@ -4312,8 +4312,16 @@ pub(crate) fn plex_section_metadata(
     }
     let media_index = media_snapshot(state);
     let config_mode = config.metadata_storage == "config";
+    let is_tv = library.kind == "tv";
     let mut group_metadata = HashMap::<PathBuf, Option<serde_json::Value>>::new();
     let mut config_metadata = HashMap::<String, Option<serde_json::Value>>::new();
+    // TV reads the normalized records: one show record per show folder (read
+    // once per section instead of once per episode) and one file-scoped
+    // episode record per media.
+    let mut show_records =
+        HashMap::<PathBuf, Option<crate::harbinger::metadata_records::ShowRecord>>::new();
+    let mut episode_records =
+        HashMap::<String, Option<crate::harbinger::metadata_records::EpisodeRecord>>::new();
     for media in media_index
         .iter()
         .filter(|media| media_in_library(media, &library))
@@ -4325,62 +4333,116 @@ pub(crate) fn plex_section_metadata(
         else {
             continue;
         };
-        let group_path = metadata_group_path(root, &media.path, &library.kind);
-        let media_key = database_media_key(section, &media.id);
-        // Read each group sidecar once per section instead of once per
-        // episode. A 350-episode library otherwise performs hundreds of
-        // repeated file reads while building a single response.
-        let item = if config_mode {
-            config_metadata
-                .entry(media_key.clone())
-                .or_insert_with(|| read_config_metadata(state, &media_key))
-                .clone()
-                .or_else(|| {
-                    group_metadata
-                        .entry(group_path.clone())
-                        .or_insert_with(|| read_sidecar_metadata(&group_path))
-                        .clone()
+        let item = if is_tv {
+            let show_directory =
+                crate::harbinger::metadata_records::show_directory_for_media(root, &media.path);
+            let record = show_directory.as_ref().and_then(|directory| {
+                show_records
+                    .entry(directory.clone())
+                    .or_insert_with(|| {
+                        crate::harbinger::metadata_records::read_show_record(
+                            state, section, root, directory,
+                        )
+                    })
+                    .clone()
+            });
+            let episode_record = episode_records
+                .entry(media.id.clone())
+                .or_insert_with(|| {
+                    crate::harbinger::metadata_records::read_episode_record(
+                        state, section, root, media,
+                    )
                 })
-        } else {
-            group_metadata
-                .entry(group_path.clone())
-                .or_insert_with(|| read_sidecar_metadata(&group_path))
-                .clone()
-                .or_else(|| {
-                    config_metadata
-                        .entry(media_key.clone())
-                        .or_insert_with(|| read_config_metadata(state, &media_key))
-                        .clone()
-                })
-        };
-        let episode_details = (library.kind == "tv")
-            .then(|| read_tv_episode_sidecar_metadata(root, media))
-            .flatten();
-        let Some(mut item) = item.or_else(|| {
-            (library.kind == "tv" && episode_details.is_some()).then(|| serde_json::json!({}))
-        }) else {
-            continue;
-        };
-        if library.kind == "tv" {
-            if let Some(episode) = tv_episode_info(root, &media.path) {
-                if let Some(object) = item.as_object_mut() {
-                    object.insert("mplex_season".to_owned(), serde_json::json!(episode.season));
-                    object.insert(
-                        "mplex_episode".to_owned(),
-                        serde_json::json!(episode.episode),
-                    );
-                    if let Some(end) = episode.episode_end {
-                        object.insert("mplex_episode_end".to_owned(), serde_json::json!(end));
+                .clone();
+            if record.is_none() && episode_record.is_none() {
+                continue;
+            }
+            let mut item = record
+                .as_ref()
+                .map(crate::harbinger::metadata_records::ShowRecord::to_metadata_json)
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let (Some(object), Some(episode)) =
+                (item.as_object_mut(), tv_episode_info(root, &media.path))
+            {
+                object.insert(
+                    "mplex_season".to_owned(),
+                    serde_json::json!(episode.season),
+                );
+                object.insert(
+                    "mplex_episode".to_owned(),
+                    serde_json::json!(episode.episode),
+                );
+                if let Some(end) = episode.episode_end {
+                    object.insert("mplex_episode_end".to_owned(), serde_json::json!(end));
+                }
+                if let Some(title) = episode.episode_title {
+                    object.insert("mplex_episode_title".to_owned(), serde_json::json!(title));
+                }
+                if let Some(record) = record.as_ref() {
+                    if let Some(season) = record.season_record(episode.season) {
+                        if !season.overview.is_empty() {
+                            object.insert(
+                                "mplex_season_description".to_owned(),
+                                serde_json::json!(season.overview),
+                            );
+                        }
                     }
-                    if let Some(title) = episode.episode_title {
-                        object.insert("mplex_episode_title".to_owned(), serde_json::json!(title));
-                    }
-                    if let Some(details) = episode_details {
+                    if let Some(fact) = record.episode(episode.season, episode.episode) {
+                        // The episode's own facts outrank the show-level text
+                        // so Plex clients see the episode's title, summary,
+                        // and air date instead of the series'
+                        // (@rules.playback_core item metadata parity).
+                        let details = crate::harbinger::metadata_records::episode_metadata_json(
+                            fact,
+                            episode_record
+                                .as_ref()
+                                .and_then(|record| record.overrides.as_ref()),
+                        );
+                        if let Some(overview) = details
+                            .get("overview")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|overview| !overview.is_empty())
+                        {
+                            object.insert("overview".to_owned(), serde_json::json!(overview));
+                        }
                         object.insert("mplex_episode_metadata".to_owned(), details);
                     }
                 }
             }
-        }
+            Some(item)
+        } else {
+            let group_path = metadata_group_path(root, &media.path, &library.kind);
+            let media_key = database_media_key(section, &media.id);
+            // Read each group sidecar once per section instead of once per
+            // episode. A 350-episode library otherwise performs hundreds of
+            // repeated file reads while building a single response.
+            if config_mode {
+                config_metadata
+                    .entry(media_key.clone())
+                    .or_insert_with(|| read_config_metadata(state, &media_key))
+                    .clone()
+                    .or_else(|| {
+                        group_metadata
+                            .entry(group_path.clone())
+                            .or_insert_with(|| read_sidecar_metadata(&group_path))
+                            .clone()
+                    })
+            } else {
+                group_metadata
+                    .entry(group_path.clone())
+                    .or_insert_with(|| read_sidecar_metadata(&group_path))
+                    .clone()
+                    .or_else(|| {
+                        config_metadata
+                            .entry(media_key.clone())
+                            .or_insert_with(|| read_config_metadata(state, &media_key))
+                            .clone()
+                    })
+            }
+        };
+        let Some(item) = item else {
+            continue;
+        };
         metadata.insert(media.id.clone(), item);
     }
     if let Ok(connection) = state.db.lock() {
@@ -5003,19 +5065,25 @@ pub(crate) async fn plex_search_items(
                         };
                         let episode_metadata = metadata.get(&representative.id);
                         let episode_filename_title = tv_episode_display_name(&representative.title);
-                        let episode_title = episode_metadata
-                            .and_then(|value| value.get("mplex_episode_title"))
-                            .and_then(serde_json::Value::as_str)
+                        let episode_title = matched_episode_name(episode_metadata)
+                            .or_else(|| {
+                                episode_metadata
+                                    .and_then(|value| value.get("mplex_episode_title"))
+                                    .and_then(serde_json::Value::as_str)
+                            })
                             .unwrap_or(&episode_filename_title);
                         let rank = episode_group
                             .files
                             .iter()
                             .filter_map(|file| {
                                 let filename_title = tv_episode_display_name(&file.title);
-                                let title = metadata
-                                    .get(&file.id)
-                                    .and_then(|value| value.get("mplex_episode_title"))
-                                    .and_then(serde_json::Value::as_str)
+                                let file_metadata = metadata.get(&file.id);
+                                let title = matched_episode_name(file_metadata)
+                                    .or_else(|| {
+                                        file_metadata
+                                            .and_then(|value| value.get("mplex_episode_title"))
+                                            .and_then(serde_json::Value::as_str)
+                                    })
                                     .unwrap_or(&filename_title);
                                 plex_episode_search_rank(
                                     term,
@@ -9429,6 +9497,17 @@ pub(crate) fn plex_photo_json(
     })
 }
 
+/// The matched episode name from a section-metadata item, when the episode
+/// facts carry one. Every surface that displays an episode title reads it
+/// through this so the matched name outranks the filename label (@rules.dry).
+pub(crate) fn matched_episode_name(metadata: Option<&serde_json::Value>) -> Option<&str> {
+    metadata
+        .and_then(|value| value.get("mplex_episode_metadata"))
+        .and_then(|details| details.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+}
+
 pub(crate) fn plex_video_json(
     media: &Media,
     section: usize,
@@ -9522,9 +9601,13 @@ pub(crate) fn plex_video_json(
     if let Some(metadata) = metadata {
         let metadata_title = match media_type {
             "show" => metadata.get("name").and_then(serde_json::Value::as_str),
-            "episode" => metadata
-                .get("mplex_episode_title")
-                .and_then(serde_json::Value::as_str),
+            // The matched episode name outranks the filename-derived label,
+            // so clients show the episode title instead of "Episode 057".
+            "episode" => matched_episode_name(Some(metadata)).or_else(|| {
+                metadata
+                    .get("mplex_episode_title")
+                    .and_then(serde_json::Value::as_str)
+            }),
             _ => metadata.get("title").and_then(serde_json::Value::as_str),
         };
         if let Some(title) = metadata_title.filter(|title| !title.is_empty()) {
@@ -9540,6 +9623,9 @@ pub(crate) fn plex_video_json(
         let date = match media_type {
             "show" => metadata.get("first_air_date"),
             "movie" => metadata.get("release_date"),
+            "episode" => metadata
+                .get("mplex_episode_metadata")
+                .and_then(|details| details.get("air_date")),
             _ => None,
         }
         .and_then(serde_json::Value::as_str)
