@@ -3317,6 +3317,7 @@ pub(crate) async fn tv_match_select(
             warn!(library = %library.name, title = %title, "Fix-match metadata could not be saved");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
+        super::mark_tv_show_matched(&state, section, show_relative, &record.title);
         if let Err(error) = download_tmdb_artwork(
             &client,
             &token,
@@ -3493,6 +3494,7 @@ pub(crate) async fn scan_media_metadata(
         {
             return settings_error("Could not write matched metadata");
         }
+        super::mark_tv_show_matched(&state, section, show_relative, &record.title);
         let media_key = database_media_key(section, &media.id);
         let _ = download_tmdb_artwork(
             &client,
@@ -6692,7 +6694,13 @@ async fn web_client(
         let title = detail
             .map(|detail| detail.title.as_str())
             .unwrap_or("Untitled");
-        let media_id = watch_media.map(|m| m.id.as_str()).unwrap_or("—");
+        // The chip shows the item's navigation id — the same 7-char id the
+        // URLs, artwork, and playback routes use — not the internal
+        // section-index key.
+        let media_id = watch_media
+            .as_ref()
+            .map(|m| crate::media_store::short_id(&m.id))
+            .unwrap_or_else(|| "—".to_owned());
         let year = detail.map(|detail| detail.year.as_str()).unwrap_or("—");
         let duration = detail.map(|detail| detail.runtime.as_str()).unwrap_or("—");
         let resolution = detail
@@ -6787,7 +6795,7 @@ async fn web_client(
             codec_label = html(&codec_label),
             episode_chip = episode_chip,
             rating_chip = rating_chip,
-            media_id = html(media_id),
+            media_id = html(&media_id),
             info_url = html(&info_url),
             marker_json = html(&watch_marker_json),
             synopsis = html(&synopsis),
@@ -15047,6 +15055,94 @@ fn library_grid_response(
     .into_response()
 }
 
+/// How many times show-page visits may schedule one background re-match for
+/// the same show per process. The budget bounds recovery for shows that
+/// genuinely have no match so repeated visits never keep searching TMDB
+/// (@rules.harbinger.interactive_priority: refresh work is scheduled,
+/// coalesced, and bounded).
+pub(crate) const SHOW_PAGE_REMATCH_MAX_ATTEMPTS: u32 = 2;
+
+pub(crate) fn show_page_rematch_in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+pub(crate) fn show_page_rematch_attempts() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>>
+{
+    static ATTEMPTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    ATTEMPTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Clears the in-flight entry when a recovery task finishes, even if it
+/// unwinds, so a show never stays permanently un-recoverable.
+struct ShowRecoveryGuard(String);
+
+impl Drop for ShowRecoveryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut in_flight) = show_page_rematch_in_flight().lock() {
+            in_flight.remove(&self.0);
+        }
+    }
+}
+
+/// The show-page recovery trigger: when a show page renders without a matched
+/// show record, schedule a bounded background re-match of that one show. The
+/// page itself answers immediately with the fallback data (@rules.harbinger.interactive_priority);
+/// the match runs in the background through the normal single-group scan path,
+/// which writes the show record and marks the recovery ledger. Coalesced by
+/// the in-flight set and bounded by the per-show attempt budget.
+pub(crate) fn schedule_tv_show_recovery(
+    state: &AppState,
+    library_id: usize,
+    show_id: &str,
+    show_folder: &std::path::Path,
+) -> bool {
+    let has_token = state.config.lock().is_ok_and(|config| {
+        config
+            .tmdb_bearer_token
+            .as_deref()
+            .is_some_and(|token| !token.is_empty())
+    });
+    if !has_token {
+        return false;
+    }
+    let Ok(mut in_flight) = show_page_rematch_in_flight().lock() else {
+        return false;
+    };
+    if in_flight.contains(show_id) {
+        return false;
+    }
+    let Ok(mut attempts) = show_page_rematch_attempts().lock() else {
+        return false;
+    };
+    let used = attempts.get(show_id).copied().unwrap_or(0);
+    if used >= SHOW_PAGE_REMATCH_MAX_ATTEMPTS {
+        return false;
+    }
+    attempts.insert(show_id.to_owned(), used + 1);
+    in_flight.insert(show_id.to_owned());
+    drop(attempts);
+    drop(in_flight);
+    let state = state.clone();
+    let folder = show_folder.to_path_buf();
+    let show_id = show_id.to_owned();
+    tokio::spawn(async move {
+        let _guard = ShowRecoveryGuard(show_id.clone());
+        let query = super::ScanQuery {
+            force: None,
+            path: Some(folder.to_string_lossy().into_owned()),
+            refresh: None,
+            assets_only: Some(false),
+            manual: Some(false),
+        };
+        let _response =
+            super::scan_library_metadata(State(state), Path(library_id), Query(query)).await;
+    });
+    true
+}
+
 /// `GET /api/web/show` — data for the unified TV show view (web/views/show.js):
 /// one answer carrying the show metadata plus every season and its episodes,
 /// so the client switches seasons in-page without navigating between a show
@@ -15154,6 +15250,12 @@ pub(crate) async fn api_web_show(
 
     let representative = episodes.first().copied();
     let show_metadata = matched_tv_show_metadata(&s, &media_index, &show_directory);
+    // A show page without a matched record schedules a bounded background
+    // re-match, so a deleted or never-written show record recovers on visit
+    // instead of vanishing until a manual scan (@rules.harbinger.interactive_priority).
+    if show_metadata.is_none() {
+        schedule_tv_show_recovery(&s, address.library, &show_id, &show_folder);
+    }
     // The matched show object carries TMDB's per-season records (overview,
     // air date, episode count) — the season info source in both storage
     // modes, keyed by season number.

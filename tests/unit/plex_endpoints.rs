@@ -4757,6 +4757,284 @@ async fn new_tv_episode_inherits_the_show_record_match() {
 }
 
 #[tokio::test]
+async fn deleted_show_record_is_re_matched_by_a_routine_scan() {
+    let _guard = provider_mock_context().await;
+    let fixture = tv_fixture();
+    fixture
+        .config
+        .lock()
+        .unwrap()
+        .tmdb_bearer_token = Some("mock-tmdb-token".to_owned());
+    let server = wiremock::MockServer::start().await;
+    // No poster/backdrop paths: the artwork steps stay local, keeping the
+    // test hermetic.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/search/tv"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{
+                "id": 777,
+                "name": "Example Show",
+                "first_air_date": "2020-01-01",
+                "overview": "A mocked show.",
+                "poster_path": null
+            }]
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/tv/777"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 777,
+            "name": "Example Show",
+            "overview": "A mocked show.",
+            "genres": [{"id": 18, "name": "Drama"}],
+            "first_air_date": "2020-01-01",
+            "poster_path": null,
+            "backdrop_path": null
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/tv/777/season/1"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "overview": "Season summary",
+            "air_date": "2020-01-01",
+            "episode_count": 2,
+            "poster_path": null,
+            "episodes": [
+                {"episode_number": 1, "name": "Pilot", "overview": null, "air_date": "2020-01-02", "runtime": 42, "still_path": null},
+                {"episode_number": 2, "name": "Next", "overview": null, "air_date": "2020-01-09", "runtime": 41, "still_path": null}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    crate::net::set_test_url_override("https://image.tmdb.org", &server.uri());
+
+    // A manual (non-assets-only) scan matches the show: the record lands and
+    // the recovery ledger remembers the match.
+    super::scan_library_inventory(&fixture.state, 0, true, false, false)
+        .await
+        .unwrap();
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Example Show");
+    let record = super::metadata_records::read_show_record(&fixture.state, 1, &root, &show_directory)
+        .expect("the first scan matches the show");
+    assert_eq!(record.tmdb_id, Some(777));
+    assert!(super::tv_show_matched_keys(&fixture.state, 1).contains("Example Show"));
+
+    // The user deletes the record folder: the show must not vanish forever.
+    std::fs::remove_dir_all(show_directory.join(".hbgr")).unwrap();
+    assert!(super::metadata_records::read_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory
+    )
+    .is_none());
+
+    // A routine scan finds nothing new (assets-only), yet re-matches the
+    // ledgered show and restores the same deterministic id.
+    super::scan_library_inventory(&fixture.state, 0, false, false, false)
+        .await
+        .unwrap();
+    let restored = super::metadata_records::read_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+    )
+    .expect("a routine scan recovers the deleted show record");
+    assert_eq!(
+        restored.show_id,
+        super::metadata_records::show_id_for(1, std::path::Path::new("Example Show"))
+    );
+    assert_eq!(restored.tmdb_id, Some(777));
+}
+
+#[tokio::test]
+async fn show_page_visit_recovers_a_deleted_show_record() {
+    let _guard = provider_mock_context().await;
+    let fixture = tv_fixture();
+    fixture
+        .config
+        .lock()
+        .unwrap()
+        .tmdb_bearer_token = Some("mock-tmdb-token".to_owned());
+    let server = wiremock::MockServer::start().await;
+    // The same hermetic mocks as the routine-scan recovery test: search,
+    // details, and the season call. No artwork paths: the artwork steps stay
+    // local.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/search/tv"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{
+                "id": 777,
+                "name": "Example Show",
+                "first_air_date": "2020-01-01",
+                "overview": "A mocked show.",
+                "poster_path": null
+            }]
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/tv/777"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 777,
+            "name": "Example Show",
+            "overview": "A mocked show.",
+            "genres": [{"id": 18, "name": "Drama"}],
+            "first_air_date": "2020-01-01",
+            "poster_path": null,
+            "backdrop_path": null
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/tv/777/season/1"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "overview": "Season summary",
+            "air_date": "2020-01-01",
+            "episode_count": 2,
+            "poster_path": null,
+            "episodes": [
+                {"episode_number": 1, "name": "Pilot", "overview": null, "air_date": "2020-01-02", "runtime": 42, "still_path": null},
+                {"episode_number": 2, "name": "Next", "overview": null, "air_date": "2020-01-09", "runtime": 41, "still_path": null}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    crate::net::set_test_url_override("https://image.tmdb.org", &server.uri());
+
+    // The show has no record: the page answers immediately with the fallback
+    // data instead of waiting on TMDB.
+    let show_id = super::metadata_records::show_id_for(1, std::path::Path::new("Example Show"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/show?id={show_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // The visit scheduled a background re-match that restores the record with
+    // the same deterministic id.
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Example Show");
+    let mut restored = None;
+    for _ in 0..200 {
+        restored = super::metadata_records::read_show_record(
+            &fixture.state,
+            1,
+            &root,
+            &show_directory,
+        );
+        if restored.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let restored = restored.expect("the show page visit recovers the show record");
+    assert_eq!(restored.show_id, show_id);
+    assert_eq!(restored.tmdb_id, Some(777));
+}
+
+#[tokio::test]
+async fn show_page_recovery_is_coalesced_and_bounded() {
+    let _guard = provider_mock_context().await;
+    let fixture = tv_fixture();
+    fixture
+        .config
+        .lock()
+        .unwrap()
+        .tmdb_bearer_token = Some("mock-tmdb-token".to_owned());
+    let server = wiremock::MockServer::start().await;
+    // No mocks: TMDB search answers 404, so every scheduled match fails fast.
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    let show_folder = std::path::Path::new("Example Show");
+    let show_id = "guard-test-show";
+
+    // Coalescing: a show with a match in flight is not scheduled twice.
+    super::show_page_rematch_in_flight()
+        .lock()
+        .unwrap()
+        .insert(show_id.to_owned());
+    assert!(!super::schedule_tv_show_recovery(
+        &fixture.state,
+        0,
+        show_id,
+        show_folder
+    ));
+    super::show_page_rematch_in_flight()
+        .lock()
+        .unwrap()
+        .remove(show_id);
+
+    // Budget: a show that spent its attempts is not scheduled again.
+    super::show_page_rematch_attempts()
+        .lock()
+        .unwrap()
+        .insert(show_id.to_owned(), super::SHOW_PAGE_REMATCH_MAX_ATTEMPTS);
+    assert!(!super::schedule_tv_show_recovery(
+        &fixture.state,
+        0,
+        show_id,
+        show_folder
+    ));
+    super::show_page_rematch_attempts()
+        .lock()
+        .unwrap()
+        .remove(show_id);
+
+    // No token: the page never schedules recovery work at all.
+    fixture.config.lock().unwrap().tmdb_bearer_token = None;
+    assert!(!super::schedule_tv_show_recovery(
+        &fixture.state,
+        0,
+        show_id,
+        show_folder
+    ));
+    fixture.config.lock().unwrap().tmdb_bearer_token = Some("mock-tmdb-token".to_owned());
+
+    // Live wiring: each scheduled attempt runs to completion and releases the
+    // in-flight entry, and the budget stops further visits.
+    let wait_idle = || async {
+        for _ in 0..200 {
+            if !super::show_page_rematch_in_flight()
+                .lock()
+                .unwrap()
+                .contains(show_id)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("the recovery task never finished");
+    };
+    assert!(super::schedule_tv_show_recovery(
+        &fixture.state,
+        0,
+        show_id,
+        show_folder
+    ));
+    wait_idle().await;
+    assert!(super::schedule_tv_show_recovery(
+        &fixture.state,
+        0,
+        show_id,
+        show_folder
+    ));
+    wait_idle().await;
+    assert!(
+        !super::schedule_tv_show_recovery(&fixture.state, 0, show_id, show_folder),
+        "the per-show attempt budget bounds recovery"
+    );
+}
+
+#[tokio::test]
 async fn web_and_plex_clients_share_playback_progress() {
     let fixture = fixture();
     let saved = fixture
@@ -15143,6 +15421,13 @@ async fn tv_watch_page_populates_detail_chips_from_episode_technical_info() {
     )
     .unwrap();
     assert!(body.contains(r#"<span id="meta-runtime" class="meta-chip tabular-nums">42m</span>"#));
+    // The ID chip shows the 7-char navigation id used by every URL, not the
+    // raw internal section key.
+    let nav_id = crate::media_store::short_id(&media.id);
+    assert!(body.contains(&format!(
+        r#"<span id="meta-id" class="meta-chip tabular-nums">ID: {nav_id}</span>"#
+    )));
+    assert!(!body.contains(&format!("ID: {}", media.id)));
     assert!(
         body.contains(r#"<span id="meta-res" class="meta-chip accent tabular-nums">1080p</span>"#)
     );

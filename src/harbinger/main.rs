@@ -25,8 +25,9 @@ pub(crate) use api::{
 pub(crate) use api::{
     contains_hidden_component, manual_search_author, media_card, ordered_continue_paths,
     render_metadata_info_panel, render_season_description_panel, render_toml_details,
-    render_tv_show_metadata_details, sidebar_nav_with_library_links, sidebar_nav_with_settings,
-    unwatched_episode_count,
+    render_tv_show_metadata_details, schedule_tv_show_recovery,
+    show_page_rematch_attempts, show_page_rematch_in_flight, sidebar_nav_with_library_links,
+    sidebar_nav_with_settings, unwatched_episode_count, SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
 };
 
 pub(crate) use crate::plex::api::{
@@ -4868,6 +4869,13 @@ pub(crate) async fn scan_library_metadata_locked(
         .filter(|token| !token.is_empty());
     let sidecar_mode = config.metadata_storage == "media";
     let kind = if library.kind == "tv" { "tv" } else { "movie" };
+    // The recovery ledger: shows matched at some point, so a deleted record
+    // can be re-matched by routine scans.
+    let tv_matched_keys: std::collections::HashSet<String> = if kind == "tv" {
+        tv_show_matched_keys(&state, library_id + 1)
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut matched = 0;
     let mut technical_items = Vec::<(usize, PathBuf, String, Media)>::new();
     let indexed_ids = media_snapshot(&state)
@@ -4955,6 +4963,15 @@ pub(crate) async fn scan_library_metadata_locked(
                 continue;
             }
             if kind == "tv" {
+                // A show whose record went missing after it matched is
+                // re-matched even on routine (assets-only) scans; the ledger
+                // keeps that recoverable state.
+                let previously_matched = tv_group_show_directory(&group_path)
+                    .and_then(|directory| {
+                        let relative = directory.strip_prefix(folder.as_path()).ok()?;
+                        Some(tv_matched_keys.contains(&relative.to_string_lossy().into_owned()))
+                    })
+                    .unwrap_or(false);
                 // TV groups are matched through the normalized show record
                 // (@rules.harbinger.metadata normalization); movies keep the
                 // sidecar/config path below.
@@ -4969,6 +4986,7 @@ pub(crate) async fn scan_library_metadata_locked(
                     library_id + 1,
                     sidecar_mode,
                     assets_only,
+                    previously_matched,
                     forced,
                     manual,
                 )
@@ -5220,6 +5238,54 @@ fn record_artwork_payload(record: &crate::harbinger::metadata_records::ShowRecor
 /// record is the single source of truth for the series — overall info, season
 /// descriptions, and the canonical episode list — and episode files keep
 /// only file-scoped records (@rules.dry, @rules.harbinger.no_doubles).
+/// Remember that a show folder was matched, so a show record deleted after
+/// matching is re-matched by routine scans instead of vanishing forever.
+/// The record file stays the source of truth; this ledger is only a
+/// recovery hint.
+fn mark_tv_show_matched(
+    state: &AppState,
+    section: usize,
+    show_relative: &std::path::Path,
+    title: &str,
+) {
+    let Ok(connection) = state.db.lock() else {
+        return;
+    };
+    let _ = connection.execute(
+        "INSERT INTO tv_show_identity (show_id, library_section, relative_path, title)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(library_section, relative_path)
+         DO UPDATE SET show_id = excluded.show_id, title = excluded.title",
+        rusqlite::params![
+            crate::harbinger::metadata_records::show_id_for(section, show_relative),
+            section as i64,
+            show_relative.to_string_lossy(),
+            title,
+        ],
+    );
+}
+
+/// The show folders of one section that were matched at some point (the
+/// recovery ledger behind `mark_tv_show_matched`).
+fn tv_show_matched_keys(state: &AppState, section: usize) -> std::collections::HashSet<String> {
+    let mut keys = std::collections::HashSet::new();
+    let Ok(connection) = state.db.lock() else {
+        return keys;
+    };
+    let Ok(mut statement) = connection.prepare(
+        "SELECT relative_path FROM tv_show_identity WHERE library_section = ?1",
+    ) else {
+        return keys;
+    };
+    let Ok(rows) =
+        statement.query_map([section as i64], |row| row.get::<_, String>(0))
+    else {
+        return keys;
+    };
+    keys.extend(rows.filter_map(Result::ok));
+    keys
+}
+
 async fn scan_tv_group(
     state: &AppState,
     client: &reqwest::Client,
@@ -5231,6 +5297,7 @@ async fn scan_tv_group(
     section: usize,
     sidecar_mode: bool,
     assets_only: bool,
+    previously_matched: bool,
     forced: bool,
     manual: bool,
 ) -> Result<bool, String> {
@@ -5247,7 +5314,17 @@ async fn scan_tv_group(
         .unwrap_or_else(|| ShowRecord::new(show_id_for(section, show_relative), group_title.to_owned()));
     let stored_match = record.tmdb_id.is_some();
     if assets_only && !stored_match {
-        return Ok(false);
+        // Never-matched shows stay skipped so routine scans never flood TMDB
+        // with unmatched noise. A show whose record went missing after it
+        // matched (the recovery ledger) is re-matched instead: the state of
+        // things must be recoverable, not vanish forever.
+        if !previously_matched {
+            return Ok(false);
+        }
+        if token.is_none() {
+            return Ok(false);
+        }
+        info!(library_title = %group_title, "re-matching a show whose record is missing");
     }
     if stored_match {
         // Keep the record's facts aligned with the files on disk, then
@@ -5263,6 +5340,7 @@ async fn scan_tv_group(
         }
         write_show_record(state, section, folder, &show_directory, &record)
             .map_err(|error| format!("Could not save the show record: {error}"))?;
+        mark_tv_show_matched(state, section, show_relative, &record.title);
         if let Some(token) = token {
             let media_key = database_media_key(section, &group[0].id);
             if let Err(error) = download_tmdb_artwork(
@@ -5361,6 +5439,7 @@ async fn scan_tv_group(
     apply_group_episodes(&mut record, folder, group);
     write_show_record(state, section, folder, &show_directory, &record)
         .map_err(|error| format!("Could not save the matched show record: {error}"))?;
+    mark_tv_show_matched(state, section, show_relative, &record.title);
     let media_key = database_media_key(section, &group[0].id);
     if let Err(error) = download_tmdb_artwork(
         client,
