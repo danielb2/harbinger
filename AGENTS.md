@@ -79,7 +79,8 @@ Named rules in `rules/*.md` are mandatory requirements, not suggestions.
 ## Commands
 
 - Build: `cargo build`
-- Test: `cargo test` for the full suite; regular interactive/manual testing uses `just dev`.
+- Test: `cargo test` for the full suite.
+- Dev server: the user runs the dev server with `just dev` — cargo-watch over `src`, `Cargo.toml`, `Cargo.lock`, `config/config.toml`, and `web`, with all output tee'd to `output.log`. Any edit to a watched path (including `web/` assets, which are embedded at compile time) rebuilds and restarts the server automatically, so the server briefly disappearing or restarting in `output.log` is expected behavior — do not treat it as a fault or try to "fix" it. Never start, stop, restart, or signal the dev server yourself. If your own `cargo build`/`cargo test` contends with a dev rebuild for the build lock, let the dev server finish first and re-run your check afterwards.
 - After every code change, run an appropriate build, test, or lint check and inspect its complete output for errors and warnings; fix new diagnostics instead of overlooking them.
 - Before every code handoff, run the full `cargo test` suite. If it cannot run or fails, report that clearly and do not claim verification is complete.
 - Run: `cargo run`

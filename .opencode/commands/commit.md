@@ -1,10 +1,9 @@
 ---
 description: Commit the current changes
 ---
-Prepare a commit for the current repository. You stage; the `committer`
-subagent writes the message and commits.
+commit the current repo
 
-Commit instructions:
+Commit instructions / files to commit (if empty do all):
 $ARGUMENTS
 
 Tracked changes:
@@ -13,23 +12,5 @@ Tracked changes:
 Untracked files:
 !`git ls-files --others --exclude-standard`
 
-The commit instructions decide what belongs in this commit and outrank every
-default below. With no instructions, the commit covers all tracked changes.
-
-1. Scope: if the instructions name files, folders, or paths, commit only
-   those. Leave everything else uncommitted; don't stash it or sweep it in.
-2. Untracked files are never committed without asking. If any exist and the
-   instructions don't name them explicitly, ask: "Include all", "Skip them",
-   or let the user name specific files. Wait for the answer.
-3. Stage with `git add -- <path>...`, explicit paths only. Never use
-   `git add -u`, `git add -A`, or `git add .`.
-4. Run `git status --short`. Unstage anything not requested with
-   `git restore --staged <path>`.
-5. If nothing is staged, tell the user and stop. Otherwise call the
-   `committer` subagent (it can't read the repo) with this prompt: "Commit
-   the staged changes." plus one line stating what the user asked for, plus:
-   "Write a short subject line summarizing the change, a blank line, then
-   body lines explaining what changed and why, in as much detail as the diff
-   warrants."
-
-The `committer` subagent writes the message and makes the commit; you do not.
+1. Don't commit Untracked files unless the instructions has them. Instead, ask: "Include all", "Skip them", or let the user name specific files. Wait for the answer.
+2. commit with `git commit -m '<message>' <files ...>. for message have a short one-line summary with like fix(type): explanation followed by newline and a summary of the changes. you know how to use git.

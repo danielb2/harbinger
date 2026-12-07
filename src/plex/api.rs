@@ -34,7 +34,13 @@ use axum::routing::{any, delete, get, post, put};
 pub(crate) fn plex_routes() -> Router<AppState> {
     Router::new()
         .route("/identity", get(plex_identity))
-        .route("/myplex/account", get(plex_myplex_account))
+        // The real PMS (server.py) checks no verb on this route — rex routes
+        // `(_, "/myplex/account")` to one handler — and Plex Web's sign-in
+        // flow sends `PUT /myplex/account?username=&password=`; a 405 here
+        // breaks the only client path that marks a server claimed. The PMS
+        // API docs do not document this route, so verb-agnosticism follows
+        // rex's measurement plus the client trace.
+        .route("/myplex/account", any(plex_myplex_account))
         .route("/myplex/claim", post(plex_myplex_claim))
         .route(
             "/myplex/refreshReachability",
@@ -978,6 +984,24 @@ pub(crate) fn plex_publish_urls(
     urls
 }
 
+/// Whether an address may be published to plex.tv. plex.tv answers a device
+/// announce carrying a CGNAT (RFC 6598, 100.64.0.0/10 — the range Tailscale
+/// uses) connection URI with a 403 and drops every other URI in the announce
+/// with it (measured in rex's docs/findings.md, "An announce plex.tv keeps no
+/// connection from"; ether never publishes CGNAT addresses to plex.tv either).
+/// Interface enumeration therefore publishes only addresses outside that
+/// range; an explicitly bound address is the operator's own choice and is
+/// kept as configured.
+pub(crate) fn plex_publishable_address(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(address) => {
+            let octets = address.octets();
+            octets[0] != 100 || !(64..=127).contains(&octets[1])
+        }
+        std::net::IpAddr::V6(_) => true,
+    }
+}
+
 pub(crate) fn plex_local_addresses(state: &AppState) -> Vec<std::net::IpAddr> {
     let bind = state
         .config
@@ -1001,6 +1025,7 @@ pub(crate) fn plex_local_addresses(state: &AppState) -> Vec<std::net::IpAddr> {
             }
             _ => None,
         })
+        .filter(|address| plex_publishable_address(*address))
         .collect::<Vec<_>>();
     if addresses.is_empty() {
         let fallback = std::net::UdpSocket::bind("0.0.0.0:0")
@@ -2469,7 +2494,7 @@ pub(crate) async fn plex_root(state: &AppState) -> Response {
         .map(|name| serde_json::json!({"count": 1, "key": name, "title": name}))
         .collect::<Vec<_>>();
     let updated_at = crate::clock::now_seconds() as u64;
-    plex_json(serde_json::json!({
+    let mut body = serde_json::json!({
         "MediaContainer": {
             "size": ROOT_DIRECTORIES.len(),
             "allowCameraUpload": false,
@@ -2495,11 +2520,7 @@ pub(crate) async fn plex_root(state: &AppState) -> Response {
             "musicAnalysis": 0,
             "myPlex": true,
             "myPlexMappingState": "mapped",
-            "myPlexSigninState": "ok",
-            "myPlexSubscription": false,
-            "myPlexUsername": "",
             "offlineTranscode": 0,
-            "ownerFeatures": "",
             "platform": "MacOSX",
             "platformVersion": std::env::consts::ARCH,
             "pluginHost": false,
@@ -2520,7 +2541,98 @@ pub(crate) async fn plex_root(state: &AppState) -> Response {
             "voiceSearch": false,
             "Directory": root_directories_json
         }
-    }))
+    });
+    merge_plex_claim_scalars(&mut body, state);
+    plex_json(body)
+}
+
+/// The named owner features rex reports (its `OWNER_FEATURES` constant,
+/// measured against app.plex.tv). The account UUIDs fetched at claim time are
+/// unioned in and the whole string sorted and deduped, as rex's
+/// `Claim::owner_features` does.
+const PLEX_OWNER_FEATURES: &str = "76ddd91e-8321-4916-94b6-ded8e3727a64,Subtitles V2,b612f571-83c3-431a-88eb-3f05ce08da4a,multiple-editions,dbdc0575-9fc7-4706-9e2d-fca98d10ad71,premium-dashboard,222020fb-1504-492d-af33-a0b80a49558a,grandfathering_downloads,5c1951bf-ccf1-4821-8ee7-e50f51218ae7,ea791163-c28d-4b7c-af88-bcc9553b206d,collections,federated-auth,home,item_clusters,kevin-bacon,pass,remote-watch-pass,server-manager,session_kick,type-first";
+
+/// The `ownerFeatures` string `/` and `/media/providers` report: rex's named
+/// defaults unioned with the account UUIDs fetched at claim time, sorted and
+/// deduplicated.
+pub(crate) fn plex_owner_features(state: &AppState) -> String {
+    let stored = state.db.lock().ok().and_then(|connection| {
+        connection
+            .query_row(
+                "SELECT plex_owner_features FROM server_identity WHERE id = 1",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+    });
+    let mut values = PLEX_OWNER_FEATURES
+        .split(',')
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if let Some(stored) = stored.filter(|stored| !stored.is_empty()) {
+        values.extend(
+            stored
+                .split(',')
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    values.sort();
+    values.dedup();
+    values.join(",")
+}
+
+/// The claim-dependent scalars `/` and `/media/providers` share, copied from
+/// rex's `server_info`: the sign-in state follows the claim (a real PMS
+/// answers `"none"` while unclaimed), the subscription flag is a local
+/// capability claim, the owner's username is the one the claim exchange
+/// answer carried, and `ownerFeatures` is the named list unioned with the
+/// account UUIDs. An unknown owner omits `myPlexUsername` (rex drops the
+/// null field) instead of answering an empty string.
+pub(crate) fn plex_claim_scalars(state: &AppState) -> serde_json::Map<String, serde_json::Value> {
+    let (claimed, owner_name) = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|connection| {
+            connection
+                .query_row(
+                    "SELECT claimed, plex_owner_name FROM server_identity WHERE id = 1",
+                    [],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .ok()
+        })
+        .unwrap_or((false, None));
+    let mut scalars = serde_json::Map::new();
+    scalars.insert(
+        "myPlexSigninState".to_owned(),
+        serde_json::json!(if claimed { "ok" } else { "none" }),
+    );
+    scalars.insert("myPlexSubscription".to_owned(), serde_json::json!(true));
+    scalars.insert(
+        "ownerFeatures".to_owned(),
+        serde_json::json!(plex_owner_features(state)),
+    );
+    if claimed {
+        if let Some(owner) = owner_name.filter(|owner| !owner.is_empty()) {
+            scalars.insert("myPlexUsername".to_owned(), serde_json::json!(owner));
+        }
+    }
+    scalars
+}
+
+fn merge_plex_claim_scalars(body: &mut serde_json::Value, state: &AppState) {
+    if let Some(container) = body
+        .get_mut("MediaContainer")
+        .and_then(|value| value.as_object_mut())
+    {
+        for (key, value) in plex_claim_scalars(state) {
+            container.insert(key, value);
+        }
+    }
 }
 
 pub(crate) fn plex_json(body: serde_json::Value) -> Response {
@@ -3091,18 +3203,47 @@ pub(crate) async fn plex_system_agents(RawQuery(raw_query): RawQuery) -> Respons
 
 pub(crate) async fn plex_myplex_account(State(state): State<AppState>) -> Response {
     let profile = plex_cloud_profile(&state).await;
-    let mut account = serde_json::json!({
+    let (claimed, owner_name) = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|connection| {
+            connection
+                .query_row(
+                    "SELECT claimed, plex_owner_name FROM server_identity WHERE id = 1",
+                    [],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .ok()
+        })
+        .unwrap_or((false, None));
+    // rex's `myplex_account`: the response root is `MyPlex` — Plex Web's
+    // CloudAccountModel reads `MyPlex` and discards anything else — and the
+    // sign-in state and subscription fields follow the claim;
+    // `subscriptionFeatures` is the same ownerFeatures string `/` reports
+    // (Plex Web reads ownerFeatures in 28 places). rex carries no `thumb`
+    // here, and the address fields are empty because harbinger does not
+    // track reachability addresses; the client falls back to null defaults.
+    plex_json(serde_json::json!({"MyPlex": {
+        "username": if claimed {
+            profile
+                .as_ref()
+                .map(|(name, _)| name.clone())
+                .or(owner_name)
+        } else {
+            None
+        },
         "mappingState": "mapped",
-        "signInState": "ok",
-        "subscriptionState": "Unknown"
-    });
-    if let Some((name, thumb)) = profile {
-        account["username"] = serde_json::json!(name);
-        if let Some(thumb) = thumb {
-            account["thumb"] = serde_json::json!(thumb);
-        }
-    }
-    plex_json(serde_json::json!({"MyPlexAccount": account}))
+        "mappingError": "",
+        "signInState": if claimed { "ok" } else { "none" },
+        "publicAddress": "",
+        "publicPort": 0,
+        "privateAddress": "",
+        "privatePort": 0,
+        "subscriptionFeatures": plex_owner_features(&state),
+        "subscriptionActive": true,
+        "subscriptionState": "Active"
+    }}))
 }
 
 pub(crate) async fn plex_myplex_claim(
@@ -3110,16 +3251,33 @@ pub(crate) async fn plex_myplex_claim(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let Some(account_token) = plex_request_token(&headers, &uri).filter(|token| !token.is_empty())
-    else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    // Plex clients claim a server by POSTing the claim code they obtained
+    // from plex.tv for their signed-in account (`token=claim-…`, measured
+    // from app.plex.tv). Redeeming that exact code is what associates this
+    // server with the client's account — a real PMS redeems the token it is
+    // handed (rex's `do_claim`) — so the supplied code takes precedence.
+    // The account-token fallback below self-issues a claim code, which
+    // leaves the server unclaimed in the client's account.
+    let claim_result = if let Some(claim_token) =
+        plex_query_value(&uri, "token").filter(|token| !token.is_empty())
+    {
+        match reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+        {
+            Ok(client) => redeem_plex_claim_code(&state, &client, claim_token).await,
+            Err(error) => Err(format!("could not initialize Plex server claim: {error}")),
+        }
+    } else {
+        match plex_request_token(&headers, &uri).filter(|token| !token.is_empty()) {
+            Some(account_token) => claim_and_publish_plex_server(&state, account_token).await,
+            None => return StatusCode::UNAUTHORIZED.into_response(),
+        }
     };
-
-    let (server_token, claimed, error) =
-        match claim_and_publish_plex_server(&state, account_token).await {
-            Ok(result) => result,
-            Err(error) => return (StatusCode::BAD_GATEWAY, error).into_response(),
-        };
+    let (server_token, claimed, error) = match claim_result {
+        Ok(result) => result,
+        Err(error) => return (StatusCode::BAD_GATEWAY, error).into_response(),
+    };
     let Ok(connection) = state.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -3487,7 +3645,7 @@ pub(crate) async fn plex_media_providers(State(state): State<AppState>) -> Respo
         })
         .unwrap_or_default();
     directories.insert(0, serde_json::json!({"title": "Home", "hubKey": "/hubs"}));
-    plex_json(serde_json::json!({
+    let mut body = serde_json::json!({
         "MediaContainer": {
             "size": 1,
             "allowCameraUpload": false,
@@ -3513,11 +3671,7 @@ pub(crate) async fn plex_media_providers(State(state): State<AppState>) -> Respo
             "musicAnalysis": 0,
             "myPlex": true,
             "myPlexMappingState": "mapped",
-            "myPlexSigninState": "ok",
-            "myPlexSubscription": false,
-            "myPlexUsername": "",
             "offlineTranscode": 0,
-            "ownerFeatures": "",
             "platform": "MacOSX",
             "platformVersion": std::env::consts::ARCH,
             "pluginHost": false,
@@ -3543,7 +3697,9 @@ pub(crate) async fn plex_media_providers(State(state): State<AppState>) -> Respo
                 "Feature": plex_library_provider_features(directories)
             }]
         }
-    }))
+    });
+    merge_plex_claim_scalars(&mut body, &state);
+    plex_json(body)
 }
 
 pub(crate) fn plex_library_provider_features(

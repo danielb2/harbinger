@@ -525,6 +525,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/settings/plex/status", get(plex_auth_status))
         .route("/settings/plex/callback", get(plex_auth_callback))
         .route("/settings/plex/disconnect", post(disconnect_plex))
+        .route("/settings/plex/claim", post(claim_plex_with_code))
         .route("/settings/libraries/:id/scan", post(scan_library_metadata))
         .route(
             "/settings/libraries/:id/scan-files",
@@ -2474,7 +2475,7 @@ pub(crate) async fn disconnect_plex(
     };
     if connection
         .execute(
-            "UPDATE server_identity SET plex_account_token = NULL, claimed = 0, plex_last_error = NULL WHERE id = 1",
+            "UPDATE server_identity SET plex_account_token = NULL, claimed = 0, plex_last_error = NULL, plex_owner_name = NULL WHERE id = 1",
             [],
         )
         .is_err()
@@ -2485,6 +2486,78 @@ pub(crate) async fn disconnect_plex(
         &headers,
         "/settings?metadata_status=Disconnected%20and%20revoked%20from%20Plex.tv",
     )
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct PlexClaimForm {
+    #[serde(default)]
+    claim_code: String,
+}
+
+/// Claim this server with a claim code the operator pasted from plex.tv/claim.
+/// The code is redeemed through the same shared helper a client-supplied
+/// `/myplex/claim` code uses: redeeming the account-bound code is what
+/// associates the server with the account on plex.tv (a self-issued code
+/// exchanges successfully but leaves the server unclaimed — measured).
+pub(crate) async fn claim_plex_with_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<PlexClaimForm>,
+) -> Response {
+    let claim_code = form.claim_code.trim();
+    if claim_code.is_empty() {
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Enter the claim code from plex.tv/claim.",
+        );
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => {
+            return settings_action_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "Could not initialize Plex server claim",
+            )
+        }
+    };
+    let (server_token, claimed, claim_error) =
+        match redeem_plex_claim_code(&state, &client, claim_code).await {
+            Ok(result) => result,
+            Err(error) => {
+                warn!(error = %error, "Plex rejected the pasted claim code");
+                return settings_action_error(
+                    &headers,
+                    StatusCode::BAD_REQUEST,
+                    &format!("Plex rejected the claim code: {error}"),
+                );
+            }
+        };
+    let Ok(connection) = state.db.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if connection
+        .execute(
+            "UPDATE server_identity SET plex_account_token = ?1, claimed = ?2, plex_last_error = ?3 WHERE id = 1",
+            (&server_token, claimed, claim_error.as_deref()),
+        )
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    drop(connection);
+    if claimed {
+        let presence_state = state.clone();
+        tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            run_plex_presence(&client, &presence_state, &server_token).await;
+        });
+    }
+    settings_action_response(&headers, "/settings")
 }
 
 pub(crate) async fn translation_settings_page() -> Response {

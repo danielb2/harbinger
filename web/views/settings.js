@@ -352,6 +352,10 @@ function plexSection(json) {
         <div class="plex-status-card" id="plex-section-content">
           <div class="plex-status-copy" id="plex-status-copy">${status}</div>
           <div class="plex-status-actions" id="plex-actions">${actions.join("")}</div>
+          <form method="post" action="/settings/plex/claim" class="hb-field-row" id="plex-claim-form" data-spa-native>
+            <label class="field" id="plex-claim-field"><span id="plex-claim-label">Claim code</span><input id="plex-claim-input" name="claim_code" type="text" placeholder="claim-…" autocomplete="off" required><small class="note" id="plex-claim-note">Get a code at <a href="https://plex.tv/claim" target="_blank" rel="noopener noreferrer" id="plex-claim-link">plex.tv/claim</a> while signed in to the account that should own this server, then paste it here.</small></label>
+            <div><button class="button-secondary" id="plex-claim-button" type="submit">Claim server</button></div>
+          </form>
         </div>
         <form method="post" action="/settings/server-name" class="hb-field-row" id="server-name-form" data-spa-native>
           <label class="field" id="server-name-field"><span id="server-name-label">Server display name</span><input id="server-name-input" name="server_name" type="text" value="${esc(server.name)}" maxlength="64" required><small class="note" id="server-name-note">This is the name Plex clients see. It defaults to harbinger.</small></label>
@@ -951,6 +955,11 @@ function wireGeneral(stack, json) {
   disconnect?.addEventListener("click", () => {
     if (!window.confirm("Disconnect and revoke harbinger from Plex.tv?")) return;
     run(postAsync("/settings/plex/disconnect", {}).then(() => refresh()));
+  });
+  stack.querySelector("#plex-claim-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const code = event.target.elements.claim_code.value.trim();
+    run(postAsync("/settings/plex/claim", { claim_code: code }).then(() => refresh()));
   });
 
   // Metadata storage + TMDB token

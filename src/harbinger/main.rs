@@ -61,7 +61,7 @@ pub(crate) use crate::plex::api::{
     plex_hub_categories, plex_library_children_container, plex_library_media_container,
     plex_library_provider_features, plex_mark_direct_play, plex_paged_children,
     plex_pin_error_summary, plex_pin_status_url, plex_play_queue_response,
-    plex_play_queue_source_uri, plex_publish_urls, plex_query_media_id,
+    plex_play_queue_source_uri, plex_publish_urls, plex_publishable_address, plex_query_media_id,
     plex_queue_item_without_playback_decision, plex_ranked_tv_shows, plex_rating_key_from_source,
     plex_remux_audio_mode, plex_safe_numeric_id, plex_scrobble_threshold_reached, plex_search_hubs,
     plex_search_rank, plex_search_result_entries, plex_search_type_matches, plex_stream_id,
@@ -3072,6 +3072,20 @@ fn open_database(
         "ALTER TABLE book_reading_progress ADD COLUMN hidden_from_continue INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    // The owner's Plex username arrives in the claim exchange answer (rex
+    // reads `username` from the exchange root); persist it so `/` and
+    // `/media/providers` report `myPlexUsername` for a claimed server.
+    let _ = connection.execute(
+        "ALTER TABLE server_identity ADD COLUMN plex_owner_name TEXT",
+        [],
+    );
+    // The account's feature UUIDs are fetched at claim time (rex's
+    // `fetch_features`) and merged into the `ownerFeatures` string Plex Web
+    // reads on `/` and `/media/providers`.
+    let _ = connection.execute(
+        "ALTER TABLE server_identity ADD COLUMN plex_owner_features TEXT",
+        [],
+    );
 
     connection.execute(
         "INSERT OR IGNORE INTO library_catalog_state (id, updated_at) VALUES (1, strftime('%s', 'now'))",
@@ -4395,10 +4409,27 @@ pub(crate) async fn claim_and_publish_plex_server(
     if !claim.token.starts_with("claim-") {
         return Err("Plex returned an invalid claim token".to_owned());
     }
+    redeem_plex_claim_code(state, &client, &claim.token).await
+}
 
+/// Redeem a claim code with plex.tv, then register and publish the server.
+///
+/// A Plex client claiming a server first obtains a claim code bound to the
+/// client's signed-in account and POSTs it to `/myplex/claim`; redeeming
+/// that code is what associates this server with the account on plex.tv.
+/// A real PMS redeems the token it is handed (measured in rex's `do_claim`),
+/// so a client-supplied code is exchanged directly instead of being
+/// replaced with a self-issued one: the self-issued claim leaves the server
+/// unclaimed in the client's account even though the exchange succeeds.
+pub(crate) async fn redeem_plex_claim_code(
+    state: &AppState,
+    client: &reqwest::Client,
+    claim_token: &str,
+) -> Result<(String, bool, Option<String>), String> {
+    let configured_server_name = server_name(state);
     let exchange_response = client
         .post(endpoint("https://plex.tv/api/claim/exchange").as_str())
-        .query(&[("token", claim.token.as_str())])
+        .query(&[("token", claim_token)])
         .header("Accept", "application/xml")
         .header("X-Plex-Product", "Plex Media Server")
         .header("X-Plex-Version", crate::plex::PMS_VERSION)
@@ -4422,11 +4453,37 @@ pub(crate) async fn claim_and_publish_plex_server(
         .map_err(|error| format!("could not read the Plex claim response: {error}"))?;
     let server_token = extract_xml_token(&exchange_body)
         .ok_or_else(|| "Plex claim response did not contain a server token".to_owned())?;
+    // rex reads `username` from the exchange answer's root and persists it
+    // with the token; `/` and `/media/providers` report it as
+    // `myPlexUsername` for a claimed server.
+    if let Some(owner) = extract_xml_value(&exchange_body, "username") {
+        if let Ok(connection) = state.db.lock() {
+            let _ = connection.execute(
+                "UPDATE server_identity SET plex_owner_name = ?1 WHERE id = 1",
+                [owner],
+            );
+        }
+    }
+    // rex fetches the account's feature UUIDs right after the exchange and
+    // merges them into `ownerFeatures`; a failure here must not fail the
+    // claim — the named defaults still report without the account UUIDs.
+    match fetch_plex_owner_features(client, &server_token).await {
+        Ok(uuids) if !uuids.is_empty() => {
+            if let Ok(connection) = state.db.lock() {
+                let _ = connection.execute(
+                    "UPDATE server_identity SET plex_owner_features = ?1 WHERE id = 1",
+                    [uuids.join(",")],
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(error) => warn!(error = %error, "could not fetch the Plex account features"),
+    }
 
     let tls_error = state
         .plex_tls
         .ensure_certificate(
-            &client,
+            client,
             &state.machine_identifier,
             &configured_server_name,
             &server_token,
@@ -4437,7 +4494,7 @@ pub(crate) async fn claim_and_publish_plex_server(
         warn!(error = %error, "Plex TLS certificate unavailable; publishing the HTTP connection fallback");
     }
     if let Err(error) =
-        publish_plex_connections(&client, state, &configured_server_name, &server_token).await
+        publish_plex_connections(client, state, &configured_server_name, &server_token).await
     {
         return Ok((server_token, false, Some(error)));
     }
@@ -4694,12 +4751,78 @@ async fn publish_plex_device(
 fn extract_xml_token(body: &str) -> Option<String> {
     ["authentication-token", "authenticationToken", "authToken"]
         .iter()
-        .find_map(|tag| {
-            let start = body.find(&format!("<{tag}>"))? + tag.len() + 2;
-            let end = body[start..].find(&format!("</{tag}>"))? + start;
-            let value = body[start..end].trim();
-            (!value.is_empty()).then(|| value.to_owned())
-        })
+        .find_map(|tag| extract_xml_tag(body, tag))
+}
+
+/// The value of `tag` in a plex.tv XML answer, in either observed shape: a
+/// child element (`<tag>value</tag>`) or a root-element attribute
+/// (`tag="value"` — the form rex's claim-exchange fixture records).
+fn extract_xml_value(body: &str, tag: &str) -> Option<String> {
+    extract_xml_tag(body, tag).or_else(|| extract_xml_attribute(body, tag))
+}
+
+fn extract_xml_tag(body: &str, tag: &str) -> Option<String> {
+    let start = body.find(&format!("<{tag}>"))? + tag.len() + 2;
+    let end = body[start..].find(&format!("</{tag}>"))? + start;
+    let value = body[start..end].trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn extract_xml_attribute(body: &str, tag: &str) -> Option<String> {
+    let mut rest = body;
+    loop {
+        let index = rest.find(&format!(" {tag}=\""))?;
+        let after = &rest[index + tag.len() + 3..];
+        let end = after.find('"')?;
+        let value = after[..end].trim();
+        if !value.is_empty() {
+            return Some(value.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+}
+
+/// The account's feature UUIDs, copied from rex's `fetch_features`: ask
+/// `https://servers.plex.tv/api/v2/features` with the server token and read
+/// the `uuid` attribute of every `<feature>` element, sorted and deduped.
+async fn fetch_plex_owner_features(
+    client: &reqwest::Client,
+    server_token: &str,
+) -> Result<Vec<String>, String> {
+    let response = client
+        .get(
+            crate::net::endpoint("https://servers.plex.tv/api/v2/features").as_str(),
+        )
+        .query(&[("X-Plex-Token", server_token)])
+        .header("Accept", "application/xml")
+        .header("X-Plex-Product", "Plex Media Server")
+        .header("X-Plex-Version", crate::plex::PMS_VERSION)
+        .header("X-Plex-Provides", "server")
+        .send()
+        .await
+        .map_err(|error| format!("could not fetch the Plex account features: {error}"))?
+        .error_for_status()
+        .map_err(|error| format!("Plex refused the account features request: {error}"))?
+        .text()
+        .await
+        .map_err(|error| format!("could not read the Plex account features: {error}"))?;
+    Ok(extract_feature_uuids(&response))
+}
+
+fn extract_feature_uuids(body: &str) -> Vec<String> {
+    let mut uuids = Vec::new();
+    let mut rest = body;
+    while let Some(index) = rest.find("<feature ") {
+        let tag = &rest[index..];
+        let end = tag.find('>').unwrap_or(tag.len());
+        if let Some(uuid) = extract_xml_attribute(&tag[..end], "uuid") {
+            uuids.push(uuid);
+        }
+        rest = &rest[index + "<feature ".len()..];
+    }
+    uuids.sort();
+    uuids.dedup();
+    uuids
 }
 
 #[derive(Deserialize)]

@@ -30,6 +30,7 @@ Commits since the latest tag:
    - Summarize user-visible changes since the previous tag, grouped under
      short `###` headings.
    - Do not list commits one by one and do not modify old version sections.
+   - group by type, fix, feat, docs, etc
 5. Run and inspect:
    - `cargo fmt --check`
    - `cargo build`

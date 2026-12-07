@@ -93,8 +93,35 @@ impl PlexTls {
         let state_path = self.directory.join("plexdirect.json");
         let mut stored = read_state(&state_path).unwrap_or_default();
         let current_hash = self.hash();
+        // plex.tv can rotate a device's certificate server-side, so the
+        // subject endpoint is the authority on the plex.direct hash this
+        // device must serve. A stale local certificate fails Plex clients'
+        // plex.direct connections with a certificate name mismatch and the
+        // server renders unclaimed even though the claim itself succeeded
+        // (measured against app.plex.tv; ether's CertManager.Ensure runs
+        // the same subject check on every pass).
+        let subject_hash = match fetch_plex_direct_hash(
+            client,
+            machine_identifier,
+            server_name,
+            server_token,
+        )
+        .await
+        {
+            Ok(hash) => hash,
+            Err(error) => {
+                if current_hash.is_some() {
+                    tracing::warn!(
+                        error = %error,
+                        "could not verify the Plex certificate subject; keeping the installed certificate"
+                    );
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
         let renew = current_hash.is_none()
-            || current_hash.as_deref() != Some(stored.hash.as_str())
+            || current_hash.as_deref() != Some(subject_hash.as_str())
             || now.saturating_sub(stored.issued_at) >= CERT_RENEW_AFTER.as_secs();
         if !renew {
             return Ok(());
@@ -108,8 +135,14 @@ impl PlexTls {
             ));
         }
 
-        let result =
-            request_certificate(client, machine_identifier, server_name, server_token).await;
+        let result = request_certificate(
+            client,
+            machine_identifier,
+            server_name,
+            server_token,
+            &subject_hash,
+        )
+        .await;
         match result {
             Ok((hash, cert_pem, key_pem)) => {
                 write_private_file(&self.directory.join("plexdirect.crt"), &cert_pem)?;
@@ -211,13 +244,20 @@ where
     }
 }
 
-async fn request_certificate(
-    client: &reqwest::Client,
-    machine_identifier: &str,
-    server_name: &str,
-    server_token: &str,
-) -> Result<(String, Vec<u8>, Vec<u8>), String> {
-    let identity_headers = |request: reqwest::RequestBuilder| {
+/// The plex.tv device certificate endpoint for this machine identifier.
+fn plex_certificate_endpoint(machine_identifier: &str) -> String {
+    crate::net::endpoint(&format!(
+        "https://servers.plex.tv/api/v2/devices/{machine_identifier}/certificate"
+    ))
+}
+
+/// The Plex device identity headers every plex.tv certificate request carries.
+fn plex_identity_headers<'a>(
+    machine_identifier: &'a str,
+    server_name: &'a str,
+    server_token: &'a str,
+) -> impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder + 'a {
+    move |request| {
         request
             .header("X-Plex-Product", "Plex Media Server")
             .header("X-Plex-Version", crate::plex::PMS_VERSION)
@@ -228,10 +268,22 @@ async fn request_certificate(
             .header("X-Plex-Provides", "server")
             .header("X-Plex-Client-Identifier", machine_identifier)
             .header("X-Plex-Token", server_token)
-    };
-    let endpoint =
-        crate::net::endpoint(&format!("https://servers.plex.tv/api/v2/devices/{machine_identifier}/certificate"));
-    let subject = identity_headers(client.get(format!("{endpoint}/subject")))
+    }
+}
+
+/// The plex.direct hash plex.tv currently assigns to this device. plex.tv can
+/// rotate it server-side, so the subject endpoint — not the cached local
+/// state — decides which certificate the device must serve (ether fetches the
+/// same subject on every [`PlexTls::ensure_certificate`] pass).
+async fn fetch_plex_direct_hash(
+    client: &reqwest::Client,
+    machine_identifier: &str,
+    server_name: &str,
+    server_token: &str,
+) -> Result<String, String> {
+    let identity = plex_identity_headers(machine_identifier, server_name, server_token);
+    let endpoint = plex_certificate_endpoint(machine_identifier);
+    let subject = identity(client.get(format!("{endpoint}/subject")))
         .header("Accept", "application/xml")
         .send()
         .await
@@ -241,12 +293,55 @@ async fn request_certificate(
         .text()
         .await
         .map_err(|error| format!("could not read Plex certificate subject: {error}"))?;
-    let hash = plex_direct_hash(&subject)
-        .ok_or_else(|| "Plex certificate subject did not contain a plex.direct hash".to_owned())?;
-    let common_name = format!("*.{hash}.plex.direct");
+    plex_direct_hash(&subject)
+        .ok_or_else(|| "Plex certificate subject did not contain a plex.direct hash".to_owned())
+}
 
-    let key = KeyPair::generate_for(&PKCS_RSA_SHA256)
-        .map_err(|error| format!("could not generate Plex TLS key: {error}"))?;
+/// The key pair a certificate request is generated for. Production always
+/// generates a fresh one; `cfg(test)` builds can install one through
+/// [`set_test_key_pair`] so hermetic tests can mount a mock plex.tv download
+/// returning a matching certificate chain.
+fn certificate_key_pair() -> Result<KeyPair, String> {
+    #[cfg(test)]
+    {
+        let installed = TEST_KEY_PAIR
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(pem) = installed {
+            return KeyPair::from_pem(&pem)
+                .map_err(|error| format!("could not read the test Plex key pair: {error}"));
+        }
+    }
+    KeyPair::generate_for(&PKCS_RSA_SHA256)
+        .map_err(|error| format!("could not generate Plex TLS key: {error}"))
+}
+
+/// Test seam: install (or clear with `None`) the key pair certificate
+/// requests use instead of generating a fresh one. Not compiled into
+/// production builds.
+#[cfg(test)]
+pub(crate) fn set_test_key_pair(key: Option<&KeyPair>) {
+    *TEST_KEY_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = key.map(|key| key.serialize_pem());
+}
+
+#[cfg(test)]
+static TEST_KEY_PAIR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+async fn request_certificate(
+    client: &reqwest::Client,
+    machine_identifier: &str,
+    server_name: &str,
+    server_token: &str,
+    subject_hash: &str,
+) -> Result<(String, Vec<u8>, Vec<u8>), String> {
+    let identity = plex_identity_headers(machine_identifier, server_name, server_token);
+    let endpoint = plex_certificate_endpoint(machine_identifier);
+    let common_name = format!("*.{subject_hash}.plex.direct");
+
+    let key = certificate_key_pair()?;
     let mut distinguished_name = DistinguishedName::new();
     distinguished_name.push(DnType::CommonName, &common_name);
     let mut params = CertificateParams::default();
@@ -261,7 +356,11 @@ async fn request_certificate(
     let part = reqwest::multipart::Part::bytes(request.into_bytes())
         .mime_str("application/x-pem-file")
         .map_err(|error| format!("could not encode Plex certificate request: {error}"))?;
-    identity_headers(client.put(format!("{endpoint}/csr")))
+    // The reason/invalidIn pair keeps harbinger's proven request shape
+    // (`missing`/`0`, the form plex.tv issued on); ether additionally sends
+    // `expiring` with the remaining validity when a certificate is already
+    // installed. Both are rate-limit inputs — issuance follows the CSR.
+    identity(client.put(format!("{endpoint}/csr")))
         .query(&[("reason", "missing"), ("invalidIn", "0")])
         .multipart(reqwest::multipart::Form::new().part("file", part))
         .send()
@@ -272,7 +371,7 @@ async fn request_certificate(
 
     let deadline = tokio::time::Instant::now() + CERT_POLL_TIMEOUT;
     loop {
-        let response = identity_headers(client.get(format!("{endpoint}/download")))
+        let response = identity(client.get(format!("{endpoint}/download")))
             .header(
                 "Accept",
                 "application/x-pem-file, application/json;q=0.9, */*;q=0.8",
@@ -314,7 +413,7 @@ async fn request_certificate(
             })
             .collect::<String>()
             .into_bytes();
-        return Ok((hash, cert_pem, key_pem));
+        return Ok((subject_hash.to_owned(), cert_pem, key_pem));
     }
 }
 

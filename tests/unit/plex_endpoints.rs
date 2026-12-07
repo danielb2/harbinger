@@ -10794,6 +10794,7 @@ async fn every_registered_plex_route_has_success_and_failure_cases() {
         (Method::GET, "/?X-Plex-Product=Plex%20Test"),
         (Method::GET, "/identity"),
         (Method::GET, "/myplex/account"),
+        (Method::PUT, "/myplex/account?username=user%40example.com&password=x"),
         (Method::GET, "/accounts"),
         (Method::GET, "/devices"),
         (Method::GET, "/accounts/1"),
@@ -10925,6 +10926,10 @@ async fn every_registered_plex_route_has_success_and_failure_cases() {
             ("/library/sections/999", StatusCode::NOT_FOUND)
         } else if uri.starts_with("/media/") {
             ("/media/no-such-item", StatusCode::NOT_FOUND)
+        } else if uri.starts_with("/myplex/account") {
+            // The real PMS (server.py, per rex) checks no verb on this route,
+            // so DELETE dispatches to the same handler as GET/PUT.
+            (uri, StatusCode::OK)
         } else {
             (uri, StatusCode::METHOD_NOT_ALLOWED)
         };
@@ -18978,7 +18983,7 @@ async fn mount_mocked_plex_cloud(
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/api/claim/exchange"))
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(
-            "<Server><name>harbinger</name><authentication-token>srv-mock-token</authentication-token></Server>",
+            "<Server><name>harbinger</name><authentication-token>srv-mock-token</authentication-token><username>sunrock</username></Server>",
         ))
         .mount(server)
         .await;
@@ -19154,6 +19159,406 @@ async fn plex_claim_without_a_usable_local_connection_reports_failure() {
 }
 
 #[tokio::test]
+async fn plex_client_claim_redeems_the_supplied_claim_code() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let machine = fixture.state.machine_identifier.to_string();
+    let server = plex_cloud_mock().await;
+    mount_mocked_plex_cloud(&server, plex_mock_resources(&machine, true)).await;
+    // A Plex client obtains a claim code bound to its signed-in account and
+    // POSTs it here (measured from app.plex.tv); redeeming that exact code
+    // is what associates the server with the account (rex's `do_claim`).
+    let response = send(
+        &fixture.app,
+        Method::POST,
+        "/myplex/claim?token=claim-client-supplied",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(
+        body.contains("authToken=\"srv-mock-token\""),
+        "the claim response carries the exchanged server token: {body}"
+    );
+    let (token, claimed, _) = plex_registration_state(&fixture);
+    assert_eq!(token.as_deref(), Some("srv-mock-token"));
+    assert!(claimed, "a client-supplied claim redeems as claimed");
+    let requests = server.received_requests().await.unwrap_or_default();
+    let paths = requests
+        .iter()
+        .map(|request| format!("{} {}", request.method.as_str(), request.url.path()))
+        .collect::<Vec<_>>();
+    assert!(
+        requests.iter().any(|request| {
+            request.method.as_str() == "POST"
+                && request.url.path() == "/api/claim/exchange"
+                && request.url.query().is_some_and(|query| {
+                    query
+                        .split('&')
+                        .any(|pair| pair == "token=claim-client-supplied")
+                })
+        }),
+        "the supplied claim code was exchanged with plex.tv: {paths:?}"
+    );
+    // A self-issued claim code does not bind the server to the client's
+    // account, so the handler must not request one.
+    assert!(
+        !requests.iter().any(|request| {
+            request.method.as_str() == "GET" && request.url.path() == "/api/claim/token.json"
+        }),
+        "no replacement claim code was self-issued: {paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn plex_settings_claim_redeems_a_pasted_claim_code() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let machine = fixture.state.machine_identifier.to_string();
+    let server = plex_cloud_mock().await;
+    mount_mocked_plex_cloud(&server, plex_mock_resources(&machine, true)).await;
+    // The operator pastes a claim code from plex.tv/claim into the settings
+    // UI; the route redeems exactly that code through the shared helper.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/plex/claim",
+        "claim_code=claim-pasted-code",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (token, claimed, _) = plex_registration_state(&fixture);
+    assert_eq!(token.as_deref(), Some("srv-mock-token"));
+    assert!(claimed, "a pasted claim code claims the server");
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests.iter().any(|request| {
+            request.method.as_str() == "POST"
+                && request.url.path() == "/api/claim/exchange"
+                && request.url.query().is_some_and(|query| {
+                    query
+                        .split('&')
+                        .any(|pair| pair == "token=claim-pasted-code")
+                })
+        }),
+        "the pasted claim code was exchanged with plex.tv"
+    );
+    assert!(
+        !requests.iter().any(|request| {
+            request.method.as_str() == "GET" && request.url.path() == "/api/claim/token.json"
+        }),
+        "no replacement claim code was self-issued"
+    );
+}
+
+#[tokio::test]
+async fn plex_settings_claim_with_an_empty_code_is_rejected() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let server = plex_cloud_mock().await;
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/plex/claim",
+        "claim_code=%20",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(response).await;
+    assert!(
+        body.contains("claim code"),
+        "the rejection explains itself: {body}"
+    );
+    let (_, claimed, _) = plex_registration_state(&fixture);
+    assert!(!claimed, "an empty code claims nothing");
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests.is_empty(),
+        "an empty code never reaches plex.tv: {:?}",
+        requests
+            .iter()
+            .map(|request| request.url.path().to_string())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn plex_settings_claim_with_a_rejected_code_reports_failure() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let server = plex_cloud_mock().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/api/claim/exchange"))
+        .respond_with(wiremock::ResponseTemplate::new(401).set_body_string("invalid claim"))
+        .mount(&server)
+        .await;
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/plex/claim",
+        "claim_code=claim-bad-code",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(response).await;
+    assert!(
+        body.contains("rejected"),
+        "the failure explains itself: {body}"
+    );
+    let (_, claimed, _) = plex_registration_state(&fixture);
+    assert!(!claimed, "a rejected code leaves the server unclaimed");
+}
+
+#[tokio::test]
+async fn plex_settings_claim_persists_the_exchange_owner_username() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let machine = fixture.state.machine_identifier.to_string();
+    let server = plex_cloud_mock().await;
+    mount_mocked_plex_cloud(&server, plex_mock_resources(&machine, true)).await;
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/plex/claim",
+        "claim_code=claim-owner-test",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let owner: Option<String> = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT plex_owner_name FROM server_identity WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        owner.as_deref(),
+        Some("sunrock"),
+        "the exchange answer's username is persisted like rex's claim state"
+    );
+}
+
+#[tokio::test]
+async fn plex_server_info_reports_the_claim_fields() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    // Unclaimed: a real PMS answers "none" and carries no owner username.
+    for path in ["/media/providers", "/?X-Plex-Product=Plex%20Test"] {
+        let response = send(&fixture.app, Method::GET, path, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        let container = &body["MediaContainer"];
+        assert_eq!(container["myPlexSigninState"], "none", "{path}");
+        assert_eq!(container["myPlexSubscription"], true, "{path}");
+        assert!(
+            container.get("myPlexUsername").is_none(),
+            "{path} omits the username while unclaimed"
+        );
+    }
+    // Claimed with a persisted owner: "ok" and the username.
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE server_identity SET claimed = 1, plex_owner_name = 'sunrock' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    for path in ["/media/providers", "/?X-Plex-Product=Plex%20Test"] {
+        let response = send(&fixture.app, Method::GET, path, Body::empty()).await;
+        let body: serde_json::Value =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        let container = &body["MediaContainer"];
+        assert_eq!(container["myPlexSigninState"], "ok", "{path}");
+        assert_eq!(container["myPlexUsername"], "sunrock", "{path}");
+    }
+    // Claimed without a stored owner: the field is omitted, not empty.
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE server_identity SET plex_owner_name = NULL WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    let response = send(&fixture.app, Method::GET, "/media/providers", Body::empty()).await;
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert!(
+        body["MediaContainer"].get("myPlexUsername").is_none(),
+        "an unknown owner omits the username"
+    );
+}
+
+#[tokio::test]
+async fn plex_claim_fetches_and_persists_the_account_feature_uuids() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let machine = fixture.state.machine_identifier.to_string();
+    let server = plex_cloud_mock().await;
+    mount_mocked_plex_cloud(&server, plex_mock_resources(&machine, true)).await;
+    // rex's `fetch_features`: the claim run reads the account's feature UUIDs
+    // from plex.tv and keeps them for the ownerFeatures string.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/v2/features"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0"?><MediaContainer><feature uuid="bbb-uuid"/><feature uuid="aaa-uuid"/><feature uuid="bbb-uuid"/></MediaContainer>"#,
+        ))
+        .mount(&server)
+        .await;
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/plex/claim",
+        "claim_code=claim-features-test",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let features: Option<String> = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT plex_owner_features FROM server_identity WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        features.as_deref(),
+        Some("aaa-uuid,bbb-uuid"),
+        "the account UUIDs are persisted sorted and deduped"
+    );
+}
+
+#[tokio::test]
+async fn plex_owner_features_report_the_named_defaults_and_account_uuids() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    // Unclaimed: the named defaults, sorted.
+    let response = send(&fixture.app, Method::GET, "/media/providers", Body::empty()).await;
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    let features = body["MediaContainer"]["ownerFeatures"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut values: Vec<&str> = features.split(',').collect();
+    assert!(
+        values.contains(&"session_kick")
+            && values.contains(&"collections")
+            && values.contains(&"pass"),
+        "{features}"
+    );
+    let mut sorted = values.clone();
+    sorted.sort();
+    assert_eq!(values, sorted, "ownerFeatures is sorted: {features}");
+    // Claimed with stored UUIDs: merged, sorted, deduped — on `/` too.
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE server_identity SET claimed = 1, plex_owner_features = 'aaa-uuid,zzz-uuid' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?X-Plex-Product=Plex%20Test",
+        Body::empty(),
+    )
+    .await;
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    let features = body["MediaContainer"]["ownerFeatures"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut values: Vec<&str> = features.split(',').collect();
+    assert!(
+        values.contains(&"aaa-uuid") && values.contains(&"zzz-uuid"),
+        "{features}"
+    );
+    let mut sorted = values.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(values, sorted, "the merged list stays sorted: {features}");
+}
+
+#[tokio::test]
+async fn plex_myplex_account_follows_the_claim() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let response = send(&fixture.app, Method::GET, "/myplex/account", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    let account = &body["MyPlex"];
+    assert_eq!(account["signInState"], "none", "unclaimed answers none");
+    assert!(
+        account["username"].is_null(),
+        "rex answers an explicit null username while unclaimed: {account}"
+    );
+    assert_eq!(account["subscriptionState"], "Active");
+    assert_eq!(account["subscriptionActive"], true);
+    assert!(
+        account["subscriptionFeatures"]
+            .as_str()
+            .unwrap()
+            .contains("session_kick"),
+        "subscriptionFeatures is the ownerFeatures string: {account}"
+    );
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE server_identity SET claimed = 1 WHERE id = 1", [])
+        .unwrap();
+    let response = send(&fixture.app, Method::GET, "/myplex/account", Body::empty()).await;
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["MyPlex"]["signInState"], "ok");
+}
+
+#[tokio::test]
+async fn plex_myplex_account_sign_in_put_marks_the_server_claimable() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE server_identity SET claimed = 1, plex_owner_name = 'sunrock' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    // Plex Web's signInServer flow PUTs the account credentials here; a 405
+    // fails the only client path that sets myPlexSigninState="ok" and leaves
+    // the settings page claiming the server is unclaimed. The real PMS
+    // (server.py, per rex) checks no verb on this route.
+    let response = send(
+        &fixture.app,
+        Method::PUT,
+        "/myplex/account?username=user%40example.com&password=secret",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    // The client's CloudAccountModel reads the MyPlex root; signInState must
+    // not be "invalid" or the sign-in flow rejects it.
+    assert_eq!(body["MyPlex"]["signInState"], "ok");
+    assert_eq!(body["MyPlex"]["username"], "sunrock");
+    assert_eq!(body["MyPlex"]["mappingState"], "mapped");
+    assert_eq!(body["MyPlex"]["subscriptionActive"], true);
+}
+
+#[tokio::test]
 async fn plex_disconnect_revokes_the_device_and_clears_registration() {
     let _guard = provider_mock_context().await;
     let fixture = fixture();
@@ -19163,7 +19568,7 @@ async fn plex_disconnect_revokes_the_device_and_clears_registration() {
         .lock()
         .unwrap()
         .execute(
-            "UPDATE server_identity SET plex_account_token = 'srv-token', claimed = 1, plex_last_error = 'stale' WHERE id = 1",
+            "UPDATE server_identity SET plex_account_token = 'srv-token', claimed = 1, plex_last_error = 'stale', plex_owner_name = 'sunrock' WHERE id = 1",
             [],
         )
         .unwrap();
@@ -19191,6 +19596,20 @@ async fn plex_disconnect_revokes_the_device_and_clears_registration() {
     assert_eq!(token, None, "the account token is cleared");
     assert!(!claimed, "the claimed flag is cleared");
     assert_eq!(error, None, "the stale error is cleared");
+    let owner: Option<String> = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT plex_owner_name FROM server_identity WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        owner, None,
+        "the owner username is cleared with the claim, like rex's dropped claim state"
+    );
     let requests = server.received_requests().await.unwrap_or_default();
     assert!(
         requests.iter().any(|request| {
@@ -19244,4 +19663,218 @@ async fn plex_reconnect_after_disconnect_claims_again() {
     let (token, claimed, _) = plex_registration_state(&fixture);
     assert_eq!(token.as_deref(), Some("srv-mock-token"));
     assert!(claimed);
+}
+
+// ---------------------------------------------------------------------------
+// Plex certificate rotation tests: plex.tv can rotate a device's plex.direct
+// subject server-side, so `ensure_certificate` verifies the installed
+// certificate against the subject endpoint on every pass and reissues on a
+// mismatch (measured against servers.plex.tv; ether's CertManager.Ensure runs
+// the same check). A stale certificate fails Plex clients' plex.direct TLS
+// connections, which leaves the web app rendering the server unclaimed even
+// though the claim itself succeeded.
+// ---------------------------------------------------------------------------
+
+/// A temp certificate directory holding a plex.direct certificate for `hash`,
+/// self-signed with its own key so `PlexTls::load` accepts the pair. The
+/// state file records a fresh issuance so only the subject check can trigger
+/// a renewal.
+fn installed_plex_certificate(hash: &str) -> (tempfile::TempDir, PlexTls) {
+    let directory = tempfile::tempdir().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+    let mut params = rcgen::CertificateParams::default();
+    let mut name = rcgen::DistinguishedName::new();
+    name.push(rcgen::DnType::CommonName, format!("*.{hash}.plex.direct"));
+    params.distinguished_name = name;
+    let certificate = params.self_signed(&key).unwrap();
+    std::fs::write(directory.path().join("plexdirect.crt"), certificate.pem()).unwrap();
+    std::fs::write(directory.path().join("plexdirect.key"), key.serialize_pem()).unwrap();
+    let issued_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(
+        directory.path().join("plexdirect.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "hash": hash,
+            "issued_at": issued_at,
+            "last_attempt": issued_at,
+            "last_error": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tls = PlexTls::load(directory.path().to_path_buf()).unwrap();
+    (directory, tls)
+}
+
+fn plex_mock_subject(hash: &str) -> wiremock::Mock {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex("/api/v2/devices/[^/]+/certificate/subject"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><subject commonName="*.{hash}.plex.direct" subject="MDkx"/>"#
+        )))
+}
+
+#[tokio::test]
+async fn plex_certificate_rotation_reissues_when_plex_tv_rotates_the_subject() {
+    let _guard = provider_mock_context().await;
+    let server = plex_cloud_mock().await;
+    let (directory, tls) = installed_plex_certificate("oldhash0000");
+    assert_eq!(tls.hash().as_deref(), Some("oldhash0000"));
+
+    // plex.tv rotated the subject after the local certificate was issued.
+    plex_mock_subject("newhash1111").mount(&server).await;
+    wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        .and(wiremock::matchers::path_regex("/api/v2/devices/[^/]+/certificate/csr"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    // The mock download returns a chain matching the seam-installed key so
+    // the refreshed config builds like the real plex.tv-issued certificate.
+    let new_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+    let mut params = rcgen::CertificateParams::default();
+    let mut name = rcgen::DistinguishedName::new();
+    name.push(
+        rcgen::DnType::CommonName,
+        "*.newhash1111.plex.direct",
+    );
+    params.distinguished_name = name;
+    let certificate_pem = params.self_signed(&new_key).unwrap().pem();
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(
+            "/api/v2/devices/[^/]+/certificate/download",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(certificate_pem))
+        .mount(&server)
+        .await;
+    crate::plex::plex_tls::set_test_key_pair(Some(&new_key));
+
+    let client = reqwest::Client::new();
+    let result = tls
+        .ensure_certificate(&client, "machine-rotation", "harbinger", "srv-token")
+        .await;
+    crate::plex::plex_tls::set_test_key_pair(None);
+    assert!(
+        result.is_ok(),
+        "the rotated subject triggers a successful reissue: {result:?}"
+    );
+    assert_eq!(tls.hash().as_deref(), Some("newhash1111"));
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.path().join("plexdirect.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["hash"], "newhash1111");
+    assert!(state["last_error"].is_null());
+    let installed = std::fs::read_to_string(directory.path().join("plexdirect.crt")).unwrap();
+    assert!(
+        installed.contains("BEGIN CERTIFICATE"),
+        "the certificate file was replaced"
+    );
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests.iter().any(|request| {
+            request.method.as_str() == "PUT"
+                && request.url.path().ends_with("/certificate/csr")
+        }),
+        "the rotated subject triggered a new certificate request"
+    );
+}
+
+#[tokio::test]
+async fn plex_certificate_keeps_the_installed_certificate_when_the_subject_matches() {
+    let _guard = provider_mock_context().await;
+    let server = plex_cloud_mock().await;
+    let (directory, tls) = installed_plex_certificate("stablehash0");
+    // Only the subject endpoint is mocked: a reissue would hit wiremock's
+    // 404 for the unmounted CSR endpoint and fail the run.
+    plex_mock_subject("stablehash0").mount(&server).await;
+    let client = reqwest::Client::new();
+    let result = tls
+        .ensure_certificate(&client, "machine-stable", "harbinger", "srv-token")
+        .await;
+    assert!(result.is_ok(), "a matching subject keeps the certificate: {result:?}");
+    assert_eq!(tls.hash().as_deref(), Some("stablehash0"));
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.path().join("plexdirect.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["hash"], "stablehash0");
+    assert!(directory.path().join("plexdirect.crt").exists());
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.url.path().contains("/certificate/csr")),
+        "a matching subject reissues nothing"
+    );
+}
+
+#[tokio::test]
+async fn plex_certificate_rotation_records_a_plex_failure_and_keeps_the_installed_certificate() {
+    let _guard = provider_mock_context().await;
+    let server = plex_cloud_mock().await;
+    let (directory, tls) = installed_plex_certificate("oldhash0000");
+    plex_mock_subject("newhash1111").mount(&server).await;
+    wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        .and(wiremock::matchers::path_regex("/api/v2/devices/[^/]+/certificate/csr"))
+        .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("forbidden"))
+        .mount(&server)
+        .await;
+    let client = reqwest::Client::new();
+    let error = tls
+        .ensure_certificate(&client, "machine-denied", "harbinger", "srv-token")
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("rejected"),
+        "the plex.tv refusal surfaces: {error}"
+    );
+    assert_eq!(
+        tls.hash().as_deref(),
+        Some("oldhash0000"),
+        "the installed certificate keeps serving after a failed reissue"
+    );
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.path().join("plexdirect.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["hash"], "oldhash0000");
+    assert!(
+        state["last_error"]
+            .as_str()
+            .is_some_and(|message| message.contains("rejected")),
+        "the failure is recorded for the request backoff: {state}"
+    );
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests.iter().any(|request| {
+            request.method.as_str() == "PUT"
+                && request.url.path().ends_with("/certificate/csr")
+        }),
+        "the mismatch still triggered a reissue attempt"
+    );
+}
+
+#[tokio::test]
+async fn plex_certificate_keeps_the_installed_certificate_when_the_subject_fetch_fails() {
+    let _guard = provider_mock_context().await;
+    let server = plex_cloud_mock().await;
+    let (_directory, tls) = installed_plex_certificate("stablehash0");
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(
+            "/api/v2/devices/[^/]+/certificate/subject",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let client = reqwest::Client::new();
+    let result = tls
+        .ensure_certificate(&client, "machine-offline", "harbinger", "srv-token")
+        .await;
+    assert!(
+        result.is_ok(),
+        "an installed certificate survives a subject fetch failure: {result:?}"
+    );
+    assert_eq!(tls.hash().as_deref(), Some("stablehash0"));
 }

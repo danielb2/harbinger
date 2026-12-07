@@ -1,17 +1,17 @@
 use super::{
     apply_plex_technical_metadata, ass_to_vtt, contains_hidden_component, copy_sidecar_tree,
     default_log_tag, external_subtitle_content, external_subtitle_label,
-    external_subtitle_language_token, external_subtitle_pair, extract_xml_token, html,
-    logfmt_value, next_tv_episode_paths, ordered_continue_paths, parse_range,
+    external_subtitle_language_token, external_subtitle_pair, extract_xml_token, extract_xml_value,
+    html, logfmt_value, next_tv_episode_paths, ordered_continue_paths, parse_range,
     parse_sidecar_metadata, parse_tv_episode_marker, parse_tv_season_directory, plex_children_json,
     plex_codec, plex_connectivity_url, plex_device_announce_query, plex_device_announce_url,
     plex_direct_play_decision_response, plex_empty_extras_response, plex_external_subtitle_id,
     plex_genre_tokens, plex_hub_categories, plex_language, plex_library_children_container,
     plex_library_media_container, plex_library_provider_features, plex_mark_direct_play,
     plex_media_id, plex_paged_children, plex_part_id, plex_photo_source, plex_play_queue_response,
-    plex_play_queue_source_uri, plex_presence_url, plex_publish_urls, plex_query_media_id,
-    plex_queue_item_without_playback_decision, plex_ranked_tv_shows, plex_rating_key,
-    plex_rating_key_from_source, plex_request_token, plex_safe_numeric_id,
+    plex_play_queue_source_uri, plex_presence_url, plex_publish_urls, plex_publishable_address,
+    plex_query_media_id, plex_queue_item_without_playback_decision, plex_ranked_tv_shows,
+    plex_rating_key, plex_rating_key_from_source, plex_request_token, plex_safe_numeric_id,
     plex_scrobble_threshold_reached, plex_search_hubs, plex_search_rank,
     plex_search_result_entries, plex_search_type_matches, plex_stream_id,
     plex_stream_id_and_format, plex_track_label, plex_tv_episode_parents, plex_tv_season_groups,
@@ -21,8 +21,7 @@ use super::{
     plex_webhook_event_for_transition, render_metadata_info_panel, render_season_description_panel,
     render_toml_details, render_tv_show_metadata_details, sidebar_nav_with_library_links,
     sidebar_nav_with_settings, srt_to_vtt, technical_duration_ms, technical_tracks,
-    tmdb_season_episode_for_absolute, tv_show_title,
-    unwatched_episode_count, vtt_to_srt,
+    tmdb_season_episode_for_absolute, tv_show_title, unwatched_episode_count, vtt_to_srt,
     web_title_sort_key, ConfigLibrary, HeaderMap, HeaderValue, Media, PathBuf, PlexBilingualStream,
     PlexStreamSelection, TvEpisodeInfo, Uri,
 };
@@ -924,6 +923,32 @@ fn extracts_plex_server_token() {
     assert_eq!(extract_xml_token("<user />"), None);
 }
 #[test]
+fn claim_exchange_values_read_both_xml_shapes() {
+    // The attribute shape rex's claim-exchange fixture records: the root
+    // `<user>` element carries `username` as an attribute.
+    assert_eq!(
+        extract_xml_value(
+            r#"<user email="owner@example.com" id="316687974" username="sunrock" authToken="t">"#,
+            "username"
+        ),
+        Some("sunrock".to_owned())
+    );
+    // The element shape harbinger's mocked exchange answers.
+    assert_eq!(
+        extract_xml_value(
+            "<Server><name>harbinger</name><username>sunrock</username></Server>",
+            "username"
+        ),
+        Some("sunrock".to_owned())
+    );
+    assert_eq!(extract_xml_value("<user />", "username"), None);
+    // Empty values are skipped, same as tokens.
+    assert_eq!(
+        extract_xml_value(r#"<user username="" authToken="t">"#, "username"),
+        None
+    );
+}
+#[test]
 fn plex_publishes_plain_lan_ip_urls_without_a_certificate() {
     assert_eq!(
         plex_publish_urls(
@@ -971,6 +996,24 @@ fn plex_device_announce_matches_measured_pms_request_shape() {
             ("X-Plex-Token", "server-token"),
         ]
     );
+}
+#[test]
+fn plex_publishable_addresses_exclude_cgnat_used_by_tailscale() {
+    // plex.tv 403s a device announce carrying a 100.64.0.0/10 (CGNAT, the
+    // Tailscale range) Connection URI and drops the announce's other URIs
+    // with it (measured in rex's docs/findings.md), so interface enumeration
+    // must never publish such addresses.
+    let published = |address: &str| plex_publishable_address(address.parse().unwrap());
+    assert!(published("10.20.61.51"));
+    assert!(published("192.168.1.10"));
+    assert!(published("172.16.0.1"));
+    assert!(published("100.63.255.255"));
+    assert!(!published("100.64.0.0"));
+    assert!(!published("100.101.30.30"));
+    assert!(!published("100.123.240.98"));
+    assert!(!published("100.127.255.255"));
+    assert!(published("100.128.0.0"));
+    assert!(published("2001:db8::1"));
 }
 #[test]
 fn plex_presence_and_connectivity_urls_match_measured_pms_endpoints() {
