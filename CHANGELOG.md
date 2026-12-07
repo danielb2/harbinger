@@ -2,6 +2,32 @@
 
 Notable changes are summarized by release. Versions match the repository tags.
 
+## 0.7.0 - 2026-12-07
+
+### Web and navigation
+- Unified TV show and season pages into one client-side view, kept the active library in the navbar, and restored the next-to-watch pill after unwatching.
+- Restored reader back navigation and page scrolling, and added formatted paragraph rendering for PDF books.
+- Improved photo browsing with a timeline rail, image navigation, mobile fullscreen, and back-navigation state.
+- Linked the matched-show chip to the show's TMDB page.
+
+### Libraries and metadata
+- Added images libraries with photo views, EXIF details, maps, video items, and background thumbnail generation.
+- Rebuilt the General settings tab and consolidated library scanning with clearer manual scan status.
+- Added absolute episode-number mapping from matched TMDB season counts, so flat anime-style files get the correct episode names, overviews, and stills.
+- Preserved user-selected video covers across TMDB matches and metadata refreshes, and kept TMDB artwork ahead of generated frame thumbnails.
+- Added end-to-end mocks for Plex registration and metadata provider matching.
+
+### Books and audiobooks
+- Redesigned the audiobook detail page and added embedded chapter-marker detection.
+- Made audiobook playback and match search id-addressed, with stable library IDs and file downloads.
+- Fixed unread/reset progress so ebook and audiobook cards return to 0%, leave Continue Reading/Listening, and can be removed from continue shelves.
+- Made continue-card removal apply across every edition of a book work and persist until the work is opened again.
+
+### Reliability and performance
+- Consolidated duplicated listener and web helpers.
+- Fixed orphaned refresh timers and context-less fetches.
+- Kept book and audiobook grids responsive during catalog rebuilds and sped up image grid thumbnails.
+
 ## 0.6.0 - 2026-11-30
 
 ### Storage and navigation
