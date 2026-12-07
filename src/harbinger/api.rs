@@ -13888,7 +13888,10 @@ pub(crate) async fn web_auth_gate(
         return next.run(request).await;
     }
     if users_exist(&state) && !web_session_valid(&state, request.headers()) {
-        if path == "/api" || path.starts_with("/api/") {
+        // Fetch-based callers (the connection probe polls /web/ping, the SPA
+        // polls the API) get a plain 401: a 303 to /auth would be silently
+        // followed by fetch() and turn every poll into a sign-in-page hit.
+        if path == "/api" || path.starts_with("/api/") || path == "/web/ping" {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         return Redirect::to("/auth").into_response();

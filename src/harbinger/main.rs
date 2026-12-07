@@ -1424,20 +1424,26 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         let _ = shutdown_rx.await;
     });
     let web_server = async move {
-        axum::serve(web_listener, web_app)
-            .with_graceful_shutdown(async move {
-                let _ = web_shutdown_rx.await;
-            })
-            .await
+        axum::serve(
+            web_listener,
+            web_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = web_shutdown_rx.await;
+        })
+        .await
     };
     let abs_server = async move {
         match abs_listener {
             Some(listener) => {
-                axum::serve(listener, abs_app)
-                    .with_graceful_shutdown(async move {
-                        let _ = abs_shutdown_rx.await;
-                    })
-                    .await
+                axum::serve(
+                    listener,
+                    abs_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = abs_shutdown_rx.await;
+                })
+                .await
             }
             None => Ok(()),
         }
@@ -1445,11 +1451,14 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let immich_server = async move {
         match immich_listener {
             Some(listener) => {
-                axum::serve(listener, immich_app)
-                    .with_graceful_shutdown(async move {
-                        let _ = immich_shutdown_rx.await;
-                    })
-                    .await
+                axum::serve(
+                    listener,
+                    immich_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = immich_shutdown_rx.await;
+                })
+                .await
             }
             None => Ok(()),
         }
@@ -1578,15 +1587,33 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
         return next.run(request).await;
     }
     let request_id = next_http_request_id();
+    // The Plex listener inserts the bare SocketAddr; the axum listeners use
+    // into_make_service_with_connect_info, which inserts ConnectInfo<SocketAddr>.
     let remote_ip = request
         .extensions()
-        .get::<SocketAddr>()
-        .map(|addr| addr.ip().to_string())
+        .get::<axum::extract::connect_info::ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip().to_string())
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<SocketAddr>()
+                .map(|addr| addr.ip().to_string())
+        })
         .unwrap_or_else(|| "unknown".to_owned());
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let query = sanitized_query(request.uri());
     let accept = request.headers().get(header::ACCEPT).cloned();
+    let user_agent = request
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let referer = request
+        .headers()
+        .get(header::REFERER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let plex_product = request
         .headers()
         .get("X-Plex-Product")
@@ -1623,6 +1650,8 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
             path = %path,
             query = ?query,
             accept = ?accept,
+            user_agent = ?user_agent,
+            referer = ?referer,
             plex_product = ?plex_product,
             client_profile = ?client_profile,
             client_platform = ?client_platform,
@@ -1638,6 +1667,8 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
             path = %path,
             query = ?query,
             accept = ?accept,
+            user_agent = ?user_agent,
+            referer = ?referer,
             plex_product = ?plex_product,
             client_profile = ?client_profile,
             client_platform = ?client_platform,

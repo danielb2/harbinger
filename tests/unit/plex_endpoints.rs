@@ -754,6 +754,21 @@ async fn web_ui_requires_admin_session_while_plex_api_remains_available() {
         assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
         assert_eq!(response.headers()[header::LOCATION], "/auth");
     }
+    // Fetch-based callers must not be redirected to the sign-in page:
+    // fetch() silently follows a 303, so the connection probe polling
+    // /web/ping would turn every poll into a GET /auth hit.
+    let ping = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/web/ping")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ping.status(), StatusCode::UNAUTHORIZED);
+    assert!(!ping.headers().contains_key(header::LOCATION));
     let spoofed = app
         .clone()
         .oneshot(
