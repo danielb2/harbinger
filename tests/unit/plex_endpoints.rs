@@ -462,44 +462,55 @@ async fn config_metadata_writes_preserve_technical_info() {
 }
 
 #[tokio::test]
-async fn tv_episode_technical_sidecar_survives_metadata_writes() {
+async fn tv_episode_record_preserves_technical_across_writes() {
     let fixture = tv_fixture();
     let media = fixture.state.media.read().unwrap()[0].clone();
     let root = fixture.root.join("media");
+    let (section, _library) = super::media_library(&fixture.state, &media)
+        .expect("fixture media belongs to a library");
     let technical =
         serde_json::json!({"media": {"track": [{"@type": "General", "Duration": "12000"}]}});
-    super::write_tv_episode_sidecar_metadata(
-        &root,
-        &media,
-        &serde_json::json!({"name": "Pilot", "technical": technical}),
-    )
-    .unwrap();
+    let mut record = super::metadata_records::EpisodeRecord {
+        version: super::metadata_records::RECORD_VERSION,
+        show_id: "tvshow1".to_owned(),
+        season: 1,
+        number: 1,
+        overrides: Some(super::metadata_records::EpisodeOverrides {
+            title: Some("Pilot".to_owned()),
+            overview: None,
+        }),
+        technical: Some(technical),
+    };
+    super::metadata_records::write_episode_record(&fixture.state, section, &root, &media, &record)
+        .unwrap();
 
-    super::write_tv_episode_sidecar_metadata(
-        &root,
-        &media,
-        &serde_json::json!({"name": "Updated"}),
-    )
-    .unwrap();
+    // The technical-info persist rewrites the record with a fresh probe; the
+    // user override must survive the rewrite.
+    record.technical = Some(serde_json::json!({
+        "media": {"track": [{"@type": "General", "Duration": "13000"}]}
+    }));
+    super::metadata_records::write_episode_record(&fixture.state, section, &root, &media, &record)
+        .unwrap();
 
-    let path = media
-        .path
-        .parent()
-        .unwrap()
-        .join(".hbgr/episodes/s01e01.json");
-    let sidecar: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(sidecar["name"], "Updated");
+    let reread = super::metadata_records::read_episode_record(&fixture.state, section, &root, &media)
+        .expect("episode record should round-trip");
     assert_eq!(
-        sidecar["technical"]["media"]["track"][0]["Duration"],
-        "12000"
+        reread
+            .overrides
+            .as_ref()
+            .and_then(|overrides| overrides.title.as_deref()),
+        Some("Pilot")
+    );
+    assert_eq!(
+        reread.technical.unwrap()["media"]["track"][0]["Duration"],
+        "13000"
     );
 
     fixture.state.media_info.lock().unwrap().clear();
     let cached = super::cached_media_info(&fixture.state, &media)
         .await
-        .expect("episode sidecar should provide cached technical info");
-    assert_eq!(cached["media"]["track"][0]["Duration"], "12000");
+        .expect("episode record should provide cached technical info");
+    assert_eq!(cached["media"]["track"][0]["Duration"], "13000");
 }
 
 #[tokio::test]
@@ -4582,45 +4593,47 @@ fn tv_episode_info_accepts_trailing_episode_number_without_filename_marker() {
 
 #[test]
 fn tmdb_episode_requests_skip_numbers_outside_known_season_range() {
-    let show = serde_json::json!({
-        "seasons": [{ "season_number": 1, "episode_count": 47 }]
-    });
-    let nested_show = serde_json::json!({
-        "metadata_json": {
-            "seasons": [{ "season_number": 1, "episode_count": 47 }]
-        }
-    });
-    assert!(!super::tmdb_episode_request_needed(
-        &show, 1, 96, None, true
-    ));
-    assert!(!super::tmdb_episode_request_needed(
-        &nested_show, 1, 100, None, false
-    ));
-    assert!(super::tmdb_episode_request_needed(
-        &show, 1, 16, None, false
-    ));
+    use crate::harbinger::metadata_records::{EpisodeFact, ShowRecord};
+    let mut record = ShowRecord::new("abc1234".to_owned(), "Example Show".to_owned());
+    record.ensure_season(1).episode_count = 47;
+    let outside = EpisodeFact {
+        season: 1,
+        number: 96,
+        ..EpisodeFact::default()
+    };
+    let inside = EpisodeFact {
+        season: 1,
+        number: 16,
+        ..EpisodeFact::default()
+    };
+    assert!(!super::tv_episode_request_needed(&record, 1, 96, &outside, true));
+    assert!(super::tv_episode_request_needed(&record, 1, 16, &inside, false));
 }
 
 #[test]
 fn tmdb_404_cache_prevents_repeated_requests_until_forced() {
-    let show = serde_json::json!({});
-    let cached = super::tmdb_episode_not_found_metadata();
-
-    assert!(super::tmdb_episode_details_not_found(&cached));
-    assert!(!super::tmdb_episode_request_needed(
-        &show,
-        1,
-        96,
-        Some(&cached),
-        false
+    use crate::harbinger::metadata_records::{EpisodeFact, ShowRecord};
+    let record = ShowRecord::new("abc1234".to_owned(), "Example Show".to_owned());
+    let not_found = EpisodeFact {
+        fetched: true,
+        not_found: true,
+        ..EpisodeFact::default()
+    };
+    assert!(!super::tv_episode_request_needed(
+        &record, 1, 96, &not_found, false
     ));
-    assert!(super::tmdb_episode_request_needed(
-        &show,
-        1,
-        96,
-        Some(&cached),
-        true
+    assert!(super::tv_episode_request_needed(
+        &record, 1, 96, &not_found, true
     ));
+    // A fetched episode never re-requests details — a missing still is
+    // downloaded straight from the stored still path.
+    let fetched = EpisodeFact {
+        fetched: true,
+        still_path: Some("/still.jpg".to_owned()),
+        ..EpisodeFact::default()
+    };
+    assert!(!super::tv_episode_request_needed(&record, 1, 16, &fetched, false));
+    assert!(super::tv_episode_request_needed(&record, 1, 16, &fetched, true));
 }
 
 #[tokio::test]
@@ -4663,7 +4676,7 @@ async fn marker_grouping_uses_the_same_episode_resolver_as_the_library() {
 }
 
 #[tokio::test]
-async fn new_tv_episode_inherits_config_sidecar_show_match_automatically() {
+async fn new_tv_episode_inherits_the_show_record_match() {
     let fixture = tv_fixture();
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
     {
@@ -4683,17 +4696,24 @@ async fn new_tv_episode_inherits_config_sidecar_show_match_automatically() {
         .iter()
         .find(|media| media.path.ends_with("Example.Show.S01E01.Pilot.mkv"))
         .unwrap();
-    let show_metadata = serde_json::json!({
-        "id": 4242,
-        "name": "Example Show",
-        "overview": "Matched show"
-    });
-    let first_key = first_episode.id.clone();
-    assert!(super::write_config_metadata(
+    // The show match lives in the show record — the single source of truth.
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Example Show");
+    let mut record = super::metadata_records::ShowRecord::new(
+        super::metadata_records::show_id_for(1, std::path::Path::new("Example Show")),
+        "Example Show".to_owned(),
+    );
+    record.tmdb_id = Some(4242);
+    record.overview = "Matched show".to_owned();
+    super::metadata_records::write_show_record(
         &fixture.state,
-        &first_key,
-        &show_metadata
-    ));
+        1,
+        &root,
+        &show_directory,
+        &record,
+    )
+    .unwrap();
+    let _ = first_episode;
 
     let new_path = fixture
         .root
@@ -4703,16 +4723,37 @@ async fn new_tv_episode_inherits_config_sidecar_show_match_automatically() {
         .await
         .unwrap();
 
+    // The reused record picks the new file up as a canonical fact, and the
+    // section metadata serves it with the show match and its own episode
+    // numbering.
     let new_episode = super::media_snapshot(&fixture.state)
         .iter()
         .find(|media| media.path == new_path)
         .unwrap()
         .clone();
-    let new_metadata = super::read_config_metadata(&fixture.state, &new_episode.id).unwrap();
-    assert_eq!(new_metadata["id"], 4242);
-    assert_eq!(new_metadata["mplex_season"], 1);
-    assert_eq!(new_metadata["mplex_episode"], 3);
-    assert_eq!(new_metadata["mplex_episode_title"], "Added");
+    let record = super::metadata_records::read_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+    )
+    .expect("the show record survives the scan");
+    assert_eq!(record.tmdb_id, Some(4242));
+    let fact = record
+        .episode(1, 3)
+        .expect("the new episode has a canonical fact");
+    assert_eq!(fact.title.as_deref(), Some("Added"));
+    assert!(fact.files.contains(&new_episode.id));
+
+    let section_metadata = super::plex_section_metadata(&fixture.state, 1);
+    let item = section_metadata
+        .get(&new_episode.id)
+        .expect("the new episode is served");
+    assert_eq!(item["id"], 4242);
+    assert_eq!(item["name"], "Example Show");
+    assert_eq!(item["mplex_season"], 1);
+    assert_eq!(item["mplex_episode"], 3);
+    assert_eq!(item["mplex_episode_title"], "Added");
 }
 
 #[tokio::test]
@@ -7888,12 +7929,26 @@ async fn hbweb_episode_uses_tmdb_details_still_and_show_banner() {
     let season_dir = fixture.root.join("media/Example Show/Season 01");
     let episode_dir = season_dir.join(".hbgr/episodes");
     std::fs::create_dir_all(&episode_dir).unwrap();
-    std::fs::write(
-        episode_dir.join("s01e01.json"),
-        r#"{"name":"TMDB Episode Title","overview":"TMDB episode summary"}"#,
+    std::fs::write(episode_dir.join("s01e01.jpg"), b"episode still").unwrap();
+    // Episode facts live in the show record; the still stays a file object.
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Example Show");
+    let mut record = super::metadata_records::ShowRecord::new(
+        super::metadata_records::show_id_for(1, std::path::Path::new("Example Show")),
+        "Example Show".to_owned(),
+    );
+    record.tmdb_id = Some(4242);
+    let fact = record.ensure_episode(1, 1);
+    fact.title = Some("TMDB Episode Title".to_owned());
+    fact.overview = Some("TMDB episode summary".to_owned());
+    super::metadata_records::write_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        &record,
     )
     .unwrap();
-    std::fs::write(episode_dir.join("s01e01.jpg"), b"episode still").unwrap();
     let show_artwork = fixture.root.join("media/Example Show/.hbgr");
     std::fs::create_dir_all(&show_artwork).unwrap();
     std::fs::write(show_artwork.join("banner.jpg"), b"show banner").unwrap();
@@ -7969,26 +8024,41 @@ async fn hbweb_episode_uses_tmdb_details_still_and_show_banner() {
 async fn hbweb_episode_metadata_and_still_use_config_storage() {
     let fixture = tv_fixture();
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
+    let root = fixture.root.join("media");
     let media = super::media_snapshot(&fixture.state)
         .iter()
         .find(|media| media.id == "tv-0")
         .unwrap()
         .clone();
-    let key = super::database_media_key(1, &media.id);
-    let details = serde_json::json!({
-        "name": "Config Episode Title",
-        "overview": "Config episode summary",
-        "still_path": "/still.jpg"
-    });
-    let metadata = super::tv_metadata_with_episode_details(
-        &serde_json::json!({"name": "Example Show"}),
-        &details,
-    );
-    assert!(super::write_config_metadata(
+    // The show record carries the episode facts; the config object directory
+    // beside it carries the still.
+    let show_directory = root.join("Example Show");
+    let mut record =
+        super::metadata_records::read_show_record(&fixture.state, 1, &root, &show_directory)
+            .unwrap_or_else(|| {
+                super::metadata_records::ShowRecord::new(
+                    super::metadata_records::show_id_for(
+                        1,
+                        std::path::Path::new("Example Show"),
+                    ),
+                    "Example Show".to_owned(),
+                )
+            });
+    record.tmdb_id = Some(42);
+    let fact = record.ensure_episode(1, 1);
+    fact.title = Some("Config Episode Title".to_owned());
+    fact.overview = Some("Config episode summary".to_owned());
+    fact.still_path = Some("/still.jpg".to_owned());
+    fact.fetched = true;
+    super::metadata_records::write_show_record(
         &fixture.state,
-        &key,
-        &metadata
-    ));
+        1,
+        &root,
+        &show_directory,
+        &record,
+    )
+    .unwrap();
+    let key = super::database_media_key(1, &media.id);
     let artwork_dir = super::config_metadata_sidecar_path(&fixture.state, &key)
         .parent()
         .unwrap()
@@ -8027,6 +8097,84 @@ async fn hbweb_episode_metadata_and_still_use_config_storage() {
         .await
         .unwrap();
     assert_eq!(still.as_ref(), b"config episode still");
+}
+
+#[tokio::test]
+async fn tv_records_travel_with_the_media_directory() {
+    // @rules.harbinger.media_sidecars_portable: in media mode the normalized
+    // records are files beside the media, so copying the media directory to a
+    // fresh host restores the match and episode facts without a database.
+    let fixture = tv_fixture();
+    fixture.config.lock().unwrap().metadata_storage = "media".to_owned();
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Example Show");
+    let mut record = super::metadata_records::ShowRecord::new(
+        super::metadata_records::show_id_for(1, std::path::Path::new("Example Show")),
+        "Example Show".to_owned(),
+    );
+    record.tmdb_id = Some(4242);
+    record.overview = "A portable show.".to_owned();
+    record.ensure_episode(1, 1).title = Some("Pilot".to_owned());
+    super::metadata_records::write_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        &record,
+    )
+    .unwrap();
+    let media = super::media_snapshot(&fixture.state)
+        .iter()
+        .find(|media| media.id == "tv-0")
+        .unwrap()
+        .clone();
+    super::metadata_records::write_episode_record(
+        &fixture.state,
+        1,
+        &root,
+        &media,
+        &super::metadata_records::EpisodeRecord {
+            version: super::metadata_records::RECORD_VERSION,
+            show_id: record.show_id.clone(),
+            season: 1,
+            number: 1,
+            overrides: None,
+            technical: Some(serde_json::json!({
+                "media": {"track": [{"@type": "General", "Duration": "1200"}]}
+            })),
+        },
+    )
+    .unwrap();
+
+    // The record files live inside the media tree.
+    assert!(show_directory.join(".hbgr/show.json").is_file());
+    assert!(media
+        .path
+        .parent()
+        .unwrap()
+        .join(".hbgr/episodes/s01e01.json")
+        .is_file());
+
+    // Copy the show tree to a fresh location: the records come along and
+    // parse back without any host-local state.
+    let temp = tempfile::tempdir().unwrap();
+    let fresh_show = temp.path().join("Example Show");
+    super::copy_sidecar_tree(&show_directory, &fresh_show).unwrap();
+    let copied = super::metadata_records::read_media_show_record(&fresh_show)
+        .expect("the show record travels with the media directory");
+    assert_eq!(copied.tmdb_id, Some(4242));
+    assert_eq!(copied.overview, "A portable show.");
+    assert_eq!(
+        copied
+            .episode(1, 1)
+            .and_then(|fact| fact.title.as_deref()),
+        Some("Pilot")
+    );
+    let copied_episode =
+        fresh_show.join("Season 01/.hbgr/episodes/s01e01.json");
+    let episode_record = std::fs::read_to_string(copied_episode).unwrap();
+    let episode_record: serde_json::Value = serde_json::from_str(&episode_record).unwrap();
+    assert_eq!(episode_record["technical"]["media"]["track"][0]["Duration"], "1200");
 }
 
 #[tokio::test]
@@ -8471,20 +8619,30 @@ async fn tv_show_view_places_show_description_above_the_library_items() {
 #[tokio::test]
 async fn tv_episode_view_uses_episode_description_in_the_shared_card_location() {
     let fixture = tv_fixture();
-    let show_info = fixture.root.join("media/Example Show/.hbgr/data.json");
-    std::fs::create_dir_all(show_info.parent().unwrap()).unwrap();
-    std::fs::write(
-        &show_info,
-        r#"{"title":"Example Show","description":"A show description","metadata_json":{"id":42,"overview":"A show description"}}"#,
-    )
-    .unwrap();
-    let season_info = fixture
-        .root
-        .join("media/Example Show/Season 01/.hbgr/data.json");
-    std::fs::create_dir_all(season_info.parent().unwrap()).unwrap();
-    std::fs::write(
-        &season_info,
-        r#"{"title":"Season One","description":"A season description","metadata_json":{"overview":"A season description","episodes":[{"episode_number":1,"name":"Pilot","overview":"An episode description","air_date":"2025-01-02","runtime":42}]}}"#,
+    // The show record carries the show, season, and episode descriptions;
+    // the episode page shows the episode's own.
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Example Show");
+    let mut record = super::metadata_records::ShowRecord::new(
+        super::metadata_records::show_id_for(1, std::path::Path::new("Example Show")),
+        "Example Show".to_owned(),
+    );
+    record.tmdb_id = Some(42);
+    record.overview = "A show description".to_owned();
+    let season = record.ensure_season(1);
+    season.overview = "A season description".to_owned();
+    season.episode_count = 1;
+    let fact = record.ensure_episode(1, 1);
+    fact.title = Some("Pilot".to_owned());
+    fact.overview = Some("An episode description".to_owned());
+    fact.air_date = Some("2025-01-02".to_owned());
+    fact.runtime = Some(42);
+    super::metadata_records::write_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        &record,
     )
     .unwrap();
 
@@ -14937,27 +15095,37 @@ async fn watch_page_synopsis_marks_expandable_bulk_text() {
 #[tokio::test]
 async fn tv_watch_page_populates_detail_chips_from_episode_technical_info() {
     let fixture = tv_fixture();
-    let technical_path = fixture
-        .root
-        .join("media/Example Show/Season 01/.hbgr/episodes/s01e01.json");
-    std::fs::create_dir_all(technical_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &technical_path,
-        serde_json::json!({
-            "name": "Pilot",
-            "technical": {
-                "media": {
-                    "track": [
-                        {"@type": "General", "Duration": "2520"},
-                        {"@type": "Video", "Format": "HEVC", "Width": "1920", "Height": "1080"},
-                        {"@type": "Audio", "Format": "AAC", "CodecID": "A_AAC", "Channels": "2", "Language": "en"}
-                    ]
-                }
+    // The episode record carries the file-scoped probe data.
+    let root = fixture.root.join("media");
+    let episode_path = root.join("Example Show/Season 01/Example.Show.S01E01.Pilot.mkv");
+    let media = super::media_snapshot(&fixture.state)
+        .iter()
+        .find(|media| media.path == episode_path)
+        .unwrap()
+        .clone();
+    let (section, _library) = super::media_library(&fixture.state, &media)
+        .expect("fixture media belongs to a library");
+    let record = super::metadata_records::EpisodeRecord {
+        version: super::metadata_records::RECORD_VERSION,
+        show_id: super::metadata_records::show_id_for(
+            section,
+            std::path::Path::new("Example Show"),
+        ),
+        season: 1,
+        number: 1,
+        overrides: None,
+        technical: Some(serde_json::json!({
+            "media": {
+                "track": [
+                    {"@type": "General", "Duration": "2520"},
+                    {"@type": "Video", "Format": "HEVC", "Width": "1920", "Height": "1080"},
+                    {"@type": "Audio", "Format": "AAC", "CodecID": "A_AAC", "Channels": "2", "Language": "en"}
+                ]
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        })),
+    };
+    super::metadata_records::write_episode_record(&fixture.state, section, &root, &media, &record)
+        .unwrap();
 
     let response = send(
         &fixture.app,
@@ -17193,35 +17361,150 @@ async fn absolute_episode_numbers_fetch_the_matching_tmdb_episode() {
         .await;
     crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
 
-    let show = serde_json::json!({
-        "id": 30669,
-        "seasons": [
-            {"season_number": 1, "episode_count": 25},
-            {"season_number": 2, "episode_count": 41},
-            {"season_number": 3, "episode_count": 28},
-            {"season_number": 4, "episode_count": 18}
-        ]
-    });
+    let mut record = super::metadata_records::ShowRecord::new(
+        super::metadata_records::show_id_for(
+            1,
+            std::path::Path::new("Yu Yu Hakusho"),
+        ),
+        "Yu Yu Hakusho".to_owned(),
+    );
+    record.tmdb_id = Some(30669);
+    for (number, count) in [(1, 25), (2, 41), (3, 28), (4, 18)] {
+        record.ensure_season(number).episode_count = count;
+    }
     let client = reqwest::Client::new();
-    super::download_tmdb_episode_metadata(
+    let changed = super::fetch_tv_episode_details(
+        &fixture.state,
         &client,
         "token",
-        &show,
+        &mut record,
         &media_root,
-        &[&media],
+        &media,
         1,
-        &fixture.state,
         true,
         false,
     )
     .await
     .unwrap();
+    assert!(changed, "the episode details should update the record");
 
-    let sidecar = super::read_tv_episode_sidecar_metadata(&media_root, &media)
-        .expect("episode metadata sidecar");
-    assert_eq!(sidecar["name"], "The Toguro Brothers");
-    assert_eq!(sidecar["season_number"], 2);
-    assert_eq!(sidecar["episode_number"], 32);
+    // The fact is keyed by the file's own coordinates (S1 E57 absolute) and
+    // carries the TMDB details fetched at the mapped coordinates (S2 E32).
+    let fact = record
+        .episode(1, 57)
+        .expect("episode fact for the file's coordinates");
+    assert_eq!(fact.title.as_deref(), Some("The Toguro Brothers"));
+    assert_eq!(
+        fact.overview.as_deref(),
+        Some("Yusuke faces the Toguro brothers.")
+    );
+    assert!(fact.fetched);
+    assert!(!fact.not_found);
+}
+
+#[tokio::test]
+async fn season_response_seeds_explicit_episode_facts_without_per_episode_calls() {
+    let _prompt = provider_mock_context().await;
+    let fixture = tv_fixture();
+    let media_root = fixture.root.join("media");
+    // Two explicitly numbered files: their coordinates equal TMDB's, so the
+    // single season call must seed their facts.
+    let season_dir = media_root.join("Seeded Show/Season 01");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    let pilot_path = season_dir.join("Seeded.Show.S01E01.Pilot.mkv");
+    let next_path = season_dir.join("Seeded.Show.S01E02.Next.mkv");
+    std::fs::write(&pilot_path, b"0123456789abcdef").unwrap();
+    std::fs::write(&next_path, b"0123456789abcdef").unwrap();
+    let pilot = Media {
+        id: "tv-p1".to_owned(),
+        title: "Seeded.Show.S01E01.Pilot".to_owned(),
+        path: pilot_path,
+        size: 16,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+    };
+    let next = Media {
+        id: "tv-p2".to_owned(),
+        title: "Seeded.Show.S01E02.Next".to_owned(),
+        path: next_path,
+        size: 16,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+    };
+
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/tv/777/season/1"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({
+                "overview": "Season summary",
+                "air_date": "2020-01-01",
+                "episode_count": 2,
+                "poster_path": "/poster.jpg",
+                "episodes": [
+                    {"episode_number": 1, "name": "Pilot", "overview": "Pilot summary", "air_date": "2020-01-02", "runtime": 42, "still_path": null},
+                    {"episode_number": 2, "name": "Next", "overview": "Next summary", "air_date": "2020-01-09", "runtime": 41, "still_path": null}
+                ]
+            }),
+        ))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    crate::net::set_test_url_override("https://image.tmdb.org", &server.uri());
+
+    let mut record = super::metadata_records::ShowRecord::new(
+        super::metadata_records::show_id_for(1, std::path::Path::new("Seeded Show")),
+        "Seeded Show".to_owned(),
+    );
+    record.tmdb_id = Some(777);
+    let client = reqwest::Client::new();
+    let changed = super::fetch_tv_season_details(
+        &client,
+        "token",
+        777,
+        1,
+        &mut record,
+        &media_root,
+        &[&pilot, &next],
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(changed);
+    let season = record.season_record(1).expect("season record");
+    assert_eq!(season.overview, "Season summary");
+    assert!(season.fetched);
+    let fact = record.episode(1, 1).expect("seeded pilot fact");
+    assert_eq!(fact.title.as_deref(), Some("Pilot"));
+    assert_eq!(fact.overview.as_deref(), Some("Pilot summary"));
+    assert_eq!(fact.air_date.as_deref(), Some("2020-01-02"));
+    assert_eq!(fact.runtime, Some(42));
+    assert!(fact.fetched);
+    assert_eq!(
+        record
+            .episode(1, 2)
+            .and_then(|fact| fact.title.as_deref()),
+        Some("Next")
+    );
+
+    // Seeded episodes never make their own details request: no episode
+    // endpoint is mocked, and the per-episode pass is a no-op.
+    let changed = super::fetch_tv_episode_details(
+        &fixture.state,
+        &client,
+        "token",
+        &mut record,
+        &media_root,
+        &pilot,
+        1,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!changed, "seeded episodes need no per-episode request");
 }
 
 #[tokio::test]
@@ -17551,33 +17834,111 @@ async fn web_show_endpoint_rejects_unknown_ids_and_missing_id() {
 }
 
 #[tokio::test]
+async fn show_card_href_and_show_page_agree_on_one_stable_id() {
+    // The library card, the show page URL, and the page's ID chip all use
+    // the show's stable identity; episode ids keep resolving to the same
+    // show for old links.
+    let fixture = tv_fixture();
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Example Show");
+    let expected_id =
+        super::metadata_records::show_id_for(1, std::path::Path::new("Example Show"));
+    let mut record = super::metadata_records::ShowRecord::new(
+        expected_id.clone(),
+        "Example Show".to_owned(),
+    );
+    record.tmdb_id = Some(4242);
+    super::metadata_records::write_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        &record,
+    )
+    .unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let show = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["title"] == "Example Show")
+        .expect("the show card");
+    assert!(
+        show["href"].to_string().contains(&format!("id={expected_id}&")),
+        "the card links the show by its stable id: {}",
+        show["href"]
+    );
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/show?id={expected_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["show"]["id"], expected_id);
+
+    // An episode id from an old link resolves to the same show.
+    let episode_nav = crate::media_store::short_id("tv-0");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/show?id={episode_nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["show"]["id"], expected_id);
+}
+
+#[tokio::test]
 async fn web_show_endpoint_answers_season_info_from_the_show_metadata() {
     let fixture = tv_fixture();
-    // The matched show object (as TMDB matching stores it) carries the
-    // per-season records the unified view renders.
-    let media_key = super::database_media_key(1, "tv-0");
-    let path = super::config_metadata_sidecar_path(&fixture.state, &media_key);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &path,
-        serde_json::json!({
-            "metadata_json": {
-                "name": "Example Show",
-                "overview": "The show.",
-                "seasons": [{
-                    "season_number": 1,
-                    "air_date": "2022-02-18",
-                    "overview": "The first season overview."
-                }],
-                "mplex_episode_metadata": {
-                    "name": "Pilot",
-                    "overview": "Episode one.",
-                    "air_date": "2022-02-25",
-                    "runtime": 42
-                }
-            }
-        })
-        .to_string(),
+    // The show record carries the per-season records and the canonical
+    // episode facts the unified view renders.
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Example Show");
+    let mut record = super::metadata_records::ShowRecord::new(
+        super::metadata_records::show_id_for(1, std::path::Path::new("Example Show")),
+        "Example Show".to_owned(),
+    );
+    record.tmdb_id = Some(42);
+    record.overview = "The show.".to_owned();
+    let season = record.ensure_season(1);
+    season.air_date = Some("2022-02-18".to_owned());
+    season.overview = "The first season overview.".to_owned();
+    let fact = record.ensure_episode(1, 1);
+    fact.title = Some("Pilot".to_owned());
+    fact.overview = Some("Episode one.".to_owned());
+    fact.air_date = Some("2022-02-25".to_owned());
+    fact.runtime = Some(42);
+    super::metadata_records::write_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        &record,
     )
     .unwrap();
 
@@ -17607,23 +17968,29 @@ async fn web_show_endpoint_answers_season_info_from_the_show_metadata() {
 #[tokio::test]
 async fn web_show_endpoint_derives_the_season_year_from_episode_air_dates() {
     let fixture = tv_fixture();
-    // No seasons record: the season year falls back to the earliest episode
+    // No season record: the season year falls back to the earliest episode
     // air date, and a season without a description stays null.
-    for (index, air_date) in [("tv-0", "2023-01-15"), ("tv-1", "2023-01-08")] {
-        let media_key = super::database_media_key(1, index);
-        let path = super::config_metadata_sidecar_path(&fixture.state, &media_key);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            serde_json::json!({
-                "metadata_json": {
-                    "mplex_episode_metadata": { "air_date": air_date }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Example Show");
+    let mut record = super::metadata_records::ShowRecord::new(
+        super::metadata_records::show_id_for(1, std::path::Path::new("Example Show")),
+        "Example Show".to_owned(),
+    );
+    record.tmdb_id = Some(42);
+    record
+        .ensure_episode(1, 1)
+        .air_date = Some("2023-01-15".to_owned());
+    record
+        .ensure_episode(1, 2)
+        .air_date = Some("2023-01-08".to_owned());
+    super::metadata_records::write_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        &record,
+    )
+    .unwrap();
 
     let nav = crate::media_store::short_id(&"tv-0");
     let response = send(

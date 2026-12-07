@@ -3283,6 +3283,74 @@ pub(crate) async fn tv_match_select(
                 .into_response();
         }
     };
+    if media_kind == "tv" {
+        // A TV fix match rewrites the show record — the single source of
+        // truth for the series — and refreshes its season/episode facts.
+        let section = selection.library + 1;
+        let sidecar_mode = config.metadata_storage == "media";
+        let Some(show_relative) = media_directory.strip_prefix(&root).ok() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let mut record = crate::harbinger::metadata_records::read_show_record(
+            &state,
+            section,
+            &root,
+            &media_directory,
+        )
+        .unwrap_or_else(|| {
+            crate::harbinger::metadata_records::ShowRecord::new(
+                crate::harbinger::metadata_records::show_id_for(section, show_relative),
+                title.clone(),
+            )
+        });
+        record.apply_tmdb_show(&metadata);
+        super::apply_group_episodes(&mut record, &root, &media_items);
+        if crate::harbinger::metadata_records::write_show_record(
+            &state,
+            section,
+            &root,
+            &media_directory,
+            &record,
+        )
+        .is_err()
+        {
+            warn!(library = %library.name, title = %title, "Fix-match metadata could not be saved");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        if let Err(error) = download_tmdb_artwork(
+            &client,
+            &token,
+            &root,
+            &media_directory,
+            &database_media_key(section, &media_items[0].id),
+            &metadata,
+            &state,
+            true,
+        )
+        .await
+        {
+            warn!(library = %library.name, title = %title, error = %error, "Fix-match artwork download failed");
+        }
+        if let Err(error) = ensure_tv_season_metadata(
+            &state,
+            &client,
+            &token,
+            &root,
+            &media_directory,
+            &media_items,
+            section,
+            &mut record,
+            sidecar_mode,
+            true,
+            true,
+        )
+        .await
+        {
+            warn!(library = %library.name, title = %title, error = %error, "TV season metadata update failed");
+        }
+        info!(library = %library.name, title = %title, tmdb_id = selection.tmdb_id, "metadata fix-match selection saved");
+        return Json(serde_json::json!({"ok": true})).into_response();
+    }
     if config.metadata_storage == "media" {
         if let Err(error) =
             store_metadata_sidecar(&root, &media_directory, &title, &media_items[0], &metadata)
@@ -3294,12 +3362,7 @@ pub(crate) async fn tv_match_select(
     } else {
         for media in &media_items {
             let media_key = database_media_key(selection.library + 1, &media.id);
-            let item_metadata = if media_kind == "tv" {
-                tv_metadata_for_media(&metadata, &root, &media.path, "tv")
-            } else {
-                metadata.clone()
-            };
-            if !write_config_metadata(&state, &media_key, &item_metadata) {
+            if !write_config_metadata(&state, &media_key, &metadata) {
                 warn!(library = %library.name, title = %title, media = %media.path.display(), "Fix-match metadata could not be saved");
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
@@ -3318,24 +3381,6 @@ pub(crate) async fn tv_match_select(
     .await
     {
         warn!(library = %library.name, title = %title, error = %error, "Fix-match artwork download failed");
-    }
-    if media_kind == "tv" {
-        if let Err(error) = ensure_tv_season_metadata(
-            &client,
-            &token,
-            &root,
-            &media_items,
-            selection.library + 1,
-            &metadata,
-            config.metadata_storage == "media",
-            &state,
-            true,
-            true,
-        )
-        .await
-        {
-            warn!(library = %library.name, title = %title, error = %error, "TV season metadata update failed");
-        }
     }
     info!(library = %library.name, title = %title, tmdb_id = selection.tmdb_id, "metadata fix-match selection saved");
     Json(serde_json::json!({"ok": true})).into_response()
@@ -3413,6 +3458,60 @@ pub(crate) async fn scan_media_metadata(
     else {
         return settings_error("No metadata match was found");
     };
+    if kind == "tv" {
+        // A single-file TV match updates the show record owning the file —
+        // episode files never carry echo copies of show metadata.
+        let section = library_id + 1;
+        let group_path = metadata_group_path(root, &media.path, kind);
+        let Some(show_directory) = super::tv_group_show_directory(&group_path) else {
+            return settings_error("Could not resolve the TV show folder");
+        };
+        let Ok(show_relative) = show_directory.strip_prefix(root.as_path()) else {
+            return settings_error("Could not resolve the TV show folder");
+        };
+        let mut record = crate::harbinger::metadata_records::read_show_record(
+            &state,
+            section,
+            root,
+            &show_directory,
+        )
+        .unwrap_or_else(|| {
+            crate::harbinger::metadata_records::ShowRecord::new(
+                crate::harbinger::metadata_records::show_id_for(section, show_relative),
+                title.clone(),
+            )
+        });
+        record.apply_tmdb_show(&result);
+        if crate::harbinger::metadata_records::write_show_record(
+            &state,
+            section,
+            root,
+            &show_directory,
+            &record,
+        )
+        .is_err()
+        {
+            return settings_error("Could not write matched metadata");
+        }
+        let media_key = database_media_key(section, &media.id);
+        let _ = download_tmdb_artwork(
+            &client,
+            token,
+            root,
+            &show_directory,
+            &media_key,
+            &result,
+            &state,
+            true,
+        )
+        .await;
+        let parent = relative.parent().unwrap_or(std::path::Path::new(""));
+        return Redirect::to(&format!(
+            "/?library={library_id}&path={}",
+            url_encode(&parent.to_string_lossy())
+        ))
+        .into_response();
+    }
     let media_key = database_media_key(library_id + 1, &media.id);
     let group_path = metadata_group_path(root, &media.path, kind);
     if !sidecar_mode && !write_config_metadata(&state, &media_key, result) {
@@ -4929,6 +5028,56 @@ fn video_media_address(state: &AppState, id: &str) -> Option<WebMediaAddress> {
     })
 }
 
+/// Resolve a show page id to the show's library and folder. Episode ids (any
+/// indexed episode of the show) keep working for old links, and the stable
+/// show id emitted by cards and the show page resolves directly
+/// (@rules.harbinger.media_artwork_ids).
+fn web_tv_show_address(state: &AppState, id: &str) -> Option<WebMediaAddress> {
+    if let Some(address) = video_media_address(state, id) {
+        let media = media_for_nav_id(state, id)?;
+        let show_directory =
+            crate::harbinger::metadata_records::show_directory_for_media(&address.root, &media.path)?;
+        let relative = show_directory.strip_prefix(&address.root).ok()?.to_path_buf();
+        return Some(WebMediaAddress {
+            library: address.library,
+            root: address.root,
+            relative,
+        });
+    }
+    // Show ids are derived from the library section and the show folder.
+    let libraries = state.config.lock().ok()?.libraries.clone();
+    let media = media_snapshot(state);
+    let mut seen = std::collections::HashSet::new();
+    for (index, library) in libraries.iter().enumerate() {
+        if library.kind != "tv" {
+            continue;
+        }
+        for root in &library.folders {
+            for item in media.iter().filter(|media| media.path.starts_with(root)) {
+                let Some(show_directory) =
+                    crate::harbinger::metadata_records::show_directory_for_media(root, &item.path)
+                else {
+                    continue;
+                };
+                if !seen.insert(show_directory.clone()) {
+                    continue;
+                }
+                let Ok(relative) = show_directory.strip_prefix(root) else {
+                    continue;
+                };
+                if crate::harbinger::metadata_records::show_id_for(index + 1, relative) == id {
+                    return Some(WebMediaAddress {
+                        library: index,
+                        root: root.clone(),
+                        relative: relative.to_path_buf(),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Resolve an audiobook item id (7-char nav id or full stable id) together with
 /// its library/folder and library root.
 async fn audiobook_item_for_id(
@@ -5509,7 +5658,7 @@ async fn web_client(
             } else {
                 directory.parent()
             };
-            if let (Some(season), Some(show_directory)) = (season, show_directory) {
+            if let (Some(season), Some(_show_directory)) = (season, show_directory) {
                 let show_metadata_directory = library_root.join(if query.season.is_some() {
                     relative.as_path()
                 } else {
@@ -5517,56 +5666,32 @@ async fn web_client(
                 });
                 let show_metadata =
                     matched_tv_show_metadata(&s, &media_index, &show_metadata_directory);
-                let representative_path = media_index
+                // Season info lives in the show record — one read, no
+                // per-season sidecar (@rules.dry).
+                let season_metadata = media_index
                     .iter()
-                    .find(|media| {
+                    .filter(|media| {
                         media
                             .path
                             .strip_prefix(&library_root)
                             .is_ok_and(|path| path.starts_with(&relative))
                             && tv_season_number(&library_root, &media.path) == Some(season)
                     })
-                    .map(|media| media.path.clone())
-                    .unwrap_or_else(|| show_directory.to_path_buf());
-                let season_directory =
-                    tv_season_directory(show_directory, season, &representative_path);
-                let season_metadata = if sidecar_mode {
-                    read_sidecar_info(&season_directory)
-                        .await
-                        .and_then(|info| info.get("metadata_json").cloned())
-                } else {
-                    media_index
-                        .iter()
-                        .filter(|media| {
-                            media
-                                .path
-                                .strip_prefix(&library_root)
-                                .is_ok_and(|path| path.starts_with(&relative))
-                                && tv_season_number(&library_root, &media.path) == Some(season)
-                        })
-                        .find_map(|media| {
-                            let (library_id, library) = media_library(&s, media)?;
-                            let root = library
-                                .folders
-                                .iter()
-                                .find(|folder| media.path.starts_with(folder))?;
-                            let key = database_media_key(library_id, &media.id);
-                            let group_path = metadata_group_path(root, &media.path, &library.kind);
-                            read_metadata_sidecar(&s, &key, &group_path)
-                        })
-                        .and_then(|metadata| {
-                            metadata
-                                .get("mplex_season_description")
-                                .cloned()
-                                .map(|overview| {
-                                    serde_json::json!({
-                                        "name": format!("Season {season}"),
-                                        "overview": overview
-                                    })
-                                })
-                        })
-                }
-                .unwrap_or_else(|| serde_json::json!({"name": format!("Season {season}")}));
+                    .find_map(|media| {
+                        let (library_id, library) = media_library(&s, media)?;
+                        let root = library
+                            .folders
+                            .iter()
+                            .find(|folder| media.path.starts_with(folder))?;
+                        let record =
+                            metadata_records::read_show_record(&s, library_id, root, &show_metadata_directory)?;
+                        let season_record = record.season_record(season)?;
+                        Some(serde_json::json!({
+                            "name": format!("Season {season}"),
+                            "overview": season_record.overview,
+                        }))
+                    })
+                    .unwrap_or_else(|| serde_json::json!({"name": format!("Season {season}")}));
                 let season_panel = render_season_description_panel(
                     &season_metadata,
                     season,
@@ -6111,10 +6236,7 @@ async fn web_client(
                     let folder_query = (folder_index > 0)
                         .then(|| format!("folder={folder_index}&"))
                         .unwrap_or_default();
-                    let href = format!(
-                        "/?{folder_query}id={}&view=show",
-                        url_encode(&crate::media_store::short_id(&representative.id))
-                    );
+                    let href = tv_show_href(&folder_query, library_index + 1, source_root, representative);
                     let show_year = section_metadata
                         .get(&representative.id)
                         .and_then(|metadata| {
@@ -8614,6 +8736,58 @@ fn preview_media_id(
         .map(|media| crate::media_store::short_id(&media.id))
 }
 
+
+/// The panel inputs for one episode file, derived entirely from the
+/// normalized records: the show's TMDB-shaped view, the effective episode
+/// facts (canonical fact with the file's user overrides applied), and the
+/// season description. One implementation for the overview and the panel
+/// (@rules.dry).
+struct TvEpisodePanelData {
+    show: serde_json::Value,
+    episode: Option<serde_json::Value>,
+    season_description: Option<String>,
+}
+
+fn tv_episode_panel_data(
+    state: &AppState,
+    path: &std::path::Path,
+    episode_info: &TvEpisodeInfo,
+) -> Option<TvEpisodePanelData> {
+    let media_index = media_snapshot(state);
+    let Some(media) = media_index.iter().find(|media| media.path == path) else {
+        return None;
+    };
+    let (section, library) = media_library(state, media)?;
+    let library_root = library
+        .folders
+        .iter()
+        .find(|folder| path.starts_with(folder))?;
+    let show_directory = metadata_records::show_directory_for_media(library_root, path)?;
+    let record =
+        metadata_records::read_show_record(state, section, library_root, &show_directory)?;
+    let episode_record =
+        metadata_records::read_episode_record(state, section, library_root, media);
+    let episode = record
+        .episode(episode_info.season, episode_info.episode)
+        .map(|fact| {
+            metadata_records::episode_metadata_json(
+                fact,
+                episode_record
+                    .as_ref()
+                    .and_then(|record| record.overrides.as_ref()),
+            )
+        });
+    let season_description = record
+        .season_record(episode_info.season)
+        .map(|season| season.overview.clone())
+        .filter(|overview| !overview.is_empty());
+    Some(TvEpisodePanelData {
+        show: record.to_metadata_json(),
+        episode,
+        season_description,
+    })
+}
+
 async fn tv_episode_overview(
     state: &AppState,
     root: &std::path::Path,
@@ -8621,64 +8795,15 @@ async fn tv_episode_overview(
 ) -> Option<String> {
     let path = root.join(relative);
     let episode = tv_episode_info(&root.to_path_buf(), &path)?;
-    let media_index = media_snapshot(state);
-    let show_directory = relative
-        .components()
-        .next()
-        .map(|component| root.join(component.as_os_str()));
-    let sidecar_mode = state
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "media");
-    let selected_metadata = media_index
-        .iter()
-        .find(|media| media.path == path)
-        .and_then(|media| {
-            let (library_id, library) = media_library(state, media)?;
-            let root = library
-                .folders
-                .iter()
-                .find(|folder| media.path.starts_with(folder))?;
-            let media_key = database_media_key(library_id, &media.id);
-            let group_path = metadata_group_path(root, &media.path, &library.kind);
-            read_metadata_sidecar(state, &media_key, &group_path)
-        });
-    let season_directory = show_directory
-        .as_deref()
-        .map(|directory| tv_season_directory(directory, episode.season, &path))
-        .unwrap_or_else(|| path.parent().unwrap_or(root).to_path_buf());
-    let season_metadata = if sidecar_mode {
-        read_sidecar_info(&season_directory)
-            .await
-            .and_then(|info| info.get("metadata_json").cloned())
-    } else {
-        None
-    };
-    let metadata = season_metadata.as_ref().or(selected_metadata.as_ref());
-    let details = metadata
-        .and_then(|metadata| metadata.get("mplex_episode_metadata"))
-        .or_else(|| {
-            metadata
-                .and_then(|metadata| metadata.get("episodes"))
-                .and_then(serde_json::Value::as_array)
-                .and_then(|episodes| {
-                    episodes.iter().find(|item| {
-                        item.get("episode_number")
-                            .and_then(serde_json::Value::as_u64)
-                            == Some(episode.episode as u64)
-                    })
-                })
-        });
-    details
+    tv_episode_panel_data(state, &path, &episode)
+        .and_then(|data| data.episode)
         .and_then(|details| {
             details
                 .get("overview")
-                .or_else(|| details.get("description"))
-                .or_else(|| details.get("summary"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
         })
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
 }
 
 pub(crate) async fn episode_info_panel(
@@ -8690,84 +8815,18 @@ pub(crate) async fn episode_info_panel(
     let Some(episode_info) = tv_episode_info(&root.to_path_buf(), &path) else {
         return String::new();
     };
-    let media_index = media_snapshot(state);
-    let show_directory = relative
-        .components()
-        .next()
-        .map(|component| root.join(component.as_os_str()));
-    let show_metadata = show_directory
-        .as_deref()
-        .and_then(|directory| matched_tv_show_metadata(state, &media_index, directory));
-    let sidecar_mode = state
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "media");
-    let selected_metadata = media_index
-        .iter()
-        .find(|media| media.path == path)
-        .and_then(|media| {
-            let (library_id, library) = media_library(state, media)?;
-            let root = library
-                .folders
-                .iter()
-                .find(|folder| media.path.starts_with(folder))?;
-            let media_key = database_media_key(library_id, &media.id);
-            let group_path = metadata_group_path(root, &media.path, &library.kind);
-            read_metadata_sidecar(state, &media_key, &group_path)
-        });
-    let season_directory = show_directory
-        .as_deref()
-        .map(|directory| tv_season_directory(directory, episode_info.season, &path))
-        .unwrap_or_else(|| path.parent().unwrap_or(root).to_path_buf());
-    let season_metadata = if sidecar_mode {
-        read_sidecar_info(&season_directory)
-            .await
-            .and_then(|info| info.get("metadata_json").cloned())
-    } else {
-        None
+    let Some(data) = tv_episode_panel_data(state, &path, &episode_info) else {
+        return String::new();
     };
-    let stored_metadata = season_metadata.as_ref().or(selected_metadata.as_ref());
-    let episode_details = sidecar_mode
-        .then(|| {
-            media_index
-                .iter()
-                .find(|media| media.path == path)
-                .and_then(|media| read_tv_episode_sidecar_metadata(root, media))
-        })
-        .flatten();
-    let episode_metadata = episode_details.or_else(|| {
-        stored_metadata.and_then(|metadata| {
-            metadata.get("mplex_episode_metadata").cloned().or_else(|| {
-                metadata
-                    .get("episodes")
-                    .and_then(serde_json::Value::as_array)
-                    .and_then(|episodes| {
-                        episodes.iter().find(|item| {
-                            item.get("episode_number")
-                                .and_then(serde_json::Value::as_u64)
-                                == Some(episode_info.episode as u64)
-                        })
-                    })
-                    .cloned()
-            })
-        })
-    });
-    let season_description = season_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("overview"))
-        .cloned()
-        .or_else(|| {
-            selected_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("mplex_season_description"))
-                .cloned()
-        });
-    let mut panel_metadata = show_metadata.unwrap_or_else(|| serde_json::json!({}));
+    let mut panel_metadata = data.show;
     if let Some(object) = panel_metadata.as_object_mut() {
-        if let Some(description) = &season_description {
-            object.insert("mplex_season_description".to_owned(), description.clone());
+        if let Some(description) = &data.season_description {
+            object.insert(
+                "mplex_season_description".to_owned(),
+                serde_json::json!(description),
+            );
         }
-        if let Some(episode_metadata) = episode_metadata {
+        if let Some(episode_metadata) = data.episode {
             object.insert("mplex_episode_metadata".to_owned(), episode_metadata);
         }
     }
@@ -11167,6 +11226,27 @@ pub(crate) fn media_card_with_state(
     )
 }
 
+/// The show page link for one indexed episode: always the stable show id so
+/// the card, the page URL, and the page's ID chip agree
+/// (@rules.harbinger.media_artwork_ids). The show page still accepts episode
+/// ids, which is the fallback when the show folder cannot be derived.
+fn tv_show_href(
+    folder_query: &str,
+    section: usize,
+    root: &std::path::Path,
+    media: &Media,
+) -> String {
+    let show_id = crate::harbinger::metadata_records::show_directory_for_media(root, &media.path)
+        .and_then(|show_directory| {
+            let relative = show_directory.strip_prefix(root).ok()?;
+            Some(crate::harbinger::metadata_records::show_id_for(
+                section, relative,
+            ))
+        })
+        .unwrap_or_else(|| crate::media_store::short_id(&media.id));
+    format!("/?{folder_query}id={}&view=show", url_encode(&show_id))
+}
+
 fn media_card_render(
     state: Option<&AppState>,
     media: &Media,
@@ -11187,10 +11267,7 @@ fn media_card_render(
         .then(|| format!("folder={folder_index}&"))
         .unwrap_or_default();
     let href = if library_config.kind == "tv" {
-        format!(
-            "/?{folder_query}id={}&view=show",
-            url_encode(&crate::media_store::short_id(&media.id))
-        )
+        tv_show_href(&folder_query, library + 1, root, media)
     } else {
         format!(
             "/?{folder_query}id={}",
@@ -13926,10 +14003,7 @@ fn media_card_json(
     // (@rules.harbinger.library_context_nav). Item pages are server-rendered,
     // so the library view does not claim them.
     let href = if tv {
-        format!(
-            "/?{folder_query}id={}&view=show",
-            url_encode(&crate::media_store::short_id(&media.id))
-        )
+        tv_show_href(&folder_query, library_index + 1, root, media)
     } else {
         format!(
             "/?{folder_query}id={}",
@@ -14111,10 +14185,7 @@ fn show_card_json(
     let folder_query = (folder_index > 0)
         .then(|| format!("folder={folder_index}&"))
         .unwrap_or_default();
-    let href = format!(
-        "/?{folder_query}id={}&view=show",
-        url_encode(&crate::media_store::short_id(&representative.id))
-    );
+    let href = tv_show_href(&folder_query, library_index + 1, source_root, representative);
     let progress = average_media_progress(&show.episodes, section_metadata);
     let unwatched = unwatched_episode_count(
         &show.episodes,
@@ -15001,7 +15072,7 @@ pub(crate) async fn api_web_show(
     let Some(id) = query.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Some(address) = video_media_address(&s, id) else {
+    let Some(address) = web_tv_show_address(&s, id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(library) = s
@@ -15015,11 +15086,15 @@ pub(crate) async fn api_web_show(
     if library.kind != "tv" {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(show_component) = address.relative.components().next() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let show_folder = PathBuf::from(show_component.as_os_str());
+    // `web_tv_show_address` answers the show folder itself, so the page has a
+    // single stable id no matter which item it was opened from
+    // (@rules.harbinger.media_artwork_ids).
+    let show_folder = address.relative.clone();
     let show_directory = address.root.join(&show_folder);
+    let show_id = crate::harbinger::metadata_records::show_id_for(
+        address.library + 1,
+        &show_folder,
+    );
     let folder_index = library
         .folders
         .iter()
@@ -15028,10 +15103,6 @@ pub(crate) async fn api_web_show(
 
     let media_index = media_snapshot(&s);
     let section_metadata = plex_section_metadata(&s, address.library + 1);
-    let sidecar_mode = s
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "media");
 
     // The show's episodes, deduplicated per (season, episode) so an episode
     // represented by multiple files appears once (@rules.harbinger.no_doubles),
@@ -15213,14 +15284,9 @@ pub(crate) async fn api_web_show(
         ordered_seasons
     };
     for (number, season_episodes) in ordered_seasons {
-        let representative_path = season_episodes
-            .first()
-            .map(|media| media.path.clone())
-            .unwrap_or_else(|| show_directory.join(format!("Season {number:02}")));
-        // The season's own info: TMDB's season record first (present in both
-        // storage modes), then the media-mode season sidecar, then the season
-        // description stored on the season's episodes. A season without one
-        // omits the description instead of falling back to the show summary.
+        // The season's own info comes from the show record's season list
+        // (present in both storage modes); a season without one omits the
+        // description instead of falling back to the show summary.
         let tmdb_season = tmdb_seasons.get(&number).copied();
         let mut description = tmdb_season
             .and_then(|season| season.get("overview"))
@@ -15232,24 +15298,6 @@ pub(crate) async fn api_web_show(
             .and_then(serde_json::Value::as_str)
             .and_then(release_year)
             .map(|year| year.to_string());
-        if description.is_none() && sidecar_mode {
-            let season_directory = tv_season_directory(&show_directory, number, &representative_path);
-            if let Some(info) = read_sidecar_info(&season_directory).await {
-                let metadata = info.get("metadata_json");
-                description = metadata
-                    .and_then(|metadata| metadata.get("overview"))
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned);
-                if season_year.is_none() {
-                    season_year = metadata
-                        .and_then(|metadata| metadata.get("air_date"))
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(release_year)
-                        .map(|year| year.to_string());
-                }
-            }
-        }
         if description.is_none() {
             description = season_episodes.iter().find_map(|media| {
                 section_metadata
@@ -15338,7 +15386,7 @@ pub(crate) async fn api_web_show(
         "library": { "id": address.library, "name": library.name, "kind": library.kind },
         "folder": folder_index,
         "show": {
-            "id": representative.map(|media| crate::media_store::short_id(&media.id)),
+            "id": show_id,
             "mediaId": representative.map(|media| media.id.clone()),
             "title": show_title,
             "path": show_folder.to_string_lossy(),
