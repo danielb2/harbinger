@@ -1683,12 +1683,17 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
     {
         let latency_ms = started.elapsed().as_millis();
         // A slow request stands out at warn level so it is easy to spot in
-        // the log without grepping for large latency numbers.
+        // the log without grepping for large latency numbers. The line
+        // carries method+path so it identifies the request on its own —
+        // reading "what was slow" must not require a second grep for the
+        // paired http_request line.
         if latency_ms > 2_000 {
             warn!(
                 tag,
                 event = "http_response",
                 id = request_id,
+                method = %method,
+                path = %path,
                 status = response.status().as_u16(),
                 latency_ms,
             );
@@ -1697,6 +1702,8 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
                 tag,
                 event = "http_response",
                 id = request_id,
+                method = %method,
+                path = %path,
                 status = response.status().as_u16(),
                 latency_ms,
             );
@@ -1705,6 +1712,8 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
                 tag,
                 event = "http_response",
                 id = request_id,
+                method = %method,
+                path = %path,
                 status = response.status().as_u16(),
                 latency_ms,
             );

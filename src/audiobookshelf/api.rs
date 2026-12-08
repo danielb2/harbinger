@@ -243,6 +243,8 @@ async fn log_requests(request: Request<Body>, next: Next) -> Response {
             tag = "abs",
             event = "http_response",
             id = request_id,
+            method = %method,
+            path = %path,
             status = status.as_u16(),
             latency_ms
         );
