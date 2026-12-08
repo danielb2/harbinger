@@ -335,33 +335,9 @@ pub(crate) async fn automatic_match(
             Provider::OpenLibrary,
             Provider::FantLab,
         ] {
-            for candidate in search(provider, client, query_title, query_author).await {
-                if !acceptable_match(query_title, query_author, &candidate) {
-                    tracing::debug!(
-                        tag = "match",
-                        provider = provider.key(),
-                        query_title = %query_title,
-                        query_author = %query_author,
-                        candidate = %candidate.title,
-                        "Audiobook candidate rejected for no title or author overlap"
-                    );
-                    continue;
-                }
-                let book = lookup(provider, client, &candidate.provider_id)
-                    .await
-                    .filter(|book| !book.title.trim().is_empty())
-                    .unwrap_or(candidate);
-                if acceptable_match(query_title, query_author, &book) {
-                    return Some(add_cover_fallback(client, book).await);
-                }
-                tracing::debug!(
-                    tag = "match",
-                    provider = provider.key(),
-                    query_title = %query_title,
-                    query_author = %query_author,
-                    candidate = %book.title,
-                    "Audiobook lookup rejected for no title or author overlap"
-                );
+            if let Some(book) = match_single_query(provider, client, query_title, query_author).await
+            {
+                return Some(book);
             }
         }
     }
@@ -371,6 +347,79 @@ pub(crate) async fn automatic_match(
         author = %author,
         "Audiobook metadata matching found no verified candidate"
     );
+    None
+}
+
+/// Search and lookup one provider for one query spelling. Only candidates
+/// with meaningful title/author/series overlap are accepted, and the chosen
+/// candidate is looked up for its full record before being returned.
+async fn match_single_query(
+    provider: Provider,
+    client: &reqwest::Client,
+    query_title: &str,
+    query_author: &str,
+) -> Option<MatchedBook> {
+    for candidate in search(provider, client, query_title, query_author).await {
+        if !acceptable_match(query_title, query_author, &candidate) {
+            tracing::debug!(
+                tag = "match",
+                provider = provider.key(),
+                query_title = %query_title,
+                query_author = %query_author,
+                candidate = %candidate.title,
+                "Audiobook candidate rejected for no title or author overlap"
+            );
+            continue;
+        }
+        let book = lookup(provider, client, &candidate.provider_id)
+            .await
+            .filter(|book| !book.title.trim().is_empty())
+            .unwrap_or(candidate);
+        if acceptable_match(query_title, query_author, &book) {
+            return Some(add_cover_fallback(client, book).await);
+        }
+        tracing::debug!(
+            tag = "match",
+            provider = provider.key(),
+            query_title = %query_title,
+            query_author = %query_author,
+            candidate = %book.title,
+            "Audiobook lookup rejected for no title or author overlap"
+        );
+    }
+    None
+}
+
+/// Match one item against one chosen provider only — no fallback chain.
+/// Used by the library re-match action so switching a library to a provider
+/// (for example from iTunes matches to Audible) is an explicit choice.
+pub(crate) async fn match_with_provider(
+    client: &reqwest::Client,
+    provider: Provider,
+    title: &str,
+    author: &str,
+    asin: Option<&str>,
+    duration_minutes: Option<f64>,
+) -> Option<MatchedBook> {
+    for (query_title, query_author) in query_terms(title, author) {
+        let book = if provider == Provider::Audible {
+            audible::find_book(
+                client,
+                &query_title,
+                &query_author,
+                asin,
+                audible::DEFAULT_REGION,
+                duration_minutes,
+            )
+            .await
+        } else {
+            match_single_query(provider, client, &query_title, &query_author).await
+        };
+        let Some(book) = book else { continue };
+        if acceptable_match(&query_title, &query_author, &book) {
+            return Some(add_cover_fallback(client, book).await);
+        }
+    }
     None
 }
 

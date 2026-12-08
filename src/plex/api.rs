@@ -1325,6 +1325,7 @@ pub(crate) async fn plex_section_refresh(
     }
     let metadata_response = scan_library_metadata(
         State(state.clone()),
+        HeaderMap::new(),
         Path(library_id),
         Query(ScanQuery {
             force: Some(false),
@@ -9155,6 +9156,7 @@ pub(crate) async fn run_gated_metadata_scan(state: &AppState, library_id: usize)
     };
     let _ = scan_library_metadata_locked(
         State(state.clone()),
+        HeaderMap::new(),
         Path(library_id),
         Query(ScanQuery {
             force: Some(false),
@@ -9418,7 +9420,7 @@ pub(crate) fn spawn_frame_cover_warmup(
     if total > 0 {
         state
             .metrics
-            .begin_scan(&scan_key, library_name, "Generating frame covers", total);
+            .begin_scan(&scan_key, library_name, "Generating video frame covers", total);
     }
     tokio::spawn(async move {
         let mut processed = 0u64;
@@ -9432,7 +9434,7 @@ pub(crate) fn spawn_frame_cover_warmup(
             processed += 1;
             state
                 .metrics
-                .update_scan(&scan_key, "Generating frame covers", processed, total);
+                .update_scan(&scan_key, "Generating video frame covers", processed, total);
         }
         state.metrics.finish_scan(&scan_key);
     })

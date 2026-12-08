@@ -524,6 +524,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
             post(update_library_scan_settings),
         )
         .route("/settings/scan", post(scan_all_libraries))
+        .route("/settings/libraries/:id/rematch", post(rematch_library_handler))
         .route("/settings/preferences", post(update_preferences))
         .route("/settings/server-name", post(update_server_name))
         .route(
@@ -3560,6 +3561,27 @@ pub(crate) fn settings_action_response(headers: &HeaderMap, redirect: &str) -> R
     }
 }
 
+/// Async settings actions answer with a short plain-text confirmation the
+/// settings UI flashes at the top of the page; regular form posts still
+/// follow the redirect. Scan actions use this so the user always sees that
+/// the command was noticed, even when it finishes in milliseconds.
+pub(crate) fn settings_action_message(
+    headers: &HeaderMap,
+    redirect: &str,
+    message: &str,
+) -> Response {
+    if is_async_settings_action(headers) {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            message.to_owned(),
+        )
+            .into_response()
+    } else {
+        Redirect::to(redirect).into_response()
+    }
+}
+
 pub(crate) fn library_form_error(message: &str) -> Response {
     Redirect::to(&format!(
         "/settings?add_library=true&error={}",
@@ -4205,10 +4227,75 @@ pub(crate) async fn scan_all_libraries(
             "One or more libraries could not be scanned. Check the server log for details.",
         );
     }
-    settings_action_response(
+    settings_action_message(
         &headers,
         &format!(
             "/settings?inventory_scan={media_count}&inventory_error={failed}&force={force}"
+        ),
+        &format!("Scan finished — {media_count} items across {library_count} libraries."),
+    )
+}
+
+/// `POST /settings/libraries/:id/rematch?provider=<key>` — re-match every
+/// non-manual item of an audiobook library against one chosen provider in the
+/// background, with its own dashboard progress phase. The request answers as
+/// soon as the job is queued.
+pub(crate) async fn rematch_library_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(library_id): Path<usize>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let Some(provider) = query
+        .get("provider")
+        .and_then(|provider| crate::audiobookshelf::providers::Provider::from_key(provider))
+    else {
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Choose a metadata provider to re-match with.",
+        );
+    };
+    let library = match state.config.lock() {
+        Ok(config) => config.libraries.get(library_id).cloned(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let Some(library) = library else {
+        return settings_action_error(&headers, StatusCode::NOT_FOUND, "Library does not exist");
+    };
+    let audiobooks = crate::harbinger::is_audiobook_library(&library.kind);
+    let books = crate::harbinger::is_book_library(&library.kind);
+    if !audiobooks && !books {
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Re-matching with a chosen provider is available for audiobook and book libraries.",
+        );
+    }
+    let library_name = library.name.clone();
+    let match_state = state.clone();
+    tokio::spawn(async move {
+        let _match_guard = crate::harbinger::metadata_match_lock().lock().await;
+        let matched = if audiobooks {
+            crate::audiobookshelf::matching::rematch_library(&match_state, library_id, &library, provider).await
+        } else {
+            crate::books::matching::rematch_library(&match_state, library_id, &library, provider).await
+        };
+        info!(
+            tag = "match",
+            library = %library.name,
+            kind = %library.kind,
+            provider = provider.key(),
+            matched,
+            "provider re-match finished"
+        );
+    });
+    settings_action_message(
+        &headers,
+        "/settings",
+        &format!(
+            "{library_name}: re-matching with {} started — progress shows on the dashboard.",
+            provider.display_name()
         ),
     )
 }
@@ -4222,7 +4309,25 @@ pub(crate) async fn scan_library_inventory_handler(
     let force = query_bool(&query, "force");
     match scan_library_inventory(&state, library_id, true, force, true).await {
         Ok(count) => {
-            settings_action_response(&headers, &format!("/settings?inventory_scan={count}"))
+            let library_name = state
+                .config
+                .lock()
+                .ok()
+                .and_then(|config| {
+                    config
+                        .libraries
+                        .get(library_id)
+                        .map(|library| library.name.clone())
+                })
+                .unwrap_or_else(|| "Library".to_owned());
+            settings_action_message(
+                &headers,
+                &format!("/settings?inventory_scan={count}"),
+                &format!(
+                    "{library_name}: scan finished — {count} {}.",
+                    if count == 1 { "item" } else { "items" }
+                ),
+            )
         }
         Err(error) => {
             warn!(library_id, %error, "manual library scan failed");
@@ -8010,7 +8115,7 @@ async fn web_client(
         if (progressPill && duration > 0) {{
           const percent = Math.min(99, Math.round((time / duration) * 100));
           const left = Math.max(0, duration - time);
-          progressPill.textContent = `${{percent}}% complete · ${{Math.floor(left / 3600)}}h ${{Math.floor((left % 3600) / 60)}}m left`;
+          progressPill.textContent = `${{percent}}% · ${{Math.floor(left / 3600)}}h ${{Math.floor((left % 3600) / 60)}}m left`;
         }}
         updateChapterRows(time, chapterIndex);
         syncPlayIcons();
@@ -13052,7 +13157,7 @@ fn audiobook_detail(
         "100% finished".to_owned()
     } else {
         format!(
-            "{}% complete · {}h {}m left",
+            "{}% · {}h {}m left",
             progress_percent.round() as i64,
             (remaining_seconds / 3600.0).floor() as i64,
             ((remaining_seconds % 3600.0) / 60.0).floor() as i64
@@ -15132,7 +15237,7 @@ pub(crate) fn schedule_tv_show_recovery(
             manual: Some(false),
         };
         let _response =
-            super::scan_library_metadata(State(state), Path(library_id), Query(query)).await;
+            super::scan_library_metadata(State(state), HeaderMap::new(), Path(library_id), Query(query)).await;
     });
     true
 }

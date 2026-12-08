@@ -51,7 +51,15 @@ async function postAsync(url, body) {
     } catch (_) {}
     return { ok: false, message: message || `Request failed (${response.status}).` };
   }
-  return { ok: true, message: "" };
+  // Success bodies are empty (204) for most actions; scan confirmations
+  // arrive as short plain text and are flashed at the top of the page.
+  let message = "";
+  if ((response.headers.get("content-type") || "").startsWith("text/plain")) {
+    try {
+      message = (await response.text()).trim();
+    } catch (_) {}
+  }
+  return { ok: true, message };
 }
 
 /** Show a transient action result at the top of the settings page. */
@@ -117,7 +125,7 @@ function run(action) {
       if (!result.ok) {
         actionStatus(result.message, true);
       } else {
-        actionStatus(null);
+        actionStatus(result.message || null);
       }
       return result;
     })
@@ -286,7 +294,12 @@ function bindModalEscape() {
   escapeBound = true;
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || !settingsState.root) return;
-    for (const id of ["folder-picker", "add-library-dialog", "library-settings-modal"]) {
+    for (const id of [
+      "folder-picker",
+      "add-library-dialog",
+      "library-settings-modal",
+      "rematch-dialog",
+    ]) {
       const modal = settingsState.root.querySelector(`#${id}`);
       if (modal?.classList.contains("is-open")) {
         closeModal(modal);
@@ -564,6 +577,7 @@ function libraryDetail(json, library) {
           <div class="scan-menu" id="library-scan-menu-${i}" role="menu">
             <button type="button" id="library-scan-refresh-metadata-${i}" role="menuitem">Refresh metadata</button>
             <button type="button" id="library-scan-force-${i}" role="menuitem">Force refresh</button>
+            ${library.kind === "audiobooks" || library.kind === "books" ? `<button type="button" id="library-scan-rematch-${i}" role="menuitem">Re-match with…</button>` : ""}
           </div>
           <button type="button" class="library-settings-open" id="library-settings-open-${i}">${ICONS.gear}<span>Settings</span></button>
         </div>
@@ -580,6 +594,39 @@ function libraryDetail(json, library) {
         <span class="library-footer-shelves">Home shelves: <strong id="library-shelves-${i}">${esc(shelves)}</strong></span>
         <span class="library-footer-status">Status: <strong class="${library.enabled ? "is-active" : "is-inactive"}" id="library-status-text-${i}">${library.enabled ? "Active" : "Disabled"}</strong></span>
       </footer>
+      ${library.kind === "audiobooks" || library.kind === "books" ? rematchDialog(library) : ""}
+    </div>`;
+}
+
+/** Provider picker for the library re-match action (audiobook and book libraries). */
+function rematchDialog(library) {
+  const options = [
+    ["audible", "Audible"],
+    ["itunes", "iTunes"],
+    ["google", "Google Books"],
+    ["openlibrary", "Open Library"],
+    ["fantlab", "FantLab"],
+  ]
+    .map(([value, label]) => `<option value="${value}">${label}</option>`)
+    .join("");
+  return `
+    <div class="hb-modal" id="rematch-dialog" role="dialog" aria-modal="true" aria-labelledby="rematch-title">
+      <div class="hb-modal-card">
+        <header class="hb-modal-header">
+          <div class="hb-modal-heading">
+            <h3 id="rematch-title">Re-match ${esc(library.name)}</h3>
+            <p class="hb-modal-subtitle">Re-search every item that was not manually matched, using only the provider you pick. Items already matched with that provider are left alone.</p>
+          </div>
+          <button type="button" class="hb-modal-close" data-close-modal aria-label="Close Re-match dialog" title="Close">×</button>
+        </header>
+        <div class="hb-modal-form">
+          <label class="field"><span>Metadata provider</span><select id="rematch-provider">${options}</select></label>
+        </div>
+        <footer class="hb-modal-footer">
+          <button type="button" class="button-secondary" data-close-modal>Cancel</button>
+          <button type="button" class="settings-primary-button" id="rematch-start">Re-match all</button>
+        </footer>
+      </div>
     </div>`;
 }
 
@@ -601,6 +648,33 @@ function wireLibraryDetail(pane, json, library) {
   scan(`library-scan-${i}`, `/settings/libraries/${i}/scan-files`);
   scan(`library-scan-refresh-metadata-${i}`, `/settings/libraries/${i}/scan`);
   scan(`library-scan-force-${i}`, `/settings/libraries/${i}/scan-files?force=true`);
+  // Re-match with a chosen provider (audiobook libraries): the menu item
+  // opens the provider picker; confirming queues the background re-match.
+  const rematch = pane.querySelector("#rematch-dialog");
+  pane.querySelector(`#library-scan-rematch-${i}`)?.addEventListener("click", () => {
+    const menu = pane.querySelector(`#library-scan-menu-${i}`);
+    menu?.classList.remove("is-open");
+    pane
+      .querySelector(`#library-scan-toggle-${i}`)
+      ?.setAttribute("aria-expanded", "false");
+    if (rematch) openModal(rematch);
+  });
+  rematch?.querySelectorAll("[data-close-modal]").forEach((button) => {
+    button.addEventListener("click", () => closeModal(rematch));
+  });
+  pane.querySelector("#rematch-start")?.addEventListener("click", (event) => {
+    const provider = pane.querySelector("#rematch-provider")?.value || "audible";
+    if (rematch) closeModal(rematch);
+    withBusy(
+      event.currentTarget,
+      run(
+        postAsync(
+          `/settings/libraries/${i}/rematch?provider=${encodeURIComponent(provider)}`,
+          {},
+        ).then(() => refresh()),
+      ),
+    );
+  });
   pane.querySelector(`#library-scan-toggle-${i}`)?.addEventListener("click", (event) => {
     event.stopPropagation();
     const menu = pane.querySelector(`#library-scan-menu-${i}`);
@@ -1136,7 +1210,6 @@ function wireGeneral(stack, json) {
         <button type="button" class="hb-browser-item" role="option" data-browse-path="${esc(folder.path)}">
           <span class="hb-browser-item-icon" aria-hidden="true">${ICONS.folder}</span>
           <span class="hb-browser-item-name">${esc(folder.name)}</span>
-          <code class="hb-browser-item-path">${esc(folder.path)}</code>
         </button>`,
           )
           .join("")

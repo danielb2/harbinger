@@ -89,6 +89,14 @@ pub(crate) async fn match_library(
 }
 
 async fn find_match(client: &reqwest::Client, item: &Item) -> Option<MatchedBook> {
+    find_match_with(client, item, None).await
+}
+
+async fn find_match_with(
+    client: &reqwest::Client,
+    item: &Item,
+    provider: Option<providers::Provider>,
+) -> Option<MatchedBook> {
     let title = item
         .metadata
         .title
@@ -97,7 +105,95 @@ async fn find_match(client: &reqwest::Client, item: &Item) -> Option<MatchedBook
     let author = item.metadata.authors.join(", ");
     let asin = (!item.metadata.asin.trim().is_empty()).then_some(item.metadata.asin.as_str());
     let duration_minutes = (item.duration > 0.0).then_some(item.duration / 60.0);
-    providers::automatic_match(client, title, &author, asin, duration_minutes).await
+    match provider {
+        Some(provider) => {
+            providers::match_with_provider(client, provider, title, &author, asin, duration_minutes)
+                .await
+        }
+        None => providers::automatic_match(client, title, &author, asin, duration_minutes).await,
+    }
+}
+
+/// Re-match a whole audiobook library against one chosen provider, so items
+/// previously matched elsewhere (for example by iTunes) can be switched
+/// wholesale to Audible or any other provider. Manually matched items keep
+/// their explicit choice, and items already matched with the chosen provider
+/// are left alone. Runs as its own progress phase ("Re-matching with
+/// Audible") and refreshes covers from the new provider's record.
+pub(crate) async fn rematch_library(
+    state: &AppState,
+    library_index: usize,
+    library: &ConfigLibrary,
+    provider: providers::Provider,
+) -> usize {
+    if !is_audiobook_library(&library.kind) {
+        return 0;
+    }
+    super::catalog::invalidate_cache();
+    let catalog = Catalog::load_async(state).await;
+    let Some(catalog_library) = catalog
+        .libraries
+        .iter()
+        .find(|candidate| candidate.source_index == library_index)
+    else {
+        return 0;
+    };
+    let wanted = provider.key();
+    let pending = catalog_library
+        .items
+        .iter()
+        .filter(|item| {
+            !item.metadata.match_manual
+                && item.metadata.match_provider.as_deref() != Some(wanted)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if pending.is_empty() {
+        return 0;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+    else {
+        tracing::warn!(library = %library.name, "Audiobook re-match client could not be built");
+        return 0;
+    };
+    let mut matched = 0;
+    let total = pending.len() as u64;
+    let scan_key = format!("library-{library_index}");
+    let phase = format!("Re-matching with {}", provider.display_name());
+    state
+        .metrics
+        .begin_scan(&scan_key, &library.name, &phase, total);
+    for (index, item) in pending.iter().enumerate() {
+        state
+            .metrics
+            .update_scan(&scan_key, &phase, index as u64, total);
+        let sidecar = super::catalog::item_sidecar_dir(state, library_index, item);
+        if let Some(book) = find_match_with(&client, item, Some(provider)).await {
+            if persist_match(&client, state, library_index, item, &book, true, false).await {
+                matched += 1;
+                tracing::info!(tag = "match",
+                    library = %library.name,
+                    title = %item.title,
+                    provider = provider.key(),
+                    matched_title = %book.title,
+                    "Audiobook re-matched"
+                );
+            }
+        }
+        record_attempt(&sidecar);
+        tokio::time::sleep(REQUEST_SPACING).await;
+    }
+    if matched > 0 {
+        super::catalog::invalidate_cache();
+    }
+    state
+        .metrics
+        .update_scan(&scan_key, &phase, total, total);
+    state.metrics.finish_scan(&scan_key);
+    matched
 }
 
 pub(crate) async fn persist_match(

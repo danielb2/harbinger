@@ -3940,6 +3940,10 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
     assert!(body.contains("data-audiobook-player"));
+    // The progress pill label stays compact ("X% · Yh Zm left"); the longer
+    // "X% complete · ..." wording pushed the pill out of the chip row.
+    assert!(body.contains("audiobook-progress-pill"));
+    assert!(!body.contains("% complete"));
     let detail_markup = &body[body
         .find(r#"<article class="audiobook-detail""#)
         .expect("audiobook detail is rendered")..];
@@ -17853,7 +17857,7 @@ async fn background_cover_jobs_report_progress_on_the_dashboard() {
         .find(|scan| scan.key == "library-9-images")
         .cloned()
         .expect("the image job must register its progress entry before returning");
-    assert_eq!(entry.phase, "Indexing & thumbnails");
+    assert_eq!(entry.phase, "Indexing photos & thumbnails");
     assert_eq!(entry.total, 1);
     handle.await.unwrap();
     assert!(
@@ -17882,7 +17886,7 @@ async fn background_cover_jobs_report_progress_on_the_dashboard() {
         .find(|scan| scan.key == "library-9-covers")
         .cloned()
         .expect("the frame-cover job must register its progress entry before returning");
-    assert_eq!(entry.phase, "Generating frame covers");
+    assert_eq!(entry.phase, "Generating video frame covers");
     handle.await.unwrap();
     assert!(
         !fixture
@@ -17954,6 +17958,7 @@ async fn metadata_scan_reports_its_own_progress_and_cleans_up() {
     // A completed metadata scan leaves no stale entry behind.
     let response = super::scan_library_metadata_locked(
         axum::extract::State(fixture.state.clone()),
+        axum::http::HeaderMap::new(),
         axum::extract::Path(0usize),
         axum::extract::Query(super::ScanQuery {
             force: Some(false),
@@ -20600,3 +20605,357 @@ async fn plex_certificate_keeps_the_installed_certificate_when_the_subject_fetch
     );
     assert_eq!(tls.hash().as_deref(), Some("stablehash0"));
 }
+
+#[tokio::test]
+async fn audiobook_scan_actions_confirm_over_async() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("audiobooks-async-confirm");
+    // Seed the book as already matched so the scan's matching pass has no
+    // pending work and never reaches the network.
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = &catalog.libraries[0].items[0];
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, item);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(
+        sidecar.join("metadata.json"),
+        serde_json::json!({
+            "title": "Book One",
+            "authors": ["Author One"],
+            "matchProvider": "audible",
+            "matchProviderId": "B0SEALED1",
+            "matchManual": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    // The async settings actions answer with a plain-text confirmation so the
+    // UI can flash that the command was noticed, even for instant scans.
+    let scan = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/libraries/0/scan-files",
+        "",
+    )
+    .await;
+    assert_eq!(scan.status(), StatusCode::OK);
+    let body = body_string(scan).await;
+    assert!(body.contains("scan finished"), "got: {body}");
+    assert!(body.contains("1 item"), "got: {body}");
+}
+
+#[tokio::test]
+async fn audiobook_metadata_refresh_runs_audiobook_matching() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("audiobooks-refresh-dispatch");
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/1.0/catalog/products"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "products": [{
+                "asin": "B0REFRESH1",
+                "title": "Book One",
+                "authors": [{ "name": "Author One" }],
+                "narrators": [{ "name": "Narrator One" }],
+                "runtime_length_min": 300,
+                "release_date": "2023-01-01T00:00:00Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/books/B0REFRESH1"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "asin": "B0REFRESH1",
+            "title": "Book One",
+            "authors": [{ "name": "Author One" }],
+            "narrators": [{ "name": "Narrator One" }],
+            "runtimeLengthMin": 300
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/cover/bytext/"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.audible.com", &server.uri());
+    crate::net::set_test_url_override("https://api.audnex.us", &server.uri());
+    crate::net::set_test_url_override("https://api.audiobookcovers.com", &server.uri());
+
+    // The metadata refresh used to skip audiobook libraries entirely; it now
+    // dispatches to the audiobook matcher and confirms with the matched count.
+    let response = send_async_form(&fixture.app, Method::POST, "/settings/libraries/0/scan", "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("metadata refresh finished"), "got: {body}");
+    assert!(body.contains("1 newly matched"), "got: {body}");
+
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = &catalog.libraries[0].items[0];
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, item);
+    let metadata: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sidecar.join("metadata.json")).unwrap()).unwrap();
+    assert_eq!(metadata["matchProvider"], "audible");
+    assert_eq!(metadata["matchManual"], false);
+}
+
+fn audiobook_sidecar_metadata(fixture: &Fixture, title: &str) -> Option<serde_json::Value> {
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog
+        .libraries[0]
+        .items
+        .iter()
+        .find(|item| item.title == title)?;
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, item);
+    let raw = std::fs::read_to_string(sidecar.join("metadata.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[tokio::test]
+async fn audiobook_rematch_switches_provider_and_keeps_manual_matches() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("audiobooks-rematch-provider");
+    let second = fixture.root.join("audiobooks-rematch-provider/Author Two/Book Two");
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(second.join("01.m4b"), b"0123456789abcdef").unwrap();
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    assert_eq!(catalog.libraries[0].items.len(), 2);
+    // Book One was matched by iTunes (to be re-matched); Book Two was matched
+    // manually (an explicit choice re-match must never overwrite).
+    for (title, author, manual) in [
+        ("Book One", "Author One", false),
+        ("Book Two", "Author Two", true),
+    ] {
+        let target = catalog
+            .libraries[0]
+            .items
+            .iter()
+            .find(|item| item.title == title)
+            .cloned()
+            .unwrap_or_else(|| panic!("catalog item {title} is missing"));
+        let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, &target);
+        std::fs::create_dir_all(&sidecar).unwrap();
+        std::fs::write(
+            sidecar.join("metadata.json"),
+            serde_json::json!({
+                "title": title,
+                "authors": [author],
+                "matchProvider": "itunes",
+                "matchProviderId": "111",
+                "matchManual": manual
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/1.0/catalog/products"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "products": [{
+                "asin": "B0REMATCH1",
+                "title": "Book One",
+                "authors": [{ "name": "Author One" }],
+                "runtime_length_min": 300
+            }]
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/books/B0REMATCH1"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "asin": "B0REMATCH1",
+            "title": "Book One",
+            "authors": [{ "name": "Author One" }],
+            "runtimeLengthMin": 300
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/cover/bytext/"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.audible.com", &server.uri());
+    crate::net::set_test_url_override("https://api.audnex.us", &server.uri());
+    crate::net::set_test_url_override("https://api.audiobookcovers.com", &server.uri());
+
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/libraries/0/rematch?provider=audible",
+        "",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("re-matching with Audible started"), "got: {body}");
+
+    // The re-match runs in the background; wait for the switched sidecar.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if audiobook_sidecar_metadata(&fixture, "Book One")
+            .and_then(|metadata| metadata["matchProvider"].as_str().map(str::to_owned))
+            .is_some_and(|provider| provider == "audible")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the re-match never switched Book One to Audible"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // The manual match is untouched, and the manual item was never queried.
+    let kept = audiobook_sidecar_metadata(&fixture, "Book Two").expect("Book Two sidecar");
+    assert_eq!(kept["matchProvider"], "itunes");
+    assert_eq!(kept["matchManual"], true);
+}
+
+#[tokio::test]
+async fn audiobook_rematch_validates_provider_and_library_kind() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    // A missing provider is rejected with a readable confirmation.
+    let missing = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/libraries/0/rematch",
+        "",
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(missing).await.contains("Choose a metadata provider"));
+    // Re-matching by provider is an audiobook-library action.
+    let wrong_kind = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/libraries/0/rematch?provider=audible",
+        "",
+    )
+    .await;
+    assert_eq!(wrong_kind.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(wrong_kind).await.contains("audiobook and book libraries"));
+}
+
+#[tokio::test]
+async fn book_rematch_switches_provider_and_keeps_manual_matches() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    crate::books::catalog::clear_cache();
+    let fixture = fixture();
+    let books_dir = fixture.root.join("books-rematch");
+    std::fs::create_dir_all(&books_dir).unwrap();
+    // .cbr is a cataloged book file but not a readable format, so the
+    // catalog entry carries no parse error.
+    let one = books_dir.join("Book One.cbr");
+    let two = books_dir.join("Book Two.cbr");
+    // The book id is derived from the content hash: the two fixtures must
+    // have different bytes or they would share one sidecar directory.
+    std::fs::write(&one, b"fake-comic-bytes-one").unwrap();
+    std::fs::write(&two, b"fake-comic-bytes-two").unwrap();
+    let config_dir = fixture.root.join("config");
+    // Seed the sidecars: Book One is matched with google (to be re-matched);
+    // Book Two is a manual match (an explicit choice re-match must never
+    // overwrite).
+    let mut sidecars = std::collections::BTreeMap::new();
+    for (path, title, manual) in [(&one, "Book One", false), (&two, "Book Two", true)] {
+        let content_hash = crate::books::catalog::file_content_hash(path).unwrap();
+        let id = crate::books::catalog::content_book_id(1, &content_hash);
+        let sidecar = crate::media_store::object_dir(&config_dir, "media", path, &id);
+        std::fs::create_dir_all(&sidecar).unwrap();
+        std::fs::write(
+            sidecar.join("metadata.json"),
+            serde_json::json!({
+                "title": title,
+                "matchProvider": "google",
+                "matchManual": manual
+            })
+            .to_string(),
+        )
+        .unwrap();
+        sidecars.insert(title, sidecar);
+    }
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries.push(ConfigLibrary {
+            name: "Rematch Books".to_owned(),
+            kind: "books".to_owned(),
+            enabled: true,
+            folders: vec![books_dir],
+            show_recently_added: true,
+            show_continue_watching: true,
+            scan_enabled: true,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        });
+    }
+    crate::books::catalog::clear_cache();
+
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/1.0/catalog/products"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "products": [{
+                "asin": "B0BOOKS1",
+                "title": "Book One",
+                "authors": [{ "name": "Author One" }],
+                "runtime_length_min": 300,
+                "release_date": "2023-01-01T00:00:00Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.audible.com", &server.uri());
+
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/libraries/1/rematch?provider=audible",
+        "",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("re-matching with Audible started"), "got: {body}");
+
+    // The re-match runs in the background; wait for the switched sidecar.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let switched = std::fs::read_to_string(sidecars["Book One"].join("metadata.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|metadata| metadata["matchProvider"].as_str().map(str::to_owned))
+            .is_some_and(|provider| provider == "audible");
+        if switched {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the re-match never switched Book One to Audible"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // The manual match is untouched and was never queried.
+    let kept = serde_json::from_str::<serde_json::Value>(
+        &std::fs::read_to_string(sidecars["Book Two"].join("metadata.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(kept["matchProvider"], "google");
+    assert_eq!(kept["matchManual"], true);
+}
+
+

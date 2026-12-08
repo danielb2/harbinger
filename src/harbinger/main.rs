@@ -2065,7 +2065,7 @@ fn library_scan_interval(library: &ConfigLibrary) -> Duration {
     Duration::from_secs(seconds)
 }
 
-fn metadata_match_lock() -> &'static tokio::sync::Mutex<()> {
+pub(crate) fn metadata_match_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
@@ -2540,6 +2540,7 @@ pub(crate) async fn scan_library_inventory(
         }
         let response = scan_library_metadata(
             State(state.clone()),
+            HeaderMap::new(),
             Path(library_id),
             Query(ScanQuery {
                 force: Some(force),
@@ -5059,6 +5060,7 @@ fn metadata_http_client() -> reqwest::Client {
 #[axum::debug_handler]
 pub(crate) async fn scan_library_metadata(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(library_id): Path<usize>,
     Query(mut scan_query): Query<ScanQuery>,
 ) -> Response {
@@ -5067,13 +5069,20 @@ pub(crate) async fn scan_library_metadata(
     scan_query.manual.get_or_insert(true);
     let metadata_scan_lock = state.metadata_scan_lock.clone();
     let _metadata_guard = metadata_scan_lock.lock().await;
-    scan_library_metadata_locked(State(state), Path(library_id), Query(scan_query)).await
+    scan_library_metadata_locked(
+        State(state),
+        headers,
+        Path(library_id),
+        Query(scan_query),
+    )
+    .await
 }
 
 /// Metadata scanning mutates shared sidecars and object directories, so callers
 /// that already hold `metadata_scan_lock` use this entry point directly.
 pub(crate) async fn scan_library_metadata_locked(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(library_id): Path<usize>,
     Query(scan_query): Query<ScanQuery>,
 ) -> Response {
@@ -5083,9 +5092,54 @@ pub(crate) async fn scan_library_metadata_locked(
     let Some(library) = config.libraries.get(library_id) else {
         return settings_error("Library does not exist");
     };
+    // The metadata refresh dispatches on the library kind: audiobook and book
+    // libraries run their own matchers instead of the TMDB video path, so the
+    // settings button never silently no-ops on them.
+    if is_audiobook_library(&library.kind) || is_book_library(&library.kind) {
+        let audiobooks = is_audiobook_library(&library.kind);
+        // The settings route answers a user-initiated refresh (manual=true);
+        // in-process callers keep their cooldown semantics.
+        let forced = scan_query.force.unwrap_or(false);
+        let manual = scan_query.manual.unwrap_or(false) || forced;
+        let _match_guard = metadata_match_lock().lock().await;
+        let matched = if audiobooks {
+            crate::audiobookshelf::matching::match_library(&state, library_id, library, manual)
+                .await
+        } else {
+            crate::books::matching::match_library(&state, library_id, library, manual).await
+        };
+        if matched > 0 && !audiobooks {
+            crate::books::catalog::invalidate_cache();
+        }
+        info!(
+            tag = "match",
+            library = %library.name,
+            kind = %library.kind,
+            matched,
+            manual,
+            "metadata refresh finished"
+        );
+        let hint = if matched == 0 {
+            " Matched items keep their provider — use “Re-match with…” to switch providers."
+        } else {
+            ""
+        };
+        return crate::harbinger::api::settings_action_message(
+            &headers,
+            &format!("/settings?metadata_matched={matched}"),
+            &format!(
+                "{}: metadata refresh finished — {matched} newly matched.{hint}",
+                library.name
+            ),
+        );
+    }
     if !is_metadata_library(&library.kind) {
         info!(library = %library.name, kind = %library.kind, "TMDB metadata matching skipped for library kind");
-        return Redirect::to("/settings?metadata_matched=0").into_response();
+        return crate::harbinger::api::settings_action_message(
+            &headers,
+            "/settings?metadata_matched=0",
+            &format!("{}: no metadata matching for this library kind.", library.name),
+        );
     }
     let client = metadata_http_client();
     let token = config
@@ -5425,7 +5479,11 @@ pub(crate) async fn scan_library_metadata_locked(
     }
     info!(tag = "match", library = %library.name, matched, manual, "metadata scan finished");
     let suffix = if forced { "&metadata_forced=true" } else { "" };
-    Redirect::to(&format!("/settings?metadata_matched={matched}{suffix}")).into_response()
+    crate::harbinger::api::settings_action_message(
+        &headers,
+        &format!("/settings?metadata_matched={matched}{suffix}"),
+        &format!("{}: metadata scan finished — {matched} matched.", library.name),
+    )
 }
 
 /// The show directory owning a scan group. TV groups key on the show folder,

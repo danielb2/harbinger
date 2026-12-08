@@ -454,7 +454,7 @@ pub(crate) fn spawn_image_indexing(
     // the request path; this keeps it visible on the dashboard).
     let total = items.len() as u64;
     if total > 0 {
-        state.metrics.begin_scan(&scan_key, library_name, "Indexing & thumbnails", total);
+        state.metrics.begin_scan(&scan_key, library_name, "Indexing photos & thumbnails", total);
     }
     let limit = Arc::new(Semaphore::new(4));
     tokio::spawn(async move {
@@ -557,7 +557,7 @@ pub(crate) fn spawn_image_indexing(
         for handle in handles {
             let _ = handle.await;
             processed += 1;
-            state.metrics.update_scan(&scan_key, "Indexing & thumbnails", processed, total);
+            state.metrics.update_scan(&scan_key, "Indexing photos & thumbnails", processed, total);
         }
         let _ = reconcile_sync_assets(&state);
         state.metrics.finish_scan(&scan_key);

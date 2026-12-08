@@ -874,7 +874,6 @@ a { color: #93c5fd; }
 .settings-page .hb-browser-item-icon { display: inline-flex; flex: 0 0 auto; color: #60a5fa; }
 .settings-page .hb-browser-item-icon .hb-icon { width: .95rem; height: .95rem; }
 .settings-page .hb-browser-item-name { min-width: 0; overflow: hidden; color: #f1f5f9; text-overflow: ellipsis; white-space: nowrap; font-size: .75rem; font-weight: 650; }
-.settings-page .hb-browser-item-path { min-width: 0; max-width: 55%; overflow: hidden; color: #64748b; text-overflow: ellipsis; white-space: nowrap; font: .68rem ui-monospace, SFMono-Regular, Menlo, monospace; }
 .settings-page .hb-browser-empty { padding: 1.6rem 1rem; color: #64748b; font-size: .74rem; text-align: center; }
 
 /* Add-library modal fields */
