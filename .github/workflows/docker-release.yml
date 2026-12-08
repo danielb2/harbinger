@@ -1,0 +1,66 @@
+name: Publish Docker image
+
+# Publishes the versioned multi-arch image to GHCR as
+# ghcr.io/<owner>/harbinger:<version> (the release tag with its "v" prefix
+# stripped, matching the existing image tags) plus :latest. Packages
+# published from a repository workflow with GITHUB_TOKEN are linked to that
+# repository automatically, so the image shows up in the repository's
+# Packages section instead of only under the account's package list.
+#
+# The version tag push is the reliable trigger: release-binaries.yml creates
+# the GitHub release with the workflow's GITHUB_TOKEN, and events created
+# with a GITHUB_TOKEN do not trigger other workflows. The release event
+# covers manually published releases.
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    name: Publish multi-arch image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
+
+      - name: Compute image metadata
+        id: meta
+        run: |
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            GIT_COMMIT=${{ steps.meta.outputs.commit }}
+            IMAGE_BUILD_DATE=${{ steps.meta.outputs.date }}
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ steps.meta.outputs.version }}
+            ghcr.io/${{ github.repository }}:latest
+          push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

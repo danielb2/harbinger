@@ -108,6 +108,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     harbinger-build build
 
 FROM debian:bookworm-slim
+# GHCR uses the source label to associate the published package with its
+# repository — and to let this repository's workflow GITHUB_TOKEN push to a
+# package that was first published outside a workflow.
+ARG OCI_SOURCE=https://github.com/danielb2/harbinger
+LABEL org.opencontainers.image.source=${OCI_SOURCE}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
     && rm -rf /var/lib/apt/lists/*
