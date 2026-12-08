@@ -9235,7 +9235,7 @@ async fn photo_view_page(
         _ => String::new(),
     };
 
-    let chips: Vec<String> = rows
+    let mut chips: Vec<String> = rows
         .iter()
         .filter(|(label, _)| matches!(*label, "Taken" | "Dimensions" | "File size"))
         .take(3)
@@ -9247,6 +9247,14 @@ async fn photo_view_page(
             )
         })
         .collect();
+    // Every other media page carries an ID chip; on the photo view it ties
+    // the item to its id-keyed storage so a file can be located on disk.
+    // The chip shows the navigation id — the same 7-char id the URLs and
+    // object directories use (the movie watch page's convention).
+    chips.push(format!(
+        r#"<span id="photo-id-chip" class="meta-chip tabular-nums">ID: {}</span>"#,
+        html(&crate::media_store::short_id(&media.id))
+    ));
     let chips = chips.join("");
 
     let info_url = web_info_url(&media.id);

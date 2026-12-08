@@ -17823,6 +17823,10 @@ async fn photo_view_page_renders_image_exif_and_map() {
     assert!(body.contains(">200</dd>"));
     assert!(body.contains("45.4642"));
     assert!(body.contains("https://www.google.com/maps?q=45.4642,12.3558"));
+    // The ID chip shows the 7-char navigation id the URL and object dirs use.
+    let nav_id = crate::media_store::short_id(&media.id);
+    assert!(body.contains(r#"id="photo-id-chip""#));
+    assert!(body.contains(&format!("ID: {nav_id}")));
 }
 
 #[tokio::test]
