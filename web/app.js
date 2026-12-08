@@ -743,12 +743,12 @@ window.addEventListener("click", (event) => {
     const currentLibrary = current.get("library");
     if (currentLibrary !== null) {
       url.searchParams.set("library", currentLibrary);
-      // Carry the exact grid (folder + sort) so the item's back link restores
-      // where the user was scrolling, not the item's own folder.
+      // Carry the grid's folder so the item's back link restores where the
+      // user was, not the item's own folder. Sort stays out of item URLs:
+      // a bare grid re-applies the per-library remembered sort, and the
+      // item's prev/next walk its default order.
       const currentPath = current.get("path");
       if (currentPath) url.searchParams.set("path", currentPath);
-      const currentSort = current.get("sort");
-      if (currentSort) url.searchParams.set("sort", currentSort);
     }
   }
   event.preventDefault();
