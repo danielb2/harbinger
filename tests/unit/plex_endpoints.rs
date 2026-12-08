@@ -16720,6 +16720,32 @@ async fn web_styles_css_is_served_as_css() {
 }
 
 #[tokio::test]
+async fn folder_picker_rows_keep_their_own_justification() {
+    // The generic `.settings-page button` rule centers button content. The
+    // folder picker rows must explicitly keep their icon+name at the left
+    // edge; a headless render showed centered rows when the override was
+    // missing, so the rule is locked here.
+    let fixture = fixture();
+    let response = send(&fixture.app, Method::GET, "/web/styles.css", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let rule = body
+        .lines()
+        .find(|line| line.starts_with(".settings-page .hb-browser-item {"))
+        .expect("the folder picker row rule");
+    assert!(
+        rule.contains("justify-content: flex-start"),
+        "picker rows must override the generic button centering: {rule}"
+    );
+}
+
+#[tokio::test]
 async fn web_library_api_reports_sort_state() {
     let fixture = fixture();
     let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
