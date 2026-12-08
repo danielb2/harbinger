@@ -3982,6 +3982,11 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
     assert!(body.contains(".audiobook-player-options { display: flex; align-items: center; justify-content: space-between;"));
     assert!(body
         .contains(r#"<h1 id="page-title" class="page-title">Nora Vale - The Silent Harbor</h1>"#));
+    // The page heading combines author and title; the fix match dialog must
+    // prefill the clean title from the article's data-title (both the embedded
+    // page script and the SPA module prefer it over the combined h1).
+    assert!(body.contains(r#"data-title="The Silent Harbor""#));
+    assert!(body.contains("detail?.dataset.title?.trim()"));
     assert!(!body.contains(r#"class="breadcrumb""#));
     assert!(body.contains("The Silent Harbor"));
     assert!(body.contains("A Stormbound Mystery"));
@@ -8654,6 +8659,9 @@ async fn home_page_renders_the_fix_match_dialog_for_home_card_actions() {
     assert!(cards_js.contains("tv-fix-match-search"));
     assert!(cards_js.contains("data-fix-match"));
     assert!(cards_js.contains("!fixMatchDialog ||"));
+    // The detail page's h1 can be a combined "Author - Title" heading, so the
+    // match dialog prefills from the article's clean data-title instead.
+    assert!(cards_js.contains("detail?.dataset.title?.trim()"));
 }
 
 #[tokio::test]

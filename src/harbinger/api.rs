@@ -11920,7 +11920,10 @@ bindCardAction(document, "click", async event => {
     const card = trigger.closest(".media-card");
     const detail = trigger.closest(".audiobook-detail, .overview-page");
     const scope = card || detail;
+    // The audiobook detail page's h1 is an "Author - Title" page heading;
+    // the article's data-title is the clean title the match search wants.
     const title = card?.querySelector(".media-card-title")?.textContent.trim()
+      || detail?.dataset.title?.trim()
       || document.querySelector("main h1")?.textContent.trim()
       || "Media item";
     const isAudiobook = Boolean(bookMatchButton);
