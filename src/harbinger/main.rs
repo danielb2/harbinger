@@ -10630,12 +10630,8 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
             .unwrap_or_default(),
         Err(_) => return,
     };
-    let mut season_fingerprints = SeasonFingerprintCache::new();
-    let mut dirty = HashMap::<PathBuf, markers::MarkerRecord>::new();
     let mut current_stamps = HashMap::<PathBuf, SidecarStamp>::new();
     let mut prepared = Vec::new();
-    let mut imported_count = 0usize;
-    let mut exported_count = 0usize;
 
     for media in items {
         let Some((library_key, library)) = media_library(state, media) else {
@@ -10677,17 +10673,43 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
         prepared.push((media, library_key, library, root_path, locations));
     }
 
+    // @rules.harbinger.interactive_priority: the record reads are filesystem
+    // work and the fingerprint pass is CPU work over the in-memory snapshot;
+    // both run before the lock is taken, so a library-wide sync can never
+    // hold the shared connection across them while requests that need it
+    // (session checks, settings saves, page loads) wait. Only the pure
+    // database decisions below hold the lock.
+    let mut season_fingerprints = SeasonFingerprintCache::new();
+    let mut prepared_records = Vec::with_capacity(prepared.len());
+    let mut prepared_fingerprints = Vec::with_capacity(prepared.len());
+    for (media, library_key, library, root, locations) in &prepared {
+        prepared_records.push(
+            markers::read_marker_record(&locations.primary).or_else(|| {
+                locations
+                    .fallback
+                    .as_ref()
+                    .and_then(|fallback| markers::read_marker_record(fallback))
+            }),
+        );
+        prepared_fingerprints.push(stable_marker_fingerprints(
+            state,
+            &mut season_fingerprints,
+            *library_key,
+            library,
+            root,
+            media,
+        ));
+    }
+
     let Ok(db) = state.db.lock() else {
         return;
     };
+    let mut dirty = HashMap::<PathBuf, markers::MarkerRecord>::new();
+    let mut imported_count = 0usize;
+    let mut exported_count = 0usize;
 
-    for (media, library_key, library, root, locations) in &prepared {
-        let record = markers::read_marker_record(&locations.primary).or_else(|| {
-            locations
-                .fallback
-                .as_ref()
-                .and_then(|fallback| markers::read_marker_record(fallback))
-        });
+    for (index, (media, _, _, _, locations)) in prepared.iter().enumerate() {
+        let record = prepared_records[index].take();
         match record {
             Some(record) => {
                 debug!(
@@ -10706,14 +10728,7 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
                     continue;
                 }
                 imported_count += 1;
-                let stable = stable_marker_fingerprints(
-                    state,
-                    &mut season_fingerprints,
-                    *library_key,
-                    library,
-                    root,
-                    media,
-                );
+                let stable = prepared_fingerprints[index].take();
                 let mut updated = record;
                 let mut changed = false;
                 if let Some((media_fingerprint, group_fingerprint)) = &stable {
@@ -10769,14 +10784,7 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
                     "exporting database skip markers to marker record"
                 );
                 exported_count += 1;
-                let stable = stable_marker_fingerprints(
-                    state,
-                    &mut season_fingerprints,
-                    *library_key,
-                    library,
-                    root,
-                    media,
-                );
+                let stable = prepared_fingerprints[index].take();
                 let mut fingerprints =
                     markers::marker_fingerprint_map(&db, &media.id).unwrap_or_default();
                 if let Some((media_fingerprint, group_fingerprint)) = &stable {

@@ -12498,6 +12498,63 @@ async fn marker_sync_skips_unchanged_records() {
     assert_eq!(restored[0].start_ms, 7_000);
 }
 
+#[cfg(unix)]
+#[test]
+fn marker_sync_reads_records_without_holding_the_database_lock() {
+    use std::os::unix::ffi::OsStrExt;
+    // The item's record path is a FIFO: opening it for reading blocks until a
+    // writer appears, stalling the sync inside the record read. Per
+    // @rules.harbinger.interactive_priority the shared connection lock must
+    // never be held across that filesystem read — every request needing the
+    // connection (session checks, settings saves, page loads) would stall for
+    // the duration of a library-wide sync otherwise.
+    let fixture = fixture();
+    let id = crate::media_store::short_id("1-1");
+    let record_path = fixture
+        .root
+        .join(format!("media/.hbgr/objects/{id}/markers.json"));
+    std::fs::create_dir_all(record_path.parent().unwrap()).unwrap();
+    let fifo = std::ffi::CString::new(record_path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+
+    let media = fixture.state.media.read().unwrap().as_ref().clone();
+    let sync_state = fixture.state.clone();
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let fifo_path = record_path.clone();
+    std::thread::spawn(move || {
+        // Opening for write blocks until the sync opens the FIFO for reading.
+        let file = std::fs::OpenOptions::new().write(true).open(&fifo_path).unwrap();
+        opened_tx.send(()).unwrap();
+        // Keep the FIFO open — no data, no close — so the sync stays stalled
+        // inside the read while the lock is probed.
+        let _ = release_rx.recv();
+        drop(file);
+    });
+    let sync_handle = std::thread::spawn(move || sync_marker_sidecars(&sync_state, &media));
+
+    opened_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the sync never reached the record read");
+    let mut acquired = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if let Ok(guard) = fixture.state.db.try_lock() {
+            drop(guard);
+            acquired = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = release_tx.send(());
+    assert!(
+        acquired,
+        "marker sync held the database lock across its record read; \
+         every request needing the connection would stall (@rules.harbinger.interactive_priority)"
+    );
+    sync_handle.join().expect("sync thread panicked");
+}
+
 #[test]
 fn config_storage_writes_marker_record_only_to_config() {
     let fixture = fixture();
