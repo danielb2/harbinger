@@ -1121,6 +1121,90 @@ window.addEventListener("keydown", (event) => {
 // chrome so the sidebar links stay in sync.
 window.__mplexShellRefresh = buildShellChrome;
 
+// Background-work indicator: the dashboard owns the progress bars; this
+// lightweight poll keeps a topbar pill honest on every page and pops a
+// toast when work starts, so a scan/metadata/thumbnail job that begins
+// while you browse is never silent and never requires knowing to look at
+// the dashboard.
+const startBackgroundWorkIndicator = () => {
+  const pill = document.getElementById("topbar-work");
+  const text = document.getElementById("topbar-work-text");
+  if (!pill || !text) return;
+  let toast = null;
+  let toastTimer = null;
+  const seenKeys = new Set();
+  const hideToast = () => {
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = null;
+    if (toast) {
+      toast.remove();
+      toast = null;
+    }
+  };
+  const showToast = (work) => {
+    hideToast();
+    toast = document.createElement("div");
+    toast.className = "background-work-toast";
+    toast.setAttribute("role", "status");
+    toast.innerHTML = `<div class="background-work-toast-head"><span class="topbar-work-dot" aria-hidden="true"></span><strong>Background work started</strong><button type="button" class="background-work-toast-close" aria-label="Dismiss notification" title="Dismiss">×</button></div><div class="background-work-toast-body"></div><a class="background-work-toast-link" data-spa-link href="/settings?tab=dashboard">View progress in the dashboard</a>`;
+    const body = toast.querySelector(".background-work-toast-body");
+    for (const item of work) {
+      const line = document.createElement("p");
+      line.textContent = `${item.library || "Library"} — ${item.phase || "working"} (${item.processed || 0}/${item.total || 0})`;
+      body.append(line);
+    }
+    toast.querySelector(".background-work-toast-close").addEventListener("click", hideToast);
+    document.addEventListener("keydown", function onEscape(event) {
+      if (event.key === "Escape" && toast) {
+        hideToast();
+        document.removeEventListener("keydown", onEscape);
+      }
+    });
+    document.body.append(toast);
+    toastTimer = setTimeout(hideToast, 20000);
+  };
+  const refresh = async () => {
+    try {
+      const response = await fetch("/web/background", {
+        headers: { accept: "application/json" },
+      });
+      if (!response.ok) return;
+      const payload = await response.json();
+      const work = Array.isArray(payload.work) ? payload.work : [];
+      if (work.length === 0) {
+        pill.hidden = true;
+        seenKeys.clear();
+        return;
+      }
+      const first = work[0];
+      const remaining = Math.max(0, (first.total || 0) - (first.processed || 0));
+      const label = `${first.library || "Library"} — ${first.phase || "working"}`;
+      text.textContent =
+        work.length > 1
+          ? `${label} (+${work.length - 1} more)`
+          : `${label} · ${remaining} left`;
+      pill.title = work
+        .map(
+          (item) =>
+            `${item.library || "Library"} — ${item.phase || "working"} (${item.processed || 0}/${item.total || 0})`
+        )
+        .join("\n");
+      pill.hidden = false;
+      const fresh = work.filter((item) => !seenKeys.has(item.key));
+      for (const item of work) seenKeys.add(item.key);
+      const live = new Set(work.map((item) => item.key));
+      for (const key of [...seenKeys]) {
+        if (!live.has(key)) seenKeys.delete(key);
+      }
+      if (fresh.length > 0) showToast(work);
+    } catch (_) {
+      // Keep the last state; the next tick retries.
+    }
+  };
+  refresh();
+  setInterval(refresh, 15000);
+};
+
 const boot = async () => {
   try {
     await buildShellChrome();
@@ -1138,6 +1222,7 @@ const boot = async () => {
     import("./views/show.js"),
   ]);
   navigate(location.href);
+  startBackgroundWorkIndicator();
 };
 
 if (document.readyState === "loading") {

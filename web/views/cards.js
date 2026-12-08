@@ -206,6 +206,9 @@ function cardElement(card) {
   wrapper.dataset.folder = String(card.folder ?? 0);
   wrapper.dataset.watchScope = card.watchScope || "item";
   wrapper.dataset.watchKey = card.watchKey || card.path || "";
+  // While the library's artwork work runs, cover-less cards say "refreshing"
+  // instead of "unavailable" (same text as the server-rendered surfaces).
+  wrapper.dataset.coverRefreshing = card.backgroundWork ? "1" : "";
 
   const cover = document.createElement("a");
   cover.className = "media-card-cover";
@@ -215,7 +218,11 @@ function cardElement(card) {
   if (card.cover) {
     cover.innerHTML = `<img src="${esc(card.cover)}" alt="Cover for ${esc(card.title)}" loading="lazy">`;
   } else {
-    cover.innerHTML = `<div class="media-cover-placeholder" role="img" aria-label="Cover unavailable for ${esc(card.title)}">No cover available</div>`;
+    const refreshing = card.backgroundWork === true;
+    const aria = refreshing
+      ? `No cover yet for ${esc(card.title)}, refreshing metadata`
+      : `Cover unavailable for ${esc(card.title)}`;
+    cover.innerHTML = `<div class="media-cover-placeholder" role="img" aria-label="${aria}">${refreshing ? "No cover yet, refreshing metadata" : "No cover available"}</div>`;
   }
   if (card.unwatched != null) {
     const badge = document.createElement("span");
@@ -408,10 +415,19 @@ export function bindCardActions() {
     if (!(image instanceof HTMLImageElement) || !image.matches(".media-card-cover img")) return;
     const placeholder = document.createElement("div");
     const title = image.alt.replace(/^Cover for /, "");
+    const card = image.closest(".media-card");
+    const refreshing = card?.dataset.coverRefreshing === "1";
     placeholder.className = "media-cover-placeholder";
     placeholder.setAttribute("role", "img");
-    placeholder.setAttribute("aria-label", `Cover unavailable for ${title}`);
-    placeholder.textContent = "No cover available";
+    placeholder.setAttribute(
+      "aria-label",
+      refreshing
+        ? `No cover yet for ${title}, refreshing metadata`
+        : `Cover unavailable for ${title}`
+    );
+    placeholder.textContent = refreshing
+      ? "No cover yet, refreshing metadata"
+      : "No cover available";
     image.replaceWith(placeholder);
   };
   bindCardAction(document, "error", (event) => replaceBrokenCoverImage(event.target), true);

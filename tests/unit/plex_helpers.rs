@@ -680,6 +680,7 @@ fn show_record_applies_tmdb_details_and_episode_overrides() {
 fn missing_cover_markup_uses_a_readable_fallback() {
     let card = super::media_cover_card(
         None,
+        None,
         "/web?library=0",
         "Missing Artwork",
         None,
@@ -1829,6 +1830,7 @@ fn unwatched_episode_count_deduplicates_episode_files_and_tracks_progress() {
 fn tv_show_cover_badge_shows_unwatched_count_or_checkmark() {
     let card = |unwatched| {
         super::media_cover_card(
+            None,
             None,
             "/web?library=0",
             "Badge Show",

@@ -125,6 +125,18 @@ body { margin: 0; min-height: 100vh; background: var(--hb-bg-canvas); color: var
 .sidebar-collapsed #sidebar-collapse-desktop .collapse-icon { transform: rotate(0deg); }
 
 .global-topbar-form { position: relative; flex: 1 1 auto; width: 100%; max-width: 520px; }
+.topbar-work { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 5px 11px; border: 1px solid var(--hb-border); border-radius: 999px; color: var(--hb-text-secondary); background: var(--hb-bg-elevated); font-size: 12px; font-weight: 500; text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-work:hover { color: var(--hb-text); background: var(--hb-bg-hover); }
+.topbar-work[hidden] { display: none; }
+.topbar-work-dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; background: #3b82f6; animation: topbar-work-pulse 1.6s ease-in-out infinite; }
+@keyframes topbar-work-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.background-work-toast { position: fixed; right: 16px; bottom: 16px; z-index: 120; display: grid; gap: 8px; width: min(340px, calc(100vw - 32px)); padding: 12px 14px; border: 1px solid var(--hb-border-strong); border-radius: 10px; background: var(--hb-bg-elevated); box-shadow: 0 12px 32px rgba(2, 6, 23, .5); }
+.background-work-toast-head { display: flex; align-items: center; gap: 8px; }
+.background-work-toast-head strong { flex: 1 1 auto; font-size: 13px; }
+.background-work-toast-close { flex: 0 0 auto; border: 0; background: transparent; color: var(--hb-text-secondary); font-size: 16px; line-height: 1; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+.background-work-toast-close:hover { color: var(--hb-text); background: var(--hb-bg-hover); }
+.background-work-toast-body p { margin: 0; font-size: 12px; color: var(--hb-text-secondary); overflow-wrap: anywhere; }
+.background-work-toast-link { font-size: 12px; color: var(--hb-text); }
 .search-input-wrap { position: relative; display: flex; align-items: center; }
 .search-icon { position: absolute; left: 12px; width: 15px; height: 15px; color: var(--hb-text-muted); pointer-events: none; }
 #global-media-search { box-sizing: border-box; width: 100%; min-height: 36px; padding: 0 32px 0 36px; border: 1px solid var(--hb-border); border-radius: 999px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 13px; }

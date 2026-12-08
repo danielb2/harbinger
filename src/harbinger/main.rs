@@ -2422,7 +2422,12 @@ pub(crate) async fn scan_library_inventory(
             .filter(|media| belongs_to_library(media))
             .cloned()
             .collect();
-        crate::harbinger::images::spawn_image_indexing(state.clone(), index_items);
+        crate::harbinger::images::spawn_image_indexing(
+            state.clone(),
+            index_items,
+            format!("library-{library_id}-images"),
+            library.name.clone(),
+        );
         // Videos in an `images` library have no image dimensions/EXIF, so the
         // image indexer skips them; they still need frame covers for artwork.
         let video_items: Vec<Media> = snapshot
@@ -2430,16 +2435,40 @@ pub(crate) async fn scan_library_inventory(
             .filter(|media| belongs_to_library(media) && media_type(&media.path).is_some())
             .cloned()
             .collect();
-        crate::plex::api::spawn_frame_cover_warmup(state.clone(), video_items);
+        crate::plex::api::spawn_frame_cover_warmup(
+            state.clone(),
+            video_items,
+            format!("library-{library_id}-covers"),
+            library.name.clone(),
+        );
     } else {
-        // Video libraries: pre-generate the small frame covers used as
-        // cover-art fallback, so the first browse never triggers ffmpeg.
+        // Video libraries: metadata first, covers second. Frame covers are
+        // the artwork *fallback*, so pulling metadata before generating them
+        // avoids covers appearing with no metadata behind them (and wasted
+        // ffmpeg work on items a TMDB poster would cover). The gated
+        // metadata scan (token/cooldown/lock) runs first when it is allowed;
+        // a skipped or blocked scan returns immediately so covers are never
+        // held up (@rules.harbinger.interactive_priority).
         let thumb_items: Vec<Media> = media_snapshot(&state)
             .iter()
             .filter(|media| belongs_to_library(media) && media_type(&media.path).is_some())
             .cloned()
             .collect();
-        crate::plex::api::spawn_frame_cover_warmup(state.clone(), thumb_items);
+        let metadata_state = state.clone();
+        let warmup_state = state.clone();
+        let warmup_key = format!("library-{library_id}-covers");
+        let warmup_library = library.name.clone();
+        tokio::spawn(async move {
+            let _ =
+                crate::plex::api::run_gated_metadata_scan(&metadata_state, library_id).await;
+            let _ = crate::plex::api::spawn_frame_cover_warmup(
+                warmup_state,
+                thumb_items,
+                warmup_key,
+                warmup_library,
+            )
+            .await;
+        });
     }
     if !removed_media.is_empty() {
         // A removed media object takes its whole object directory with it:
@@ -5097,8 +5126,19 @@ pub(crate) async fn scan_library_metadata_locked(
     } else {
         debug!(library = %library.name, "automatic metadata scan started");
     }
-    let scan_key = format!("library-{library_id}");
-    state.metrics.set_scan_phase(&scan_key, "Matching metadata");
+    // The metadata scan owns its own progress entry: the inventory scan's
+    // entry (library-{id}) is finished before metadata runs, so without
+    // this the whole pull — matching, TMDB artwork, technical detection —
+    // would be invisible on the dashboard. The guard clears the entry on
+    // every exit path, including the validation early returns below.
+    let scan_key = format!("library-{library_id}-metadata");
+    let _scan_entry = metrics::ScanProgressGuard::begin(
+        &state.metrics,
+        scan_key.clone(),
+        &library.name,
+        "Matching metadata",
+        0,
+    );
     for folder in &library.folders {
         let mut files = match scan_media(folder, &library.kind).await {
             Ok(files) => files,
@@ -9577,7 +9617,21 @@ pub(crate) fn tv_episode_display_name(name: &str) -> String {
         .unwrap_or(episode_label)
 }
 
+/// True while a library's artwork-related background work is running — the
+/// metadata pull, image indexing/thumbnails, or frame-cover warmup — so
+/// cover-less cards can say "refreshing" instead of "unavailable" while the
+/// pull is in flight.
+pub(crate) fn library_artwork_work_active(state: &AppState, library_index: usize) -> bool {
+    let metadata = format!("library-{library_index}-metadata");
+    let images = format!("library-{library_index}-images");
+    let covers = format!("library-{library_index}-covers");
+    state
+        .metrics
+        .any_scan(|scan| scan.key == metadata || scan.key == images || scan.key == covers)
+}
+
 fn media_cover_card(
+    state: Option<&AppState>,
     media_id: Option<&str>,
     href: &str,
     title: &str,
@@ -9594,6 +9648,9 @@ fn media_cover_card(
     allow_cover_upload: bool,
     episode_card: bool,
 ) -> String {
+    let background_work = state
+        .map(|state| library_artwork_work_active(state, library))
+        .unwrap_or(false);
     media_card_with_options(
         media_id,
         href,
@@ -9604,6 +9661,7 @@ fn media_cover_card(
         unwatched,
         media_path,
         library,
+        background_work,
         tv_card,
         allow_metadata_actions,
         watch_scope,
@@ -9618,6 +9676,7 @@ fn media_cover_card(
 }
 
 pub(crate) fn media_cover_card_with_related(
+    state: Option<&AppState>,
     media_id: Option<&str>,
     href: &str,
     title: &str,
@@ -9635,6 +9694,9 @@ pub(crate) fn media_cover_card_with_related(
     related: &str,
     episode_card: bool,
 ) -> String {
+    let background_work = state
+        .map(|state| library_artwork_work_active(state, library))
+        .unwrap_or(false);
     media_card_with_options(
         media_id,
         href,
@@ -9645,6 +9707,7 @@ pub(crate) fn media_cover_card_with_related(
         unwatched,
         media_path,
         library,
+        background_work,
         tv_card,
         allow_metadata_actions,
         watch_scope,
@@ -9676,6 +9739,7 @@ pub(crate) fn media_card_with_options(
     unwatched: Option<usize>,
     media_path: &std::path::Path,
     library: usize,
+    background_work: bool,
     tv_card: bool,
     allow_metadata_actions: bool,
     watch_scope: &str,
@@ -9716,9 +9780,21 @@ pub(crate) fn media_card_with_options(
             html(title)
         )
     } else {
+        // While the library's artwork work is running a missing cover is
+        // "refreshing", not "unavailable" — the user watches the pull happen.
+        let (aria, text) = if background_work {
+            (
+                format!("No cover yet for {title}, refreshing metadata"),
+                "No cover yet, refreshing metadata",
+            )
+        } else {
+            (
+                format!("Cover unavailable for {title}"),
+                "No cover available",
+            )
+        };
         format!(
-            r#"<div class="media-cover-placeholder" role="img" aria-label="Cover unavailable for {}">No cover available</div>"#,
-            html(title)
+            r#"<div class="media-cover-placeholder" role="img" aria-label="{aria}">{text}</div>"#
         )
     };
     let path = html(&media_path.to_string_lossy());
@@ -9844,8 +9920,9 @@ pub(crate) fn media_card_with_options(
     let item_id_attr = item_id
         .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
         .unwrap_or_default();
+    let cover_refreshing = if background_work { "1" } else { "0" };
     let card = format!(
-        r#"<div class="{}" style="{}" data-media-id="{}"{} data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}" id="media-card-{card_key}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}" id="media-card-cover-{card_key}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{} id="media-card-title-{card_key}">{}</span>{}{}{}</a>{related}</div>"#,
+        r#"<div class="{}" style="{}" data-media-id="{}"{} data-cover-refreshing="{cover_refreshing}" data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}" id="media-card-{card_key}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}" id="media-card-cover-{card_key}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{} id="media-card-title-{card_key}">{}</span>{}{}{}</a>{related}</div>"#,
         card_class,
         card_style,
         html(media_id.unwrap_or_default()),

@@ -678,6 +678,7 @@ fn book_card(
         finished.then_some(0),
         path,
         book.library_index,
+        crate::harbinger::library_artwork_work_active(state, book.library_index),
         false,
         false,
         "ebook",

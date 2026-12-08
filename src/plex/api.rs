@@ -9116,9 +9116,12 @@ pub(crate) async fn plex_art(State(state): State<AppState>, Path(id): Path<Strin
 
 const ARTWORK_METADATA_SCAN_COOLDOWN: Duration = Duration::from_secs(600);
 
-/// Missing artwork must never hold up the web UI. Start at most one library
-/// metadata refresh per cooldown and return the frame fallback immediately.
-fn schedule_artwork_metadata_scan(state: &AppState, library_id: usize) {
+/// Run a library metadata scan when it is allowed: a TMDB token must be
+/// configured, the per-library cooldown must have passed, and the metadata
+/// scan lock must be free. Returns whether the scan ran — callers that
+/// sequence work behind the metadata pull (frame-cover warmup) use this so
+/// a scan that cannot run never delays them.
+pub(crate) async fn run_gated_metadata_scan(state: &AppState, library_id: usize) -> bool {
     static ATTEMPTS: OnceLock<Mutex<HashMap<usize, Instant>>> = OnceLock::new();
     let token_configured = state.config.lock().is_ok_and(|config| {
         config
@@ -9127,38 +9130,50 @@ fn schedule_artwork_metadata_scan(state: &AppState, library_id: usize) {
             .is_some_and(|token| !token.trim().is_empty())
     });
     if !token_configured {
-        return;
+        return false;
     }
     let now = Instant::now();
-    let Ok(mut attempts) = ATTEMPTS.get_or_init(Default::default).lock() else {
-        return;
-    };
-    if attempts
-        .get(&library_id)
-        .is_some_and(|last| now.duration_since(*last) < ARTWORK_METADATA_SCAN_COOLDOWN)
+    // The cooldown bookkeeping ends in its own scope: the std MutexGuard is
+    // !Send, and rustc's async-Send analysis keeps a let-else-bound guard
+    // "maybe used later" across the scan await even with an explicit drop —
+    // a closed scope removes it from the generator entirely.
     {
-        return;
+        let Ok(mut attempts) = ATTEMPTS.get_or_init(Default::default).lock() else {
+            return false;
+        };
+        if attempts
+            .get(&library_id)
+            .is_some_and(|last| now.duration_since(*last) < ARTWORK_METADATA_SCAN_COOLDOWN)
+        {
+            return false;
+        }
+        attempts.insert(library_id, now);
     }
-    attempts.insert(library_id, now);
-    drop(attempts);
 
+    let Ok(_metadata_guard) = state.metadata_scan_lock.try_lock() else {
+        return false;
+    };
+    let _ = scan_library_metadata_locked(
+        State(state.clone()),
+        Path(library_id),
+        Query(ScanQuery {
+            force: Some(false),
+            path: None,
+            refresh: None,
+            assets_only: Some(false),
+            manual: None,
+        }),
+    )
+    .await;
+    true
+}
+
+/// Missing artwork must never hold up the web UI. Start at most one library
+/// metadata refresh per cooldown and return the frame fallback immediately.
+fn schedule_artwork_metadata_scan(state: &AppState, library_id: usize) {
     let state = state.clone();
     tokio::spawn(async move {
-        let Ok(_metadata_guard) = state.metadata_scan_lock.try_lock() else {
-            return;
-        };
-        let _ = scan_library_metadata_locked(
-            State(state.clone()),
-            Path(library_id),
-            Query(ScanQuery {
-                force: Some(false),
-                path: None,
-                refresh: None,
-                assets_only: Some(false),
-                manual: None,
-            }),
-        )
-        .await;
+        let _ = run_gated_metadata_scan(&state, library_id).await;
     });
 }
 
@@ -9390,22 +9405,37 @@ pub(crate) async fn plex_frame_cover(state: &AppState, media: &Media) -> Option<
 /// paying for extraction on the request path
 /// (`@rules.harbinger.no_request_storms`). Cache-aware and bounded by
 /// FRAME_COVER_LIMIT, so repeat scans are cheap metadata reads.
-pub(crate) fn spawn_frame_cover_warmup(state: AppState, items: Vec<Media>) {
-    if items.is_empty() {
-        return;
+pub(crate) fn spawn_frame_cover_warmup(
+    state: AppState,
+    items: Vec<Media>,
+    scan_key: String,
+    library_name: String,
+) -> tokio::task::JoinHandle<()> {
+    // Same visibility contract as image indexing: the warmup registers its
+    // progress entry synchronously and counts each item (cached skips
+    // included) so the dashboard shows how many frame covers are left.
+    let total = items.len() as u64;
+    if total > 0 {
+        state
+            .metrics
+            .begin_scan(&scan_key, library_name, "Generating frame covers", total);
     }
     tokio::spawn(async move {
+        let mut processed = 0u64;
         for media in items {
             let state = state.clone();
-            if tokio::fs::metadata(plex_frame_cover_cache_path(&state, &media))
-                .await
-                .is_ok()
-            {
-                continue;
+            let cached =
+                tokio::fs::metadata(plex_frame_cover_cache_path(&state, &media)).await.is_ok();
+            if !cached {
+                let _ = plex_frame_cover(&state, &media).await;
             }
-            let _ = plex_frame_cover(&state, &media).await;
+            processed += 1;
+            state
+                .metrics
+                .update_scan(&scan_key, "Generating frame covers", processed, total);
         }
-    });
+        state.metrics.finish_scan(&scan_key);
+    })
 }
 
 /// Generate or read a cached video-frame thumbnail using the given FFmpeg

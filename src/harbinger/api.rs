@@ -463,6 +463,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/auth/login", post(auth_login))
         .route("/auth/logout", post(auth_logout))
         .route("/web/dashboard/stats", get(dashboard_stats))
+        .route("/web/background", get(background_status))
         .route("/web/search", get(web_search))
         .route("/web/stream", any(web_stream))
         .route("/web/index.html", get(web_index_redirect))
@@ -5889,6 +5890,7 @@ async fn web_client(
                 .strip_prefix(&library_root)
                 .unwrap_or(std::path::Path::new(""));
             folder_cards.push_str(&media_cover_card(
+                Some(&s),
                 Some(&representative.id),
                 &href,
                 &format!("Season {season:02}"),
@@ -5926,6 +5928,7 @@ async fn web_client(
                 url_encode(&crate::media_store::short_id(&episode.id))
             );
             items.push_str(&media_cover_card(
+                Some(&s),
                 Some(&episode.id),
                 &href,
                 &title,
@@ -6234,6 +6237,7 @@ async fn web_client(
                         ),
                     );
                     folder_cards.push_str(&media_cover_card_with_related(
+                        Some(&s),
                         Some(&representative.id),
                         &href,
                         &show.title,
@@ -6319,6 +6323,7 @@ async fn web_client(
                     .first()
                     .map(|representative| {
                         media_cover_card(
+                            Some(&s),
                             Some(&representative.id),
                             &format!(
                                 "/?library={}&path={}",
@@ -6417,6 +6422,7 @@ async fn web_client(
                     });
                 let progress = item_metadata.map(media_card_progress).unwrap_or_default();
                 items.push_str(&media_cover_card(
+                    Some(&s),
                     matched_media.as_ref().map(|media| media.id.as_str()),
                     &href,
                     &title,
@@ -11330,6 +11336,7 @@ fn media_card_render(
         .unwrap_or_default();
     let progress = metadata.map(media_card_progress).unwrap_or_default();
     media_cover_card_with_related(
+        state,
         Some(&media.id),
         &href,
         &title,
@@ -11499,10 +11506,12 @@ const replaceBrokenCoverImage = image => {
   if (!(image instanceof HTMLImageElement) || !image.matches(".media-card-cover img")) return;
   const placeholder = document.createElement("div");
   const title = image.alt.replace(/^Cover for /, "");
+  const card = image.closest(".media-card");
+  const refreshing = card?.dataset.coverRefreshing === "1";
   placeholder.className = "media-cover-placeholder";
   placeholder.setAttribute("role", "img");
-  placeholder.setAttribute("aria-label", `Cover unavailable for ${title}`);
-  placeholder.textContent = "No cover available";
+  placeholder.setAttribute("aria-label", refreshing ? `No cover yet for ${title}, refreshing metadata` : `Cover unavailable for ${title}`);
+  placeholder.textContent = refreshing ? "No cover yet, refreshing metadata" : "No cover available";
   image.replaceWith(placeholder);
 };
 bindCardAction(document, "error", event => replaceBrokenCoverImage(event.target), true);
@@ -12573,6 +12582,10 @@ fn audiobook_media_card(
         watched.then_some(0),
         relative,
         library,
+        // Audiobook covers are not produced by the flagged artwork jobs
+        // (metadata/images/covers), so this surface never shows the
+        // refreshing placeholder.
+        false,
         false,
         false,
         "audiobook",
@@ -13480,6 +13493,28 @@ pub(crate) fn contains_hidden_component(path: &std::path::Path) -> bool {
     })
 }
 
+/// Lightweight background-work feed for the topbar indicator: the dashboard
+/// owns the progress bars, this lets any page answer "is something running,
+/// and how much is left?" without the full metrics payload.
+pub(crate) async fn background_status(State(state): State<AppState>) -> Response {
+    let work: Vec<serde_json::Value> = state
+        .metrics
+        .snapshot()
+        .scans
+        .iter()
+        .map(|scan| {
+            serde_json::json!({
+                "key": scan.key,
+                "library": scan.library,
+                "phase": scan.phase,
+                "processed": scan.processed,
+                "total": scan.total,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "work": work })).into_response()
+}
+
 pub(crate) async fn dashboard_stats(State(state): State<AppState>) -> Response {
     let snapshot = state.metrics.snapshot();
     let current = snapshot.latest.clone().unwrap_or_default();
@@ -14099,6 +14134,9 @@ fn media_card_json(
         "subtitle": subtitle,
         "details": details,
         "cover": media_cover_url(&media.id),
+        // While this library's artwork work is running, cover-less cards say
+        // "refreshing" instead of "unavailable" (client placeholder text).
+        "backgroundWork": crate::harbinger::library_artwork_work_active(state, library_index),
         "progress": progress,
         "watched": watched,
         "unwatched": null,

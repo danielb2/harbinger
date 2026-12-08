@@ -175,19 +175,19 @@ impl Metrics {
         }
     }
 
-    pub(crate) fn set_scan_phase(&self, key: &str, phase: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(scan) = inner.scans.get_mut(key) {
-                scan.phase = phase.to_owned();
-                scan.updated_at = crate::clock::now_seconds();
-            }
-        }
-    }
-
     pub(crate) fn finish_scan(&self, key: &str) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.scans.remove(key);
         }
+    }
+
+    /// Cheap predicate check over the active scan entries without cloning a
+    /// snapshot: per-card rendering asks this on every grid page.
+    pub(crate) fn any_scan(&self, predicate: impl Fn(&ScanProgress) -> bool) -> bool {
+        self.inner
+            .lock()
+            .map(|inner| inner.scans.values().any(|scan| predicate(scan)))
+            .unwrap_or(false)
     }
 
     pub(crate) fn snapshot(&self) -> MetricsSnapshot {
@@ -226,6 +226,37 @@ impl Metrics {
 pub(crate) struct ActivityGuard {
     metrics: Metrics,
     key: Option<String>,
+}
+
+/// RAII guard for a scan progress entry: the entry is cleared when the guard
+/// drops, so early returns (validation errors, redirect paths) can never
+/// leave a stale bar on the dashboard.
+pub(crate) struct ScanProgressGuard {
+    metrics: Metrics,
+    key: String,
+}
+
+impl ScanProgressGuard {
+    pub(crate) fn begin(
+        metrics: &Metrics,
+        key: impl Into<String>,
+        library: impl Into<String>,
+        phase: impl Into<String>,
+        total: u64,
+    ) -> Self {
+        let key = key.into();
+        metrics.begin_scan(&key, library, phase, total);
+        Self {
+            metrics: metrics.clone(),
+            key,
+        }
+    }
+}
+
+impl Drop for ScanProgressGuard {
+    fn drop(&mut self) {
+        self.metrics.finish_scan(&self.key);
+    }
 }
 
 impl ActivityGuard {

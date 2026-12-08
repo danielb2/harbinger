@@ -440,9 +440,21 @@ fn image_info_store(connection: &Connection, media: &Media, info: &ImageInfo) {
 /// renders from cache. Bounded concurrency keeps a large first scan from
 /// fanning out unbounded file work (`@rules.harbinger.interactive_priority`,
 /// `@rules.harbinger.no_request_storms`).
-pub(crate) fn spawn_image_indexing(state: AppState, items: Vec<Media>) {
-    if items.is_empty() {
-        return;
+pub(crate) fn spawn_image_indexing(
+    state: AppState,
+    items: Vec<Media>,
+    scan_key: String,
+    library_name: String,
+) -> tokio::task::JoinHandle<()> {
+    // The job registers its own progress entry (begun synchronously, so the
+    // dashboard sees it the moment the call returns) and reports per-item
+    // counts while it runs: the inventory scan's entry finishes before this
+    // background work starts, so without this the thumbnail/indexing phase
+    // would be invisible (@rules.harbinger.interactive_priority keeps it off
+    // the request path; this keeps it visible on the dashboard).
+    let total = items.len() as u64;
+    if total > 0 {
+        state.metrics.begin_scan(&scan_key, library_name, "Indexing & thumbnails", total);
     }
     let limit = Arc::new(Semaphore::new(4));
     tokio::spawn(async move {
@@ -541,11 +553,15 @@ pub(crate) fn spawn_image_indexing(state: AppState, items: Vec<Media>) {
                 }
             }));
         }
+        let mut processed = 0u64;
         for handle in handles {
             let _ = handle.await;
+            processed += 1;
+            state.metrics.update_scan(&scan_key, "Indexing & thumbnails", processed, total);
         }
         let _ = reconcile_sync_assets(&state);
-    });
+        state.metrics.finish_scan(&scan_key);
+    })
 }
 
 /// Bounded generation fan-out for on-demand thumbnail requests. A grid page

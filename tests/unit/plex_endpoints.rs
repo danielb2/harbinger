@@ -17830,6 +17830,290 @@ async fn photo_view_page_renders_image_exif_and_map() {
 }
 
 #[tokio::test]
+async fn background_cover_jobs_report_progress_on_the_dashboard() {
+    // The two fire-and-forget background jobs (image indexing/thumbnails and
+    // frame-cover warmup) must register dashboard progress entries — begun
+    // synchronously so the bar exists the moment the call returns, counted
+    // per item, and cleared when the job finishes.
+    let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let items = vec![media];
+
+    let handle = crate::harbinger::images::spawn_image_indexing(
+        fixture.state.clone(),
+        items.clone(),
+        "library-9-images".to_owned(),
+        "Photos".to_owned(),
+    );
+    let entry = fixture
+        .state
+        .metrics
+        .snapshot()
+        .scans
+        .iter()
+        .find(|scan| scan.key == "library-9-images")
+        .cloned()
+        .expect("the image job must register its progress entry before returning");
+    assert_eq!(entry.phase, "Indexing & thumbnails");
+    assert_eq!(entry.total, 1);
+    handle.await.unwrap();
+    assert!(
+        !fixture
+            .state
+            .metrics
+            .snapshot()
+            .scans
+            .iter()
+            .any(|scan| scan.key == "library-9-images"),
+        "the image job must clear its progress entry when done"
+    );
+
+    let handle = crate::plex::api::spawn_frame_cover_warmup(
+        fixture.state.clone(),
+        items,
+        "library-9-covers".to_owned(),
+        "Photos".to_owned(),
+    );
+    let entry = fixture
+        .state
+        .metrics
+        .snapshot()
+        .scans
+        .iter()
+        .find(|scan| scan.key == "library-9-covers")
+        .cloned()
+        .expect("the frame-cover job must register its progress entry before returning");
+    assert_eq!(entry.phase, "Generating frame covers");
+    handle.await.unwrap();
+    assert!(
+        !fixture
+            .state
+            .metrics
+            .snapshot()
+            .scans
+            .iter()
+            .any(|scan| scan.key == "library-9-covers"),
+        "the frame-cover job must clear its progress entry when done"
+    );
+}
+
+#[tokio::test]
+async fn metadata_scan_reports_its_own_progress_and_cleans_up() {
+    use crate::harbinger::metrics::{Metrics, ScanProgressGuard};
+    // The guard's lifecycle: the entry exists from begin and is cleared by
+    // drop on every exit path (the metadata scan has validation early
+    // returns, so only an RAII guard keeps the dashboard honest).
+    let metrics = Metrics::new();
+    {
+        let _guard =
+            ScanProgressGuard::begin(&metrics, "library-9-metadata", "Photos", "Matching metadata", 0);
+        let snap = metrics.snapshot();
+        assert!(
+            snap.scans
+                .iter()
+                .any(|scan| scan.key == "library-9-metadata" && scan.phase == "Matching metadata"),
+            "the guard must register its entry synchronously"
+        );
+    }
+    assert!(
+        !metrics
+            .snapshot()
+            .scans
+            .iter()
+            .any(|scan| scan.key == "library-9-metadata"),
+        "the guard must clear its entry on drop"
+    );
+
+    // A gated metadata scan refuses without a token and while the scan lock
+    // is held elsewhere — both deterministic, neither touches the network.
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.tmdb_bearer_token = None;
+    }
+    assert!(
+        !crate::plex::api::run_gated_metadata_scan(&fixture.state, 998).await,
+        "without a TMDB token the gated scan must refuse"
+    );
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.tmdb_bearer_token = Some("test-token".to_owned());
+    }
+    // The config guard must be released before the call: the gated scan
+    // locks the same config internally and std Mutex is not reentrant.
+    let _held = fixture.state.metadata_scan_lock.lock().await;
+    assert!(
+        !crate::plex::api::run_gated_metadata_scan(&fixture.state, 999).await,
+        "a busy metadata scan lock must refuse the gated scan"
+    );
+    drop(_held);
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.tmdb_bearer_token = None;
+    }
+
+    // A completed metadata scan leaves no stale entry behind.
+    let response = super::scan_library_metadata_locked(
+        axum::extract::State(fixture.state.clone()),
+        axum::extract::Path(0usize),
+        axum::extract::Query(super::ScanQuery {
+            force: Some(false),
+            path: None,
+            refresh: None,
+            assets_only: Some(false),
+            manual: Some(true),
+        }),
+    )
+    .await;
+    assert!(response.status().is_redirection() || response.status().is_success());
+    assert!(
+        !fixture
+            .state
+            .metrics
+            .snapshot()
+            .scans
+            .iter()
+            .any(|scan| scan.key == "library-0-metadata"),
+        "a finished metadata scan must clear its progress entry"
+    );
+}
+
+#[tokio::test]
+async fn coverless_cards_say_refreshing_while_artwork_work_runs() {
+    // While a library's artwork work is running (metadata pull, image
+    // thumbnails, frame covers), its cards advertise backgroundWork so both
+    // client surfaces can say "No cover yet, refreshing metadata" instead of
+    // "No cover available" — and the server card carries the flag for the
+    // embedded broken-image handler.
+    let movie_fixture = fixture();
+    async fn grid_json(fixture: &Fixture, uri: &str) -> serde_json::Value {
+        let response = send(&fixture.app, Method::GET, uri, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    }
+    async fn server_page(fixture: &Fixture, uri: &str) -> String {
+        let response = send(&fixture.app, Method::GET, uri, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        body_string(response).await
+    }
+
+    // The JSON grid (the SPA surface for movie/TV/image libraries — those
+    // server grids deliberately 404 so the client renders them) carries the
+    // flag on every card while the job is registered.
+    let json = grid_json(&movie_fixture, "/api/web/library?library=0").await;
+    let items = json["items"].as_array().unwrap();
+    assert!(!items.is_empty(), "the fixture grid must have cards");
+    assert!(
+        items
+            .iter()
+            .all(|item| item["backgroundWork"] == serde_json::Value::Bool(false)),
+        "an idle library must not advertise background work"
+    );
+    movie_fixture
+        .state
+        .metrics
+        .begin_scan("library-0-metadata", "Movies", "Matching metadata", 0);
+    let json = grid_json(&movie_fixture, "/api/web/library?library=0").await;
+    assert!(
+        json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["backgroundWork"] == serde_json::Value::Bool(true)),
+        "an active artwork job must advertise backgroundWork on every card"
+    );
+    movie_fixture.state.metrics.finish_scan("library-0-metadata");
+    let json = grid_json(&movie_fixture, "/api/web/library?library=0").await;
+    assert!(
+        json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["backgroundWork"] == serde_json::Value::Bool(false)),
+        "finished work must stop advertising background work"
+    );
+
+    // The SPA module and the embedded server-page script both carry the
+    // refreshing text.
+    let cards_js = body_string(
+        send(
+            &movie_fixture.app,
+            Method::GET,
+            "/web/views/cards.js",
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    assert!(cards_js.contains("No cover yet, refreshing metadata"));
+
+    // The server-rendered book grid (the HTML surface) flips the card data
+    // attribute and the static placeholder text with the same flag.
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let book_fixture = fixture();
+    let books_dir = book_fixture.root.join("refresh-books");
+    std::fs::create_dir_all(books_dir.join("Author")).unwrap();
+    write_test_epub_named(&books_dir.join("Author/Book.epub"), "Refresh Book", "Author One");
+    add_books_library(&book_fixture, "Ebooks", &books_dir);
+    let _ = crate::books::catalog::Catalog::load_async(&book_fixture.state).await;
+
+    let idle = server_page(&book_fixture, "/?library=1").await;
+    assert!(idle.contains(r#"data-cover-refreshing="0""#));
+    assert!(idle.contains("No cover available"));
+    book_fixture
+        .state
+        .metrics
+        .begin_scan("library-1-metadata", "Ebooks", "Matching metadata", 0);
+    let busy = server_page(&book_fixture, "/?library=1").await;
+    assert!(busy.contains(r#"data-cover-refreshing="1""#));
+    assert!(busy.contains("No cover yet, refreshing metadata"));
+    book_fixture.state.metrics.finish_scan("library-1-metadata");
+    let done = server_page(&book_fixture, "/?library=1").await;
+    assert!(done.contains(r#"data-cover-refreshing="0""#));
+}
+
+#[tokio::test]
+async fn background_status_feeds_the_topbar_indicator() {
+    // The topbar pill polls /web/background: the endpoint mirrors the active
+    // scan entries (library, phase, processed/total) and the shell carries
+    // the hidden pill the poll reveals.
+    let fixture = fixture();
+    async fn work_json(fixture: &Fixture) -> serde_json::Value {
+        let response = send(&fixture.app, Method::GET, "/web/background", Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    }
+    let payload = work_json(&fixture).await;
+    assert!(payload["work"].as_array().unwrap().is_empty());
+
+    fixture
+        .state
+        .metrics
+        .begin_scan("library-0-metadata", "Movies", "Matching metadata", 0);
+    fixture
+        .state
+        .metrics
+        .update_scan("library-0-metadata", "Matching metadata", 3, 10);
+    let payload = work_json(&fixture).await;
+    let work = payload["work"].as_array().unwrap();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0]["key"], "library-0-metadata");
+    assert_eq!(work[0]["library"], "Movies");
+    assert_eq!(work[0]["phase"], "Matching metadata");
+    assert_eq!(work[0]["processed"], 3);
+    assert_eq!(work[0]["total"], 10);
+
+    fixture.state.metrics.finish_scan("library-0-metadata");
+    assert!(work_json(&fixture).await["work"].as_array().unwrap().is_empty());
+
+    let shell = send(&fixture.app, Method::GET, "/", Body::empty()).await;
+    let shell = body_string(shell).await;
+    assert!(shell.contains(r#"id="topbar-work""#));
+    assert!(shell.contains("topbar-work-dot"));
+}
+
+#[tokio::test]
 async fn photo_view_page_omits_map_without_gps() {
     let (fixture, media) = photo_fixture_with_exif(
         serde_json::json!({
