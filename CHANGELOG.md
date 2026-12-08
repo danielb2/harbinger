@@ -2,6 +2,27 @@
 
 Notable changes are summarized by release. Versions match the repository tags.
 
+## 0.8.0 - 2026-12-08
+
+### Features
+- Skip markers now live as per-item records inside each item's object directory, with a one-time migration of the legacy path-keyed files; removing a media item deletes its stored marker record with it.
+- Series views always list books in series order (#1 first, unnumbered last) across the web grids and server-rendered pages, so the remembered sort can no longer reorder a series.
+- Media is addressed strictly by id: cover choice, cover options, cover upload, and photo selection no longer use library/folder/path addresses.
+- TV show and episode metadata is normalized into one record per show.
+- Added a Discord contact link beside Sign out in the sidebar.
+- Polished the settings experience: the Plex claim form gained a claimed state, libraries are collapsible, and settings start collapsed with animated disclosures instead of +/- section markers.
+
+### Fixes
+- Fix Match on an audiobook detail page prefills the clean title instead of the combined "Author - Title" page heading.
+- Audible series info carrying its own sequence ("Series #2") is split into series name and index instead of duplicating the position number.
+- Stopped /auth request-log spam; request logs now identify the calling client.
+- Completed the Plex server claim flow and fixed the web-app claim banner.
+- Deleted show records are recovered via the ledger and show-page visits.
+
+### Tooling
+- Release tags now publish standalone binaries and a multi-arch Docker image (version tag plus latest) to GHCR, linked to this repository.
+- Removed the redundant /web/ping connection probe.
+
 ## 0.7.0 - 2026-12-07
 
 ### Web and navigation
