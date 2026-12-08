@@ -249,11 +249,17 @@ fn book_from_details(details: BookDetails) -> MatchedBook {
         let Some(name) = info.name.filter(|name| !name.trim().is_empty()) else {
             continue;
         };
-        let sequence = info.position.and_then(|position| clean_sequence(&position));
-        series.push(match sequence {
-            Some(sequence) => format!("{name} #{sequence}"),
-            None => name,
-        });
+        // Audible sometimes gives the sequence inside the series name
+        // ("He Who Fights with Monsters #2"): a trailing "#N" is the series
+        // index and the rest is the series. A bare number in a name is just
+        // part of the name, so only the "#N" form is split. An explicit
+        // position wins over an embedded index; never emit "#N #M".
+        let (name, embedded) = super::scanner::split_series_label(name.trim());
+        let sequence = info
+            .position
+            .and_then(|position| clean_sequence(&position))
+            .or_else(|| embedded.map(str::to_owned));
+        series.push(super::scanner::series_label(name, sequence.as_deref()));
     }
     let published_date = details.release_date;
     let asin = details.asin;
@@ -456,6 +462,32 @@ mod tests {
         );
         assert_eq!(clean_sequence("1.5").as_deref(), Some("1.5"));
         assert_eq!(clean_sequence("Special Edition"), None);
+    }
+
+    #[test]
+    fn series_names_carry_their_own_sequence_without_duplicates() {
+        // Audible may embed the sequence in the series name ("He Who Fights
+        // with Monsters #2"): the trailing "#N" is the index and the rest is
+        // the series. An explicit position replaces an embedded index — the
+        // label never carries two of them.
+        let details: BookDetails = serde_json::from_value(serde_json::json!({
+            "seriesPrimary": {"name": "He Who Fights with Monsters #2", "position": "3"},
+            "seriesSecondary": {"name": "Stormbound #5"}
+        }))
+        .unwrap();
+        let book = book_from_details(details);
+        assert_eq!(
+            book.series,
+            vec!["He Who Fights with Monsters #3", "Stormbound #5"]
+        );
+
+        // A bare number in a name is part of the name, not an index.
+        let details: BookDetails = serde_json::from_value(serde_json::json!({
+            "seriesPrimary": {"name": "He Who Fights with Monsters 10"}
+        }))
+        .unwrap();
+        let book = book_from_details(details);
+        assert_eq!(book.series, vec!["He Who Fights with Monsters 10"]);
     }
 
     #[test]
