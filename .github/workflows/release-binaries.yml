@@ -43,9 +43,12 @@ jobs:
           - name: macos-x86_64
             os: macos-15-intel
             target: x86_64-apple-darwin
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
@@ -78,6 +81,7 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Strip binary
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -95,12 +99,23 @@ jobs:
           tag="${{ github.event.inputs.tag || github.ref_name }}"
           archive="harbinger-${tag}-${{ matrix.name }}.tar.gz"
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/harbinger" dist/harbinger
-          cp readme.md dist/readme.md
-          tar -C dist -czf "$archive" harbinger readme.md
-          shasum -a 256 "$archive" > "$archive.sha256"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            # Windows ships harbinger.exe and hashes with certutil; the
+            # sha256 file keeps the "<hash>  <name>" shape shasum writes so
+            # every platform verifies the same way.
+            cp "target/${{ matrix.target }}/release/harbinger.exe" dist/harbinger.exe
+            cp readme.md dist/readme.md
+            tar -C dist -czf "$archive" harbinger.exe readme.md
+            hash="$(certutil -hashfile "$archive" SHA256 | sed -n 2p | tr 'A-F' 'a-f')"
+            printf '%s  %s\n' "$hash" "$archive" > "$archive.sha256"
+          else
+            cp "target/${{ matrix.target }}/release/harbinger" dist/harbinger
+            cp readme.md dist/readme.md
+            tar -C dist -czf "$archive" harbinger readme.md
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.name }}
           path: |
@@ -113,7 +128,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true
@@ -126,8 +141,23 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ github.event.inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          # Release notes come from the CHANGELOG section for this version so
+          # they stay curated; fall back to GitHub's generated notes when the
+          # section is missing (e.g. re-releases of older tags).
+          notes=""
+          if [ -f CHANGELOG.md ]; then
+            notes="$(mktemp)"
+            awk -v ver="$version" '
+              index($0, "## " ver " ") == 1 {found = 1; next}
+              found && index($0, "## ") == 1 {exit}
+              found {print}
+            ' CHANGELOG.md | awk 'NF {nonblank = 1} nonblank {print}' > "$notes"
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" dist/* --clobber
+          elif [ -n "$notes" ] && [ -s "$notes" ]; then
+            gh release create "$tag" dist/* --verify-tag --title "$tag" --notes-file "$notes"
           else
             gh release create "$tag" dist/* --verify-tag --title "$tag" --generate-notes
           fi
