@@ -12273,6 +12273,7 @@ async fn web_sidebar_uses_reference_icons_signout_and_version() {
             "sidebar-home-icon",
             "sidebar-settings-icon",
             "sidebar-signout-icon",
+            "sidebar-discord-icon",
             "sidebar-footer",
             "sidebar-version",
         ] {
@@ -12284,6 +12285,15 @@ async fn web_sidebar_uses_reference_icons_signout_and_version() {
             "{path}"
         );
         assert!(body.contains("action=\"/auth/logout\""), "{path} signout form");
+        // The community Discord from README.md sits beside sign out.
+        assert!(
+            body.contains("id=\"sidebar-discord-link\""),
+            "{path} missing the Discord link"
+        );
+        assert!(
+            body.contains("https://discord.gg/mHaPetPB5"),
+            "{path} Discord link must use the README URL"
+        );
     }
     let shell = send(&fixture.app, Method::GET, "/api/web/shell", Body::empty()).await;
     assert_eq!(shell.status(), StatusCode::OK);
@@ -13888,6 +13898,9 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(body.contains("book-cover-dialog"));
     assert!(body.contains("app-shell"));
     assert!(body.contains("sidebar-link"));
+    // The server-rendered sidebar carries the same Discord contact link.
+    assert!(body.contains("id=\"sidebar-discord-link\""));
+    assert!(body.contains("https://discord.gg/mHaPetPB5"));
     assert!(body.contains("media-card-ebook"));
     assert!(body.contains(".media-card-ebook .media-card-cover"));
     assert!(body.contains("2 editions"));
