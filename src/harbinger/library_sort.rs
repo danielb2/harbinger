@@ -177,6 +177,30 @@ pub(crate) fn series_base(value: &str) -> String {
     base.trim().to_owned()
 }
 
+/// Sort a library grid so a series-filtered view shows the books in series
+/// order: numbered entries ascending by their position (#1 first), unnumbered
+/// last, falling back to the regular sort key for ties. A series view is
+/// always in series order — the selected sort only breaks ties — so a
+/// re-applied `sort` parameter (per-library sort memory) can never reorder
+/// the series. One shared implementation serves the SPA JSON grids and the
+/// server-rendered fallback so they can never disagree.
+pub(crate) fn sort_series_grid<T>(
+    items: &mut [T],
+    series: Option<&str>,
+    sort: LibrarySort,
+    sequence: impl Fn(&T, &str) -> Option<f64>,
+    key: impl Fn(&T) -> LibrarySortKey,
+) {
+    let series = series.map(str::trim).filter(|value| !value.is_empty());
+    match series {
+        Some(series) => items.sort_by(|left, right| {
+            compare_series(sequence(left, series), sequence(right, series))
+                .then_with(|| compare(&key(left), &key(right), sort))
+        }),
+        None => sort_items(items, sort, key),
+    }
+}
+
 /// Order numbered series entries numerically. Unnumbered entries sort last.
 pub(crate) fn compare_series(left: Option<f64>, right: Option<f64>) -> Ordering {
     match (left, right) {

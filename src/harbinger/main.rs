@@ -2296,6 +2296,15 @@ pub(crate) async fn scan_library_inventory(
     state
         .metrics
         .update_scan(&scan_key, "Syncing marker sidecars", 0, scanned_total);
+    let migration_state = state.clone();
+    let migration_items = scanned.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        migrate_legacy_marker_sidecars(&migration_state, library_id + 1, &migration_items);
+    })
+    .await
+    {
+        warn!(library = %library.name, %error, "legacy marker sidecar migration failed");
+    }
     let sidecar_state = state.clone();
     let sidecar_items = scanned.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || {
@@ -2424,6 +2433,27 @@ pub(crate) async fn scan_library_inventory(
         crate::plex::api::spawn_frame_cover_warmup(state.clone(), thumb_items);
     }
     if !removed_media.is_empty() {
+        // A removed media object takes its whole object directory with it:
+        // stored metadata, artwork, and now its markers.json record live in
+        // the id-keyed object dir, so no path-keyed leftovers accumulate.
+        for media in &removed_media {
+            if let Some(locations) = marker_record_locations(&state, media) {
+                if let Some(directory) = locations.primary.parent() {
+                    match tokio::fs::remove_dir_all(directory).await {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            warn!(
+                                library = %library.name,
+                                id = %media.id,
+                                %error,
+                                "could not remove object directory of deleted media"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let timeline_entries = removed_media
             .iter()
             .map(|media| {
@@ -2902,6 +2932,10 @@ fn open_database(
              modified_ns INTEGER NOT NULL,
              len INTEGER NOT NULL,
              updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS marker_migration (
+             key TEXT PRIMARY KEY,
+             completed_at INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS library_groups (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -10377,15 +10411,51 @@ fn group_fingerprint(root: &std::path::Path, episodes: &[Media]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn marker_sidecar_target(
-    library: &ConfigLibrary,
+/// The per-item marker record location: `markers.json` inside the item's
+/// id-keyed object directory (the same directory that owns the item's stored
+/// data), so markers travel with the item and die with it. The fallback is
+/// the other storage mode's object directory, read-only: a mode switch or a
+/// media folder copied from another host still finds the markers without
+/// writing outside the active mode (@rules.harbinger.media_sidecars_portable,
+/// @rules.harbinger.config_storage_read_only).
+struct MarkerRecordLocations {
+    primary: PathBuf,
+    fallback: Option<PathBuf>,
+}
+
+fn marker_record_locations(state: &AppState, media: &Media) -> Option<MarkerRecordLocations> {
+    let (library_key, _library) = media_library(state, media)?;
+    let media_key = database_media_key(library_key, &media.id);
+    let config_dir = state
+        .config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let config_mode = metadata_records::config_mode(state);
+    let (primary_storage, fallback_storage) = if config_mode {
+        ("config", "media")
+    } else {
+        ("media", "config")
+    };
+    let primary_dir =
+        crate::media_store::object_dir(config_dir, primary_storage, &media.path, &media_key);
+    let fallback_dir =
+        crate::media_store::object_dir(config_dir, fallback_storage, &media.path, &media_key);
+    let primary = primary_dir.join("markers.json");
+    let fallback = (fallback_dir != primary_dir).then(|| fallback_dir.join("markers.json"));
+    Some(MarkerRecordLocations { primary, fallback })
+}
+
+/// Legacy path-keyed sidecar location, used only by the one-time migration
+/// that moves `skip_markers.json` entries into per-item marker records.
+fn legacy_marker_sidecar_target(
+    kind: &str,
     root: &std::path::Path,
     media: &Media,
 ) -> Option<(PathBuf, String)> {
     if !media.path.starts_with(root) {
         return None;
     }
-    let group_path = metadata_group_path(&root.to_path_buf(), &media.path, &library.kind);
+    let group_path = metadata_group_path(&root.to_path_buf(), &media.path, kind);
     let directory = if group_path.is_file() {
         group_path.parent().unwrap_or(group_path.as_path())
     } else {
@@ -10393,68 +10463,6 @@ fn marker_sidecar_target(
     };
     let key = portable_relative_path(media.path.strip_prefix(directory).ok()?);
     (!key.is_empty()).then(|| (directory.join(".hbgr").join("skip_markers.json"), key))
-}
-
-fn config_hbgr_dir(state: &AppState) -> PathBuf {
-    state
-        .config_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("data")
-}
-
-fn config_marker_sidecar_path(state: &AppState) -> PathBuf {
-    config_hbgr_dir(state).join("skip_markers.json")
-}
-
-fn config_marker_sidecar_key(
-    library_key: usize,
-    root: &std::path::Path,
-    media: &Media,
-) -> Option<String> {
-    let relative = portable_relative_path(media.path.strip_prefix(root).ok()?);
-    (!relative.is_empty()).then(|| format!("{library_key}/{relative}"))
-}
-
-struct MarkerSidecarLocations {
-    path: PathBuf,
-    key: String,
-    fallback: Option<(PathBuf, String)>,
-}
-
-fn marker_sidecar_locations(
-    state: &AppState,
-    library_key: usize,
-    library: &ConfigLibrary,
-    root: &std::path::Path,
-    media: &Media,
-) -> Option<MarkerSidecarLocations> {
-    let media_target = marker_sidecar_target(library, root, media);
-    let config_target = || {
-        Some((
-            config_marker_sidecar_path(state),
-            config_marker_sidecar_key(library_key, root, media)?,
-        ))
-    };
-    if state
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "config")
-    {
-        let (path, key) = config_target()?;
-        Some(MarkerSidecarLocations {
-            path,
-            key,
-            fallback: media_target,
-        })
-    } else {
-        let (path, key) = media_target?;
-        Some(MarkerSidecarLocations {
-            path,
-            key,
-            fallback: config_target(),
-        })
-    }
 }
 
 #[derive(Hash, Eq, PartialEq)]
@@ -10594,23 +10602,9 @@ fn cached_current_stamp(
         .or_insert_with(|| current_sidecar_stamp(path))
 }
 
-fn ensure_marker_sidecar<'a>(
-    cache: &'a mut HashMap<PathBuf, markers::MarkerSidecar>,
-    loaded: &mut HashSet<PathBuf>,
-    path: &std::path::Path,
-) -> &'a mut markers::MarkerSidecar {
-    let cache_key = path.to_path_buf();
-    if !loaded.contains(&cache_key) {
-        let sidecar = markers::read_marker_sidecar(path).unwrap_or_default();
-        cache.insert(cache_key.clone(), sidecar);
-        loaded.insert(cache_key.clone());
-    }
-    cache.get_mut(&cache_key).expect("sidecar was just loaded")
-}
-
 pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
     // Load the stored stamps in one query and drop the database lock before
-    // touching the filesystem. Holding the lock across per-item sidecar stats
+    // touching the filesystem. Holding the lock across per-item record stats
     // blocks every request that needs the connection (including admin session
     // checks) for as long as the media storage takes to answer.
     let stored_stamps = match state.db.lock() {
@@ -10636,10 +10630,8 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
             .unwrap_or_default(),
         Err(_) => return,
     };
-    let mut sidecars: HashMap<PathBuf, markers::MarkerSidecar> = HashMap::new();
-    let mut loaded = HashSet::new();
     let mut season_fingerprints = SeasonFingerprintCache::new();
-    let mut dirty = HashSet::new();
+    let mut dirty = HashMap::<PathBuf, markers::MarkerRecord>::new();
     let mut current_stamps = HashMap::<PathBuf, SidecarStamp>::new();
     let mut prepared = Vec::new();
     let mut imported_count = 0usize;
@@ -10656,13 +10648,10 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
         else {
             continue;
         };
-        let Some(locations) = marker_sidecar_locations(state, library_key, &library, root, media)
-        else {
+        let Some(locations) = marker_record_locations(state, media) else {
             continue;
         };
-        let path = locations.path.clone();
-        let key = locations.key.clone();
-        let fallback = locations.fallback.clone();
+        let path = locations.primary.clone();
         let primary_changed = !sidecar_stamp_unchanged(
             cached_current_stamp(&mut current_stamps, &path),
             stored_stamps
@@ -10671,11 +10660,11 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
                 .unwrap_or(SidecarStamp::Missing),
             false,
         );
-        let fallback_changed = fallback.as_ref().is_some_and(|(fallback_path, _)| {
+        let fallback_changed = locations.fallback.as_ref().is_some_and(|fallback| {
             !sidecar_stamp_unchanged(
-                cached_current_stamp(&mut current_stamps, fallback_path),
+                cached_current_stamp(&mut current_stamps, fallback),
                 stored_stamps
-                    .get(fallback_path)
+                    .get(fallback)
                     .copied()
                     .unwrap_or(SidecarStamp::Missing),
                 true,
@@ -10684,44 +10673,35 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
         if !primary_changed && !fallback_changed {
             continue;
         }
-        ensure_marker_sidecar(&mut sidecars, &mut loaded, &path);
-        if let Some((fallback_path, _)) = &fallback {
-            ensure_marker_sidecar(&mut sidecars, &mut loaded, fallback_path);
-        }
         let root_path = root.clone();
-        prepared.push((media, library_key, library, root_path, path, key, fallback));
+        prepared.push((media, library_key, library, root_path, locations));
     }
 
     let Ok(db) = state.db.lock() else {
         return;
     };
 
-    for (media, library_key, library, root, path, key, fallback) in &prepared {
-        let imported = sidecars
-            .get(path)
-            .and_then(|sidecar| sidecar.items.get(key).cloned())
-            .or_else(|| {
-                fallback.as_ref().and_then(|(fallback_path, fallback_key)| {
-                    sidecars
-                        .get(fallback_path)
-                        .and_then(|sidecar| sidecar.items.get(fallback_key).cloned())
-                })
-            });
-        match imported {
-            Some(imported) => {
+    for (media, library_key, library, root, locations) in &prepared {
+        let record = markers::read_marker_record(&locations.primary).or_else(|| {
+            locations
+                .fallback
+                .as_ref()
+                .and_then(|fallback| markers::read_marker_record(fallback))
+        });
+        match record {
+            Some(record) => {
                 debug!(
-                    path = %path.display(),
-                    key,
-                    markers = imported.markers.len(),
-                    "importing skip markers from sidecar"
+                    path = %locations.primary.display(),
+                    markers = record.markers.len(),
+                    "importing skip markers from marker record"
                 );
                 if let Err(error) =
-                    markers::replace_markers_from_sidecar(&db, &media.id, &imported.markers)
+                    markers::replace_markers_from_sidecar(&db, &media.id, &record.markers)
                 {
                     warn!(
-                        path = %path.display(),
+                        path = %locations.primary.display(),
                         %error,
-                        "could not import markers from sidecar"
+                        "could not import markers from marker record"
                     );
                     continue;
                 }
@@ -10734,7 +10714,7 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
                     root,
                     media,
                 );
-                let mut updated = imported;
+                let mut updated = record;
                 let mut changed = false;
                 if let Some((media_fingerprint, group_fingerprint)) = &stable {
                     for kind in [markers::MarkerKind::Intro, markers::MarkerKind::Credits] {
@@ -10764,7 +10744,7 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
                             group_fingerprint,
                         ) {
                             warn!(
-                                path = %path.display(),
+                                path = %locations.primary.display(),
                                 %error,
                                 "could not update detected marker fingerprints"
                             );
@@ -10772,10 +10752,7 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
                     }
                 }
                 if changed {
-                    ensure_marker_sidecar(&mut sidecars, &mut loaded, path)
-                        .items
-                        .insert(key.clone(), updated);
-                    dirty.insert(path.clone());
+                    dirty.insert(locations.primary.clone(), updated);
                 }
             }
             None => {
@@ -10787,10 +10764,9 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
                     continue;
                 }
                 debug!(
-                    path = %path.display(),
-                    key,
+                    path = %locations.primary.display(),
                     markers = database_markers.len(),
-                    "exporting database skip markers to sidecar"
+                    "exporting database skip markers to marker record"
                 );
                 exported_count += 1;
                 let stable = stable_marker_fingerprints(
@@ -10827,23 +10803,21 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
                             group_fingerprint,
                         ) {
                             warn!(
-                                path = %path.display(),
+                                path = %locations.primary.display(),
                                 %error,
                                 "could not update detected marker fingerprints"
                             );
                         }
                     }
                 }
-                ensure_marker_sidecar(&mut sidecars, &mut loaded, path)
-                    .items
-                    .insert(
-                        key.clone(),
-                        markers::MarkerSidecarEntry {
-                            markers: database_markers,
-                            fingerprints,
-                        },
-                    );
-                dirty.insert(path.clone());
+                dirty.insert(
+                    locations.primary.clone(),
+                    markers::MarkerRecord {
+                        version: markers::MARKER_RECORD_VERSION,
+                        markers: database_markers,
+                        fingerprints,
+                    },
+                );
             }
         }
     }
@@ -10851,16 +10825,14 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
     drop(db);
 
     let mut failed_writes = HashSet::new();
-    for path in &dirty {
-        if let Some(sidecar) = sidecars.get(path) {
-            if let Err(error) = markers::write_marker_sidecar_snapshot(path, sidecar) {
-                warn!(
-                    path = %path.display(),
-                    %error,
-                    "could not save marker sidecar"
-                );
-                failed_writes.insert(path.clone());
-            }
+    for (path, record) in &dirty {
+        if let Err(error) = markers::write_marker_record(path, record) {
+            warn!(
+                path = %path.display(),
+                %error,
+                "could not save marker record"
+            );
+            failed_writes.insert(path.clone());
         }
     }
     let mut updated_stamps = Vec::new();
@@ -10868,7 +10840,7 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
         if failed_writes.contains(&path) {
             continue;
         }
-        let stamp = if dirty.contains(&path) {
+        let stamp = if dirty.contains_key(&path) {
             current_sidecar_stamp(&path)
         } else {
             stamp
@@ -10896,45 +10868,224 @@ pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {
         changed_items = prepared.len(),
         imported = imported_count,
         exported = exported_count,
-        sidecars = loaded.len(),
-        "skip marker sidecar sync completed"
+        records = dirty.len(),
+        "skip marker record sync completed"
     );
 }
 
+/// Legacy global config-mode sidecar path. The path-keyed `skip_markers.json`
+/// layout is gone; this location is only read by the one-time migration.
+fn legacy_config_marker_sidecar_path(state: &AppState) -> PathBuf {
+    state
+        .config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("data")
+        .join("skip_markers.json")
+}
+
+/// One-time migration: move entries from the legacy path-keyed
+/// `skip_markers.json` files into per-item `markers.json` records inside the
+/// items' id-keyed object directories, then remove the legacy files. Config
+/// mode had one global file (flag `"config"`); media mode had one file per
+/// directory (flag per library, since a scan only sees its own items).
+/// Entries that match no current media item belong to deleted media and are
+/// dropped with the legacy file.
+pub(crate) fn migrate_legacy_marker_sidecars(
+    state: &AppState,
+    library_key: usize,
+    items: &[Media],
+) {
+    let config_mode = metadata_records::config_mode(state);
+    let flag_key = if config_mode {
+        "config".to_owned()
+    } else {
+        format!("library:{library_key}")
+    };
+    {
+        let Ok(db) = state.db.lock() else {
+            return;
+        };
+        let done = db
+            .query_row(
+                "SELECT 1 FROM marker_migration WHERE key = ?1",
+                [&flag_key],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if done {
+            return;
+        }
+    }
+    let mut moved = 0usize;
+    let mut flag_done = true;
+    if config_mode {
+        let legacy_path = legacy_config_marker_sidecar_path(state);
+        if legacy_path.exists() {
+            if let Some(sidecar) = markers::read_marker_sidecar(&legacy_path) {
+                let snapshot = media_snapshot(state);
+                for (key, entry) in &sidecar.items {
+                    let Some((library_key, relative)) = key.split_once('/') else {
+                        continue;
+                    };
+                    let Ok(library_key) = library_key.parse::<usize>() else {
+                        continue;
+                    };
+                    let Some(media) = legacy_key_media(state, &snapshot, library_key, relative, items)
+                    else {
+                        continue;
+                    };
+                    if drop_legacy_marker_entry(state, media, entry) {
+                        moved += 1;
+                    }
+                }
+            }
+            // The global file is only removed once every library has been
+            // scanned at least once, so entries of not-yet-scanned libraries
+            // survive into a later migration pass.
+            let all_scanned = state.db.lock().is_ok_and(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) = 0 FROM library_groups WHERE scanned_at = 0",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            });
+            if all_scanned {
+                let _ = std::fs::remove_file(&legacy_path);
+            }
+        }
+        flag_done = !legacy_path.exists();
+    } else {
+        moved = migrate_legacy_media_sidecars(state, library_key, items, &mut flag_done);
+    }
+    if !flag_done {
+        return;
+    }
+    if moved > 0 {
+        info!(moved, "migrated legacy skip marker sidecars into per-item marker records");
+    }
+    if let Ok(db) = state.db.lock() {
+        let _ = db.execute(
+            "INSERT OR IGNORE INTO marker_migration (key, completed_at) VALUES (?1, ?2)",
+            params![flag_key, crate::clock::now_seconds()],
+        );
+    }
+}
+
+/// The current media item a legacy path-keyed sidecar entry refers to, found
+/// through the media index plus the items of the scan being migrated.
+fn legacy_key_media<'a>(
+    state: &AppState,
+    snapshot: &'a Arc<Vec<Media>>,
+    library_key: usize,
+    relative: &str,
+    scanned: &'a [Media],
+) -> Option<&'a Media> {
+    snapshot
+        .iter()
+        .chain(scanned.iter())
+        .find(|media| {
+            media_library(state, media).is_some_and(|(section, library)| {
+                section == library_key
+                    && library.folders.iter().any(|root| {
+                        media.path.starts_with(root)
+                            && portable_relative_path(
+                                media.path.strip_prefix(root).unwrap_or(&media.path),
+                            ) == relative
+                    })
+            })
+        })
+}
+
+/// Move one legacy sidecar entry into the item's marker record. Returns
+/// `true` when the entry is handled (written, empty, or superseded by an
+/// existing record) and may be dropped from the legacy file.
+fn drop_legacy_marker_entry(state: &AppState, media: &Media, entry: &markers::MarkerSidecarEntry) -> bool {
+    let Some(locations) = marker_record_locations(state, media) else {
+        return false;
+    };
+    if entry.markers.is_empty() && entry.fingerprints.is_empty() {
+        return true;
+    }
+    if locations.primary.exists() {
+        // A current record already owns these markers.
+        return true;
+    }
+    let record = markers::MarkerRecord {
+        version: markers::MARKER_RECORD_VERSION,
+        markers: entry.markers.clone(),
+        fingerprints: entry.fingerprints.clone(),
+    };
+    markers::write_marker_record(&locations.primary, &record).is_ok()
+}
+
+fn migrate_legacy_media_sidecars(
+    state: &AppState,
+    library_key: usize,
+    items: &[Media],
+    flag_done: &mut bool,
+) -> usize {
+    let mut legacy_files: HashMap<PathBuf, markers::MarkerSidecar> = HashMap::new();
+    let mut handled: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut moved = 0usize;
+    for media in items {
+        let Some((section, library)) = media_library(state, media) else {
+            continue;
+        };
+        if section != library_key {
+            continue;
+        }
+        let Some(root) = library
+            .folders
+            .iter()
+            .find(|folder| media.path.starts_with(folder))
+        else {
+            continue;
+        };
+        let Some((path, key)) = legacy_marker_sidecar_target(&library.kind, root, media) else {
+            continue;
+        };
+        let sidecar = legacy_files
+            .entry(path.clone())
+            .or_insert_with(|| markers::read_marker_sidecar(&path).unwrap_or_default());
+        let Some(entry) = sidecar.items.get(&key).cloned() else {
+            continue;
+        };
+        if drop_legacy_marker_entry(state, media, &entry) {
+            moved += 1;
+            handled.entry(path.clone()).or_default().push(key);
+        } else {
+            // The record could not be written; keep the legacy entry and
+            // retry on a later scan instead of flagging this library done.
+            *flag_done = false;
+        }
+    }
+    for (path, keys) in &handled {
+        let Some(mut sidecar) = legacy_files.get(path).cloned() else {
+            continue;
+        };
+        for key in keys {
+            sidecar.items.remove(key);
+        }
+        if sidecar.items.is_empty() {
+            if std::fs::remove_file(path).is_err() {
+                *flag_done = false;
+            }
+        } else if markers::write_marker_sidecar_snapshot(path, &sidecar).is_err() {
+            *flag_done = false;
+        }
+    }
+    moved
+}
+
 #[derive(Default)]
-struct MarkerSidecarBatch {
-    sidecars: HashMap<PathBuf, markers::MarkerSidecar>,
+struct MarkerRecordBatch {
+    records: HashMap<PathBuf, markers::MarkerRecord>,
     dirty: HashSet<PathBuf>,
 }
 
-impl MarkerSidecarBatch {
-    fn insert(
-        &mut self,
-        path: PathBuf,
-        key: String,
-        database_markers: &[markers::PortableMarker],
-        fingerprint: Option<(markers::MarkerKind, &str, &str)>,
-    ) {
-        {
-            let sidecar = self
-                .sidecars
-                .entry(path.clone())
-                .or_insert_with(|| markers::read_marker_sidecar(&path).unwrap_or_default());
-            let entry = sidecar.items.entry(key).or_default();
-            entry.markers = database_markers.to_vec();
-            if let Some((kind, media, group)) = fingerprint {
-                entry.fingerprints.insert(
-                    kind.as_str().to_owned(),
-                    markers::MarkerFingerprint {
-                        media: media.to_owned(),
-                        group: group.to_owned(),
-                    },
-                );
-            }
-        }
-        self.dirty.insert(path);
-    }
-
+impl MarkerRecordBatch {
     fn stage(
         &mut self,
         state: &AppState,
@@ -10942,55 +11093,64 @@ impl MarkerSidecarBatch {
         database_markers: &[markers::PortableMarker],
         fingerprint: Option<(markers::MarkerKind, &str, &str)>,
     ) -> Result<(), String> {
-        let (library_key, library) = media_library(state, media)
-            .ok_or_else(|| "media item is not in a configured library".to_owned())?;
-        let root = library
-            .folders
-            .iter()
-            .find(|folder| media.path.starts_with(folder))
-            .ok_or_else(|| "media library folder was not found".to_owned())?;
-        let locations = marker_sidecar_locations(state, library_key, &library, root, media)
-            .ok_or_else(|| "marker sidecar location was not found".to_owned())?;
-        self.insert(locations.path, locations.key, database_markers, fingerprint);
+        let locations = marker_record_locations(state, media)
+            .ok_or_else(|| "marker record location was not found".to_owned())?;
+        let record = self
+            .records
+            .entry(locations.primary.clone())
+            .or_insert_with(|| {
+                markers::read_marker_record(&locations.primary).unwrap_or_default()
+            });
+        record.markers = database_markers.to_vec();
+        if let Some((kind, media_fingerprint, group_fingerprint)) = fingerprint {
+            record.fingerprints.insert(
+                kind.as_str().to_owned(),
+                markers::MarkerFingerprint {
+                    media: media_fingerprint.to_owned(),
+                    group: group_fingerprint.to_owned(),
+                },
+            );
+        }
+        self.dirty.insert(locations.primary);
         Ok(())
     }
 
     fn flush(&self) -> Result<(), String> {
         for path in &self.dirty {
-            let Some(sidecar) = self.sidecars.get(path) else {
+            let Some(record) = self.records.get(path) else {
                 continue;
             };
-            markers::write_marker_sidecar_snapshot(path, sidecar)
-                .map_err(|error| format!("could not write marker sidecar: {error}"))?;
+            markers::write_marker_record(path, record)
+                .map_err(|error| format!("could not write marker record: {error}"))?;
         }
         Ok(())
     }
 }
 
-pub(crate) fn export_marker_sidecar(
+pub(crate) fn export_marker_record(
     state: &AppState,
     media: &Media,
     db: &Connection,
     fingerprint: Option<(markers::MarkerKind, &str, &str)>,
 ) -> Result<(), String> {
-    let (library_key, library) = media_library(state, media)
-        .ok_or_else(|| "media item is not in a configured library".to_owned())?;
-    let root = library
-        .folders
-        .iter()
-        .find(|folder| media.path.starts_with(folder))
-        .ok_or_else(|| "media library folder was not found".to_owned())?;
-    let locations = marker_sidecar_locations(state, library_key, &library, root, media)
-        .ok_or_else(|| "marker sidecar location was not found".to_owned())?;
+    let locations = marker_record_locations(state, media)
+        .ok_or_else(|| "marker record location was not found".to_owned())?;
     let database_markers = markers::database_markers_for_sidecar(db, &media.id)
         .map_err(|error| format!("could not read markers from database: {error}"))?;
-    markers::update_marker_sidecar_entry(
-        &locations.path,
-        &locations.key,
-        Some(&database_markers),
-        fingerprint,
-    )
-    .map_err(|error| format!("could not write marker sidecar: {error}"))
+    let mut record =
+        markers::read_marker_record(&locations.primary).unwrap_or_default();
+    record.markers = database_markers;
+    if let Some((kind, media_fingerprint, group_fingerprint)) = fingerprint {
+        record.fingerprints.insert(
+            kind.as_str().to_owned(),
+            markers::MarkerFingerprint {
+                media: media_fingerprint.to_owned(),
+                group: group_fingerprint.to_owned(),
+            },
+        );
+    }
+    markers::write_marker_record(&locations.primary, &record)
+        .map_err(|error| format!("could not write marker record: {error}"))
 }
 
 fn season_episode_candidates_by_number(
@@ -11054,24 +11214,12 @@ fn markers_present(state: &AppState, media: &Media, kind: markers::MarkerKind) -
             return true;
         }
     }
-    let Some((_, library)) = media_library(state, media) else {
+    let Some(locations) = marker_record_locations(state, media) else {
         return false;
     };
-    let Some(root) = library
-        .folders
-        .iter()
-        .find(|folder| media.path.starts_with(folder))
-    else {
-        return false;
-    };
-    marker_sidecar_target(&library, root, media).is_some_and(|(path, key)| {
-        markers::read_marker_sidecar(&path).is_some_and(|sidecar| {
-            sidecar
-                .items
-                .get(&key)
-                .is_some_and(|entry| entry.markers.iter().any(|marker| marker.kind == kind))
-        })
-    })
+    std::iter::once(locations.primary)
+        .chain(locations.fallback)
+        .any(|path| markers::marker_record_has_kind(&path, kind))
 }
 
 fn lookup_state_current(
@@ -11171,7 +11319,7 @@ async fn store_introdb_segments(
         .lock()
         .map_err(|_| "marker database is unavailable".to_owned())?;
     let mut updated = 0usize;
-    let mut sidecars = MarkerSidecarBatch::default();
+    let mut records = MarkerRecordBatch::default();
     let mut exports = Vec::<(
         markers::MarkerKind,
         Media,
@@ -11219,14 +11367,14 @@ async fn store_introdb_segments(
     }
     drop(db);
     for (kind, file, database_markers, fingerprint) in &exports {
-        sidecars.stage(
+        records.stage(
             state,
             file,
             database_markers,
             Some((*kind, fingerprint, group_fingerprint)),
         )?;
     }
-    sidecars.flush()?;
+    records.flush()?;
     Ok(updated)
 }
 
@@ -11547,25 +11695,27 @@ async fn detect_markers_for_episode_kinds(
             return Err("marker database is unavailable".to_owned());
         };
         let mut files_checked = 0usize;
-        let mut sidecar_fingerprints = 0usize;
+        let mut record_fingerprints = 0usize;
         let mut database_fingerprints = 0usize;
         let fresh = all_episode_files.iter().all(|episode| {
             files_checked += 1;
             let expected_media = media_fingerprint(&root, episode);
-            let sidecar = marker_sidecar_target(&library, &root, episode);
-            let from_sidecar = sidecar
-                .as_ref()
-                .and_then(|(path, key)| markers::marker_fingerprint_from_sidecar(path, key, kind));
+            let locations = marker_record_locations(&state, episode);
+            let from_record = locations.as_ref().and_then(|locations| {
+                std::iter::once(locations.primary.clone())
+                    .chain(locations.fallback.clone())
+                    .find_map(|path| markers::marker_fingerprint_from_record(&path, kind))
+            });
             let from_database = markers::marker_fingerprints(&db, &episode.id, kind)
                 .ok()
                 .flatten();
-            if from_sidecar.is_some() {
-                sidecar_fingerprints += 1;
+            if from_record.is_some() {
+                record_fingerprints += 1;
             }
             if from_database.is_some() {
                 database_fingerprints += 1;
             }
-            [from_sidecar, from_database]
+            [from_record, from_database]
                 .into_iter()
                 .flatten()
                 .any(|(media, group)| media == expected_media && group == group_fingerprint)
@@ -11576,7 +11726,7 @@ async fn detect_markers_for_episode_kinds(
                 show = %show_title,
                 season = episode_info.season,
                 files_checked,
-                sidecar_fingerprints,
+                record_fingerprints,
                 database_fingerprints,
                 "marker detection skipped because every episode has a current fingerprint"
             );
@@ -11587,7 +11737,7 @@ async fn detect_markers_for_episode_kinds(
             show = %show_title,
             season = episode_info.season,
             files_checked,
-            sidecar_fingerprints,
+            record_fingerprints,
             database_fingerprints,
             "marker detection fingerprint check found stale or missing markers"
         );
@@ -11638,7 +11788,7 @@ async fn detect_markers_for_episode_kinds(
         markers::run_low_priority(move || markers::detect_shared_ranges(&episode_audio, threshold))
             .await?;
     let mut updated = 0usize;
-    let mut sidecars = MarkerSidecarBatch::default();
+    let mut records = MarkerRecordBatch::default();
     let mut exports = Vec::<(Media, Vec<markers::PortableMarker>, String)>::new();
     let Ok(db) = state.db.lock() else {
         return Err("marker database is unavailable".to_owned());
@@ -11677,14 +11827,14 @@ async fn detect_markers_for_episode_kinds(
     }
     drop(db);
     for (file, database_markers, file_fingerprint) in &exports {
-        sidecars.stage(
+        records.stage(
             &state,
             file,
             database_markers,
             Some((kind, file_fingerprint, &group_fingerprint)),
         )?;
     }
-    sidecars.flush()?;
+    records.flush()?;
     info!(tag = "mark",
         marker_type = kind.as_str(),
         show = %show_title,
@@ -12241,17 +12391,15 @@ fn add_build_info_footer(mut document: String) -> String {
 }
 
 #[cfg(test)]
-mod marker_sidecar_batch_tests {
-    use super::{markers, MarkerSidecarBatch};
-    use std::path::PathBuf;
+mod marker_record_batch_tests {
+    use super::{markers, MarkerRecordBatch};
 
     #[test]
-    fn flushes_multiple_entries_to_one_shared_sidecar() {
+    fn flushes_one_record_per_item() {
         let directory =
             std::env::temp_dir().join(format!("harbinger-marker-batch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("skip_markers.json");
         let marker = markers::PortableMarker {
             kind: markers::MarkerKind::Intro,
             start_ms: 1_000,
@@ -12261,21 +12409,25 @@ mod marker_sidecar_batch_tests {
             media_fingerprint: "media".to_owned(),
             group_fingerprint: "group".to_owned(),
         };
-        let mut batch = MarkerSidecarBatch::default();
-        for key in ["one", "two"] {
-            batch.insert(
-                PathBuf::from(&path),
-                key.to_owned(),
-                std::slice::from_ref(&marker),
-                None,
-            );
+        let mut batch = MarkerRecordBatch::default();
+        // Each item owns its own markers.json inside its object directory;
+        // the batch never merges two items into one shared file.
+        for name in ["one", "two"] {
+            let path = directory.join(name).join("markers.json");
+            let record = batch
+                .records
+                .entry(path.clone())
+                .or_insert_with(markers::MarkerRecord::default);
+            record.markers = vec![marker.clone()];
+            batch.dirty.insert(path);
         }
-        assert_eq!(batch.dirty.len(), 1);
+        assert_eq!(batch.dirty.len(), 2);
         batch.flush().unwrap();
-        let sidecar = markers::read_marker_sidecar(&path).unwrap();
-        assert_eq!(sidecar.items.len(), 2);
-        assert_eq!(sidecar.items["one"].markers.len(), 1);
-        assert_eq!(sidecar.items["two"].markers.len(), 1);
+        for name in ["one", "two"] {
+            let record =
+                markers::read_marker_record(&directory.join(name).join("markers.json")).unwrap();
+            assert_eq!(record.markers.len(), 1);
+        }
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

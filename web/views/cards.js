@@ -659,9 +659,7 @@ export function bindCardActions() {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        library: Number(bookCoverDialog.dataset.library),
-        folder: Number(bookCoverDialog.dataset.folder || 0),
-        path: bookCoverDialog.dataset.path,
+        id: bookCoverDialog.dataset.itemId,
         source,
         file,
       }),
@@ -707,12 +705,12 @@ export function bindCardActions() {
       trigger.closest(".media-card") ||
       trigger.closest(".audiobook-detail") ||
       trigger.closest(".overview-page");
-    const library = scope?.dataset.library || trigger.dataset.library;
-    const path = scope?.dataset.mediaPath || scope?.dataset.path || trigger.dataset.path;
-    if (!library || !path) return;
-    bookCoverDialog.dataset.library = library;
-    bookCoverDialog.dataset.folder = scope?.dataset.folder || "0";
-    bookCoverDialog.dataset.path = path;
+    // The cover flow addresses the item by its id, never by library index
+    // and filesystem path (@rules.harbinger.media_artwork_ids).
+    const itemId =
+      scope?.dataset.itemId || scope?.dataset.mediaId || trigger.dataset.itemId || "";
+    if (!itemId) return;
+    bookCoverDialog.dataset.itemId = itemId;
     const isBook = Boolean(
       trigger.closest(".media-card-book") ||
         trigger.closest(".audiobook-detail") ||
@@ -729,7 +727,7 @@ export function bindCardActions() {
     bookCoverStatus.textContent = "Loading cover choices…";
     bookCoverDialog.showModal();
     try {
-      const params = new URLSearchParams({ library, folder: bookCoverDialog.dataset.folder, path });
+      const params = new URLSearchParams({ id: itemId });
       const response = await fetch(`/web/audiobook-cover/options?${params}`, { cache: "no-store" });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || "Could not load cover choices.");
@@ -764,9 +762,7 @@ export function bindCardActions() {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          library: Number(bookCoverDialog.dataset.library),
-          folder: Number(bookCoverDialog.dataset.folder || 0),
-          path: bookCoverDialog.dataset.path,
+          id: bookCoverDialog.dataset.itemId,
           url,
         }),
       });
@@ -783,7 +779,7 @@ export function bindCardActions() {
     bookCoverStatus.textContent = "Saving cover…";
     try {
       const response = await fetch(
-        `/web/audiobook-cover?library=${encodeURIComponent(bookCoverDialog.dataset.library)}&folder=${encodeURIComponent(bookCoverDialog.dataset.folder || "0")}&path=${encodeURIComponent(bookCoverDialog.dataset.path)}`,
+        `/web/audiobook-cover?id=${encodeURIComponent(bookCoverDialog.dataset.itemId)}`,
         {
           method: "POST",
           headers: { "content-type": file.type || "application/octet-stream" },

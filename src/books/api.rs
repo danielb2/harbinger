@@ -495,7 +495,7 @@ pub(crate) fn related_author(left: Option<&str>, right: Option<&str>) -> bool {
     super::catalog::authors_compatible(left, right)
 }
 
-fn series_sequence(editions: &[&super::catalog::Book], series: &str) -> Option<f64> {
+pub(crate) fn series_sequence(editions: &[&super::catalog::Book], series: &str) -> Option<f64> {
     editions
         .iter()
         .filter_map(|book| book.series.as_deref())
@@ -591,36 +591,12 @@ pub(crate) fn library_cards(
         })
         .collect::<Vec<_>>();
     let progress = progress::progress_map(state, user_id);
-    let series_order = series.filter(|series| !series.trim().is_empty());
-    if series_order.is_some() && sort == crate::harbinger::library_sort::LibrarySort::Title {
-        works.sort_by(|left, right| {
-            let left_sequence = series_sequence(left, series_order.unwrap_or_default());
-            let right_sequence = series_sequence(right, series_order.unwrap_or_default());
-            crate::harbinger::library_sort::compare_series(left_sequence, right_sequence).then_with(
-                || {
-                    let left_book = display_edition(left);
-                    let right_book = display_edition(right);
-                    crate::harbinger::web_title_sort_key(&left_book.title)
-                        .cmp(&crate::harbinger::web_title_sort_key(&right_book.title))
-                        .then_with(|| {
-                            left_book
-                                .author
-                                .as_deref()
-                                .map(crate::books::catalog::author_key)
-                                .unwrap_or_default()
-                                .cmp(
-                                    &right_book
-                                        .author
-                                        .as_deref()
-                                        .map(crate::books::catalog::author_key)
-                                        .unwrap_or_default(),
-                                )
-                        })
-                },
-            )
-        });
-    } else {
-        crate::harbinger::library_sort::sort_items(&mut works, sort, |editions| {
+    crate::harbinger::library_sort::sort_series_grid(
+        &mut works,
+        series,
+        sort,
+        |editions, series| series_sequence(editions, series),
+        |editions| {
             let book = preferred_edition(editions);
             let finished = work_progress(&progress, editions).is_some_and(|saved| saved.finished);
             crate::harbinger::library_sort::LibrarySortKey::new(
@@ -634,8 +610,8 @@ pub(crate) fn library_cards(
                 book.published_year.as_deref(),
                 finished,
             )
-        });
-    }
+        },
+    );
     let (range, more) = crate::harbinger::library_page_bounds(works.len(), offset);
     let cards = works[range]
         .iter()

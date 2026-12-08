@@ -1348,103 +1348,104 @@ pub(crate) async fn web_watch_action(
 
 pub(crate) async fn set_audiobook_cover(
     State(state): State<AppState>,
-    Query(query): Query<WebPath>,
+    Query(query): Query<AudiobookCoverQuery>,
     body: axum::body::Bytes,
 ) -> Response {
-    let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let Some(library_index) = query.library else {
+    let Some(id) = query.id.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if body.is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(kind) = state.config.lock().ok().and_then(|config| {
-        config
-            .libraries
-            .get(library_index)
-            .map(|library| library.kind.clone())
-    }) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if crate::harbinger::is_book_library(&kind) {
-        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
-        let rel_path = relative.to_string_lossy().replace('\\', "/");
-        let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        if crate::books::metadata::store_cover(&state, &book, &body).is_none() {
-            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-        }
-        crate::books::catalog::invalidate_cache();
-        crate::books::catalog::refresh_in_background(state.clone());
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    if !crate::harbinger::is_audiobook_library(&kind) {
-        return save_video_cover(&state, library_index, query.folder, &relative, &body).await;
-    }
-    let Some(extension) = crate::audiobookshelf::scanner::image_extension(&body) else {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-    };
-    let root = selected_library_folder_root(&state, query.library, query.folder);
-    let requested_path = match web_path(&state, &root, &relative).await {
-        Ok(path) => path,
-        Err(status) => return status.into_response(),
-    };
-    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(&state).await;
-    let Some(item) = catalog.find_item_path(library_index, &relative, &root, &requested_path)
-    else {
+    let Some(item) = cover_item_for_id(&state, id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let store = crate::audiobookshelf::catalog::item_sidecar_dir(&state, library_index, item);
-    let Some(cover) = crate::audiobookshelf::catalog::write_cover_file(&store, &body, extension)
-    else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    crate::audiobookshelf::catalog::store_cover_reference(&store, &cover);
-    crate::audiobookshelf::catalog::invalidate_cache();
-    crate::audiobookshelf::catalog::refresh_catalog_in_background(state.clone());
-    info!(
-        path = %relative.display(),
-        library = library_index,
-        "Audiobook cover image saved"
-    );
-    StatusCode::NO_CONTENT.into_response()
+    match item {
+        CoverItem::Book(book) => {
+            if crate::books::metadata::store_cover(&state, &book, &body).is_none() {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            }
+            crate::books::catalog::invalidate_cache();
+            crate::books::catalog::refresh_in_background(state.clone());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        CoverItem::Media(media) => save_video_cover(&state, &media, &body).await,
+        CoverItem::Audiobook(item) => {
+            let Some(extension) = crate::audiobookshelf::scanner::image_extension(&body) else {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            };
+            let store = crate::audiobookshelf::catalog::item_sidecar_dir(&state, 0, &item);
+            let Some(cover) = crate::audiobookshelf::catalog::write_cover_file(&store, &body, extension)
+            else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            crate::audiobookshelf::catalog::store_cover_reference(&store, &cover);
+            crate::audiobookshelf::catalog::invalidate_cache();
+            crate::audiobookshelf::catalog::refresh_catalog_in_background(state.clone());
+            info!(id = %item.id, "Audiobook cover image saved");
+            StatusCode::NO_CONTENT.into_response()
+        }
+    }
+}
+
+/// The item a cover-flow request addresses. Every cover request carries the
+/// item's id, never a library index and filesystem path
+/// (@rules.harbinger.media_artwork_ids).
+enum CoverItem {
+    Book(crate::books::catalog::Book),
+    Audiobook(crate::audiobookshelf::catalog::Item),
+    Media(Media),
+}
+
+/// Resolve a cover-flow id to its item. Cards emit the same id they use for
+/// navigation: the media nav/stable id, the book content id, or the
+/// audiobook item id (full or 7-char short form).
+async fn cover_item_for_id(state: &AppState, id: &str) -> Option<CoverItem> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    if let Some(media) = media_for_nav_id(state, id) {
+        return Some(CoverItem::Media(media));
+    }
+    let catalog = crate::books::catalog::Catalog::load_async(state).await;
+    if let Some(book) = catalog.find_id(id).cloned() {
+        return Some(CoverItem::Book(book));
+    }
+    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
+    catalog
+        .libraries
+        .iter()
+        .find_map(|library| {
+            library.items.iter().find_map(|item| {
+                (item.id == id || crate::media_store::short_id(&item.id) == id)
+                    .then(|| item.clone())
+            })
+        })
+        .map(CoverItem::Audiobook)
 }
 
 #[derive(Deserialize)]
 pub(crate) struct AudiobookCoverQuery {
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
-    pub(crate) path: Option<String>,
+    pub(crate) id: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct AudiobookCoverSelection {
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
-    pub(crate) path: String,
+    pub(crate) id: String,
     pub(crate) source: String,
     pub(crate) file: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct AudiobookCoverUrl {
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
-    pub(crate) path: String,
+    pub(crate) id: String,
     pub(crate) url: String,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct AudiobookCoverImageQuery {
-    pub(crate) library: Option<usize>,
-    pub(crate) folder: Option<usize>,
-    pub(crate) path: Option<String>,
+    pub(crate) id: Option<String>,
     pub(crate) source: Option<String>,
     pub(crate) file: Option<String>,
 }
@@ -1453,26 +1454,13 @@ pub(crate) async fn audiobook_cover_options(
     State(state): State<AppState>,
     Query(query): Query<AudiobookCoverQuery>,
 ) -> Response {
-    let Some(library_index) = query.library else {
+    let Some(id) = query.id.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let Some(item) = cover_item_for_id(&state, id).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(kind) = state.config.lock().ok().and_then(|config| {
-        config
-            .libraries
-            .get(library_index)
-            .map(|library| library.kind.clone())
-    }) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if crate::harbinger::is_book_library(&kind) {
-        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
-        let rel_path = relative.to_string_lossy().replace('\\', "/");
-        let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
+    if let CoverItem::Book(book) = item {
         let sidecar = crate::books::metadata::sidecar_dir(&state, &book);
         let stored = crate::audiobookshelf::scanner::images_in_dir(&sidecar)
             .into_iter()
@@ -1480,9 +1468,7 @@ pub(crate) async fn audiobook_cover_options(
                 let file = path.file_name()?.to_str()?.to_owned();
                 let resolution = crate::audiobookshelf::scanner::image_file_resolution(&path);
                 Some(cover_choice_json(
-                    library_index,
-                    query.folder,
-                    &relative,
+                    id,
                     "stored",
                     Some(&file),
                     format!("Stored: {file}"),
@@ -1500,9 +1486,7 @@ pub(crate) async fn audiobook_cover_options(
                 let file = path.file_name()?.to_str()?.to_owned();
                 let resolution = crate::audiobookshelf::scanner::image_file_resolution(&path);
                 Some(cover_choice_json(
-                    library_index,
-                    query.folder,
-                    &relative,
+                    id,
                     "folder",
                     Some(&file),
                     file.clone(),
@@ -1526,30 +1510,22 @@ pub(crate) async fn audiobook_cover_options(
             "stored": stored,
             "folder": folder_images,
             "embedded": embedded,
-            "embeddedUrl": embedded.then(|| audiobook_cover_image_url(library_index, query.folder, &relative, "embedded", None)),
+            "embeddedUrl": embedded.then(|| audiobook_cover_image_url(id, "embedded", None)),
             "embeddedResolution": embedded_resolution.map(|(width, height)| format!("{width} × {height}"))
         }))
         .into_response();
     }
-    if !crate::harbinger::is_audiobook_library(&kind) {
-        if video_cover_library_and_media(&state, library_index, query.folder, &relative)
-            .await
-            .is_none()
-        {
-            return StatusCode::NOT_FOUND.into_response();
-        }
+    // Video and photo covers are chosen by URL or upload; there are no stored
+    // or embedded choices to list.
+    let CoverItem::Audiobook(item) = item else {
         return Json(serde_json::json!({
             "stored": [],
             "embedded": false,
             "folder": []
         }))
         .into_response();
-    }
-    let Some(item) = audiobook_item_for_match(&state, library_index, query.folder, &relative).await
-    else {
-        return StatusCode::NOT_FOUND.into_response();
     };
-    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&state, library_index, &item);
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&state, 0, &item);
     let folder = item
         .path
         .parent()
@@ -1561,9 +1537,7 @@ pub(crate) async fn audiobook_cover_options(
             let file = path.file_name()?.to_str()?.to_owned();
             let resolution = crate::audiobookshelf::scanner::image_file_resolution(&path);
             Some(cover_choice_json(
-                library_index,
-                query.folder,
-                &relative,
+                id,
                 "stored",
                 Some(&file),
                 format!("Stored: {file}"),
@@ -1589,9 +1563,7 @@ pub(crate) async fn audiobook_cover_options(
             let file = path.file_name()?.to_str()?.to_owned();
             let resolution = crate::audiobookshelf::scanner::image_file_resolution(&path);
             Some(cover_choice_json(
-                library_index,
-                query.folder,
-                &relative,
+                id,
                 "folder",
                 Some(&file),
                 file.clone(),
@@ -1617,23 +1589,18 @@ pub(crate) async fn audiobook_cover_options(
         "stored": stored,
         "folder": folder_images,
         "embedded": embedded,
-        "embeddedUrl": embedded.then(|| audiobook_cover_image_url(library_index, query.folder, &relative, "embedded", None)),
+        "embeddedUrl": embedded.then(|| audiobook_cover_image_url(id, "embedded", None)),
         "embeddedResolution": embedded_resolution.map(|(width, height)| format!("{width} × {height}"))
     }))
     .into_response()
 }
 
-fn audiobook_cover_image_url(
-    library: usize,
-    folder: Option<usize>,
-    path: &std::path::Path,
-    source: &str,
-    file: Option<&str>,
-) -> String {
+/// The cover-choice image URL, addressed by the item id
+/// (@rules.harbinger.media_artwork_ids).
+fn audiobook_cover_image_url(id: &str, source: &str, file: Option<&str>) -> String {
     let mut url = format!(
-        "/web/audiobook-cover/image?library={library}&folder={}&path={}&source={source}",
-        folder.unwrap_or_default(),
-        url_encode(&path.to_string_lossy())
+        "/web/audiobook-cover/image?id={}&source={source}",
+        url_encode(id)
     );
     if let Some(file) = file {
         url.push_str("&file=");
@@ -1643,9 +1610,7 @@ fn audiobook_cover_image_url(
 }
 
 fn cover_choice_json(
-    library: usize,
-    folder: Option<usize>,
-    relative: &std::path::Path,
+    id: &str,
     source: &str,
     file: Option<&str>,
     label: String,
@@ -1657,7 +1622,7 @@ fn cover_choice_json(
     serde_json::json!({
         "file": file,
         "label": label,
-        "url": audiobook_cover_image_url(library, folder, relative, source, file),
+        "url": audiobook_cover_image_url(id, source, file),
         "width": width,
         "height": height,
         "resolution": resolution.map(|(width, height)| format!("{width} × {height}"))
@@ -1668,299 +1633,256 @@ pub(crate) async fn audiobook_cover_image(
     State(state): State<AppState>,
     Query(query): Query<AudiobookCoverImageQuery>,
 ) -> Response {
-    let Some(library_index) = query.library else {
+    let Some(id) = query.id.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let Some(item) = cover_item_for_id(&state, id).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    let kind = state.config.lock().ok().and_then(|config| {
-        config
-            .libraries
-            .get(library_index)
-            .map(|library| library.kind.clone())
-    });
-    if kind
-        .as_deref()
-        .is_some_and(crate::harbinger::is_book_library)
-    {
-        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
-        let rel_path = relative.to_string_lossy().replace('\\', "/");
-        let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let source = query.source.as_deref().unwrap_or_default();
-        let bytes = match source {
-            "embedded" => {
-                let embedded_book = book.clone();
-                tokio::task::spawn_blocking(move || {
-                    crate::books::reader::embedded_cover(&embedded_book)
-                })
-                .await
-                .ok()
-                .flatten()
-            }
-            "stored" => query.file.as_deref().and_then(|file| {
-                safe_cover_file(file).and_then(|file| {
-                    std::fs::read(crate::books::metadata::sidecar_dir(&state, &book).join(file))
-                        .ok()
-                })
-            }),
-            "folder" => query.file.as_deref().and_then(|file| {
-                safe_cover_file(file).and_then(|file| {
-                    let directory = book
-                        .path
-                        .parent()
-                        .unwrap_or_else(|| std::path::Path::new("."));
-                    std::fs::read(directory.join(file)).ok()
-                })
-            }),
-            _ => None,
-        };
-        let Some(bytes) = bytes else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) else {
-            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-        };
-        let content_type = crate::audiobookshelf::catalog::image_content_type(
-            std::path::Path::new(&format!("cover.{extension}")),
-        );
-        return image_response(content_type, bytes, 60);
+    // Video and photo covers are set by upload or URL, never served as a
+    // stored choice from this endpoint.
+    match item {
+        CoverItem::Media(_) => return StatusCode::NOT_FOUND.into_response(),
+        CoverItem::Book(book) => {
+            let source = query.source.as_deref().unwrap_or_default();
+            let bytes = match source {
+                "embedded" => {
+                    let embedded_book = book.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::books::reader::embedded_cover(&embedded_book)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                "stored" => query.file.as_deref().and_then(|file| {
+                    safe_cover_file(file).and_then(|file| {
+                        std::fs::read(crate::books::metadata::sidecar_dir(&state, &book).join(file))
+                            .ok()
+                    })
+                }),
+                "folder" => query.file.as_deref().and_then(|file| {
+                    safe_cover_file(file).and_then(|file| {
+                        let directory = book
+                            .path
+                            .parent()
+                            .unwrap_or_else(|| std::path::Path::new("."));
+                        std::fs::read(directory.join(file)).ok()
+                    })
+                }),
+                _ => None,
+            };
+            let Some(bytes) = bytes else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) else {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            };
+            let content_type = crate::audiobookshelf::catalog::image_content_type(
+                std::path::Path::new(&format!("cover.{extension}")),
+            );
+            image_response(content_type, bytes, 60)
+        }
+        CoverItem::Audiobook(item) => {
+            let source = query.source.as_deref().unwrap_or_default();
+            let selected = match source {
+                "embedded" => item
+                    .audio_files
+                    .first()
+                    .and_then(|file| crate::audiobookshelf::scanner::embedded_cover(&file.path))
+                    .map(|(bytes, extension)| {
+                        (
+                            bytes,
+                            crate::audiobookshelf::catalog::image_content_type(
+                                std::path::Path::new(&format!("cover.{extension}")),
+                            ),
+                        )
+                    }),
+                "stored" => query.file.as_deref().and_then(|file| {
+                    safe_cover_file(file).and_then(|file| {
+                        let path =
+                            crate::audiobookshelf::catalog::item_sidecar_dir(&state, 0, &item)
+                                .join(file);
+                        std::fs::read(&path).ok().map(|bytes| {
+                            (
+                                bytes,
+                                crate::audiobookshelf::catalog::image_content_type(&path),
+                            )
+                        })
+                    })
+                }),
+                "folder" => query.file.as_deref().and_then(|file| {
+                    safe_cover_file(file).and_then(|file| {
+                        let directory = item
+                            .path
+                            .parent()
+                            .filter(|_| item.is_file)
+                            .unwrap_or(&item.path);
+                        let path = directory.join(file);
+                        std::fs::read(&path).ok().map(|bytes| {
+                            (
+                                bytes,
+                                crate::audiobookshelf::catalog::image_content_type(&path),
+                            )
+                        })
+                    })
+                }),
+                _ => None,
+            };
+            let Some((bytes, content_type)) = selected else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            (
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
     }
-    let Some(item) = audiobook_item_for_match(&state, library_index, query.folder, &relative).await
-    else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let source = query.source.as_deref().unwrap_or_default();
-    let selected = match source {
-        "embedded" => item
-            .audio_files
-            .first()
-            .and_then(|file| crate::audiobookshelf::scanner::embedded_cover(&file.path))
-            .map(|(bytes, extension)| {
-                (
-                    bytes,
-                    crate::audiobookshelf::catalog::image_content_type(std::path::Path::new(
-                        &format!("cover.{extension}"),
-                    )),
-                )
-            }),
-        "stored" => query.file.as_deref().and_then(|file| {
-            safe_cover_file(file).and_then(|file| {
-                let path =
-                    crate::audiobookshelf::catalog::item_sidecar_dir(&state, library_index, &item)
-                        .join(file);
-                std::fs::read(&path).ok().map(|bytes| {
-                    (
-                        bytes,
-                        crate::audiobookshelf::catalog::image_content_type(&path),
-                    )
-                })
-            })
-        }),
-        "folder" => query.file.as_deref().and_then(|file| {
-            safe_cover_file(file).and_then(|file| {
-                let directory = item
-                    .path
-                    .parent()
-                    .filter(|_| item.is_file)
-                    .unwrap_or(&item.path);
-                let path = directory.join(file);
-                std::fs::read(&path).ok().map(|bytes| {
-                    (
-                        bytes,
-                        crate::audiobookshelf::catalog::image_content_type(&path),
-                    )
-                })
-            })
-        }),
-        _ => None,
-    };
-    let Some((bytes, content_type)) = selected else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    (
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        bytes,
-    )
-        .into_response()
 }
 
 pub(crate) async fn select_audiobook_cover(
     State(state): State<AppState>,
     Json(selection): Json<AudiobookCoverSelection>,
 ) -> Response {
-    let Some(library_index) = selection.library else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(relative) = clean_relative_path(&selection.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let kind = state.config.lock().ok().and_then(|config| {
-        config
-            .libraries
-            .get(library_index)
-            .map(|library| library.kind.clone())
-    });
-    if kind
-        .as_deref()
-        .is_some_and(crate::harbinger::is_book_library)
-    {
-        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
-        let rel_path = relative.to_string_lossy().replace('\\', "/");
-        let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let bytes = match selection.source.as_str() {
-            "embedded" => {
-                let embedded_book = book.clone();
-                tokio::task::spawn_blocking(move || {
-                    crate::books::reader::embedded_cover(&embedded_book)
-                })
-                .await
-                .ok()
-                .flatten()
-            }
-            "stored" => selection.file.as_deref().and_then(|file| {
-                safe_cover_file(file).and_then(|file| {
-                    std::fs::read(crate::books::metadata::sidecar_dir(&state, &book).join(file))
-                        .ok()
-                })
-            }),
-            "folder" => selection.file.as_deref().and_then(|file| {
-                safe_cover_file(file).and_then(|file| {
-                    let directory = book
-                        .path
-                        .parent()
-                        .unwrap_or_else(|| std::path::Path::new("."));
-                    std::fs::read(directory.join(file)).ok()
-                })
-            }),
-            _ => None,
-        };
-        let Some(bytes) = bytes else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        if crate::books::metadata::store_cover(&state, &book, &bytes).is_none() {
-            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-        }
-        crate::books::catalog::invalidate_cache();
-        crate::books::catalog::refresh_in_background(state.clone());
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    let Some(item) =
-        audiobook_item_for_match(&state, library_index, selection.folder, &relative).await
-    else {
+    let Some(item) = cover_item_for_id(&state, &selection.id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let bytes = match selection.source.as_str() {
-        "embedded" => item
-            .audio_files
-            .first()
-            .and_then(|file| crate::audiobookshelf::scanner::embedded_cover(&file.path))
-            .map(|(bytes, _)| bytes),
-        "stored" => selection.file.as_deref().and_then(|file| {
-            safe_cover_file(file).and_then(|file| {
-                let path =
-                    crate::audiobookshelf::catalog::item_sidecar_dir(&state, library_index, &item)
-                        .join(file);
-                std::fs::read(&path).ok()
-            })
-        }),
-        "folder" => selection.file.as_deref().and_then(|file| {
-            safe_cover_file(file).and_then(|file| {
-                let directory = item
-                    .path
-                    .parent()
-                    .filter(|_| item.is_file)
-                    .unwrap_or(&item.path);
-                std::fs::read(directory.join(file)).ok()
-            })
-        }),
-        _ => None,
-    };
-    let Some(bytes) = bytes else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) else {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-    };
-    let store = crate::audiobookshelf::catalog::item_sidecar_dir(&state, library_index, &item);
-    let Some(cover) = crate::audiobookshelf::catalog::write_cover_file(&store, &bytes, extension)
-    else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    crate::audiobookshelf::catalog::store_cover_reference(&store, &cover);
-    crate::audiobookshelf::catalog::invalidate_cache();
-    StatusCode::NO_CONTENT.into_response()
+    match item {
+        // Video and photo covers are set by upload or URL; there is no
+        // stored choice to select for them.
+        CoverItem::Media(_) => StatusCode::NOT_FOUND.into_response(),
+        CoverItem::Book(book) => {
+            let bytes = match selection.source.as_str() {
+                "embedded" => {
+                    let embedded_book = book.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::books::reader::embedded_cover(&embedded_book)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                "stored" => selection.file.as_deref().and_then(|file| {
+                    safe_cover_file(file).and_then(|file| {
+                        std::fs::read(crate::books::metadata::sidecar_dir(&state, &book).join(file))
+                            .ok()
+                    })
+                }),
+                "folder" => selection.file.as_deref().and_then(|file| {
+                    safe_cover_file(file).and_then(|file| {
+                        let directory = book
+                            .path
+                            .parent()
+                            .unwrap_or_else(|| std::path::Path::new("."));
+                        std::fs::read(directory.join(file)).ok()
+                    })
+                }),
+                _ => None,
+            };
+            let Some(bytes) = bytes else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            if crate::books::metadata::store_cover(&state, &book, &bytes).is_none() {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            }
+            crate::books::catalog::invalidate_cache();
+            crate::books::catalog::refresh_in_background(state.clone());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        CoverItem::Audiobook(item) => {
+            let bytes = match selection.source.as_str() {
+                "embedded" => item
+                    .audio_files
+                    .first()
+                    .and_then(|file| crate::audiobookshelf::scanner::embedded_cover(&file.path))
+                    .map(|(bytes, _)| bytes),
+                "stored" => selection.file.as_deref().and_then(|file| {
+                    safe_cover_file(file).and_then(|file| {
+                        let path =
+                            crate::audiobookshelf::catalog::item_sidecar_dir(&state, 0, &item)
+                                .join(file);
+                        std::fs::read(&path).ok()
+                    })
+                }),
+                "folder" => selection.file.as_deref().and_then(|file| {
+                    safe_cover_file(file).and_then(|file| {
+                        let directory = item
+                            .path
+                            .parent()
+                            .filter(|_| item.is_file)
+                            .unwrap_or(&item.path);
+                        std::fs::read(directory.join(file)).ok()
+                    })
+                }),
+                _ => None,
+            };
+            let Some(bytes) = bytes else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) else {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            };
+            let store = crate::audiobookshelf::catalog::item_sidecar_dir(&state, 0, &item);
+            let Some(cover) = crate::audiobookshelf::catalog::write_cover_file(&store, &bytes, extension)
+            else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            crate::audiobookshelf::catalog::store_cover_reference(&store, &cover);
+            crate::audiobookshelf::catalog::invalidate_cache();
+            StatusCode::NO_CONTENT.into_response()
+        }
+    }
 }
 
 pub(crate) async fn set_audiobook_cover_url(
     State(state): State<AppState>,
     Json(request): Json<AudiobookCoverUrl>,
 ) -> Response {
-    let Some(library_index) = request.library else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(relative) = clean_relative_path(&request.path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(kind) = state.config.lock().ok().and_then(|config| {
-        config
-            .libraries
-            .get(library_index)
-            .map(|library| library.kind.clone())
-    }) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if crate::harbinger::is_book_library(&kind) {
-        let catalog = crate::books::catalog::Catalog::load_async(&state).await;
-        let rel_path = relative.to_string_lossy().replace('\\', "/");
-        let Some(book) = catalog.find(library_index, &rel_path).cloned() else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let bytes = match download_cover_image(&request.url).await {
-            Ok(bytes) => bytes,
-            Err(response) => return response,
-        };
-        if crate::books::metadata::store_cover(&state, &book, &bytes).is_none() {
-            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-        }
-        crate::books::catalog::invalidate_cache();
-        crate::books::catalog::refresh_in_background(state.clone());
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    if !crate::harbinger::is_audiobook_library(&kind) {
-        let bytes = match download_cover_image(&request.url).await {
-            Ok(bytes) => bytes,
-            Err(response) => return response,
-        };
-        return save_video_cover(&state, library_index, request.folder, &relative, &bytes).await;
-    }
-    let Some(item) =
-        audiobook_item_for_match(&state, library_index, request.folder, &relative).await
-    else {
+    let Some(item) = cover_item_for_id(&state, &request.id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let bytes = match download_cover_image(&request.url).await {
-        Ok(bytes) => bytes,
-        Err(response) => return response,
-    };
-    let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) else {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-    };
-    let store = crate::audiobookshelf::catalog::item_sidecar_dir(&state, library_index, &item);
-    let Some(cover) = crate::audiobookshelf::catalog::write_cover_file(&store, &bytes, extension)
-    else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    crate::audiobookshelf::catalog::store_cover_reference(&store, &cover);
-    crate::audiobookshelf::catalog::invalidate_cache();
-    StatusCode::NO_CONTENT.into_response()
+    match item {
+        CoverItem::Book(book) => {
+            let bytes = match download_cover_image(&request.url).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
+            if crate::books::metadata::store_cover(&state, &book, &bytes).is_none() {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            }
+            crate::books::catalog::invalidate_cache();
+            crate::books::catalog::refresh_in_background(state.clone());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        CoverItem::Media(media) => {
+            let bytes = match download_cover_image(&request.url).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
+            save_video_cover(&state, &media, &bytes).await
+        }
+        CoverItem::Audiobook(item) => {
+            let bytes = match download_cover_image(&request.url).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
+            let Some(extension) = crate::audiobookshelf::scanner::image_extension(&bytes) else {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            };
+            let store = crate::audiobookshelf::catalog::item_sidecar_dir(&state, 0, &item);
+            let Some(cover) = crate::audiobookshelf::catalog::write_cover_file(&store, &bytes, extension)
+            else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            crate::audiobookshelf::catalog::store_cover_reference(&store, &cover);
+            crate::audiobookshelf::catalog::invalidate_cache();
+            StatusCode::NO_CONTENT.into_response()
+        }
+    }
 }
 
 fn safe_cover_file(name: &str) -> Option<&str> {
@@ -1999,24 +1921,6 @@ async fn download_cover_image(url: &str) -> Result<Vec<u8>, Response> {
         )
             .into_response()),
     }
-}
-
-async fn video_cover_library_and_media(
-    state: &AppState,
-    library_index: usize,
-    folder: Option<usize>,
-    relative: &std::path::Path,
-) -> Option<(ConfigLibrary, Media)> {
-    let library = state
-        .config
-        .lock()
-        .ok()?
-        .libraries
-        .get(library_index)?
-        .clone();
-    let root = selected_library_folder_root(state, Some(library_index), folder);
-    let media = web_media_for_relative(state, &root, relative).await?;
-    Some((library, media))
 }
 
 fn video_cover_directory(
@@ -2105,19 +2009,14 @@ async fn normalize_video_cover_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(output.stdout)
 }
 
-async fn save_video_cover(
-    state: &AppState,
-    library_index: usize,
-    folder: Option<usize>,
-    relative: &std::path::Path,
-    bytes: &[u8],
-) -> Response {
+/// Save an uploaded/downloaded cover for a video, photo, or other media item.
+/// The item is addressed by its own id (resolved before this call), never by
+/// library index and filesystem path (@rules.harbinger.media_artwork_ids).
+async fn save_video_cover(state: &AppState, media: &Media, bytes: &[u8]) -> Response {
     if crate::audiobookshelf::scanner::image_extension(bytes).is_none() {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    let Some((library, media)) =
-        video_cover_library_and_media(state, library_index, folder, relative).await
-    else {
+    let Some((library_key, library)) = media_library(state, media) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if crate::harbinger::is_audiobook_library(&library.kind) {
@@ -2126,7 +2025,7 @@ async fn save_video_cover(
     let Some(jpeg) = normalize_video_cover_jpeg(bytes).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let Some(directory) = video_cover_directory(state, library_index, &library, &media) else {
+    let Some(directory) = video_cover_directory(state, library_key - 1, &library, media) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if tokio::fs::create_dir_all(&directory).await.is_err() {
@@ -2148,8 +2047,8 @@ async fn save_video_cover(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     info!(
-        path = %relative.display(),
-        library = library_index,
+        id = %media.id,
+        library = library_key,
         "Video cover image saved"
     );
     StatusCode::NO_CONTENT.into_response()
@@ -5247,6 +5146,11 @@ async fn web_client(
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
     let mut missing_media_id = false;
+    // True when the item selection came from an `?id=` rewrite. Photos are
+    // addressed by item id only; a URL `play`/`episode` path that selects an
+    // image file directly is a legacy path-based item address and is rejected
+    // (@rules.harbinger.media_artwork_ids).
+    let mut id_resolved_selection = false;
     if let Some(id) = query.id.clone() {
         if let Some((library_index, folder_index, root, media)) = media_for_item_id(&s, &id) {
             let Ok(relative) = media.path.strip_prefix(&root) else {
@@ -5283,6 +5187,7 @@ async fn web_client(
                     .replace('\\', "/");
                 query.path = Some(parent);
                 query.play = Some(play);
+                id_resolved_selection = true;
             }
             query.id = None;
             query.view = None;
@@ -5454,7 +5359,18 @@ async fn web_client(
                 if path.is_file()
                     && (web_media_type(&path).is_some()
                         || (library_kind.as_deref() == Some("images")
-                            && crate::harbinger::images::image_media_type(&path).is_some())) => {}
+                            && crate::harbinger::images::image_media_type(&path).is_some())) =>
+            {
+                // A photo is addressed by its item id, never by a URL path
+                // (@rules.harbinger.media_artwork_ids). Only the `?id=`
+                // rewrite may select an image file in an images library.
+                if !id_resolved_selection
+                    && library_kind.as_deref() == Some("images")
+                    && crate::harbinger::images::image_media_type(&path).is_some()
+                {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+            }
             _ => return StatusCode::NOT_FOUND.into_response(),
         }
     }
@@ -6111,53 +6027,23 @@ async fn web_client(
                             });
                             author_ok && series_ok && genre_ok
                         });
-                        let series_order = query
-                            .series
-                            .as_deref()
-                            .filter(|series| !series.trim().is_empty());
-                        if series_order.is_some()
-                            && sort_mode == crate::harbinger::library_sort::LibrarySort::Title
-                        {
-                            items.sort_by(|left, right| {
-                                let left_sequence = audiobook_series_sequence(
-                                    left,
-                                    series_order.unwrap_or_default(),
-                                );
-                                let right_sequence = audiobook_series_sequence(
-                                    right,
-                                    series_order.unwrap_or_default(),
-                                );
-                                crate::harbinger::library_sort::compare_series(
-                                    left_sequence,
-                                    right_sequence,
+                        crate::harbinger::library_sort::sort_series_grid(
+                            &mut items,
+                            query.series.as_deref(),
+                            sort_mode,
+                            |item, series| audiobook_series_sequence(item, series),
+                            |item| {
+                                crate::harbinger::library_sort::LibrarySortKey::new(
+                                    &item.title,
+                                    Some(&item.author),
+                                    item.added_ms,
+                                    Some(item.metadata.published_year.as_str()),
+                                    saved_progress
+                                        .get(&item.id)
+                                        .is_some_and(|progress| progress.2),
                                 )
-                                .then_with(|| {
-                                    crate::harbinger::web_title_sort_key(&left.title)
-                                        .cmp(&crate::harbinger::web_title_sort_key(&right.title))
-                                        .then_with(|| {
-                                            crate::books::catalog::author_key(&left.author).cmp(
-                                                &crate::books::catalog::author_key(&right.author),
-                                            )
-                                        })
-                                })
-                            });
-                        } else {
-                            crate::harbinger::library_sort::sort_items(
-                                &mut items,
-                                sort_mode,
-                                |item| {
-                                    crate::harbinger::library_sort::LibrarySortKey::new(
-                                        &item.title,
-                                        Some(&item.author),
-                                        item.added_ms,
-                                        Some(item.metadata.published_year.as_str()),
-                                        saved_progress
-                                            .get(&item.id)
-                                            .is_some_and(|progress| progress.2),
-                                    )
-                                },
-                            );
-                        }
+                            },
+                        );
                         let (range, more) = library_page_bounds(items.len(), library_offset);
                         library_has_more = more;
                         for item in &items[range] {
@@ -11834,9 +11720,7 @@ const chooseBookCover = async (source, file) => {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      library: Number(bookCoverDialog.dataset.library),
-      folder: Number(bookCoverDialog.dataset.folder || 0),
-      path: bookCoverDialog.dataset.path,
+      id: bookCoverDialog.dataset.itemId,
       source,
       file
     })
@@ -11879,12 +11763,11 @@ const addCoverChoices = (container, choices, source) => {
 const openBookCoverDialog = async trigger => {
   if (!bookCoverDialog) return;
   const scope = trigger.closest(".media-card") || trigger.closest(".audiobook-detail") || trigger.closest(".overview-page");
-  const library = scope?.dataset.library || trigger.dataset.library;
-  const path = scope?.dataset.mediaPath || scope?.dataset.path || trigger.dataset.path;
-  if (!library || !path) return;
-  bookCoverDialog.dataset.library = library;
-  bookCoverDialog.dataset.folder = scope?.dataset.folder || "0";
-  bookCoverDialog.dataset.path = path;
+  // The cover flow addresses the item by its id, never by library index and
+  // filesystem path (@rules.harbinger.media_artwork_ids).
+  const itemId = scope?.dataset.itemId || scope?.dataset.mediaId || trigger.dataset.itemId || "";
+  if (!itemId) return;
+  bookCoverDialog.dataset.itemId = itemId;
   const isBook = Boolean(
     trigger.closest(".media-card-book")
     || trigger.closest(".audiobook-detail")
@@ -11901,7 +11784,7 @@ const openBookCoverDialog = async trigger => {
   bookCoverStatus.textContent = "Loading cover choices…";
   bookCoverDialog.showModal();
   try {
-    const params = new URLSearchParams({ library, folder: bookCoverDialog.dataset.folder, path });
+    const params = new URLSearchParams({ id: itemId });
     const response = await fetch(`/web/audiobook-cover/options?${params}`, { cache: "no-store" });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || "Could not load cover choices.");
@@ -11933,9 +11816,7 @@ const saveBookCoverUrl = async () => {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        library: Number(bookCoverDialog.dataset.library),
-        folder: Number(bookCoverDialog.dataset.folder || 0),
-        path: bookCoverDialog.dataset.path,
+        id: bookCoverDialog.dataset.itemId,
         url
       })
     });
@@ -11952,7 +11833,7 @@ const uploadBookCover = async file => {
   bookCoverStatus.textContent = "Saving cover…";
   try {
     const response = await fetch(
-      `/web/audiobook-cover?library=${encodeURIComponent(bookCoverDialog.dataset.library)}&folder=${encodeURIComponent(bookCoverDialog.dataset.folder || "0")}&path=${encodeURIComponent(bookCoverDialog.dataset.path)}`,
+      `/web/audiobook-cover?id=${encodeURIComponent(bookCoverDialog.dataset.itemId)}`,
       { method: "POST", headers: { "content-type": file.type || "application/octet-stream" }, body: await file.arrayBuffer() }
     );
     if (!response.ok) throw new Error("Could not save that cover.");
@@ -12674,7 +12555,9 @@ fn audiobook_media_card(
         cover_url.as_deref(),
         Some(&item.id),
         false,
-        None,
+        // The card addresses its item by id so the cover flow and every
+        // player request never fall back to a path (@rules.harbinger.media_artwork_ids).
+        Some(&item.id),
         related,
         false,
     )
@@ -15650,7 +15533,9 @@ async fn api_web_book_grid(
             true
         })
         .collect();
-    crate::harbinger::library_sort::sort_items(&mut works, sort_mode, |editions| {
+    crate::harbinger::library_sort::sort_series_grid(&mut works, series, sort_mode, |editions, series| {
+        crate::books::api::series_sequence(editions, series)
+    }, |editions| {
         let book = crate::books::api::display_edition(editions);
         let reading = crate::books::api::work_progress(&progress, editions);
         crate::harbinger::library_sort::LibrarySortKey::new(
@@ -15738,7 +15623,9 @@ async fn api_web_audiobook_grid(
             author_ok && series_ok && genre_ok
         })
         .collect();
-    crate::harbinger::library_sort::sort_items(&mut items, sort_mode, |item| {
+    crate::harbinger::library_sort::sort_series_grid(&mut items, series, sort_mode, |item, series| {
+        audiobook_series_sequence(item, series)
+    }, |item| {
         let title = item
             .metadata
             .title

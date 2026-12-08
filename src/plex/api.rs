@@ -4767,7 +4767,7 @@ pub(crate) async fn plex_create_marker(
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         };
-    if let Err(error) = export_marker_sidecar(&state, &media, &db, None) {
+    if let Err(error) = export_marker_record(&state, &media, &db, None) {
         warn!(%error, "could not export marker sidecar");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -4816,7 +4816,7 @@ pub(crate) async fn plex_edit_marker(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    if let Err(error) = export_marker_sidecar(&state, &media, &db, None) {
+    if let Err(error) = export_marker_record(&state, &media, &db, None) {
         warn!(%error, "could not export marker sidecar");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -4844,7 +4844,7 @@ pub(crate) async fn plex_delete_marker(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    if let Err(error) = export_marker_sidecar(&state, &media, &db, None) {
+    if let Err(error) = export_marker_record(&state, &media, &db, None) {
         warn!(%error, "could not export marker sidecar");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -4867,7 +4867,7 @@ pub(crate) async fn plex_delete_section_markers(
     let prefix = format!("{section}-");
     let media = media_snapshot(&state);
     for item in media.iter().filter(|item| item.id.starts_with(&prefix)) {
-        if let Err(error) = export_marker_sidecar(&state, item, &db, None) {
+        if let Err(error) = export_marker_record(&state, item, &db, None) {
             warn!(
                 path = %item.path.display(),
                 %error,

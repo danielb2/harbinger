@@ -1862,7 +1862,9 @@ async fn other_video_cover_upload_overrides_artwork() {
     let response = send(
         &fixture.app,
         Method::POST,
-        "/web/audiobook-cover?library=0&path=Demo.mkv",
+        // The cover flow addresses the item by id, never by path
+        // (@rules.harbinger.media_artwork_ids).
+        "/web/audiobook-cover?id=1-1",
         Body::from(cover.to_vec()),
     )
     .await;
@@ -1904,7 +1906,7 @@ async fn other_video_cover_upload_respects_config_storage_mode() {
     let response = send(
         &fixture.app,
         Method::POST,
-        "/web/audiobook-cover?library=0&path=Demo.mkv",
+        "/web/audiobook-cover?id=1-1",
         Body::from(cover.to_vec()),
     )
     .await;
@@ -4393,7 +4395,7 @@ async fn web_audiobook_cover_upload_replaces_the_card_cover() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/web/audiobook-cover?library=0&folder=0&path=Author%20One%2FBook%20One")
+                .uri(format!("/web/audiobook-cover?id={item_id}"))
                 .header(header::CONTENT_TYPE, "image/jpeg")
                 .body(Body::from(upload.clone()))
                 .unwrap(),
@@ -4445,7 +4447,7 @@ async fn web_audiobook_cover_upload_replaces_the_card_cover() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/web/audiobook-cover?library=0&folder=0&path=Author%20One%2FBook%20One")
+                .uri(format!("/web/audiobook-cover?id={item_id}"))
                 .header(header::CONTENT_TYPE, "text/plain")
                 .body(Body::from("not an image"))
                 .unwrap(),
@@ -4465,10 +4467,15 @@ async fn web_audiobook_cover_options_and_select_folder_image() {
         .join("Author One")
         .join("Book One");
     std::fs::write(book_dir.join("cover.png"), b"\x89PNG\r\n\x1a\ncover-bytes").unwrap();
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/audiobook-cover/options?library=0&folder=0&path=Author%20One%2FBook%20One",
+        &format!("/web/audiobook-cover/options?id={item_id}"),
         Body::empty(),
     )
     .await;
@@ -4491,9 +4498,7 @@ async fn web_audiobook_cover_options_and_select_folder_image() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "library": 0,
-                        "folder": 0,
-                        "path": "Author One/Book One",
+                        "id": item_id,
                         "source": "folder",
                         "file": "cover.png"
                     })
@@ -4547,6 +4552,11 @@ async fn web_audiobook_cover_upload_respects_config_storage_mode() {
     let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-cover-config");
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
     let upload = b"\x89PNG\r\n\x1a\nuploaded-cover".to_vec();
     let response = fixture
         .app
@@ -4554,7 +4564,7 @@ async fn web_audiobook_cover_upload_respects_config_storage_mode() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/web/audiobook-cover?library=0&folder=0&path=Author%20One%2FBook%20One")
+                .uri(format!("/web/audiobook-cover?id={item_id}"))
                 .header(header::CONTENT_TYPE, "image/png")
                 .body(Body::from(upload.clone()))
                 .unwrap(),
@@ -12376,7 +12386,7 @@ async fn marker_routes_create_edit_delete_and_project_markers() {
 }
 
 #[tokio::test]
-async fn marker_routes_write_sidecars_and_sync_restores_markers() {
+async fn marker_routes_write_records_and_sync_restores_markers() {
     let fixture = fixture();
     let create = send(
         &fixture.app,
@@ -12387,14 +12397,20 @@ async fn marker_routes_write_sidecars_and_sync_restores_markers() {
     .await;
     assert_eq!(create.status(), StatusCode::OK);
 
-    let sidecar_path = fixture.root.join("media/.hbgr/skip_markers.json");
-    let sidecar: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
-    assert_eq!(sidecar["version"], 1);
-    let entry = &sidecar["items"]["Demo.mkv"];
-    assert_eq!(entry["markers"][0]["type"], "intro");
-    assert_eq!(entry["markers"][0]["startTimeOffset"], 5_000);
-    assert_eq!(entry["markers"][0]["endTimeOffset"], 45_000);
+    // The marker record lives inside the item's id-keyed object directory,
+    // never in a shared path-keyed sidecar.
+    let record_path = fixture
+        .root
+        .join(format!(
+            "media/.hbgr/objects/{}/markers.json",
+            crate::media_store::short_id("1-1")
+        ));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(record["version"], 1);
+    assert_eq!(record["markers"][0]["type"], "intro");
+    assert_eq!(record["markers"][0]["startTimeOffset"], 5_000);
+    assert_eq!(record["markers"][0]["endTimeOffset"], 45_000);
 
     {
         let db = fixture.db.lock().unwrap();
@@ -12412,7 +12428,7 @@ async fn marker_routes_write_sidecars_and_sync_restores_markers() {
 }
 
 #[tokio::test]
-async fn marker_sync_skips_unchanged_sidecars() {
+async fn marker_sync_skips_unchanged_records() {
     let fixture = fixture();
     let create = send(
         &fixture.app,
@@ -12422,7 +12438,12 @@ async fn marker_sync_skips_unchanged_sidecars() {
     )
     .await;
     assert_eq!(create.status(), StatusCode::OK);
-    let sidecar_path = fixture.root.join("media/.hbgr/skip_markers.json");
+    let record_path = fixture
+        .root
+        .join(format!(
+            "media/.hbgr/objects/{}/markers.json",
+            crate::media_store::short_id("1-1")
+        ));
     let media = fixture.state.media.read().unwrap().as_ref().clone();
 
     sync_marker_sidecars(&fixture.state, &media);
@@ -12430,17 +12451,27 @@ async fn marker_sync_skips_unchanged_sidecars() {
         let db = fixture.db.lock().unwrap();
         db.execute("DELETE FROM media_markers", []).unwrap();
     }
+    // An unchanged record file is skipped, so the emptied database stays empty.
     sync_marker_sidecars(&fixture.state, &media);
     {
         let db = fixture.db.lock().unwrap();
         assert!(markers::markers_for_media(&db, "1-1").unwrap().is_empty());
     }
 
-    let entry: markers::MarkerSidecarEntry = serde_json::from_value(serde_json::json!({
-        "markers": [{ "type": "intro", "startTimeOffset": 7_000, "endTimeOffset": 45_000 }]
-    }))
-    .unwrap();
-    markers::write_marker_sidecar_entry(&sidecar_path, "Demo.mkv", Some(&entry)).unwrap();
+    let record = markers::MarkerRecord {
+        version: markers::MARKER_RECORD_VERSION,
+        markers: vec![markers::PortableMarker {
+            kind: markers::MarkerKind::Intro,
+            start_ms: 7_000,
+            end_ms: 45_000,
+            final_marker: false,
+            source: "detected".to_owned(),
+            media_fingerprint: String::new(),
+            group_fingerprint: String::new(),
+        }],
+        fingerprints: Default::default(),
+    };
+    markers::write_marker_record(&record_path, &record).unwrap();
     sync_marker_sidecars(&fixture.state, &media);
 
     let db = fixture.db.lock().unwrap();
@@ -12450,7 +12481,7 @@ async fn marker_sync_skips_unchanged_sidecars() {
 }
 
 #[test]
-fn config_storage_writes_marker_sidecar_only_to_config() {
+fn config_storage_writes_marker_record_only_to_config() {
     let fixture = fixture();
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
     {
@@ -12468,17 +12499,20 @@ fn config_storage_writes_marker_sidecar_only_to_config() {
     let media = fixture.state.media.read().unwrap().as_ref().clone();
     sync_marker_sidecars(&fixture.state, &media);
 
-    let config_sidecar = fixture.root.join("config/data/skip_markers.json");
-    assert!(config_sidecar.is_file());
-    let sidecar: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&config_sidecar).unwrap()).unwrap();
-    assert_eq!(
-        sidecar["items"]["1/Demo.mkv"]["markers"][0]["type"],
-        "intro"
-    );
+    let id = crate::media_store::short_id("1-1");
+    let record_path = fixture
+        .root
+        .join(format!("config/data/{}/{id}/markers.json", crate::media_store::shard(&id)));
+    assert!(record_path.is_file());
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(record["markers"][0]["type"], "intro");
 
-    let media_sidecar = fixture.root.join("media/.hbgr/skip_markers.json");
-    assert!(!media_sidecar.exists());
+    // Config mode never writes into the media folder.
+    assert!(!fixture
+        .root
+        .join(format!("media/.hbgr/objects/{id}/markers.json"))
+        .exists());
 }
 
 #[test]
@@ -12500,33 +12534,204 @@ fn config_storage_detection_export_writes_only_to_config() {
     let media = fixture.state.media.read().unwrap()[0].clone();
     {
         let db = fixture.db.lock().unwrap();
-        super::export_marker_sidecar(&fixture.state, &media, &db, None).unwrap();
+        super::export_marker_record(&fixture.state, &media, &db, None).unwrap();
     }
 
-    assert!(fixture.root.join("config/data/skip_markers.json").is_file());
-    assert!(!fixture.root.join("media/.hbgr/skip_markers.json").exists());
+    let id = crate::media_store::short_id("1-1");
+    assert!(fixture
+        .root
+        .join(format!("config/data/{}/{id}/markers.json", crate::media_store::shard(&id)))
+        .is_file());
+    assert!(!fixture
+        .root
+        .join(format!("media/.hbgr/objects/{id}/markers.json"))
+        .exists());
 }
 
 #[test]
-fn config_storage_reads_existing_media_markers_without_writing_to_media() {
+fn config_storage_reads_existing_media_record_without_writing_to_media() {
     let fixture = fixture();
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
-    let media_sidecar = fixture.root.join("media/.hbgr/skip_markers.json");
-    let entry: markers::MarkerSidecarEntry = serde_json::from_value(serde_json::json!({
-        "markers": [{ "type": "intro", "startTimeOffset": 5_000, "endTimeOffset": 45_000 }]
-    }))
-    .unwrap();
-    markers::write_marker_sidecar_entry(&media_sidecar, "Demo.mkv", Some(&entry)).unwrap();
-    let before = std::fs::read(&media_sidecar).unwrap();
+    // A media-folder record (from media mode or a copied media folder) is a
+    // read-only fallback: config mode imports it but never rewrites it.
+    let id = crate::media_store::short_id("1-1");
+    let media_record = fixture
+        .root
+        .join(format!("media/.hbgr/objects/{id}/markers.json"));
+    let record = markers::MarkerRecord {
+        version: markers::MARKER_RECORD_VERSION,
+        markers: vec![markers::PortableMarker {
+            kind: markers::MarkerKind::Intro,
+            start_ms: 5_000,
+            end_ms: 45_000,
+            final_marker: false,
+            source: "detected".to_owned(),
+            media_fingerprint: String::new(),
+            group_fingerprint: String::new(),
+        }],
+        fingerprints: Default::default(),
+    };
+    markers::write_marker_record(&media_record, &record).unwrap();
+    let before = std::fs::read(&media_record).unwrap();
 
     let media = fixture.state.media.read().unwrap().as_ref().clone();
     sync_marker_sidecars(&fixture.state, &media);
 
-    assert_eq!(std::fs::read(&media_sidecar).unwrap(), before);
+    assert_eq!(std::fs::read(&media_record).unwrap(), before);
     let db = fixture.db.lock().unwrap();
     let restored = markers::markers_for_media(&db, "1-1").unwrap();
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].start_ms, 5_000);
+}
+
+#[test]
+fn legacy_media_sidecar_migrates_into_item_record_and_is_removed() {
+    let fixture = fixture();
+    let media = fixture.state.media.read().unwrap().as_ref().clone();
+    // The legacy path-keyed sidecar, as older builds wrote it.
+    let legacy_path = fixture.root.join("media/.hbgr/skip_markers.json");
+    let entry = markers::MarkerSidecarEntry {
+        markers: vec![markers::PortableMarker {
+            kind: markers::MarkerKind::Intro,
+            start_ms: 5_000,
+            end_ms: 45_000,
+            final_marker: false,
+            source: "detected".to_owned(),
+            media_fingerprint: String::new(),
+            group_fingerprint: String::new(),
+        }],
+        fingerprints: Default::default(),
+    };
+    let mut items = std::collections::BTreeMap::new();
+    items.insert("Demo.mkv".to_owned(), entry);
+    markers::write_marker_sidecar_snapshot(
+        &legacy_path,
+        &markers::MarkerSidecar {
+            version: markers::MARKER_SIDECAR_VERSION,
+            items,
+        },
+    )
+    .unwrap();
+
+    super::migrate_legacy_marker_sidecars(&fixture.state, 1, &media);
+
+    let record_path = fixture
+        .root
+        .join(format!(
+            "media/.hbgr/objects/{}/markers.json",
+            crate::media_store::short_id("1-1")
+        ));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(record["markers"][0]["type"], "intro");
+    assert_eq!(record["markers"][0]["startTimeOffset"], 5_000);
+    // The legacy file is gone and the migration is flagged complete.
+    assert!(!legacy_path.exists());
+    {
+        let db = fixture.db.lock().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM marker_migration WHERE key = 'library:1'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    // The imported record feeds the live store through the regular sync.
+    {
+        let db = fixture.db.lock().unwrap();
+        db.execute("DELETE FROM media_markers", []).unwrap();
+    }
+    sync_marker_sidecars(&fixture.state, &media);
+    let db = fixture.db.lock().unwrap();
+    assert_eq!(markers::markers_for_media(&db, "1-1").unwrap().len(), 1);
+}
+
+#[test]
+fn legacy_config_sidecar_migrates_and_is_removed_once_every_library_scanned() {
+    let fixture = fixture();
+    fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
+    {
+        let db = fixture.db.lock().unwrap();
+        db.execute("UPDATE library_groups SET scanned_at = 1", [])
+            .unwrap();
+    }
+    let legacy_path = fixture.root.join("config/data/skip_markers.json");
+    let entry = markers::MarkerSidecarEntry {
+        markers: vec![markers::PortableMarker {
+            kind: markers::MarkerKind::Credits,
+            start_ms: 50_000,
+            end_ms: 60_000,
+            final_marker: true,
+            source: "user".to_owned(),
+            media_fingerprint: String::new(),
+            group_fingerprint: String::new(),
+        }],
+        fingerprints: Default::default(),
+    };
+    let mut items = std::collections::BTreeMap::new();
+    items.insert("1/Demo.mkv".to_owned(), entry);
+    markers::write_marker_sidecar_snapshot(
+        &legacy_path,
+        &markers::MarkerSidecar {
+            version: markers::MARKER_SIDECAR_VERSION,
+            items,
+        },
+    )
+    .unwrap();
+
+    let media = fixture.state.media.read().unwrap().as_ref().clone();
+    super::migrate_legacy_marker_sidecars(&fixture.state, 1, &media);
+
+    let id = crate::media_store::short_id("1-1");
+    let record_path = fixture
+        .root
+        .join(format!("config/data/{}/{id}/markers.json", crate::media_store::shard(&id)));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(record["markers"][0]["type"], "credits");
+    assert!(!legacy_path.exists());
+    let db = fixture.db.lock().unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM marker_migration WHERE key = 'config'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn removing_media_deletes_its_object_directory() {
+    let fixture = fixture();
+    let create = send(
+        &fixture.app,
+        Method::POST,
+        "/library/metadata/1-1/marker?type=1&startTimeOffset=5000&endTimeOffset=45000",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::OK);
+    let object_dir = fixture
+        .root
+        .join(format!(
+            "media/.hbgr/objects/{}",
+            crate::media_store::short_id("1-1")
+        ));
+    assert!(object_dir.is_dir(), "the marker record owns an object dir");
+
+    // The media file goes away; the next inventory scan drops the item and
+    // its whole object directory, markers included.
+    std::fs::remove_file(fixture.root.join("media/Demo.mkv")).unwrap();
+    super::scan_library_inventory(&fixture.state, 0, false, false, true)
+        .await
+        .unwrap();
+    assert!(!object_dir.exists(), "removed media must not leave its object dir behind");
 }
 
 #[test]
@@ -12562,11 +12767,11 @@ fn marker_sync_rewrites_legacy_fingerprints_to_stable_values() {
             Some((expected_media.clone(), expected_group.clone()))
         );
     }
-    let sidecar_path = media_dir.join("Example Show/.hbgr/skip_markers.json");
-    let sidecar: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(sidecar_path).unwrap()).unwrap();
-    let key = "Season 01/Example.Show.S01E01.Pilot.mkv";
-    let fingerprint = &sidecar["items"][key]["fingerprints"]["intro"];
+    let locations =
+        super::marker_record_locations(&fixture.state, &media[0]).expect("record locations");
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(locations.primary).unwrap()).unwrap();
+    let fingerprint = &record["fingerprints"]["intro"];
     assert_eq!(fingerprint["mediaFingerprint"], expected_media);
     assert_eq!(fingerprint["groupFingerprint"], expected_group);
 }
@@ -12624,13 +12829,15 @@ async fn marker_detection_and_section_delete_routes_are_wired() {
         .get("Marker")
         .is_none());
 
-    let sidecar_path = fixture.root.join("media/.hbgr/skip_markers.json");
-    let sidecar: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
-    assert!(sidecar["items"]["Demo.mkv"]["markers"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    let record_path = fixture
+        .root
+        .join(format!(
+            "media/.hbgr/objects/{}/markers.json",
+            crate::media_store::short_id("1-1")
+        ));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert!(record["markers"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -12650,22 +12857,6 @@ fn season_directory_media_is_recognized_for_marker_groups() {
 fn marker_fingerprints_ignore_local_identity_and_scan_revisions() {
     let root = PathBuf::from("/tv");
     let relative = PathBuf::from("Example Show/Season 01/ep01.mkv");
-    let library = ConfigLibrary {
-        name: "Shows".to_owned(),
-        kind: "tv".to_owned(),
-        enabled: true,
-        folders: vec![root.clone()],
-        show_recently_added: true,
-        show_continue_watching: true,
-        scan_enabled: true,
-        scan_interval_value: 5,
-        scan_interval_unit: "minutes".to_owned(),
-        plex_agent: None,
-        plex_scanner: None,
-        plex_language: None,
-        metadata_agent_provider_group_id: None,
-        plex_preferences: None,
-    };
     let episode = |id: &str, metadata_revision: u64, size: u64| Media {
         id: id.to_owned(),
         title: "Episode".to_owned(),
@@ -12687,8 +12878,10 @@ fn marker_fingerprints_ignore_local_identity_and_scan_revisions() {
         super::media_fingerprint(&root, &episode("1-1", 100, 513))
     );
 
+    // The legacy path-keyed target is only used by the one-time migration;
+    // records now live in the item's id-keyed object directory.
     let (sidecar_path, key) =
-        super::marker_sidecar_target(&library, &root, &original).expect("sidecar target");
+        super::legacy_marker_sidecar_target("tv", &root, &original).expect("legacy target");
     assert_eq!(key, "Season 01/ep01.mkv");
     assert_eq!(
         sidecar_path,
@@ -13157,13 +13350,19 @@ async fn introdb_fallback_persists_markers_and_skips_repeated_lookups() {
         assert!(stored[1].final_marker);
     }
 
-    let sidecar: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(fixture.root.join("media/.hbgr/skip_markers.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(sidecar["items"]["Demo.mkv"]["markers"][0]["type"], "intro");
+    let record_path = media
+        .path
+        .parent()
+        .unwrap()
+        .join(format!(
+            ".hbgr/objects/{}/markers.json",
+            crate::media_store::short_id("1-1")
+        ));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(record_path).unwrap()).unwrap();
+    assert_eq!(record["markers"][0]["type"], "intro");
     assert_eq!(
-        sidecar["items"]["Demo.mkv"]["fingerprints"]["intro"]["groupFingerprint"],
+        record["fingerprints"]["intro"]["groupFingerprint"],
         serde_json::json!(group)
     );
 
@@ -14002,10 +14201,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         )
         .await
     );
-    let options_uri = format!(
-        "/web/audiobook-cover/options?library=1&folder=0&path={}",
-        super::url_encode("Author/Book.epub")
-    );
+    let options_uri = format!("/web/audiobook-cover/options?id={}", book.id);
     let response = send(&fixture.app, Method::GET, &options_uri, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 200_000).await.unwrap();
@@ -14016,9 +14212,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         &fixture.app,
         "/web/audiobook-cover/select",
         serde_json::json!({
-            "library": 1,
-            "folder": 0,
-            "path": "Author/Book.epub",
+            "id": book.id,
             "source": "folder",
             "file": "cover.png"
         }),
@@ -16665,6 +16859,107 @@ async fn web_library_grid_answers_json_for_books_and_audiobooks() {
     assert_eq!(artwork.status(), StatusCode::OK);
 }
 
+/// A series-filtered grid shows the books in series order, not title order:
+/// the SPA JSON grids must match the server-rendered fallback
+/// (@rules.harbinger.dry — one shared `sort_series_grid` implementation).
+#[tokio::test]
+async fn web_library_grid_orders_series_filter_by_series_position() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    // Books: zero-padded volume numbers, the real-library pattern. Title
+    // order would place 10 before 5 while series order must place #5 before
+    // #10. (No "Author - " prefix here: that collapses volumes into one
+    // shared-base work card, which is edition grouping, not series order.)
+    let books = book_grid_fixture("book-series-order");
+    let author_dir = books.root.join("book-series-order").join("Author One");
+    for name in [
+        "Alpha Loop 10.epub",
+        "Alpha Loop 05.epub",
+        "Alpha Loop 12.epub",
+        "Alpha Loop 06.epub",
+        "Alpha Loop 09.epub",
+        "Alpha Loop 11.epub",
+    ] {
+        std::fs::write(author_dir.join(name), b"0123456789abcdef").unwrap();
+    }
+    crate::books::catalog::clear_cache();
+    // The SPA re-applies the library's remembered sort (per-library sort
+    // memory) to series links, so a series-filtered grid must keep series
+    // order even under `sort=added`.
+    let response = send(
+        &books.app,
+        Method::GET,
+        "/api/web/library?library=0&series=Alpha%20Loop&sort=added",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let grid: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    let volumes = grid["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            item["title"]
+                .as_str()
+                .unwrap()
+                .rsplit(' ')
+                .next()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        volumes,
+        vec!["05", "06", "09", "10", "11", "12"],
+        "series-filtered book grid must order by series position"
+    );
+
+    // Audiobooks: the same ordering applies through the JSON grid. Titles
+    // sort "Alpha Harbor" first, but series position must decide instead.
+    let ab_fixture = audiobook_web_fixture("ab-series-order");
+    let ab_root = ab_fixture.root.join("ab-series-order");
+    for (directory, title, sequence) in [
+        ("Zebra Harbor", "Zebra Harbor", 2),
+        ("Alpha Harbor", "Alpha Harbor", 10),
+    ] {
+        let book_dir = ab_root.join("Author One").join(directory);
+        std::fs::create_dir_all(&book_dir).unwrap();
+        std::fs::write(book_dir.join("Chapter 01.m4b"), b"0123456789abcdef").unwrap();
+        std::fs::write(
+            book_dir.join("metadata.json"),
+            serde_json::json!({
+                "title": title,
+                "authors": ["Nora Vale"],
+                "series": [format!("Stormbound #{sequence}")],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let _ = crate::audiobookshelf::catalog::Catalog::load(&ab_fixture.state);
+    let response = send(
+        &ab_fixture.app,
+        Method::GET,
+        "/api/web/library?library=0&series=Stormbound&sort=added",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let grid: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    let titles = grid["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["title"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        titles,
+        vec!["Zebra Harbor".to_owned(), "Alpha Harbor".to_owned()],
+        "series-filtered audiobook grid must order by series position"
+    );
+}
+
 #[tokio::test]
 async fn home_shelves_cap_continue_watching_and_recently_added() {
     let fixture = fixture();
@@ -17127,6 +17422,52 @@ async fn photo_grid_serves_image_cards_without_progress() {
     assert_eq!(card["actions"]["info"], true);
     assert!(card["related"].as_array().unwrap().is_empty());
     assert_eq!(payload["nextOffset"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn photos_are_addressed_by_item_id_not_url_path() {
+    let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    // @rules.harbinger.media_artwork_ids — the photo view opens by item id.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id(&media.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains(r#"id="photo-view""#));
+
+    // A URL play/episode path selecting a photo directly is a legacy
+    // path-based item address and must be rejected.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&play=beach.jpg",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=&episode=beach.jpg",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // The cover flow likewise rejects path addressing: without an id it is a
+    // bad request, and library/path parameters alone no longer resolve.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/audiobook-cover/options?library=0&path=beach.jpg",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

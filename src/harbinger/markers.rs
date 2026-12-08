@@ -457,6 +457,68 @@ fn insert_marker(
 
 pub(crate) const MARKER_SIDECAR_VERSION: u32 = 1;
 
+/// The per-item marker record: `markers.json` inside the item's id-keyed
+/// object directory. Markers are metadata of one item, addressed by the item
+/// id, never by a filesystem path in a shared file.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct MarkerRecord {
+    pub(crate) version: u32,
+    #[serde(default)]
+    pub(crate) markers: Vec<PortableMarker>,
+    #[serde(default)]
+    pub(crate) fingerprints: BTreeMap<String, MarkerFingerprint>,
+}
+
+impl Default for MarkerRecord {
+    fn default() -> Self {
+        Self {
+            version: MARKER_RECORD_VERSION,
+            markers: Vec::new(),
+            fingerprints: BTreeMap::new(),
+        }
+    }
+}
+
+pub(crate) const MARKER_RECORD_VERSION: u32 = 1;
+
+pub(crate) fn read_marker_record(path: &Path) -> Option<MarkerRecord> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let record: MarkerRecord = serde_json::from_str(&contents).ok()?;
+    (record.version == MARKER_RECORD_VERSION).then_some(record)
+}
+
+pub(crate) fn write_marker_record(path: &Path, record: &MarkerRecord) -> Result<(), std::io::Error> {
+    let _guard = marker_sidecar_lock();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let contents = serde_json::to_string_pretty(record).map_err(std::io::Error::other)?;
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    std::fs::write(Path::new(&temporary), contents)?;
+    std::fs::rename(Path::new(&temporary), path)
+}
+
+pub(crate) fn marker_fingerprint_from_record(
+    path: &Path,
+    kind: MarkerKind,
+) -> Option<(String, String)> {
+    let record = read_marker_record(path)?;
+    record
+        .fingerprints
+        .get(kind.as_str())
+        .map(|fingerprint| (fingerprint.media.clone(), fingerprint.group.clone()))
+}
+
+pub(crate) fn marker_record_has_kind(path: &Path, kind: MarkerKind) -> bool {
+    read_marker_record(path).is_some_and(|record| {
+        record
+            .markers
+            .iter()
+            .any(|marker| marker.kind == kind)
+    })
+}
+
 static MARKER_SIDECAR_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn marker_sidecar_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -524,23 +586,6 @@ pub(crate) fn read_marker_sidecar(path: &Path) -> Option<MarkerSidecar> {
     let contents = std::fs::read_to_string(path).ok()?;
     let sidecar: MarkerSidecar = serde_json::from_str(&contents).ok()?;
     (sidecar.version == MARKER_SIDECAR_VERSION).then_some(sidecar)
-}
-
-#[cfg(test)]
-pub(crate) fn marker_sidecar_entry(path: &Path, key: &str) -> Option<MarkerSidecarEntry> {
-    read_marker_sidecar(path)?.items.get(key).cloned()
-}
-
-pub(crate) fn marker_fingerprint_from_sidecar(
-    path: &Path,
-    key: &str,
-    kind: MarkerKind,
-) -> Option<(String, String)> {
-    let entry = read_marker_sidecar(path)?.items.get(key)?.clone();
-    entry
-        .fingerprints
-        .get(kind.as_str())
-        .map(|fingerprint| (fingerprint.media.clone(), fingerprint.group.clone()))
 }
 
 pub(crate) fn database_markers_for_sidecar(
@@ -657,49 +702,6 @@ fn write_marker_sidecar(path: &Path, sidecar: &MarkerSidecar) -> Result<(), std:
     temporary.push(".tmp");
     std::fs::write(Path::new(&temporary), contents)?;
     std::fs::rename(Path::new(&temporary), path)
-}
-
-#[cfg(test)]
-pub(crate) fn write_marker_sidecar_entry(
-    path: &Path,
-    key: &str,
-    entry: Option<&MarkerSidecarEntry>,
-) -> Result<(), std::io::Error> {
-    let _guard = marker_sidecar_lock();
-    let mut sidecar = read_marker_sidecar(path).unwrap_or_default();
-    match entry {
-        Some(entry) => {
-            sidecar.items.insert(key.to_owned(), entry.clone());
-        }
-        None => {
-            sidecar.items.remove(key);
-        }
-    }
-    write_marker_sidecar(path, &sidecar)
-}
-
-pub(crate) fn update_marker_sidecar_entry(
-    path: &Path,
-    key: &str,
-    markers: Option<&[PortableMarker]>,
-    fingerprint: Option<(MarkerKind, &str, &str)>,
-) -> Result<(), std::io::Error> {
-    let _guard = marker_sidecar_lock();
-    let mut sidecar = read_marker_sidecar(path).unwrap_or_default();
-    let entry = sidecar.items.entry(key.to_owned()).or_default();
-    if let Some(markers) = markers {
-        entry.markers = markers.to_vec();
-    }
-    if let Some((kind, media, group)) = fingerprint {
-        entry.fingerprints.insert(
-            kind.as_str().to_owned(),
-            MarkerFingerprint {
-                media: media.to_owned(),
-                group: group.to_owned(),
-            },
-        );
-    }
-    write_marker_sidecar(path, &sidecar)
 }
 
 fn is_final(kind: MarkerKind, end_ms: i64, duration_ms: i64) -> bool {
@@ -1475,13 +1477,15 @@ mod tests {
     }
 
     #[test]
-    fn marker_sidecar_round_trips_portable_markers() {
+    fn marker_record_round_trips_portable_markers() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let directory = std::env::temp_dir().join(format!("hbgr-marker-sidecar-{unique}"));
-        let path = directory.join(".hbgr/skip_markers.json");
+        let directory = std::env::temp_dir().join(format!("hbgr-marker-record-{unique}"));
+        // The record lives inside the item's id-keyed object directory, the
+        // same layout media_store::object_dir produces.
+        let path = directory.join("objects").join("AbC123X").join("markers.json");
         let markers = vec![
             PortableMarker {
                 kind: MarkerKind::Intro,
@@ -1510,30 +1514,25 @@ mod tests {
                 group: "group".to_owned(),
             },
         );
-        let entry = MarkerSidecarEntry {
+        fingerprints.insert(
+            MarkerKind::Credits.as_str().to_owned(),
+            MarkerFingerprint {
+                media: "media-2".to_owned(),
+                group: "group-2".to_owned(),
+            },
+        );
+        let record = MarkerRecord {
+            version: MARKER_RECORD_VERSION,
             markers: markers.clone(),
             fingerprints,
         };
 
-        write_marker_sidecar_entry(&path, "Season 01/ep01.mkv", Some(&entry)).unwrap();
-        update_marker_sidecar_entry(
-            &path,
-            "Season 01/ep02.mkv",
-            Some(&[]),
-            Some((MarkerKind::Credits, "media-2", "group-2")),
-        )
-        .unwrap();
-
-        let sidecar = read_marker_sidecar(&path).unwrap();
-        assert_eq!(sidecar.version, MARKER_SIDECAR_VERSION);
-        assert_eq!(sidecar.items["Season 01/ep01.mkv"], entry);
-        assert!(sidecar.items["Season 01/ep02.mkv"].markers.is_empty());
+        write_marker_record(&path, &record).unwrap();
+        assert_eq!(read_marker_record(&path).unwrap(), record);
+        assert!(marker_record_has_kind(&path, MarkerKind::Intro));
+        assert!(marker_record_has_kind(&path, MarkerKind::Credits));
         assert_eq!(
-            marker_sidecar_entry(&path, "Season 01/ep01.mkv").unwrap(),
-            entry
-        );
-        assert_eq!(
-            marker_fingerprint_from_sidecar(&path, "Season 01/ep02.mkv", MarkerKind::Credits),
+            marker_fingerprint_from_record(&path, MarkerKind::Credits),
             Some(("media-2".to_owned(), "group-2".to_owned()))
         );
 
@@ -1552,11 +1551,6 @@ mod tests {
                 .map(|fingerprint| fingerprint.media.as_str()),
             Some("media")
         );
-
-        write_marker_sidecar_entry(&path, "Season 01/ep01.mkv", None).unwrap();
-        let sidecar = read_marker_sidecar(&path).unwrap();
-        assert!(!sidecar.items.contains_key("Season 01/ep01.mkv"));
-        assert!(sidecar.items.contains_key("Season 01/ep02.mkv"));
 
         std::fs::remove_dir_all(directory).unwrap();
     }
