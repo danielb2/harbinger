@@ -89,11 +89,17 @@ impl Book {
     }
 
     /// Cover URL through the uniform, id-addressed artwork route
-    /// (@rules.harbinger.media_artwork_ids).
+    /// (@rules.harbinger.media_artwork_ids); the book id is already a MID, so
+    /// the shared builder emits it unchanged
+    /// (`@rules.harbinger.media_id_format`).
     pub(crate) fn cover_url(&self) -> Option<String> {
-        self.cover_path
-            .as_ref()
-            .map(|_| format!("/web/artwork/media/{}/cover?v={}", self.id, self.cover_modified))
+        self.cover_path.as_ref().map(|_| {
+            crate::harbinger::item_artwork_url_with_version(
+                &self.id,
+                "cover",
+                Some(self.cover_modified as i64),
+            )
+        })
     }
 
     /// Cover URL for the opened overview page: the full-size cover. Grid and

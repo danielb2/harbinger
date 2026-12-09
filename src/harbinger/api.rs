@@ -491,8 +491,21 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/web/subtitle", get(web_subtitle))
         .route("/web/translated-subtitle", post(web_translated_subtitle))
         .route("/web/translation-progress", post(web_translation_progress))
-        .route("/web/artwork/media/:id/:kind", get(web_media_artwork))
-        .route("/web/episode-artwork/:id", get(web_episode_artwork))
+        // Artwork bytes are API responses, not pages: they live under /api and
+        // address an item by its 7-char MID, never the internal
+        // `<library>-<sequence>` id (@rules.harbinger.media_id_format).
+        .route("/api/artwork/media/:id/:kind", get(web_media_artwork))
+        .route("/api/artwork/episode/:id", get(web_episode_artwork))
+        // Legacy artwork paths redirect so a page emitted before the move
+        // keeps working; new markup and JSON never emit them.
+        .route(
+            "/web/artwork/media/:id/:kind",
+            get(legacy_web_artwork_redirect),
+        )
+        .route(
+            "/web/episode-artwork/:id",
+            get(legacy_web_episode_artwork_redirect),
+        )
         .route("/web/info", get(web_info))
         .route("/web/tv-match/search", get(tv_match_search))
         .route("/web/tv-match/select", post(tv_match_select))
@@ -5052,7 +5065,7 @@ pub(crate) async fn library_artwork(
             continue;
         };
         // The item id resolves the same group sidecar through
-        // /web/artwork/media/:id/:kind (@rules.harbinger.media_artwork_ids).
+        // /api/artwork/media/<mid>/<kind> (@rules.harbinger.media_artwork_ids).
         covers.push(media_cover_url(&media.id));
         let _ = cover_path;
     }
@@ -9044,9 +9057,41 @@ pub(crate) struct ArtworkQuery {
     full: Option<String>,
 }
 
+/// Old artwork URL → canonical `/api/artwork/...` URL, preserving the query
+/// string. A page or bookmark emitted before the route moved keeps working;
+/// nothing new emits the `/web` form (`@rules.harbinger.media_id_format`).
+async fn legacy_web_artwork_redirect(
+    Path((id, kind)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    redirect_artwork(
+        "/api/artwork/media",
+        &format!("{}/{}", url_encode(&id), kind),
+        query,
+    )
+}
+
+/// Old episode-artwork URL → `/api/artwork/episode/<mid>`.
+async fn legacy_web_episode_artwork_redirect(
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    redirect_artwork("/api/artwork/episode", &url_encode(&id), query)
+}
+
+fn redirect_artwork(prefix: &str, path: &str, query: Option<String>) -> Response {
+    let suffix = query
+        .filter(|query| !query.is_empty())
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    Redirect::permanent(&format!("{prefix}/{path}{suffix}")).into_response()
+}
+
 /// The single artwork route for every media kind (@rules.harbinger.media_artwork_ids).
-/// `:id` is a stable item id: a video media id, a book id, or an audiobook
-/// item id. A `?v=` version marks the URL immutable for long caching.
+/// `:id` is the item's 7-char MID (`@rules.harbinger.media_id_format`): a
+/// video media id, a book id, or an audiobook item id, all addressed by
+/// `short_id`. A full stable id is still resolved so a legacy link works. A
+/// `?v=` version marks the URL immutable for long caching.
 pub(crate) async fn web_media_artwork(
     State(state): State<AppState>,
     Path((id, kind)): Path<(String, String)>,
@@ -9068,15 +9113,17 @@ pub(crate) async fn web_media_artwork(
     // also covers show/season group sidecars. For image media this is the
     // `cover.jpg` thumbnail route: one small generated AVIF per photo, which
     // is what the web grid scrolls through. The click-through photo view uses
-    // the `photo` kind above and streams the original instead.
-    if find_media(&state, &id).is_some() {
+    // the `photo` kind above and streams the original instead. Resolve the
+    // MID here and hand the internal id to the Plex artwork source, which is
+    // keyed by it.
+    if let Some(media) = media_for_nav_id(&state, &id) {
         // No-cache on the web surface: the frame-cover fallback and the
         // fetched poster share this URL, so a positive cache would keep
         // serving the generated frame grab after metadata lands. Versioned
         // URLs below still get their long cache.
         return crate::plex::api::plex_artwork_with_cache(
             &state,
-            &id,
+            &media.id,
             filename,
             0,
             // Web covers are list-surface artwork: prefer the small AVIF
@@ -9133,7 +9180,9 @@ pub(crate) async fn web_photo_original(
     id: &str,
     versioned: bool,
 ) -> Response {
-    let Some(media) = find_media(state, id) else {
+    // The photo route is addressed by the item's 7-char MID
+    // (@rules.harbinger.media_id_format); a legacy full id still resolves.
+    let Some(media) = media_for_nav_id(state, id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some((_, library)) = media_library(state, &media) else {
@@ -9645,7 +9694,10 @@ pub(crate) async fn web_episode_artwork(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(media) = find_media(&state, &id) else {
+    // Episode artwork is addressed by the item's 7-char MID
+    // (@rules.harbinger.media_id_format); resolve it once and use the
+    // internal id with the Plex artwork source, which is keyed by it.
+    let Some(media) = media_for_nav_id(&state, &id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some((library_key, library)) = media_library(&state, &media) else {
@@ -9667,7 +9719,7 @@ pub(crate) async fn web_episode_artwork(
             return image_response("image/jpeg", bytes, 300);
         }
     }
-    plex_artwork(&state, &id, "cover.jpg").await
+    plex_artwork(&state, &media.id, "cover.jpg").await
 }
 
 pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebPath>) -> Response {
@@ -9888,11 +9940,28 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
     Json(info).into_response()
 }
 
-/// Uniform artwork URL for any media item, addressed by its stable id
-/// (@rules.harbinger.media_artwork_ids): video media ids, book ids, and
-/// audiobook item ids all resolve through `/web/artwork/media/:id/:kind`.
+/// Uniform artwork URL for any media item
+/// (`@rules.harbinger.media_artwork_ids`,
+/// `@rules.harbinger.media_id_format`): video media ids, book ids, and
+/// audiobook item ids all resolve through `/api/artwork/media/<mid>/<kind>`,
+/// and every emitted URL carries the item's 7-char MID, never the internal
+/// `<library>-<sequence>` id or an `li_…` audiobook id. `short_id` is
+/// idempotent, so a book id (already a MID) passes through unchanged.
 pub(crate) fn item_artwork_url(id: &str, kind: &str) -> String {
-    format!("/web/artwork/media/{}/{}", url_encode(id), kind)
+    format!(
+        "/api/artwork/media/{}/{}",
+        url_encode(&crate::media_store::short_id(id)),
+        kind
+    )
+}
+
+/// Episode thumbnail URL, addressed by the episode's 7-char MID
+/// (`@rules.harbinger.media_id_format`).
+pub(crate) fn episode_artwork_url(id: &str) -> String {
+    format!(
+        "/api/artwork/episode/{}",
+        url_encode(&crate::media_store::short_id(id))
+    )
 }
 
 /// The only builder for web playback URLs. A stream addresses its media item
@@ -9922,8 +9991,8 @@ pub(crate) fn item_artwork_url_with_version(id: &str, kind: &str, version: Optio
     match version {
         Some(version) => {
             format!(
-                "/web/artwork/media/{}/{}?v={version}",
-                url_encode(id),
+                "/api/artwork/media/{}/{}?v={version}",
+                url_encode(&crate::media_store::short_id(id)),
                 kind
             )
         }
@@ -11794,7 +11863,7 @@ const finishCoverSave = () => {
   const replacement = document.createElement("img");
   replacement.alt = `Cover for ${scope.querySelector(".media-card-title")?.textContent || "media"}`;
   replacement.loading = "lazy";
-  replacement.src = `/web/artwork/media/${encodeURIComponent(mediaId)}/cover?v=${Date.now()}`;
+  replacement.src = `/api/artwork/media/${encodeURIComponent(mediaId)}/cover?v=${Date.now()}`;
   const placeholder = cover.querySelector(".media-cover-placeholder");
   if (placeholder) placeholder.replaceWith(replacement);
   else cover.append(replacement);
@@ -12784,6 +12853,7 @@ fn audiobook_media_card(
         ));
     }
     let details = details_parts.join(" · ");
+    let item_mid = crate::media_store::short_id(&item.id);
     let cover_url = Some(item_artwork_url_with_version(
         &item.id,
         "cover",
@@ -12819,9 +12889,10 @@ fn audiobook_media_card(
         cover_url.as_deref(),
         Some(&item.id),
         false,
-        // The card addresses its item by id so the cover flow and every
-        // player request never fall back to a path (@rules.harbinger.media_artwork_ids).
-        Some(&item.id),
+        // The card addresses its item by MID so the cover flow and every
+        // player request never fall back to the internal audiobook id
+        // (@rules.harbinger.media_id_format).
+        Some(&item_mid),
         related,
         false,
     )
@@ -14355,7 +14426,7 @@ fn media_card_json(
         // A video living in an images library is marked so the client can
         // badge its thumbnail with a play button (photos never get one).
         "videoBadge": crate::harbinger::images::is_image_library(&library.kind) && !is_image,
-        "mediaId": media.id,
+        "mediaId": crate::media_store::short_id(&media.id),
         "href": href,
         "title": title,
         "subtitle": subtitle,
@@ -14464,7 +14535,7 @@ fn show_card_json(
     Some(serde_json::json!({
         "key": crate::media_store::short_id(&representative.id),
         "kind": "show",
-        "mediaId": representative.id,
+        "mediaId": crate::media_store::short_id(&representative.id),
         "href": href,
         "title": show.title,
         "subtitle": season_label,
@@ -14576,7 +14647,7 @@ fn audiobook_card_json(
     serde_json::json!({
         "key": crate::media_store::short_id(&item.id),
         "kind": "audiobook",
-        "itemId": item.id,
+        "itemId": crate::media_store::short_id(&item.id),
         "href": href,
         "title": item.title,
         "subtitle": item.author,
@@ -15660,7 +15731,7 @@ pub(crate) async fn api_web_show(
                 let (title, _) = tv_episode_card_labels(&address.root, &media.path, metadata);
                 serde_json::json!({
                     "id": crate::media_store::short_id(&media.id),
-                    "mediaId": media.id,
+                    "mediaId": crate::media_store::short_id(&media.id),
                     "number": tv_episode_info(&address.root, &media.path)
                         .map(|info| info.episode),
                     "title": title.unwrap_or_else(|| media.title.clone()),
@@ -15677,10 +15748,7 @@ pub(crate) async fn api_web_show(
                         .and_then(serde_json::Value::as_u64),
                     "progress": metadata.map(media_card_progress).unwrap_or_default(),
                     "watched": episode_watched(media),
-                    "artwork": format!(
-                        "/web/episode-artwork/{}",
-                        url_encode(&media.id)
-                    ),
+                    "artwork": episode_artwork_url(&media.id),
                 })
             })
             .collect::<Vec<_>>();
@@ -15713,7 +15781,7 @@ pub(crate) async fn api_web_show(
         "folder": folder_index,
         "show": {
             "id": show_id,
-            "mediaId": representative.map(|media| media.id.clone()),
+            "mediaId": representative.map(|media| crate::media_store::short_id(&media.id)),
             "title": show_title,
             "path": show_folder.to_string_lossy(),
             "rootPath": show_directory.to_string_lossy(),

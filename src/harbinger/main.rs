@@ -17,16 +17,16 @@ mod subtitles;
 
 pub(crate) use api::{
     admin_password_valid, app_shell_script, app_shell_style, book_cover_dialog_markup,
-    clean_relative_path, description_html, fix_match_dialog_markup, global_topbar_markup,
-    image_response, is_hidden_path, item_artwork_url_with_version, library_page_bounds,
-    media_card_action_script, media_cover_url, media_progress_markup, settings_error,
-    sidebar_nav_for, spa_navigation_script, stream_for_id, web_auth_gate, web_title_sort_key,
-    with_full_query,
+    clean_relative_path, description_html, episode_artwork_url, fix_match_dialog_markup,
+    global_topbar_markup, image_response, is_hidden_path, item_artwork_url_with_version,
+    library_page_bounds, media_card_action_script, media_cover_url, media_progress_markup,
+    settings_error, sidebar_nav_for, spa_navigation_script, stream_for_id, web_auth_gate,
+    web_title_sort_key, with_full_query,
 };
 #[cfg(test)]
 pub(crate) use api::{
-    contains_hidden_component, item_cover_full_url, item_cover_full_url_with_version,
-    manual_search_author, media_card, ordered_continue_paths, render_metadata_info_panel,
+    contains_hidden_component, item_artwork_url, item_cover_full_url,
+    item_cover_full_url_with_version, manual_search_author, media_card, ordered_continue_paths, render_metadata_info_panel,
     render_season_description_panel, render_toml_details, render_tv_show_metadata_details,
     schedule_tv_show_recovery, show_page_rematch_attempts, show_page_rematch_in_flight,
     sidebar_nav_with_library_links, sidebar_nav_with_settings, unwatched_episode_count,
@@ -81,7 +81,7 @@ use axum::{
     body::Body,
     extract::{
         ws::{Message, WebSocketUpgrade},
-        DefaultBodyLimit, Form, FromRequestParts, Path, Query, RawForm, State,
+        DefaultBodyLimit, Form, FromRequestParts, Path, Query, RawForm, RawQuery, State,
     },
     http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Uri},
     middleware::{self, Next},
@@ -1639,7 +1639,8 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
     let noisy = path == "/favicon.ico"
         || path == "/web/artwork"
         || path.starts_with("/web/artwork/")
-        || path.starts_with("/web/episode-artwork/");
+        || path.starts_with("/web/episode-artwork/")
+        || path.starts_with("/api/artwork/");
     if noisy {
         debug!(
             tag,
@@ -9994,7 +9995,7 @@ pub(crate) fn media_card_with_options(
         format!(
             r#"<img src="{}" alt="Cover for {}" loading="lazy">"#,
             html(&if episode_card {
-                format!("/web/episode-artwork/{}", url_encode(id))
+                episode_artwork_url(id)
             } else {
                 media_cover_url(id)
             }),
@@ -10147,7 +10148,7 @@ pub(crate) fn media_card_with_options(
         r#"<div class="{}" style="{}" data-media-id="{}"{} data-cover-refreshing="{cover_refreshing}" data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}" id="media-card-{card_key}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}" id="media-card-cover-{card_key}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{} id="media-card-title-{card_key}">{}</span>{}{}{}</a>{related}</div>"#,
         card_class,
         card_style,
-        html(media_id.unwrap_or_default()),
+        html(media_id.map(crate::media_store::short_id).as_deref().unwrap_or_default()),
         item_id_attr,
         path,
         library,

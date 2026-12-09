@@ -1398,7 +1398,7 @@ pub(crate) async fn reader_font(
 }
 
 /// Serve a book's stored cover bytes. Shared by the uniform artwork route
-/// (`/web/artwork/media/:id/cover`). `full` is set by an opened item's own
+/// (`/api/artwork/media/<mid>/cover`). `full` is set by an opened item's own
 /// surface; grid surfaces get the small AVIF while it is ready, with
 /// generation scheduled in the background and never blocking the request
 /// (`@rules.harbinger.grid_artwork_small_avif`). The thumbnail always lives in

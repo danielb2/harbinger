@@ -180,7 +180,7 @@ async fn audiobook_results(state: &AppState, title: &str, author: &str) -> Vec<V
                 "library": library.source_index,
                 "libraryName": library.name,
                 "path": item.rel_path,
-                "itemId": item.id,
+                "itemId": crate::media_store::short_id(&item.id),
                 "href": format!(
                     "/?id={}",
                     crate::harbinger::url_encode(&crate::media_store::short_id(&item.id))
@@ -240,7 +240,7 @@ fn movie_results(state: &AppState, title: &str) -> Vec<Value> {
                 "subtitle": library.name,
                 "library": index,
                 "libraryName": library.name,
-                "mediaId": item.id,
+                "mediaId": crate::media_store::short_id(&item.id),
                 "path": relative.to_string_lossy(),
                 "href": href
             }));

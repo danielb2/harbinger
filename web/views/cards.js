@@ -492,7 +492,7 @@ export function bindCardActions() {
     const replacement = document.createElement("img");
     replacement.alt = `Cover for ${scope.querySelector(".media-card-title")?.textContent || "media"}`;
     replacement.loading = "lazy";
-    replacement.src = `/web/artwork/media/${encodeURIComponent(mediaId)}/cover?v=${Date.now()}`;
+    replacement.src = `/api/artwork/media/${encodeURIComponent(mediaId)}/cover?v=${Date.now()}`;
     const placeholder = cover.querySelector(".media-cover-placeholder");
     if (placeholder) placeholder.replaceWith(replacement);
     else cover.append(replacement);

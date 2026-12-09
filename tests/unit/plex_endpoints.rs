@@ -1683,7 +1683,7 @@ async fn plex_artwork_serves_config_sidecar_cover() {
     let response = web_app
         .oneshot(
             Request::builder()
-                .uri("/web/artwork/media/1-1/cover")
+                .uri("/api/artwork/media/1-1/cover")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1769,7 +1769,7 @@ async fn tv_artwork_uses_the_earliest_episode_object_directory() {
     let response = app
         .oneshot(
             Request::builder()
-                .uri("/web/artwork/media/1-2/cover")
+                .uri("/api/artwork/media/1-2/cover")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1826,7 +1826,7 @@ async fn tv_artwork_finds_a_group_cover_in_any_episode_object_directory() {
     let response = app
         .oneshot(
             Request::builder()
-                .uri("/web/artwork/media/1-1/cover")
+                .uri("/api/artwork/media/1-1/cover")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2006,7 +2006,10 @@ async fn other_library_tile_falls_back_to_first_item_cover() {
     assert!(covers[0]
         .as_str()
         .unwrap()
-        .contains("/web/artwork/media/1-1/cover"));
+        .contains(&format!(
+            "/api/artwork/media/{}/cover",
+            crate::media_store::short_id("1-1")
+        )));
     assert_eq!(
         payload["libraries"][0]["artwork"]["banner"],
         covers[0].clone()
@@ -2062,7 +2065,7 @@ async fn hbweb_serves_config_sidecar_banner() {
     let response = web_app
         .oneshot(
             Request::builder()
-                .uri("/web/artwork/media/1-1/banner")
+                .uri("/api/artwork/media/1-1/banner")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2113,7 +2116,7 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
     .unwrap();
     assert!(body.contains("background-image:linear-gradient"));
     // @rules.harbinger.media_artwork_ids — the backdrop is id-addressed.
-    assert!(body.contains("/web/artwork/media/"));
+    assert!(body.contains("/api/artwork/media/"));
     assert!(body.contains("/banner"));
 
     let episode_app = build_web_listener_app(fixture.state.clone())
@@ -2136,7 +2139,7 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
             .to_vec(),
     )
     .unwrap();
-    assert!(episode_body.contains("/web/artwork/media/"));
+    assert!(episode_body.contains("/api/artwork/media/"));
     assert!(episode_body.contains("/banner"));
     assert!(episode_body.contains("path=Example%20Show"));
 }
@@ -2164,9 +2167,12 @@ async fn hbweb_show_backdrop_main_tag_closes_its_style_attribute() {
     )
     .unwrap();
 
-    let expected_main = r#"<main style="background-size:cover;background-position:center;background-attachment:fixed;background-image:linear-gradient(180deg,rgba(17,24,39,.72),rgba(17,24,39,.96)),url('/web/artwork/media/tv-0/banner')""#;
+    let expected_main = format!(
+        r#"<main style="background-size:cover;background-position:center;background-attachment:fixed;background-image:linear-gradient(180deg,rgba(17,24,39,.72),rgba(17,24,39,.96)),url('/api/artwork/media/{}/banner')""#,
+        crate::media_store::short_id("tv-0")
+    );
     assert!(
-        body.contains(expected_main),
+        body.contains(&expected_main),
         "show backdrop main tag must close its style attribute so the backdrop stays valid CSS"
     );
 }
@@ -3287,7 +3293,8 @@ async fn web_library_root_shows_audiobook_cards() {
     )));
     assert!(!body.contains("path=Author%20One%2FBook%20One"));
     assert!(body.contains(&format!(
-        "/web/artwork/media/{item_id}/cover?v="
+        "/api/artwork/media/{}/cover?v=",
+        crate::media_store::short_id(&item_id)
     )));
     assert!(body.contains("<div class=\"media-card media-card-book\""));
     assert!(body.contains("</details></div><a class=\"media-card-info\""));
@@ -3350,7 +3357,11 @@ async fn video_media_cards_offer_set_cover_image() {
     )
     .unwrap();
     let items = payload["items"].as_array().unwrap();
-    let card = items.iter().find(|item| item["mediaId"] == "1-1").unwrap();
+    let movie_mid = crate::media_store::short_id("1-1");
+    let card = items
+        .iter()
+        .find(|item| item["mediaId"] == movie_mid.as_str())
+        .unwrap();
     assert_eq!(card["actions"]["setCover"], true);
 
     let tv = tv_fixture();
@@ -3386,7 +3397,7 @@ async fn audiobook_without_cover_fails_fast_for_the_placeholder() {
     let response = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{item_id}/cover"),
+        &format!("/api/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -4319,7 +4330,7 @@ async fn web_artwork_serves_local_audiobook_cover() {
     let plain = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{item_id}/cover"),
+        &format!("/api/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -4342,7 +4353,7 @@ async fn web_artwork_serves_local_audiobook_cover() {
     let versioned = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{item_id}/cover?v=123"),
+        &format!("/api/artwork/media/{item_id}/cover?v=123"),
         Body::empty(),
     )
     .await;
@@ -4388,7 +4399,7 @@ async fn web_artwork_serves_stored_sidecar_cover_before_catalog_rebuild() {
     let response = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{item_id}/cover"),
+        &format!("/api/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -4442,7 +4453,7 @@ async fn web_audiobook_cover_upload_replaces_the_card_cover() {
     // The cover upload invalidates the catalog and it rebuilds in the
     // background (@rules.harbinger.interactive_priority) — poll the artwork
     // route until the fresh cover is served.
-    let cover_uri = format!("/web/artwork/media/{item_id}/cover");
+    let cover_uri = format!("/api/artwork/media/{item_id}/cover");
     let mut response = send(&fixture.app, Method::GET, &cover_uri, Body::empty()).await;
     for _ in 0..400 {
         if response
@@ -8009,7 +8020,10 @@ async fn library_media_view_starts_with_flat_cover_cards_and_progress() {
     assert_eq!(card["kind"], "media");
     assert!(card["cover"]
         .to_string()
-        .contains("/web/artwork/media/1-1/cover"));
+        .contains(&format!(
+            "/api/artwork/media/{}/cover",
+            crate::media_store::short_id("1-1")
+        )));
     let movie_nav = crate::media_store::short_id("1-1");
     assert_eq!(card["href"], format!("/?id={movie_nav}"));
     assert_eq!(card["progress"], 0.0);
@@ -8215,7 +8229,10 @@ async fn tv_season_navigation_renders_episode_cover_cards() {
     .unwrap();
 
     assert!(body.contains("class=\"media-card media-card-tv media-card-episode\""));
-    assert!(body.contains("/web/episode-artwork/tv-0"));
+    assert!(body.contains(&format!(
+        "/api/artwork/episode/{}",
+        crate::media_store::short_id("tv-0")
+    )));
     assert!(body.contains("aspect-ratio: 16 / 9"));
     assert!(body.contains("A season description"));
     let panel = body.find("class=\"metadata-panel\"").unwrap();
@@ -8291,7 +8308,10 @@ async fn hbweb_episode_uses_tmdb_details_still_and_show_banner() {
             .to_vec(),
     )
     .unwrap();
-    assert!(season_body.contains("/web/episode-artwork/tv-0"));
+    assert!(season_body.contains(&format!(
+        "/api/artwork/episode/{}",
+        crate::media_store::short_id("tv-0")
+    )));
     assert!(season_body.contains("aspect-ratio: 16 / 9"));
     assert!(season_body.contains("TMDB Episode Title"));
 
@@ -8313,14 +8333,20 @@ async fn hbweb_episode_uses_tmdb_details_still_and_show_banner() {
     assert!(episode_body
         .contains(r#"<h1 id="movie-title" class="movie-title">TMDB Episode Title</h1>"#));
     assert!(episode_body.contains("TMDB episode summary"));
-    assert!(episode_body.contains("/web/artwork/media/tv-0/banner"));
+    assert!(episode_body.contains(&format!(
+        "/api/artwork/media/{}/banner",
+        crate::media_store::short_id("tv-0")
+    )));
     assert!(episode_body.contains("<main style=\"background-size:cover"));
     assert!(episode_body.contains("path=Example%20Show"));
 
     let banner_response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork/media/tv-0/banner",
+        &format!(
+            "/api/artwork/media/{}/banner",
+            crate::media_store::short_id("tv-0")
+        ),
         Body::empty(),
     )
     .await;
@@ -8333,7 +8359,10 @@ async fn hbweb_episode_uses_tmdb_details_still_and_show_banner() {
     let still_response = send(
         &fixture.app,
         Method::GET,
-        "/web/episode-artwork/tv-0",
+        &format!(
+            "/api/artwork/episode/{}",
+            crate::media_store::short_id("tv-0")
+        ),
         Body::empty(),
     )
     .await;
@@ -8412,7 +8441,10 @@ async fn hbweb_episode_metadata_and_still_use_config_storage() {
     let still_response = send(
         &fixture.app,
         Method::GET,
-        "/web/episode-artwork/tv-0",
+        &format!(
+            "/api/artwork/episode/{}",
+            crate::media_store::short_id("tv-0")
+        ),
         Body::empty(),
     )
     .await;
@@ -9215,7 +9247,10 @@ async fn hbweb_movie_view_places_cover_beside_description() {
     .unwrap();
     let card = &payload["items"][0];
     assert_eq!(card["title"], "Demo Film");
-    assert!(card["cover"].to_string().contains("/web/artwork/media/1-1/cover"));
+    assert!(card["cover"].to_string().contains(&format!(
+        "/api/artwork/media/{}/cover",
+        crate::media_store::short_id("1-1")
+    )));
     assert_eq!(card["kind"], "media");
 }
 
@@ -9388,7 +9423,10 @@ fn media_cards_use_the_selected_media_cover_and_path() {
         true,
     );
     assert!(continue_card.contains("Remove from Continue Watching"));
-    assert!(movie_card.contains("/web/artwork/media/1-42/cover"));
+    assert!(movie_card.contains(&format!(
+        "/api/artwork/media/{}/cover",
+        crate::media_store::short_id("1-42")
+    )));
     assert!(movie_card
         .contains("style=\"align-self:start;background:rgba(31,41,55,.3);padding:.7rem\""));
     assert!(movie_card.contains(
@@ -15085,7 +15123,7 @@ async fn book_related_endpoint_finds_matching_audiobook() {
         .expect("related audiobook link");
     let audiobook_library = fixture.config.lock().unwrap().libraries[0].name.clone();
     assert_eq!(audiobook["library"], audiobook_library);
-    assert!(audiobook["cover"].to_string().contains("/web/artwork"));
+    assert!(audiobook["cover"].to_string().contains("/api/artwork"));
     // @rules.harbinger.media_artwork_ids — the link is id-addressed.
     assert!(audiobook["href"]
         .as_str()
@@ -15863,7 +15901,10 @@ async fn tv_season_view_uses_show_cover_when_season_cover_is_missing() {
     )
     .unwrap();
     assert!(body.contains("metadata-panel-cover"));
-    assert!(body.contains("/web/artwork/media/tv-0/cover"));
+    assert!(body.contains(&format!(
+        "/api/artwork/media/{}/cover",
+        crate::media_store::short_id("tv-0")
+    )));
 }
 
 #[tokio::test]
@@ -16414,7 +16455,7 @@ async fn web_home_api_reports_libraries_and_shelves() {
     assert!(recent[0]["cover"]
         .as_str()
         .unwrap()
-        .contains("/web/artwork/"));
+        .contains("/api/artwork/"));
     assert!(recent[0]["progress"].is_number());
     assert!(recent[0]["actions"]["info"].is_boolean());
     assert!(payload["continueWatching"].is_array());
@@ -16907,7 +16948,7 @@ async fn web_library_grid_answers_json_for_books_and_audiobooks() {
     assert_eq!(items[0]["kind"], "audiobook");
     let cover = items[0]["cover"].as_str().unwrap();
     assert!(
-        cover.starts_with("/web/artwork/media/"),
+        cover.starts_with("/api/artwork/media/"),
         "audiobook artwork must be id-addressed: {cover}"
     );
     let options = grid["sort"]["options"].as_array().unwrap();
@@ -16918,7 +16959,7 @@ async fn web_library_grid_answers_json_for_books_and_audiobooks() {
     let cover_response = send(
         &ab_fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{item_id}/cover"),
+        &format!("/api/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -16972,7 +17013,7 @@ async fn web_library_grid_answers_json_for_books_and_audiobooks() {
     let artwork = send(
         &movie.app,
         Method::GET,
-        &format!("/web/artwork/media/{}/cover", media.id),
+        &format!("/api/artwork/media/{}/cover", media.id),
         Body::empty(),
     )
     .await;
@@ -17445,7 +17486,7 @@ async fn home_library_card_layers_up_to_three_covers() {
         assert!(cover
             .as_str()
             .unwrap()
-            .contains("/web/artwork/media/"));
+            .contains("/api/artwork/media/"));
     }
     assert_eq!(artwork["banner"], covers[0].clone());
 }
@@ -17536,7 +17577,7 @@ async fn photo_grid_serves_image_cards_without_progress() {
     assert!(card["cover"]
         .as_str()
         .unwrap()
-        .contains("/web/artwork/media/"));
+        .contains("/api/artwork/media/"));
     // Photos have no playback state: no watched action, empty related list.
     assert_eq!(card["actions"]["watched"], false);
     assert_eq!(card["actions"]["info"], true);
@@ -17858,7 +17899,7 @@ async fn photo_view_page_renders_image_exif_and_map() {
     let body = body_string(response).await;
     assert!(body.contains(r#"id="photo-view""#), "photo view section missing");
     assert!(body.contains(r#"id="photo-view-photo""#));
-    assert!(body.contains("/web/artwork/media/"));
+    assert!(body.contains("/api/artwork/media/"));
     assert!(body.contains("Canon EOS R5"));
     assert!(body.contains("f/1.8"));
     assert!(body.contains(r#"id="photo-exif-iso""#));
@@ -18203,7 +18244,7 @@ async fn web_photo_view_streams_original_without_transcoding() {
     let response = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{}/photo", heic.id),
+        &format!("/api/artwork/media/{}/photo", heic.id),
         Body::empty(),
     )
     .await;
@@ -18245,7 +18286,7 @@ async fn web_photo_cover_falls_back_to_original_when_undecodable() {
     let response = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{}/cover", heic.id),
+        &format!("/api/artwork/media/{}/cover", heic.id),
         Body::empty(),
     )
     .await;
@@ -18261,7 +18302,7 @@ async fn photo_artwork_route_serves_original_bytes() {
     let response = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{}/photo", media.id),
+        &format!("/api/artwork/media/{}/photo", media.id),
         Body::empty(),
     )
     .await;
@@ -18732,10 +18773,16 @@ async fn web_show_endpoint_answers_the_unified_show_view() {
     assert_eq!(episodes[1]["number"], 2);
     assert_eq!(episodes[0]["watched"], false);
     assert_eq!(episodes[0]["progress"].as_f64(), Some(0.0));
-    assert_eq!(episodes[0]["artwork"], "/web/episode-artwork/tv-0");
+    assert_eq!(
+        episodes[0]["artwork"],
+        format!(
+            "/api/artwork/episode/{}",
+            crate::media_store::short_id("tv-0")
+        )
+    );
     for episode in episodes {
         assert_eq!(episode["id"].as_str().unwrap().len(), 7);
-        assert!(episode["mediaId"].as_str().unwrap().starts_with("tv-"));
+        assert_eq!(episode["mediaId"].as_str().unwrap().len(), 7);
     }
 }
 
@@ -21185,7 +21232,7 @@ async fn recovered_poster_wins_over_the_generated_frame_cover_on_the_web() {
     let response = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{media_id}/cover"),
+        &format!("/api/artwork/media/{media_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -21224,7 +21271,7 @@ async fn generated_grab_yields_to_a_pending_metadata_fetch() {
     let response = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{media_id}/cover"),
+        &format!("/api/artwork/media/{media_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -21239,7 +21286,7 @@ async fn generated_grab_yields_to_a_pending_metadata_fetch() {
     let response = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{media_id}/cover"),
+        &format!("/api/artwork/media/{media_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -21255,7 +21302,7 @@ async fn generated_grab_yields_to_a_pending_metadata_fetch() {
     let response = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{media_id}/cover"),
+        &format!("/api/artwork/media/{media_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -21434,7 +21481,7 @@ async fn a_cover_request_never_waits_on_the_frame_cover_pipeline() {
         send(
             &fixture.app,
             Method::GET,
-            "/web/artwork/media/1-1/cover",
+            "/api/artwork/media/1-1/cover",
             Body::empty(),
         ),
     )
@@ -21458,7 +21505,7 @@ async fn web_cover_route_prefers_the_small_avif_and_plex_keeps_the_full_cover() 
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork/media/1-1/cover",
+        "/api/artwork/media/1-1/cover",
         Body::empty(),
     )
     .await;
@@ -21471,7 +21518,7 @@ async fn web_cover_route_prefers_the_small_avif_and_plex_keeps_the_full_cover() 
     let response = send(
         &fixture.app,
         Method::GET,
-        "/web/artwork/media/1-1/cover?full=1",
+        "/api/artwork/media/1-1/cover?full=1",
         Body::empty(),
     )
     .await;
@@ -21506,7 +21553,7 @@ async fn a_cover_without_its_thumbnail_serves_the_full_cover_immediately() {
         send(
             &fixture.app,
             Method::GET,
-            "/web/artwork/media/1-1/cover",
+            "/api/artwork/media/1-1/cover",
             Body::empty(),
         ),
     )
@@ -21587,7 +21634,7 @@ async fn audiobook_folder_cover_is_read_only_and_served_full_size() {
     let response = send(
         &fixture.app,
         Method::GET,
-        &format!("/web/artwork/media/{item_id}/cover"),
+        &format!("/api/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
@@ -21613,12 +21660,89 @@ fn opened_item_cover_urls_request_full_size() {
     // The opened item's own surfaces ask for the full cover; the grids use
     // the plain URL and get the small AVIF
     // (@rules.harbinger.grid_artwork_small_avif).
+    let mid = crate::media_store::short_id("1-1");
     assert_eq!(
         super::item_cover_full_url("1-1"),
-        "/web/artwork/media/1-1/cover?full=1"
+        format!("/api/artwork/media/{mid}/cover?full=1")
     );
     assert_eq!(
         super::item_cover_full_url_with_version("1-1", Some(7)),
-        "/web/artwork/media/1-1/cover?v=7&full=1"
+        format!("/api/artwork/media/{mid}/cover?v=7&full=1")
+    );
+}
+
+#[tokio::test]
+async fn artwork_urls_address_items_by_mid_and_live_under_api() {
+    // @rules.harbinger.media_id_format: every emitted artwork URL carries the
+    // 7-char MID, never the internal `<library>-<sequence>` id, and artwork
+    // bytes are API responses under /api rather than /web pages.
+    let fixture = fixture();
+    let mid = crate::media_store::short_id("1-1");
+    assert_eq!(mid.len(), 7);
+    assert_ne!(mid, "1-1");
+
+    // Shared builders emit the MID and the /api route.
+    assert_eq!(
+        super::item_artwork_url("1-1", "cover"),
+        format!("/api/artwork/media/{mid}/cover")
+    );
+    assert_eq!(
+        super::episode_artwork_url("1-1"),
+        format!("/api/artwork/episode/{mid}")
+    );
+
+    // Server JSON carries the MID, never the internal id.
+    let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let card = &payload["items"][0];
+    assert_eq!(card["mediaId"], mid.as_str());
+    assert_eq!(
+        card["cover"],
+        format!("/api/artwork/media/{mid}/cover")
+    );
+    assert!(
+        !payload.to_string().contains("artwork/media/1-1"),
+        "no artwork URL may be built from the internal id: {payload}"
+    );
+
+    // The canonical route resolves the MID; a legacy full id still resolves
+    // so a link emitted before the move keeps working.
+    for id in [mid.as_str(), "1-1"] {
+        let response = send(
+            &fixture.app,
+            Method::GET,
+            &format!("/api/artwork/media/{id}/cover"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "id {id}");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+    }
+
+    // The old /web artwork paths only redirect to the canonical route,
+    // preserving the query string.
+    let cover = send(
+        &fixture.app,
+        Method::GET,
+        "/web/artwork/media/1-1/cover?v=9",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(cover.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        cover.headers()[header::LOCATION].to_str().unwrap(),
+        "/api/artwork/media/1-1/cover?v=9"
+    );
+    let episode = send(
+        &fixture.app,
+        Method::GET,
+        "/web/episode-artwork/1-1",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(episode.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        episode.headers()[header::LOCATION].to_str().unwrap(),
+        "/api/artwork/episode/1-1"
     );
 }

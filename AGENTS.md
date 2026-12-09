@@ -63,6 +63,16 @@ Each rule follows the standard format: a `- name: requirement` bullet with an in
 - version_tags: whenever the project version is bumped, create a Git tag for that version after the version bump commit, using the `v` prefix (for example, `v0.1.1`).
   - Verify: `git tag` shows a `v<version>` tag matching every version-bump commit.
 
+## Definitions
+
+These id terms have one meaning across the code and docs; do not use them interchangeably.
+
+- internal media id: the persisted library-scoped media key `<library-section>-<sequence>` (for example `3-5`). It is a database and routing detail, the basis of the Plex rating key, and must never appear in a client-visible URL, JSON field, or DOM id.
+- MID (media object id): the 7-character base62 `short_id` of an item's internal id. This is the one canonical item id: `/?id=<mid>`, `/api/artwork/media/<mid>/<kind>`, `/api/artwork/episode/<mid>`, `/web/stream?id=<mid>`, `data-media-id`, JSON `key`/`mediaId`/`cover`/`artwork`, card DOM ids, and the object directory name (`data/<shard>/<mid>` in config storage, `.hbgr/objects/<mid>` in media storage).
+- Plex rating key: the numeric key Plex clients send (`plex_rating_key`), derived from the internal media id. It exists only on the Plex surface and never addresses a web or API URL.
+- audiobook item id: an Audiobookshelf `li_<24 hex>` content id. It is internal; its MID is `short_id(item id)`, and the catalog resolves a MID back to the item.
+- book id: already a MID (`short_id` of the book content key), so it is used directly in book URLs.
+
 ## @rules/
 Named rules in `rules/*.md` are mandatory requirements, not suggestions.
 
