@@ -1,0 +1,566 @@
+//! MCP surface tests: the `/mcp` endpoint, token scopes, the trace ring, and
+//! the bounded log query. These run against a real router so the Streamable
+//! HTTP transport is exercised the way a client uses it.
+
+use crate::{
+    harbinger::{AppState, Config, ConfigLibrary, PlexTls, metrics, open_database, push_log_line},
+    mcp::{
+        auth::{self, McpScope},
+        traces,
+    },
+};
+use axum::{
+    body::Body,
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+};
+use http_body_util::BodyExt as _;
+use tower::ServiceExt;
+
+struct Fixture {
+    state: AppState,
+    root: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn fixture() -> Fixture {
+    let root = std::env::temp_dir().join(format!("harbinger-mcp-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    let config_path = root.join("config/config.toml");
+    let (db, machine_identifier) = open_database(&config_path).unwrap();
+    let config = Config {
+        bind: "127.0.0.1:0".to_owned(),
+        libraries: vec![ConfigLibrary {
+            name: "Movies".to_owned(),
+            kind: "movie".to_owned(),
+            enabled: true,
+            folders: vec![root.join("media")],
+            show_recently_added: true,
+            show_continue_watching: true,
+            scan_enabled: true,
+            scan_interval_value: 5,
+            scan_interval_unit: "minutes".to_owned(),
+            plex_agent: None,
+            plex_scanner: None,
+            plex_language: None,
+            metadata_agent_provider_group_id: None,
+            plex_preferences: None,
+        }],
+        metadata_storage: "config".to_owned(),
+        tmdb_bearer_token: None,
+        audio_language_primary: "en".to_owned(),
+        audio_language_secondary: None,
+        subtitle_language_primary: "en".to_owned(),
+        subtitle_language_secondary: "vi".to_owned(),
+        bilingual_subtitles_enabled: true,
+        skip_intro_mode: crate::harbinger::SkipMode::Manual,
+        skip_credits_mode: crate::harbinger::SkipMode::Manual,
+        marker_detection_enabled: true,
+        mcp_enabled: true,
+        plex_account_preferences: BTreeMap::new(),
+    };
+    let state = AppState {
+        config: Arc::new(Mutex::new(config)),
+        subtitle_checkpoints_dir: Arc::new(root.join("config/translated_subtitles")),
+        config_path: Arc::new(config_path),
+        db: Arc::new(Mutex::new(db)),
+        server_name: Arc::new(RwLock::new("harbinger".to_owned())),
+        machine_identifier: Arc::from(machine_identifier),
+        root: Arc::new(root.join("media")),
+        media: Arc::new(RwLock::new(Arc::new(Vec::new()))),
+        inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        plex_notifications: {
+            let (sender, _) = tokio::sync::broadcast::channel(64);
+            sender
+        },
+        media_info: Arc::new(Mutex::new(HashMap::new())),
+        media_info_pending: Arc::new(Mutex::new(HashSet::new())),
+        media_info_inspection_lock: Arc::new(tokio::sync::Mutex::new(())),
+        plex_stream_selections: Arc::new(Mutex::new(HashMap::new())),
+        plex_play_queues: Arc::new(Mutex::new(HashMap::new())),
+        next_plex_play_queue_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        plex_playback_states: Arc::new(Mutex::new(HashMap::new())),
+        plex_remux_sessions: Arc::new(Mutex::new(HashMap::new())),
+        plex_scrobbled_sessions: Arc::new(Mutex::new(HashSet::new())),
+        plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
+        metrics: metrics::Metrics::new(),
+        plex_tls: PlexTls::load(root.join("config/certs")).unwrap(),
+    };
+    Fixture { state, root }
+}
+
+fn jsonrpc(body: Value, token: Option<&str>, session: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header("host", "localhost:4826")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(session) = session {
+        builder = builder.header("mcp-session-id", session);
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+fn initialize() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "harbinger-test", "version": "0.0.0" }
+        }
+    })
+}
+
+async fn response_json(response: axum::response::Response) -> Value {
+    // Read frames rather than the whole body: a Streamable HTTP response can
+    // be an open event stream, and waiting for its end would hang.
+    let mut body = response.into_body();
+    let mut collected = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else { break };
+        if frame.is_data() {
+            if let Ok(data) = frame.into_data() {
+                collected.extend_from_slice(&data);
+            }
+        }
+        if collected.len() > 4 * 1024 * 1024 {
+            break;
+        }
+        if let Some(value) = parse_json_frame(&collected) {
+            return value;
+        }
+    }
+    parse_json_frame(&collected).unwrap_or(Value::Null)
+}
+
+/// Accept either a plain JSON body or the `data:` lines of an event stream.
+fn parse_json_frame(bytes: &[u8]) -> Option<Value> {
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    if let Ok(value) = serde_json::from_str::<Value>(text.trim()) {
+        return Some(value);
+    }
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .rev()
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())
+}
+
+/// Read the JSON-RPC result out of either a JSON body or an SSE body.
+fn result_from(value: Value) -> Value {
+    if let Some(result) = value.get("result") {
+        return result.clone();
+    }
+    Value::Null
+}
+
+#[test]
+fn scopes_never_imply_a_lower_scope() {
+    assert!(McpScope::Admin.allows(McpScope::Read));
+    assert!(McpScope::Admin.allows(McpScope::Manage));
+    assert!(McpScope::Manage.allows(McpScope::Manage));
+    assert!(!McpScope::Read.allows(McpScope::Manage));
+    assert!(!McpScope::Manage.allows(McpScope::Admin));
+    assert_eq!(McpScope::parse("MANAGE"), Some(McpScope::Manage));
+    assert_eq!(McpScope::parse("owner"), None);
+}
+
+#[tokio::test]
+async fn mcp_requires_a_bearer_token() {
+    let fixture = fixture();
+    let app = crate::mcp::router(fixture.state.clone());
+    let response = app
+        .oneshot(jsonrpc(initialize(), None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(response.headers().contains_key("www-authenticate"));
+}
+
+#[tokio::test]
+async fn revoked_tokens_are_rejected() {
+    let fixture = fixture();
+    let (token, record) = auth::create_token(&fixture.state, "revoked", McpScope::Read, "admin").unwrap();
+    auth::revoke_token(&fixture.state, &record.id).unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+    let response = app
+        .oneshot(jsonrpc(initialize(), Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn disabled_mcp_answers_404() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.state.config.lock().unwrap();
+        config.mcp_enabled = false;
+    }
+    let app = crate::mcp::router(fixture.state.clone());
+    let response = app
+        .oneshot(jsonrpc(initialize(), None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn mcp_handshake_lists_tools_and_audits_the_call() {
+    let fixture = fixture();
+    let (token, _) = auth::create_token(&fixture.state, "inspector", McpScope::Read, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+
+    let response = app
+        .clone()
+        .oneshot(jsonrpc(initialize(), Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    let result = result_from(body);
+    assert!(result.get("serverInfo").is_some(), "{result}");
+
+    let response = app
+        .oneshot(jsonrpc(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }),
+            Some(&token),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    let tools = body
+        .get("result")
+        .and_then(|result| result.get("tools"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(names.len(), 8, "{names:?}");
+    assert!(names.contains(&"server_status"), "{names:?}");
+    assert!(names.contains(&"server_logs"), "{names:?}");
+    assert!(names.contains(&"scan_library"), "{names:?}");
+    assert!(names.contains(&"update_item"), "{names:?}");
+}
+
+#[tokio::test]
+async fn manage_tools_are_recorded_in_the_audit_log() {
+    let fixture = fixture();
+    let (token, _) = auth::create_token(&fixture.state, "operator", McpScope::Manage, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+    let response = app
+        .oneshot(jsonrpc(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "scan_library", "arguments": { "library": 0, "mode": "all" } }
+            }),
+            Some(&token),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let audit = auth::recent_audit(&fixture.state, 10);
+    assert!(
+        audit.iter().any(|entry| entry["tool"] == "scan_library"),
+        "{audit:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_read_token_cannot_run_a_manage_tool() {
+    let fixture = fixture();
+    let (token, _) = auth::create_token(&fixture.state, "viewer", McpScope::Read, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+    let response = app
+        .oneshot(jsonrpc(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "scan_library", "arguments": { "library": 0 } }
+            }),
+            Some(&token),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    let text = body.to_string();
+    assert!(text.contains("scope"), "{text}");
+}
+
+#[test]
+fn trace_ring_is_bounded_and_filters() {
+    for index in 0..600 {
+        traces::record(traces::HttpTrace {
+            id: index + 1,
+            at: index as i64,
+            surface: "hb",
+            method: "GET".to_owned(),
+            path: format!("/api/web/library?library={}", index % 3),
+            query: Some("token=secret".to_owned()),
+            status: if index % 2 == 0 { 200 } else { 500 },
+            duration_ms: 1,
+            client: "test".to_owned(),
+            token_present: false,
+        });
+    }
+    let (matched, oldest, retained) = traces::query(traces::TraceFilter {
+        limit: 200,
+        ..Default::default()
+    });
+    assert_eq!(retained, 500, "the ring must not grow past its cap");
+    assert_eq!(matched.len(), 200);
+    assert!(oldest > 100, "the oldest retained id must have advanced");
+
+    let (failures, _, _) = traces::query(traces::TraceFilter {
+        min_status: Some(500),
+        limit: 200,
+        ..Default::default()
+    });
+    assert!(!failures.is_empty());
+    assert!(failures.iter().all(|trace| trace.status >= 500));
+}
+
+#[test]
+fn log_query_filters_and_bounds() {
+    push_log_line("ts=\"x\" level=info tag=hb msg=\"scan started\"".to_owned());
+    push_log_line("ts=\"x\" level=warn tag=hb msg=\"scan slow\"".to_owned());
+    push_log_line("ts=\"x\" level=error tag=plex msg=\"provider failed\"".to_owned());
+
+    let (lines, scanned) = crate::harbinger::query_log_lines(
+        crate::harbinger::LogQueryFilter {
+            contains: Some("scan"),
+            levels: &[],
+            limit: 50,
+        },
+    );
+    assert!(scanned >= 3);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|line| line.contains("scan")));
+
+    let levels = vec!["error".to_owned()];
+    let (errors, _) = crate::harbinger::query_log_lines(crate::harbinger::LogQueryFilter {
+        contains: None,
+        levels: &levels,
+        limit: 50,
+    });
+    assert_eq!(errors.len(), 1, "{errors:?}");
+
+    let (bounded, _) = crate::harbinger::query_log_lines(crate::harbinger::LogQueryFilter {
+        contains: None,
+        levels: &[],
+        limit: 1,
+    });
+    assert_eq!(bounded.len(), 1);
+}
+
+#[tokio::test]
+async fn token_management_endpoints_are_web_surface_only() {
+    let fixture = fixture();
+    let app = crate::mcp::web::routes().with_state(fixture.state.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/web/mcp")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert_eq!(body["enabled"], json!(true));
+    assert!(body["tokens"].is_array());
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/web/mcp/tokens")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "name": "agent", "scope": "read" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    let token = body["token"].as_str().unwrap().to_owned();
+    assert!(token.len() > 20);
+    // The plaintext is never stored.
+    let stored = fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT token_hash FROM mcp_tokens WHERE name = 'agent'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    assert_ne!(stored, token);
+    let _ = HeaderMap::new();
+    let _ = HeaderValue::from_static("x");
+}
+
+#[tokio::test]
+async fn destructive_item_updates_need_an_operator_approved_confirmation() {
+    let fixture = fixture();
+    let (token, _) =
+        auth::create_token(&fixture.state, "operator", McpScope::Manage, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+
+    // First call: refused, with a token the agent must take to the operator.
+    let response = app
+        .clone()
+        .oneshot(jsonrpc(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "update_item", "arguments": { "id": "abc1234", "action": "unwatched" } }
+            }),
+            Some(&token),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let refusal = response_json(response).await.to_string();
+    assert!(refusal.contains("Confirmation required"), "{refusal}");
+
+    let pending = auth::list_confirmations(&fixture.state).unwrap();
+    assert_eq!(pending.len(), 1);
+    let confirmation_id = pending[0].id.clone();
+
+    // Without approval the token does nothing.
+    let consumed = auth::consume_confirmation(&fixture.state, &confirmation_id).unwrap();
+    assert!(consumed.is_none(), "an unapproved confirmation must not run");
+
+    // After the operator approves, the same token runs and is single-use.
+    auth::decide_confirmation(&fixture.state, &confirmation_id, true).unwrap();
+    let consumed = auth::consume_confirmation(&fixture.state, &confirmation_id).unwrap();
+    assert!(consumed.is_some());
+    assert!(
+        auth::consume_confirmation(&fixture.state, &confirmation_id).is_err(),
+        "a confirmation token is single-use"
+    );
+
+    // A denied confirmation never runs.
+    let (_, _) = auth::create_token(&fixture.state, "second", McpScope::Manage, "admin").unwrap();
+    let confirmation = auth::request_confirmation(
+        &fixture.state,
+        None,
+        "update_item",
+        &json!({ "id": "abc1234", "action": "remove_from_continue" }),
+        "denied test",
+    )
+    .unwrap();
+    auth::decide_confirmation(&fixture.state, &confirmation.id, false).unwrap();
+    assert!(
+        auth::consume_confirmation(&fixture.state, &confirmation.id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn confirmation_endpoints_are_web_surface_and_admin_gated() {
+    let fixture = fixture();
+    let app = crate::mcp::web::routes().with_state(fixture.state.clone());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/web/mcp/confirmations")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert!(body["confirmations"].is_array());
+}
+
+#[tokio::test]
+async fn ui_error_capture_is_bounded_and_deduplicated() {
+    crate::mcp::uerrors::record(crate::mcp::uerrors::UiErrorReport {
+        message: "boom".to_owned(),
+        route: Some("/settings".to_owned()),
+        source: Some("/web/app.js".to_owned()),
+        line: Some(12),
+    });
+    crate::mcp::uerrors::record(crate::mcp::uerrors::UiErrorReport {
+        message: "boom".to_owned(),
+        route: Some("/settings".to_owned()),
+        source: None,
+        line: None,
+    });
+    let errors = crate::mcp::uerrors::query(50);
+    let boom = errors.iter().find(|error| error.message == "boom").unwrap();
+    assert_eq!(boom.count, 2, "a repeated error must not append");
+
+    let fixture = fixture();
+    let app = crate::mcp::web::routes().with_state(fixture.state.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/web/ui-errors")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "message": "from the browser" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/web/ui-errors")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "message": "  " }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

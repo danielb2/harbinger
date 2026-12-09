@@ -162,6 +162,7 @@ fn fixture() -> Fixture {
         skip_intro_mode: SkipMode::Manual,
         skip_credits_mode: SkipMode::Manual,
         marker_detection_enabled: true,
+        mcp_enabled: true,
         plex_account_preferences: BTreeMap::new(),
     };
     sync_config_libraries(&db, &config).unwrap();
@@ -603,6 +604,7 @@ fn tv_fixture() -> Fixture {
         skip_intro_mode: SkipMode::Manual,
         skip_credits_mode: SkipMode::Manual,
         marker_detection_enabled: true,
+        mcp_enabled: true,
         plex_account_preferences: BTreeMap::new(),
     };
     sync_config_libraries(&db, &config).unwrap();

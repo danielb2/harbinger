@@ -1,11 +1,11 @@
 use crate::net::endpoint;
 use crate::plex::plex_tls;
 #[path = "api.rs"]
-mod api;
+pub(crate) mod api;
 pub(crate) mod cover_thumb;
 pub(crate) mod cross_reference;
 #[path = "hb_api.rs"]
-mod hb_api;
+pub(crate) mod hb_api;
 pub(crate) mod images;
 pub(crate) mod introdb;
 #[path = "library_sort.rs"]
@@ -91,7 +91,7 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use clap::Parser;
 use matroska_demuxer::{Frame as MatroskaFrame, MatroskaFile, TrackType};
-use plex_tls::PlexTls;
+pub(crate) use plex_tls::PlexTls;
 use rand_core::{OsRng, RngCore};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -244,6 +244,10 @@ pub(crate) struct Config {
     pub(crate) skip_credits_mode: SkipMode,
     #[serde(default = "default_true")]
     pub(crate) marker_detection_enabled: bool,
+    /// Whether the MCP endpoint answers. The listener is shared with the web
+    /// surface, so this is a live gate rather than a startup-only bind.
+    #[serde(default = "default_true")]
+    pub(crate) mcp_enabled: bool,
     #[serde(default)]
     pub(crate) plex_account_preferences: BTreeMap<String, String>,
 }
@@ -941,7 +945,7 @@ fn strip_ansi_sequences(value: &str) -> String {
     output
 }
 
-fn push_log_line(line: String) {
+pub(crate) fn push_log_line(line: String) {
     let line = strip_ansi_sequences(&line)
         .chars()
         .take(MAX_LOG_LINE_BYTES)
@@ -988,6 +992,50 @@ pub(crate) fn recent_log_history() -> Vec<String> {
         .lock()
         .map(|logs| logs.iter().cloned().collect())
         .unwrap_or_default()
+}
+
+/// A bounded log query over the retained history. Filtering happens before any
+/// cloning, so asking for a few lines never copies the whole buffer.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LogQueryFilter<'a> {
+    pub(crate) contains: Option<&'a str>,
+    pub(crate) levels: &'a [String],
+    pub(crate) limit: usize,
+}
+
+/// Newest first. Returns the matching lines and how many were scanned.
+pub(crate) fn query_log_lines(filter: LogQueryFilter<'_>) -> (Vec<String>, usize) {
+    let limit = filter.limit.clamp(1, 200);
+    let Some(history) = LOG_HISTORY.get() else {
+        return (Vec::new(), 0);
+    };
+    let Ok(history) = history.lock() else {
+        return (Vec::new(), 0);
+    };
+    let needle = filter.contains.map(|contains| contains.to_lowercase());
+    let levels: Vec<String> = filter
+        .levels
+        .iter()
+        .map(|level| format!("level={}", level.trim().to_lowercase()))
+        .collect();
+    let mut matched = Vec::new();
+    let mut scanned = 0usize;
+    for line in history.iter().rev() {
+        scanned += 1;
+        if let Some(needle) = needle.as_deref() {
+            if !line.to_lowercase().contains(needle) {
+                continue;
+            }
+        }
+        if !levels.is_empty() && !levels.iter().any(|level| line.contains(level.as_str())) {
+            continue;
+        }
+        matched.push(line.clone());
+        if matched.len() == limit {
+            break;
+        }
+    }
+    (matched, scanned)
 }
 
 fn recent_log_snapshot() -> (u64, Vec<String>) {
@@ -1684,6 +1732,22 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
         .is_none()
     {
         let latency_ms = started.elapsed().as_millis();
+        crate::mcp::traces::record(crate::mcp::traces::HttpTrace {
+            id: request_id,
+            at: crate::clock::now_seconds(),
+            surface: tag,
+            method: method.to_string(),
+            path: path.clone(),
+            query: query.clone(),
+            status: response.status().as_u16(),
+            duration_ms: latency_ms,
+            client: client_profile
+                .clone()
+                .or_else(|| plex_product.clone())
+                .or_else(|| user_agent.clone())
+                .unwrap_or_else(|| "unknown".to_owned()),
+            token_present,
+        });
         // A slow request stands out at warn level so it is easy to spot in
         // the log without grepping for large latency numbers. The line
         // carries method+path so it identifies the request on its own —
@@ -1731,7 +1795,8 @@ pub(crate) enum ListenerSurface {
 }
 
 fn build_web_listener_app(state: AppState) -> Router {
-    build_base_app(state)
+    build_base_app(state.clone())
+        .merge(crate::mcp::router(state))
         .layer(middleware::from_fn(
             |mut request: Request<Body>, next: Next| async move {
                 if !is_web_surface_path(request.uri().path()) {
@@ -1806,6 +1871,10 @@ fn is_web_surface_path(path: &str) -> bool {
         || path.starts_with("/settings/")
         || path == "/api"
         || path.starts_with("/api/")
+        // The MCP endpoint lives on Harbinger's own surface, never on a
+        // compatibility listener (`@rules.protocol_isolation`).
+        || path == "/mcp"
+        || path.starts_with("/mcp/")
 }
 
 async fn run_gdm_responder(
@@ -2725,6 +2794,7 @@ fn load_config(path: &std::path::Path) -> Result<Config, Box<dyn std::error::Err
             skip_intro_mode: default_skip_mode(),
             skip_credits_mode: default_skip_mode(),
             marker_detection_enabled: default_true(),
+            mcp_enabled: default_true(),
             plex_account_preferences: BTreeMap::new(),
         });
     }
@@ -2951,7 +3021,7 @@ pub(crate) fn library_catalog_updated_at(state: &AppState) -> u64 {
         .unwrap_or_default()
 }
 
-fn open_database(
+pub(crate) fn open_database(
     config_path: &std::path::Path,
 ) -> Result<(Connection, String), Box<dyn std::error::Error>> {
     let state_dir = config_path
@@ -3008,6 +3078,36 @@ fn open_database(
              token_hash TEXT PRIMARY KEY,
              expires_at INTEGER NOT NULL,
              user_id TEXT
+         );
+         CREATE TABLE IF NOT EXISTS mcp_tokens (
+             id TEXT PRIMARY KEY,
+             name TEXT NOT NULL,
+             token_hash TEXT NOT NULL UNIQUE,
+             user_id TEXT NOT NULL,
+             scope TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             last_used_at INTEGER,
+             revoked_at INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS mcp_confirmations (
+             id TEXT PRIMARY KEY,
+             token_id TEXT NOT NULL,
+             tool TEXT NOT NULL,
+             arguments TEXT NOT NULL,
+             summary TEXT NOT NULL,
+             status TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             expires_at INTEGER NOT NULL,
+             decided_at INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS mcp_audit (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             token_id TEXT NOT NULL,
+             tool TEXT NOT NULL,
+             arguments TEXT NOT NULL,
+             ok INTEGER NOT NULL,
+             detail TEXT NOT NULL,
+             created_at INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS media (
              media_key TEXT PRIMARY KEY,
@@ -3241,6 +3341,12 @@ fn open_database(
          );",
     )?;
     markers::ensure_marker_schema(&connection)?;
+    // The MCP audit trail gained a token name after it shipped. Existing
+    // databases keep their rows; the column defaults to empty for them.
+    let _ = connection.execute(
+        "ALTER TABLE mcp_audit ADD COLUMN token_name TEXT NOT NULL DEFAULT ''",
+        [],
+    );
     // Databases created before the EXIF column: `ALTER TABLE ... ADD COLUMN`
     // errors on a fresh schema that already has the column, so the failure is
     // expected and ignored there.

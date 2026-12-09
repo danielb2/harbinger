@@ -458,6 +458,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/api/web/books/:library/:item", get(api_web_book))
         .route("/api/web/settings", get(api_web_settings))
         .route("/api/web/browse", get(api_web_browse))
+        .merge(crate::mcp::web::routes())
         .route("/auth", get(auth_page))
         .route("/auth/setup", post(auth_setup))
         .route("/auth/login", post(auth_login))
@@ -817,7 +818,7 @@ pub(crate) async fn download_logs() -> Response {
 
 #[derive(Deserialize)]
 pub(crate) struct LogLevelForm {
-    level: String,
+    pub(crate) level: String,
 }
 
 pub(crate) async fn update_log_level(
@@ -10526,6 +10527,7 @@ fn sidebar_nav_markup(
     <a class="sidebar-sublink{}" href="/settings">General</a>
     <a class="sidebar-sublink{}" href="/settings?tab=dashboard">Dashboard</a>
     <a class="sidebar-sublink{}" href="/settings?tab=users">Users</a>
+    <a class="sidebar-sublink{}" href="/settings?tab=integrations">Integrations</a>
     <a class="sidebar-sublink{}" href="/settings?tab=logs">Logs</a>
   </div>
 </details>"#,
@@ -10542,6 +10544,11 @@ fn sidebar_nav_markup(
             ""
         },
         if settings_tab == "users" {
+            " active"
+        } else {
+            ""
+        },
+        if settings_tab == "integrations" {
             " active"
         } else {
             ""

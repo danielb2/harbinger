@@ -62,8 +62,10 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 sha1 = "0.10"
 kamadak-exif = "0.6"
 uuid = { version = "1", features = ["v4", "v5", "v7"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 
 [dev-dependencies]
+http-body-util = "0.1"
 wiremock = "0.6.5"
 zip = { version = "9.1", default-features = false, features = ["deflate-flate2"] }
 

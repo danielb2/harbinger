@@ -1230,3 +1230,38 @@ if (document.readyState === "loading") {
 } else {
   boot();
 }
+
+// Browser-side error reporting. A debugging client reading Harbinger's MCP
+// surface can see what the UI hit, not only what the server logged. Reports
+// are capped per page load so a broken page cannot flood the endpoint.
+(() => {
+  let reports = 0;
+  const report = (body) => {
+    if (reports >= 20) return;
+    reports += 1;
+    try {
+      fetch("/api/web/ui-errors", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...body, route: location.pathname + location.search }),
+        keepalive: true,
+      }).catch(() => {});
+    } catch (_) {}
+  };
+  window.addEventListener("error", (event) => {
+    report({
+      message: event.message || "Unknown error",
+      source: event.filename || null,
+      line: event.lineno || null,
+    });
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason;
+    report({
+      message:
+        (reason && (reason.stack || reason.message)) ||
+        String(reason) ||
+        "Unhandled rejection",
+    });
+  });
+})();

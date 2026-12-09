@@ -10,6 +10,8 @@ pub(crate) mod clock;
 mod harbinger;
 #[path = "immich/main.rs"]
 mod immich;
+#[path = "mcp/mod.rs"]
+pub(crate) mod mcp;
 #[path = "media_store.rs"]
 pub(crate) mod media_store;
 #[path = "net.rs"]

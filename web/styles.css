@@ -1203,3 +1203,14 @@ a.show-chip-matched:hover, a.show-chip-matched:focus-visible { border-color: rgb
 .show-series-footer button { height: 2rem; padding: 0 .9rem; border: 0; border-radius: var(--hb-radius-sm); color: #fff; background: #2563eb; font: inherit; font-size: .72rem; font-weight: 600; cursor: pointer; }
 .show-series-footer button:hover { background: #3b82f6; }
 @media (max-width: 480px) { .show-series-cells { grid-template-columns: minmax(0, 1fr); } }
+
+/* Integrations: MCP tokens and audit list */
+.settings-page .integrations-panel table { width: 100%; border-collapse: collapse; font-size: .84rem; }
+.settings-page .integrations-panel th, .settings-page .integrations-panel td { text-align: left; padding: .45rem .5rem; border-bottom: 1px solid rgba(148, 163, 184, .18); }
+.settings-page .integrations-panel th { color: #98a6bb; font-weight: 600; }
+.settings-page .integrations-panel #mcp-token-reveal { word-break: break-all; font-family: ui-monospace, SFMono-Regular, monospace; font-size: .78rem; }
+.settings-page .integrations-panel #mcp-audit-list { list-style: none; padding: 0; margin: 0; display: grid; gap: .3rem; font-size: .78rem; color: #98a6bb; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.settings-page .integrations-panel #mcp-confirmations-list { list-style: none; padding: 0; margin: 0 0 1rem; display: grid; gap: .4rem; font-size: .8rem; }
+.settings-page .integrations-panel .mcp-confirmation { display: flex; align-items: center; justify-content: space-between; gap: .6rem; padding: .45rem .6rem; border: 1px solid rgba(148, 163, 184, .25); border-radius: .5rem; }
+.settings-page .integrations-panel .mcp-confirmation button { flex: none; }

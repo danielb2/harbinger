@@ -299,6 +299,7 @@ function bindModalEscape() {
       "add-library-dialog",
       "library-settings-modal",
       "rematch-dialog",
+      "mcp-token-dialog",
     ]) {
       const modal = settingsState.root.querySelector(`#${id}`);
       if (modal?.classList.contains("is-open")) {
@@ -1808,7 +1809,15 @@ function buildTab(json, tab, ctx) {
   const wrapper = document.createElement("div");
   wrapper.className = "settings-stack";
   wrapper.id = "settings-stack";
-  wrapper.append(tab === "dashboard" ? dashboardTab() : tab === "users" ? usersTab(json) : logsTab(json));
+  wrapper.append(
+    tab === "dashboard"
+      ? dashboardTab()
+      : tab === "users"
+        ? usersTab(json)
+        : tab === "integrations"
+          ? integrationsTab()
+          : logsTab(json),
+  );
   return wrapper;
 }
 
@@ -1827,3 +1836,225 @@ window.__harbingerRegisterView(
     document.title = "Settings · harbinger";
   },
 );
+
+// ---------------------------------------------------------------------------
+// Integrations: the Model Context Protocol endpoint and its tokens
+// ---------------------------------------------------------------------------
+
+const MCP_STATUS_URL = "/api/web/mcp";
+
+function integrationsTab() {
+  const section = document.createElement("section");
+  section.className = "settings-card integrations-panel";
+  section.id = "integrations-panel";
+  section.setAttribute("aria-labelledby", "integrations-heading");
+  section.innerHTML = `
+    <div class="section-heading"><div><h2 id="integrations-heading">Integrations</h2><p class="section-description">Model Context Protocol access for AI clients. Tokens are named, scoped, and revocable; every tool call is audited.</p></div></div>
+    <p class="empty-note" id="integrations-loading">Loading MCP settings…</p>`;
+  wireIntegrationsTab(section);
+  return section;
+}
+
+async function wireIntegrationsTab(section) {
+  const status = section.querySelector("#integrations-loading");
+  let json;
+  try {
+    const response = await fetch(MCP_STATUS_URL, {
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+    if (response.status === 401) {
+      window.location.assign("/auth");
+      return;
+    }
+    if (!response.ok) throw new Error(`Request failed (${response.status}).`);
+    json = await response.json();
+  } catch (error) {
+    status.textContent = `Could not load MCP settings: ${error.message}`;
+    status.className = "flash-error";
+    window.__mplexShowConnectionLost?.("Could not load MCP settings.");
+    return;
+  }
+
+  const endpoint = `${location.origin}/mcp`;
+  const tokens = json.tokens || [];
+  const rows = tokens.length
+    ? tokens
+        .map((token) => {
+          const state = token.revoked ? "Revoked" : "Active";
+          return `<tr id="mcp-token-row-${esc(token.id)}">
+            <td>${esc(token.name)}</td>
+            <td><span class="type-pill">${esc(token.scope)}</span></td>
+            <td>${state}</td>
+            <td>${token.last_used_at ? esc(new Date(token.last_used_at * 1000).toLocaleString()) : "never"}</td>
+            <td>${token.revoked ? "" : `<button type="button" class="button-secondary" id="mcp-token-revoke-${esc(token.id)}" data-token-id="${esc(token.id)}" aria-label="Revoke ${esc(token.name)}" title="Revoke">Revoke</button>`}</td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr id="mcp-tokens-empty"><td colspan="5">No tokens yet. Create one for the client that needs access.</td></tr>`;
+
+  section.innerHTML = `
+    <div class="section-heading"><div><h2 id="integrations-heading">Integrations</h2><p class="section-description">Model Context Protocol access for AI clients. Tokens are named, scoped, and revocable; every tool call is audited.</p></div></div>
+    <div class="form-grid">
+      <label class="field"><span>Endpoint</span><input id="mcp-endpoint" type="text" readonly value="${esc(endpoint)}"></label>
+      <label class="settings-toggle"><input type="checkbox" id="mcp-enabled" ${json.enabled ? "checked" : ""}> MCP endpoint is enabled</label>
+    </div>
+    <p class="note" id="mcp-endpoint-note">Point an MCP client at this Streamable HTTP endpoint and send the token as <code>Authorization: Bearer</code>. Clients that only speak stdio can bridge it with <code>mcp-remote</code>.</p>
+    <h3 id="mcp-tokens-heading">Tokens</h3>
+    <table class="settings-table" id="mcp-tokens-table" aria-labelledby="mcp-tokens-heading">
+      <thead><tr><th>Name</th><th>Scope</th><th>State</th><th>Last used</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+      <tbody id="mcp-tokens-body">${rows}</tbody>
+    </table>
+    <details class="add-library" id="mcp-token-create" open>
+      <summary>Create token</summary>
+      <form class="settings-form" id="mcp-token-form" data-spa-native>
+        <div class="form-grid">
+          <label class="field"><span>Name</span><input id="mcp-token-name" name="name" type="text" maxlength="64" required autocomplete="off"></label>
+          <label class="field"><span>Scope</span><select id="mcp-token-scope" name="scope"><option value="read">read — inspect and diagnose</option><option value="manage">manage — scans, matches, watch state</option><option value="admin">admin — logs, config, and audit</option></select></label>
+        </div>
+        <div class="action-row"><button type="submit" id="mcp-token-submit">Create token</button></div>
+      </form>
+    </details>
+    <p class="flash-error" id="mcp-token-reveal" role="status" hidden></p>
+    <h3 id="mcp-audit-heading">Pending confirmations</h3>
+    <ul class="empty-note" id="mcp-confirmations-list">Loading…</ul>
+    <h3 id="mcp-actions-heading">Recent actions</h3>
+    <ul class="empty-note" id="mcp-audit-list">Loading…</ul>`;
+  renderMcpConfirmations(section);
+
+  const enabled = section.querySelector("#mcp-enabled");
+  enabled.addEventListener("change", async () => {
+    const result = await postJson("/api/web/mcp/enabled", { enabled: enabled.checked });
+    actionStatus(result.ok ? "MCP endpoint updated." : result.message, !result.ok);
+    if (!result.ok) enabled.checked = !enabled.checked;
+  });
+
+  const form = section.querySelector("#mcp-token-form");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submit = section.querySelector("#mcp-token-submit");
+    const result = await postJson("/api/web/mcp/tokens", {
+      name: section.querySelector("#mcp-token-name").value,
+      scope: section.querySelector("#mcp-token-scope").value,
+    });
+    if (!result.ok) {
+      actionStatus(result.message, true);
+      return;
+    }
+    actionStatus(`Token "${result.record.name}" created. Copy it now; it is shown once.`, false);
+    const reveal = section.querySelector("#mcp-token-reveal");
+    reveal.hidden = false;
+    reveal.textContent = result.token;
+    withBusy(submit, refreshTab());
+  });
+
+  section.querySelectorAll("[data-token-id]").forEach((button) => {
+    button.addEventListener("click", () => {
+      withBusy(
+        button,
+        postJson(`/api/web/mcp/tokens/${encodeURIComponent(button.dataset.tokenId)}/revoke`, {}).then(
+          (result) => {
+            actionStatus(result.ok ? "Token revoked." : result.message, !result.ok);
+            if (result.ok) refreshTab();
+          },
+        ),
+      );
+    });
+  });
+
+  const audit = await (await fetch("/api/web/mcp/audit?limit=20", {
+    cache: "no-store",
+    credentials: "same-origin",
+  })).json().catch(() => ({ actions: [] }));
+  const list = section.querySelector("#mcp-audit-list");
+  list.className = "empty-note";
+  list.replaceChildren(
+    ...(audit.actions || []).length
+      ? audit.actions.map((action) => {
+          const item = document.createElement("li");
+          item.id = `mcp-audit-${esc(action.tool)}-${esc(String(action.at))}`;
+          item.textContent = `${action.ok ? "ok" : "failed"} · ${action.tool} · ${new Date(action.at * 1000).toLocaleString()}`;
+          return item;
+        })
+      : [Object.assign(document.createElement("li"), { textContent: "No MCP tool calls yet." })],
+  );
+}
+
+/** Operator approvals for destructive MCP tool calls. */
+async function renderMcpConfirmations(section) {
+  const list = section.querySelector("#mcp-confirmations-list");
+  if (!list) return;
+  let pending = [];
+  try {
+    const response = await fetch("/api/web/mcp/confirmations", {
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+    if (response.ok) pending = (await response.json()).confirmations || [];
+  } catch (_) {
+    pending = [];
+  }
+  list.className = "empty-note";
+  if (!pending.length) {
+    list.replaceChildren(
+      Object.assign(document.createElement("li"), {
+        textContent: "No MCP tool is waiting for approval.",
+      }),
+    );
+    return;
+  }
+  list.replaceChildren(
+    ...pending.map((confirmation) => {
+      const item = document.createElement("li");
+      item.id = `mcp-confirmation-${esc(confirmation.id)}`;
+      item.className = "mcp-confirmation";
+      const summary = document.createElement("span");
+      summary.textContent = `${confirmation.tool}: ${confirmation.summary} (expires ${new Date(confirmation.expires_at * 1000).toLocaleTimeString()})`;
+      const approve = document.createElement("button");
+      approve.type = "button";
+      approve.id = `mcp-confirmation-approve-${esc(confirmation.id)}`;
+      approve.textContent = "Approve";
+      approve.setAttribute("aria-label", `Approve ${confirmation.tool}`);
+      approve.addEventListener("click", () => decideConfirmation(section, confirmation.id, true));
+      const deny = document.createElement("button");
+      deny.type = "button";
+      deny.className = "button-secondary";
+      deny.id = `mcp-confirmation-deny-${esc(confirmation.id)}`;
+      deny.textContent = "Deny";
+      deny.setAttribute("aria-label", `Deny ${confirmation.tool}`);
+      deny.addEventListener("click", () => decideConfirmation(section, confirmation.id, false));
+      item.append(summary, approve, deny);
+      return item;
+    }),
+  );
+}
+
+async function decideConfirmation(section, id, approve) {
+  const result = await postJson(`/api/web/mcp/confirmations/${encodeURIComponent(id)}/${approve ? "approve" : "deny"}`, {});
+  actionStatus(result.ok ? (approve ? "Action approved." : "Action denied.") : result.message, !result.ok);
+  if (result.ok) renderMcpConfirmations(section);
+}
+
+/** POST a JSON body; the MCP management routes answer with JSON, not forms. */
+async function postJson(url, body) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", "X-Mplex-Async": "1" },
+    body: JSON.stringify(body),
+    cache: "no-store",
+    credentials: "same-origin",
+  });
+  if (response.status === 401) {
+    window.location.assign("/auth");
+    return { ok: false, message: "Sign in again to manage MCP tokens." };
+  }
+  if (!response.ok) {
+    let message = `Request failed (${response.status}).`;
+    try {
+      const json = await response.json();
+      if (json.error) message = json.error;
+    } catch (_) {}
+    return { ok: false, message };
+  }
+  return { ok: true, ...(await response.json()) };
+}

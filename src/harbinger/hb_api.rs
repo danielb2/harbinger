@@ -23,13 +23,13 @@ pub(crate) fn router() -> Router<AppState> {
 
 #[derive(Deserialize)]
 pub(crate) struct SearchQuery {
-    q: Option<String>,
+    pub(crate) q: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct RelatedQuery {
-    title: Option<String>,
-    author: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) author: Option<String>,
 }
 
 async fn web_shell(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -64,7 +64,7 @@ async fn web_shell(State(state): State<AppState>, headers: HeaderMap) -> Respons
     .into_response()
 }
 
-async fn libraries(State(state): State<AppState>) -> Response {
+pub(crate) async fn libraries(State(state): State<AppState>) -> Response {
     let Ok(config) = state.config.lock().map(|config| config.clone()) else {
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -84,7 +84,7 @@ async fn libraries(State(state): State<AppState>) -> Response {
     Json(json!({ "libraries": libraries })).into_response()
 }
 
-async fn search(State(state): State<AppState>, Query(query): Query<SearchQuery>) -> Response {
+pub(crate) async fn search(State(state): State<AppState>, Query(query): Query<SearchQuery>) -> Response {
     let term = query.q.as_deref().unwrap_or_default().trim().to_owned();
     if term.is_empty() {
         return Json(json!({ "query": term, "results": [] })).into_response();
@@ -111,7 +111,7 @@ async fn search(State(state): State<AppState>, Query(query): Query<SearchQuery>)
     Json(json!({ "query": term, "results": results })).into_response()
 }
 
-async fn related(State(state): State<AppState>, Query(query): Query<RelatedQuery>) -> Response {
+pub(crate) async fn related(State(state): State<AppState>, Query(query): Query<RelatedQuery>) -> Response {
     let title = query.title.as_deref().unwrap_or_default().trim().to_owned();
     if title.is_empty() {
         return (
