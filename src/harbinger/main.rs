@@ -248,6 +248,11 @@ pub(crate) struct Config {
     /// surface, so this is a live gate rather than a startup-only bind.
     #[serde(default = "default_true")]
     pub(crate) mcp_enabled: bool,
+    /// Hostnames the MCP endpoint accepts in the `Host` header. The SDK allows
+    /// loopback by default to stop DNS rebinding; a server reached by its own
+    /// name or through a reverse proxy must list it here.
+    #[serde(default)]
+    pub(crate) mcp_allowed_hosts: Vec<String>,
     #[serde(default)]
     pub(crate) plex_account_preferences: BTreeMap<String, String>,
 }
@@ -2795,6 +2800,7 @@ fn load_config(path: &std::path::Path) -> Result<Config, Box<dyn std::error::Err
             skip_credits_mode: default_skip_mode(),
             marker_detection_enabled: default_true(),
             mcp_enabled: default_true(),
+            mcp_allowed_hosts: Vec::new(),
             plex_account_preferences: BTreeMap::new(),
         });
     }

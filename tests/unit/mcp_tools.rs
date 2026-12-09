@@ -67,6 +67,7 @@ fn fixture() -> Fixture {
         skip_credits_mode: crate::harbinger::SkipMode::Manual,
         marker_detection_enabled: true,
         mcp_enabled: true,
+        mcp_allowed_hosts: Vec::new(),
         plex_account_preferences: BTreeMap::new(),
     };
     let state = AppState {
@@ -99,20 +100,21 @@ fn fixture() -> Fixture {
     Fixture { state, root }
 }
 
-fn jsonrpc(body: Value, token: Option<&str>, session: Option<&str>) -> Request<Body> {
+fn jsonrpc_with_host(body: Value, token: Option<&str>, host: &str) -> Request<Body> {
     let mut builder = Request::builder()
         .method(Method::POST)
         .uri("/mcp")
-        .header("host", "localhost:4826")
+        .header("host", host)
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream");
     if let Some(token) = token {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
-    if let Some(session) = session {
-        builder = builder.header("mcp-session-id", session);
-    }
     builder.body(Body::from(body.to_string())).unwrap()
+}
+
+fn jsonrpc(body: Value, token: Option<&str>, _session: Option<&str>) -> Request<Body> {
+    jsonrpc_with_host(body, token, "localhost:4826")
 }
 
 fn initialize() -> Value {
@@ -289,10 +291,12 @@ async fn manage_tools_are_recorded_in_the_audit_log() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let audit = auth::recent_audit(&fixture.state, 10);
-    assert!(
-        audit.iter().any(|entry| entry["tool"] == "scan_library"),
-        "{audit:?}"
-    );
+    let entry = audit
+        .iter()
+        .find(|entry| entry["tool"] == "scan_library")
+        .unwrap_or_else(|| panic!("no audit row for scan_library: {audit:?}"));
+    // The audit has to name the token that acted, not just that something ran.
+    assert_eq!(entry["tokenName"], json!("operator"), "{entry}");
 }
 
 #[tokio::test]
@@ -563,4 +567,44 @@ async fn ui_error_capture_is_bounded_and_deduplicated() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn only_configured_hosts_reach_the_mcp_endpoint() {
+    let fixture = fixture();
+    let (token, _) =
+        auth::create_token(&fixture.state, "host-check", McpScope::Read, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+
+    // Loopback is always allowed.
+    let response = app
+        .clone()
+        .oneshot(jsonrpc_with_host(initialize(), Some(&token), "localhost:4826"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // An unlisted hostname is refused before the token is even considered.
+    let response = app
+        .clone()
+        .oneshot(jsonrpc_with_host(initialize(), Some(&token), "hb.nico.netwalk.org"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Listing the hostname allows it. The allowlist is read when the route
+    // tree is built, so this asserts on a freshly built router, the same way
+    // changing `bind` requires a restart.
+    fixture
+        .state
+        .config
+        .lock()
+        .unwrap()
+        .mcp_allowed_hosts = vec!["hb.nico.netwalk.org".to_owned()];
+    let app = crate::mcp::router(fixture.state.clone());
+    let response = app
+        .oneshot(jsonrpc_with_host(initialize(), Some(&token), "hb.nico.netwalk.org"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }

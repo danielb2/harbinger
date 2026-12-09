@@ -1214,3 +1214,9 @@ a.show-chip-matched:hover, a.show-chip-matched:focus-visible { border-color: rgb
 .settings-page .integrations-panel #mcp-confirmations-list { list-style: none; padding: 0; margin: 0 0 1rem; display: grid; gap: .4rem; font-size: .8rem; }
 .settings-page .integrations-panel .mcp-confirmation { display: flex; align-items: center; justify-content: space-between; gap: .6rem; padding: .45rem .6rem; border: 1px solid rgba(148, 163, 184, .25); border-radius: .5rem; }
 .settings-page .integrations-panel .mcp-confirmation button { flex: none; }
+
+/* MCP token reveal: a readable, selectable block, not a transient flash */
+.settings-page .mcp-token-reveal { display: grid; gap: .5rem; margin: 0 0 1rem; padding: .75rem .85rem; border: 1px solid rgba(148, 163, 184, .3); border-radius: .6rem; background: rgba(15, 23, 42, .55); }
+.settings-page .mcp-token-reveal[hidden] { display: none; }
+.settings-page .mcp-token-value { display: block; font-family: ui-monospace, SFMono-Regular, monospace; font-size: .82rem; line-height: 1.5; color: #e2e8f0; background: rgba(2, 6, 23, .65); border: 1px solid rgba(148, 163, 184, .25); border-radius: .45rem; padding: .6rem .7rem; word-break: break-all; user-select: all; }
+.settings-page .mcp-token-reveal .action-row { margin: 0; }

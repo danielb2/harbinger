@@ -1086,6 +1086,11 @@ fn sidebar_lists_libraries_directly_without_generic_library_item() {
     ));
     assert!(settings.contains("class=\"sidebar-sublink active\" href=\"/settings\">General</a>"));
     assert!(settings.contains("href=\"/settings?tab=logs\""));
+    // Integrations is a navbar entry of its own, not a settings subtab.
+    assert!(settings.contains("id=\"sidebar-integrations-link\""));
+    assert!(settings.contains("id=\"sidebar-integrations-icon\""));
+    assert!(settings.contains("href=\"/settings?tab=integrations\""));
+    assert!(!settings.contains("sidebar-sublink\" href=\"/settings?tab=integrations\""));
     assert!(!settings.contains("href=\"/settings#plex-heading\""));
     assert!(!settings.contains("href=\"/settings#metadata-heading\""));
     assert!(settings.contains("class=\"sidebar-chevron\""));

@@ -228,6 +228,7 @@ fn fixture() -> Fixture {
         skip_credits_mode: SkipMode::Manual,
         marker_detection_enabled: true,
         mcp_enabled: true,
+        mcp_allowed_hosts: Vec::new(),
         plex_account_preferences: BTreeMap::new(),
     };
     let (plex_notifications, _) = tokio::sync::broadcast::channel(64);

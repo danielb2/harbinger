@@ -1915,7 +1915,14 @@ async function wireIntegrationsTab(section) {
         <div class="action-row"><button type="submit" id="mcp-token-submit">Create token</button></div>
       </form>
     </details>
-    <p class="flash-error" id="mcp-token-reveal" role="status" hidden></p>
+    <div class="mcp-token-reveal" id="mcp-token-reveal" role="status" hidden>
+      <p class="note" id="mcp-token-reveal-note">This token is shown once. Harbinger stores only a hash, so copy it now.</p>
+      <code class="mcp-token-value" id="mcp-token-value"></code>
+      <div class="action-row">
+        <button type="button" id="mcp-token-copy">Copy token</button>
+        <button type="button" class="button-secondary" id="mcp-token-done">Done</button>
+      </div>
+    </div>
     <h3 id="mcp-audit-heading">Pending confirmations</h3>
     <ul class="empty-note" id="mcp-confirmations-list">Loading…</ul>
     <h3 id="mcp-actions-heading">Recent actions</h3>
@@ -1943,8 +1950,22 @@ async function wireIntegrationsTab(section) {
     }
     actionStatus(`Token "${result.record.name}" created. Copy it now; it is shown once.`, false);
     const reveal = section.querySelector("#mcp-token-reveal");
+    const value = section.querySelector("#mcp-token-value");
+    value.textContent = result.token;
     reveal.hidden = false;
-    reveal.textContent = result.token;
+    reveal.scrollIntoView({ block: "nearest" });
+    section.querySelector("#mcp-token-copy").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(result.token);
+        actionStatus("Token copied to the clipboard.", false);
+      } catch (_) {
+        actionStatus("Could not copy; select the token and copy it manually.", true);
+      }
+    });
+    section.querySelector("#mcp-token-done").addEventListener("click", () => {
+      reveal.hidden = true;
+      value.textContent = "";
+    });
     withBusy(submit, refreshTab());
   });
 
@@ -1973,7 +1994,10 @@ async function wireIntegrationsTab(section) {
       ? audit.actions.map((action) => {
           const item = document.createElement("li");
           item.id = `mcp-audit-${esc(action.tool)}-${esc(String(action.at))}`;
-          item.textContent = `${action.ok ? "ok" : "failed"} · ${action.tool} · ${new Date(action.at * 1000).toLocaleString()}`;
+          // Which token acted is the point of the audit: without it a row only
+          // says something ran, not who ran it.
+          const token = action.tokenName || action.token || "unknown token";
+          item.textContent = `${action.ok ? "ok" : "failed"} · ${action.tool} · ${token} · ${new Date(action.at * 1000).toLocaleString()}`;
           return item;
         })
       : [Object.assign(document.createElement("li"), { textContent: "No MCP tool calls yet." })],

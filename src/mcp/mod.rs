@@ -75,6 +75,15 @@ fn streamable_config(state: &AppState) -> StreamableHttpServerConfig {
                 hosts.push(host.to_owned());
             }
         }
+        // A server reached by its own name, or through a reverse proxy, is not
+        // loopback: the operator lists those hosts instead of the SDK dropping
+        // every request with 403.
+        for host in &bind.mcp_allowed_hosts {
+            let host = host.trim();
+            if !host.is_empty() && !hosts.iter().any(|known| known == host) {
+                hosts.push(host.to_owned());
+            }
+        }
     }
     config.allowed_hosts = hosts;
     config
