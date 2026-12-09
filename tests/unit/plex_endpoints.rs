@@ -19501,6 +19501,7 @@ fn tmdb_match_fixture() -> Fixture {
 #[tokio::test]
 async fn tv_match_search_maps_mocked_tmdb_movie_results() {
     let _guard = provider_mock_context().await;
+    crate::plex::api::reset_gated_metadata_scan_cooldown();
     let fixture = tmdb_match_fixture();
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -19580,6 +19581,7 @@ async fn tv_match_search_maps_mocked_tmdb_tv_results() {
 #[tokio::test]
 async fn tv_match_select_saves_a_mocked_movie_match() {
     let _guard = provider_mock_context().await;
+    crate::plex::api::reset_gated_metadata_scan_cooldown();
     let fixture = tmdb_match_fixture();
     let server = wiremock::MockServer::start().await;
     // No poster_path/backdrop_path: the artwork step stays local, keeping
@@ -19628,6 +19630,7 @@ async fn tv_match_select_saves_a_mocked_movie_match() {
 #[tokio::test]
 async fn tv_match_search_reports_tmdb_error_status() {
     let _guard = provider_mock_context().await;
+    crate::plex::api::reset_gated_metadata_scan_cooldown();
     let fixture = tmdb_match_fixture();
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -20984,4 +20987,263 @@ async fn book_rematch_switches_provider_and_keeps_manual_matches() {
     assert_eq!(kept["matchManual"], true);
 }
 
+#[tokio::test]
+async fn wiped_movie_metadata_is_recovered_by_a_visit() {
+    let _guard = provider_mock_context().await;
+    crate::plex::api::reset_gated_metadata_scan_cooldown();
+    let fixture = tmdb_match_fixture();
+    // The real-world storage: config mode keeps metadata under config/data,
+    // the folder an accidental metadata wipe deletes.
+    fixture
+        .config
+        .lock()
+        .unwrap()
+        .metadata_storage = "config".to_owned();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/search/movie"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_results": 1,
+            "results": [{
+                "id": 550,
+                "title": "Demo",
+                "release_date": "1999-10-15",
+                "overview": "A mocked overview.",
+                "poster_path": null
+            }]
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    crate::net::set_test_url_override("https://image.tmdb.org", &server.uri());
 
+    super::scan_library_inventory(&fixture.state, 0, true, false, false)
+        .await
+        .unwrap();
+    let media_path = fixture.root.join("media").join("Demo.mkv");
+    let media_id = super::media_snapshot(&fixture.state)
+        .iter()
+        .find(|media| media.path == media_path)
+        .map(|media| media.id.clone())
+        .expect("the movie is indexed");
+    let media_key = super::database_media_key(1, &media_id);
+    assert!(
+        super::read_metadata_sidecar(&fixture.state, &media_key, &media_path).is_some(),
+        "the first pass matches the movie"
+    );
+
+    // Wipe the metadata store; the media file itself stays indexed.
+    std::fs::remove_dir_all(fixture.root.join("config").join("data")).unwrap();
+
+    // Opening the item schedules the metadata scan on the spot — no routine
+    // pass, no startup special case, no artwork request required.
+    let nav_id = crate::media_store::short_id(&media_id);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={nav_id}&library=0"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if super::read_metadata_sidecar(&fixture.state, &media_key, &media_path).is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a visit must recover the wiped movie metadata"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let recovered = super::read_metadata_sidecar(&fixture.state, &media_key, &media_path)
+        .expect("the visit recovered the metadata");
+    assert_eq!(recovered["id"], 550);
+}
+
+#[tokio::test]
+async fn blocked_metadata_scan_does_not_burn_the_visit_cooldown() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    fixture.config.lock().unwrap().tmdb_bearer_token = Some("mock-tmdb-token".to_owned());
+    // A unique library id keeps the process-wide cooldown map isolated from
+    // the other gated-scan tests.
+    let library_id = 997usize;
+
+    let held = fixture.state.metadata_scan_lock.lock().await;
+    assert!(
+        !crate::plex::api::run_gated_metadata_scan(&fixture.state, library_id).await,
+        "a busy metadata scan lock must refuse the gated scan"
+    );
+    drop(held);
+    // The refused attempt must not consume the cooldown: the next visit can
+    // still run the scan it was told to do.
+    assert!(
+        crate::plex::api::run_gated_metadata_scan(&fixture.state, library_id).await,
+        "a refused scan must not burn the cooldown"
+    );
+    assert!(
+        !crate::plex::api::run_gated_metadata_scan(&fixture.state, library_id).await,
+        "a scan that ran does hold the cooldown"
+    );
+}
+
+
+
+
+#[tokio::test]
+async fn recovered_poster_wins_over_the_generated_frame_cover_on_the_web() {
+    let _guard = provider_mock_context().await;
+    crate::plex::api::reset_gated_metadata_scan_cooldown();
+    let fixture = tmdb_match_fixture();
+    fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/search/movie"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_results": 1,
+            "results": [{"id": 550, "title": "Demo", "release_date": "1999-10-15", "overview": "x", "poster_path": "/poster.jpg"}]
+        })))
+        .mount(&server)
+        .await;
+    let poster = [0xFFu8, 0xD8, 0xFF, 0xE0, b'P', b'O', b'S', b'T', b'E', b'R'];
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"^/t/p/w780/"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(poster.to_vec()))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    crate::net::set_test_url_override("https://image.tmdb.org", &server.uri());
+
+    super::scan_library_inventory(&fixture.state, 0, true, false, false)
+        .await
+        .unwrap();
+    let media_path = fixture.root.join("media").join("Demo.mkv");
+    let media_id = super::media_snapshot(&fixture.state)
+        .iter()
+        .find(|media| media.path == media_path)
+        .map(|media| media.id.clone())
+        .expect("the movie is indexed");
+    let cover_path = super::config_metadata_sidecar_path(
+        &fixture.state,
+        &super::database_media_key(1, &media_id),
+    )
+    .parent()
+    .unwrap()
+    .join("cover.jpg");
+    assert_eq!(std::fs::read(&cover_path).unwrap(), poster, "the scan stored the poster");
+
+    // Wipe the metadata store and reopen the item: the gated scan recovers it.
+    std::fs::remove_dir_all(fixture.root.join("config").join("data")).unwrap();
+    let nav_id = crate::media_store::short_id(&media_id);
+    let _ = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={nav_id}&library=0"),
+        Body::empty(),
+    )
+    .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::fs::read(&cover_path).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a visit must recover the wiped artwork"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // Plant a generated frame grab in the fallback cache: the stored poster
+    // must still win, and the response must never be positively cached (the
+    // fallback and the poster share one URL).
+    let media = super::media_snapshot(&fixture.state)
+        .iter()
+        .find(|media| media.id == media_id)
+        .cloned()
+        .unwrap();
+    let frame_path = crate::plex::api::plex_frame_cover_cache_path(&fixture.state, &media);
+    std::fs::create_dir_all(frame_path.parent().unwrap()).unwrap();
+    std::fs::write(&frame_path, [0xFFu8, 0xD8, 0xFF, 0xE0, b'F', b'R', b'A', b'M', b'E']).unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{media_id}/cover"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cache = response.headers()[header::CACHE_CONTROL].to_str().unwrap();
+    assert!(
+        cache.contains("max-age=0") && cache.contains("must-revalidate"),
+        "the web cover must revalidate, not cache the fallback: {cache}"
+    );
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        bytes.to_vec(),
+        poster.to_vec(),
+        "the stored poster must win over the generated frame cover"
+    );
+}
+
+#[tokio::test]
+async fn generated_grab_yields_to_a_pending_metadata_fetch() {
+    let _guard = provider_mock_context().await;
+    crate::plex::api::reset_gated_metadata_scan_cooldown();
+    let fixture = fixture();
+    let media_id = "1-1";
+
+    // No stored cover: the generated grab is the fallback under test.
+    std::fs::remove_file(fixture.root.join("media/.hbgr/cover.jpg")).unwrap();
+
+    // The cached generated grab exists (the last-resort fallback).
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let frame_path = crate::plex::api::plex_frame_cover_cache_path(&fixture.state, &media);
+    std::fs::create_dir_all(frame_path.parent().unwrap()).unwrap();
+    let grab = [0xFFu8, 0xD8, 0xFF, 0xE0, b'F', b'R', b'A', b'M', b'E'];
+    std::fs::write(&frame_path, grab).unwrap();
+
+    // With no metadata work pending, the grab is the fallback and is served.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{media_id}/cover"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.to_vec(), grab.to_vec());
+
+    // While a metadata fetch is in flight, the route must not serve (or
+    // generate) the grab: the client shows its "no cover yet" placeholder.
+    let scan_key = "library-0-metadata".to_owned();
+    fixture.state.metrics.begin_scan(&scan_key, "Movies", "Matching metadata", 0);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{media_id}/cover"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "a pending metadata fetch must suppress the generated grab"
+    );
+
+    // Once the fetch has run and produced no poster, the grab returns as the
+    // last resort.
+    fixture.state.metrics.finish_scan(&scan_key);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{media_id}/cover"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.to_vec(), grab.to_vec());
+}

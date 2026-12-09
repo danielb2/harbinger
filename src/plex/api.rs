@@ -9122,8 +9122,21 @@ const ARTWORK_METADATA_SCAN_COOLDOWN: Duration = Duration::from_secs(600);
 /// scan lock must be free. Returns whether the scan ran — callers that
 /// sequence work behind the metadata pull (frame-cover warmup) use this so
 /// a scan that cannot run never delays them.
+/// Per-library cooldown for the gated metadata scan, keyed by library index.
+/// Module-scoped so tests can clear it (the cooldown is process-wide and a
+/// test that ran a scan would otherwise starve the next one).
+static GATED_SCAN_ATTEMPTS: OnceLock<Mutex<HashMap<usize, Instant>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn reset_gated_metadata_scan_cooldown() {
+    if let Some(attempts) = GATED_SCAN_ATTEMPTS.get() {
+        if let Ok(mut attempts) = attempts.lock() {
+            attempts.clear();
+        }
+    }
+}
+
 pub(crate) async fn run_gated_metadata_scan(state: &AppState, library_id: usize) -> bool {
-    static ATTEMPTS: OnceLock<Mutex<HashMap<usize, Instant>>> = OnceLock::new();
     let token_configured = state.config.lock().is_ok_and(|config| {
         config
             .tmdb_bearer_token
@@ -9134,12 +9147,16 @@ pub(crate) async fn run_gated_metadata_scan(state: &AppState, library_id: usize)
         return false;
     }
     let now = Instant::now();
-    // The cooldown bookkeeping ends in its own scope: the std MutexGuard is
-    // !Send, and rustc's async-Send analysis keeps a let-else-bound guard
-    // "maybe used later" across the scan await even with an explicit drop —
-    // a closed scope removes it from the generator entirely.
+    let Ok(_metadata_guard) = state.metadata_scan_lock.try_lock() else {
+        return false;
+    };
+    // The cooldown is recorded only once the scan can actually run: a blocked
+    // attempt (another scan holds the lock) must not burn the window, or the
+    // on-visit recovery would stay dead for the whole cooldown after a scan it
+    // never performed. The std MutexGuard is dropped at the end of this scope
+    // because it is !Send and the scan below awaits.
     {
-        let Ok(mut attempts) = ATTEMPTS.get_or_init(Default::default).lock() else {
+        let Ok(mut attempts) = GATED_SCAN_ATTEMPTS.get_or_init(Default::default).lock() else {
             return false;
         };
         if attempts
@@ -9150,10 +9167,6 @@ pub(crate) async fn run_gated_metadata_scan(state: &AppState, library_id: usize)
         }
         attempts.insert(library_id, now);
     }
-
-    let Ok(_metadata_guard) = state.metadata_scan_lock.try_lock() else {
-        return false;
-    };
     let _ = scan_library_metadata_locked(
         State(state.clone()),
         HeaderMap::new(),
@@ -9172,7 +9185,7 @@ pub(crate) async fn run_gated_metadata_scan(state: &AppState, library_id: usize)
 
 /// Missing artwork must never hold up the web UI. Start at most one library
 /// metadata refresh per cooldown and return the frame fallback immediately.
-fn schedule_artwork_metadata_scan(state: &AppState, library_id: usize) {
+pub(crate) fn schedule_artwork_metadata_scan(state: &AppState, library_id: usize) {
     let state = state.clone();
     tokio::spawn(async move {
         let _ = run_gated_metadata_scan(&state, library_id).await;
@@ -9180,6 +9193,19 @@ fn schedule_artwork_metadata_scan(state: &AppState, library_id: usize) {
 }
 
 pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> Response {
+    plex_artwork_with_cache(state, id, filename, 300).await
+}
+
+/// Artwork with an explicit cache lifetime. The web surface asks for
+/// `no-cache`: a generated frame cover and the fetched poster share one URL,
+/// so a short positive cache would keep showing the frame grab after the
+/// poster arrives. Plex clients keep the short cache.
+pub(crate) async fn plex_artwork_with_cache(
+    state: &AppState,
+    id: &str,
+    filename: &str,
+    cache_seconds: u32,
+) -> Response {
     let Some(media) = find_media(state, id) else {
         info!(
             media_id = id,
@@ -9281,15 +9307,22 @@ pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> 
     };
     for artwork in &artwork_paths {
         if let Ok(bytes) = tokio::fs::read(artwork).await {
-            return image_response("image/jpeg", bytes, 300);
+            return image_response("image/jpeg", bytes, cache_seconds);
         }
     }
     if matches!(library.kind.as_str(), "movie" | "tv") {
         schedule_artwork_metadata_scan(state, library_id - 1);
     }
-    if filename == "cover.jpg" {
+    // The generated frame cover is the last resort: only when no metadata
+    // fetch is pending for this library. While a fetch is in flight the
+    // client shows its "no cover yet, refreshing" placeholder instead of a
+    // grab the poster is about to replace; once the fetch has run and failed
+    // (no poster on disk), the grab is the fallback.
+    if filename == "cover.jpg"
+        && !crate::harbinger::library_artwork_work_active(state, library_id - 1)
+    {
         if let Some(bytes) = plex_frame_cover(state, &media).await {
-            return image_response("image/jpeg", bytes, 300);
+            return image_response("image/jpeg", bytes, cache_seconds);
         }
     }
     info!(

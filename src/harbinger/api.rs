@@ -5219,6 +5219,40 @@ async fn resolve_audiobook_item(state: &AppState, id: &str) -> Option<WebPath> {
     })
 }
 
+/// Schedules the gated library metadata scan when a media item is opened
+/// without stored metadata, so a visit alone recovers it (@rules.harbinger
+/// .interactive_priority: the visit never waits on the scan).
+fn schedule_missing_metadata_scan(
+    state: &AppState,
+    library_index: usize,
+    root: &std::path::Path,
+    media: &Media,
+) {
+    let Ok(config) = state.config.lock() else {
+        return;
+    };
+    let Some(library) = config.libraries.get(library_index) else {
+        return;
+    };
+    if !is_metadata_library(&library.kind) {
+        return;
+    }
+    let kind = library.kind.clone();
+    drop(config);
+    let root = root.to_path_buf();
+    let group_path = metadata_group_path(&root, &media.path, &kind);
+    let media_key = database_media_key(library_index + 1, &media.id);
+    if read_metadata_sidecar(state, &media_key, &group_path).is_some() {
+        return;
+    }
+    info!(
+        library_id = library_index,
+        media_id = %media.id,
+        "item opened without stored metadata; scheduling a metadata scan"
+    );
+    crate::plex::api::schedule_artwork_metadata_scan(state, library_index);
+}
+
 async fn web_client(
     State(s): State<AppState>,
     Query(mut query): Query<WebPath>,
@@ -5281,6 +5315,12 @@ async fn web_client(
             });
             let show_view = is_tv && query.view.as_deref() == Some("show");
             let season_view = is_tv && query.season.is_some();
+            // Opening an item that has no stored metadata is the user's
+            // explicit signal to fetch it now: schedule the same gated
+            // metadata scan an artwork miss schedules. Without this a routine
+            // pass is assets-only and would skip the item forever (for
+            // example after an accidental metadata wipe).
+            schedule_missing_metadata_scan(&s, library_index, &root, &media);
             query.library = Some(library_index);
             query.folder = (folder_index > 0).then_some(folder_index);
             if show_view || season_view {
@@ -9016,7 +9056,11 @@ pub(crate) async fn web_media_artwork(
     // is what the web grid scrolls through. The click-through photo view uses
     // the `photo` kind above and streams the original instead.
     if find_media(&state, &id).is_some() {
-        return plex_artwork(&state, &id, filename).await;
+        // No-cache on the web surface: the frame-cover fallback and the
+        // fetched poster share this URL, so a positive cache would keep
+        // serving the generated frame grab after metadata lands. Versioned
+        // URLs below still get their long cache.
+        return crate::plex::api::plex_artwork_with_cache(&state, &id, filename, 0).await;
     }
     if kind == "cover" {
         // Resolve against an already-built catalog first so an audiobook
@@ -11262,6 +11306,11 @@ pub(crate) fn image_response(
         // Versioned URLs never need revalidation: a changed cover gets a new
         // URL, so the browser can keep this image until its cache evicts it.
         format!("private, max-age={cache_seconds}, immutable")
+    } else if cache_seconds == 0 {
+        // Zero means "this URL can be replaced by a different image"
+        // (a generated fallback becoming a fetched poster): always revalidate
+        // so the new image shows on the next load.
+        "private, max-age=0, must-revalidate".to_owned()
     } else {
         format!("private, max-age={cache_seconds}")
     };
