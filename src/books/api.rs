@@ -416,7 +416,9 @@ pub(crate) fn book_overview_json(
         "format": book.format,
         "size": book.size,
         "error": book.error,
-        "cover": book.cover_url(),
+        // The opened overview's own cover is full-size; grid cards keep the
+        // small thumbnail (@rules.harbinger.grid_artwork_small_avif).
+        "cover": book.cover_url_full(),
         "chapters": book.chapters.len(),
         "progress": {
             "percent": percent,
@@ -1396,11 +1398,38 @@ pub(crate) async fn reader_font(
 }
 
 /// Serve a book's stored cover bytes. Shared by the uniform artwork route
-/// (`/web/artwork/media/:id/cover`).
-pub(crate) async fn book_cover_response(book: &super::catalog::Book, versioned: bool) -> Response {
+/// (`/web/artwork/media/:id/cover`). `full` is set by an opened item's own
+/// surface; grid surfaces get the small AVIF while it is ready, with
+/// generation scheduled in the background and never blocking the request
+/// (`@rules.harbinger.grid_artwork_small_avif`). The thumbnail always lives in
+/// the book's managed sidecar directory — even for a read-only folder cover in
+/// a media folder that config mode must never write beside
+/// (`@rules.harbinger.config_storage_read_only`).
+pub(crate) async fn book_cover_response(
+    state: &crate::harbinger::AppState,
+    book: &super::catalog::Book,
+    versioned: bool,
+    full: bool,
+) -> Response {
     let Some(path) = book.cover_path.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let cache_seconds = if versioned { 31_536_000 } else { 86_400 };
+    let sidecar = super::metadata::sidecar_dir(state, book);
+    let thumb_path = sidecar.join("thumbnail").join("cover.avif");
+    let mut thumb_pending = false;
+    if !full {
+        if let Some(bytes) =
+            crate::harbinger::cover_thumb::cached_cover_thumb_at(path, &thumb_path).await
+        {
+            return image_response("image/avif", bytes, cache_seconds);
+        }
+        // The thumbnail is pending at this same URL: the full-cover fallback
+        // must not be pinned — a long or immutable cache would keep showing
+        // the full cover long after the AVIF lands. Cap the fallback so the
+        // next load picks up the thumbnail.
+        thumb_pending = true;
+    }
     let Ok(bytes) = tokio::fs::read(path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1417,8 +1446,12 @@ pub(crate) async fn book_cover_response(book: &super::catalog::Book, versioned: 
         "webp" => "image/webp",
         _ => "application/octet-stream",
     };
-    let cache_seconds = if versioned { 31_536_000 } else { 86_400 };
-    image_response(content_type, bytes, cache_seconds)
+    let served_cache = if thumb_pending {
+        cache_seconds.min(300)
+    } else {
+        cache_seconds
+    };
+    image_response(content_type, bytes, served_cache)
 }
 
 pub(crate) async fn book_asset(

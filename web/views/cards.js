@@ -220,9 +220,9 @@ function cardElement(card) {
   } else {
     const refreshing = card.backgroundWork === true;
     const aria = refreshing
-      ? `No cover yet for ${esc(card.title)}, refreshing metadata`
+      ? `No cover for ${esc(card.title)}, fetching metadata`
       : `Cover unavailable for ${esc(card.title)}`;
-    cover.innerHTML = `<div class="media-cover-placeholder" role="img" aria-label="${aria}">${refreshing ? "No cover yet, refreshing metadata" : "No cover available"}</div>`;
+    cover.innerHTML = `<div class="media-cover-placeholder" role="img" aria-label="${aria}">${refreshing ? "No cover, fetching metadata" : "No cover available"}</div>`;
   }
   if (card.unwatched != null) {
     const badge = document.createElement("span");
@@ -422,11 +422,11 @@ export function bindCardActions() {
     placeholder.setAttribute(
       "aria-label",
       refreshing
-        ? `No cover yet for ${title}, refreshing metadata`
+        ? `No cover for ${title}, fetching metadata`
         : `Cover unavailable for ${title}`
     );
     placeholder.textContent = refreshing
-      ? "No cover yet, refreshing metadata"
+      ? "No cover, fetching metadata"
       : "No cover available";
     image.replaceWith(placeholder);
   };

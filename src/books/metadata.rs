@@ -183,6 +183,9 @@ pub(crate) fn store_cover(state: &AppState, book: &Book, bytes: &[u8]) -> Option
     }
     let filename = format!("cover.{extension}");
     std::fs::write(dir.join(&filename), bytes).ok()?;
+    // The replaced cover must not keep its stale small AVIF
+    // (@rules.harbinger.grid_artwork_small_avif); background-only.
+    crate::harbinger::cover_thumb::refresh_cover_thumb(dir.join(&filename));
     let mut metadata = read(&dir).unwrap_or_else(|| serde_json::json!({}));
     if let Some(object) = metadata.as_object_mut() {
         object.insert("id".to_owned(), serde_json::json!(book.content_id()));

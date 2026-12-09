@@ -162,7 +162,6 @@ fn fixture() -> Fixture {
         root: Arc::new(photos_dir),
         media: Arc::new(RwLock::new(Arc::new(vec![media]))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
-        metadata_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
         plex_notifications,
         media_info: Arc::new(Mutex::new(std::collections::HashMap::new())),
         media_info_pending: Arc::new(Mutex::new(std::collections::HashSet::new())),

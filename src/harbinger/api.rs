@@ -2053,6 +2053,10 @@ async fn save_video_cover(state: &AppState, media: &Media, bytes: &[u8]) -> Resp
         let _ = tokio::fs::remove_file(&temporary).await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    // The uploaded cover replaces whatever was there: the small AVIF beside
+    // it must not keep the old image
+    // (@rules.harbinger.grid_artwork_small_avif).
+    crate::harbinger::cover_thumb::refresh_cover_thumb(target.clone());
     if tokio::fs::write(user_cover_marker(&directory), b"")
         .await
         .is_err()
@@ -5709,11 +5713,14 @@ async fn web_client(
             .flatten();
         let selected_metadata = tv_show_view.then_some(show_metadata.as_ref()).flatten();
         let cover_url = if tv_show_view {
+            // The opened show's hero poster is full-size
+            // (@rules.harbinger.grid_artwork_small_avif); show cards in grids
+            // keep the small thumbnail URL.
             group_cover_exists(&s, &media_index, &show_metadata_directory)
                 .await
                 .then(|| representative_media_id(&media_index, &show_metadata_directory))
                 .flatten()
-                .map(|id| item_artwork_url(&id, "cover"))
+                .map(|id| item_cover_full_url(&id))
         } else if tv_season_view {
             let season = query
                 .season
@@ -6586,9 +6593,11 @@ async fn web_client(
                 ));
                 continue;
             }
+            // The opened item's own cover is full-size; grids and shelves
+            // serve the small AVIF (@rules.harbinger.grid_artwork_small_avif).
             let artwork = matched_media
                 .as_ref()
-                .map(|media| media_cover_url(&media.id));
+                .map(|media| item_cover_full_url(&media.id));
             let artwork = if artwork.is_some() {
                 artwork
             } else if sidecar_mode
@@ -6604,7 +6613,7 @@ async fn web_client(
                 // (@rules.harbinger.media_artwork_ids).
                 path.parent().and_then(|parent| {
                     representative_media_id(&media_index, parent)
-                        .map(|id| item_artwork_url(&id, "cover"))
+                        .map(|id| item_cover_full_url(&id))
                 })
             } else {
                 None
@@ -9029,6 +9038,10 @@ pub(crate) fn render_toml_value(value: &toml::Value) -> String {
 pub(crate) struct ArtworkQuery {
     #[serde(alias = "v")]
     version: Option<i64>,
+    /// Present on an opened item's own cover: serve the full-size cover
+    /// instead of the small grid AVIF
+    /// (@rules.harbinger.grid_artwork_small_avif).
+    full: Option<String>,
 }
 
 /// The single artwork route for every media kind (@rules.harbinger.media_artwork_ids).
@@ -9040,6 +9053,7 @@ pub(crate) async fn web_media_artwork(
     Query(query): Query<ArtworkQuery>,
 ) -> Response {
     let versioned = query.version.is_some();
+    let full = query.full.is_some();
     // The photo kind serves the image itself (original or a large generated
     // JPEG), not stored artwork, so it resolves before the filename switch.
     if kind == "photo" {
@@ -9060,7 +9074,17 @@ pub(crate) async fn web_media_artwork(
         // fetched poster share this URL, so a positive cache would keep
         // serving the generated frame grab after metadata lands. Versioned
         // URLs below still get their long cache.
-        return crate::plex::api::plex_artwork_with_cache(&state, &id, filename, 0).await;
+        return crate::plex::api::plex_artwork_with_cache(
+            &state,
+            &id,
+            filename,
+            0,
+            // Web covers are list-surface artwork: prefer the small AVIF
+            // (@rules.harbinger.grid_artwork_small_avif). An opened item's
+            // own cover asks for the full size (`?full=1`).
+            filename == "cover.jpg" && !full,
+        )
+        .await;
     }
     if kind == "cover" {
         // Resolve against an already-built catalog first so an audiobook
@@ -9070,7 +9094,7 @@ pub(crate) async fn web_media_artwork(
         if let Some(book) = crate::books::catalog::Catalog::cached(&state)
             .and_then(|catalog| catalog.find_id(&id).cloned())
         {
-            return crate::books::api::book_cover_response(&book, versioned).await;
+            return crate::books::api::book_cover_response(&state, &book, versioned, full).await;
         }
         if let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached(&state) {
             if let Some(item) = catalog.find_item(&id) {
@@ -9078,12 +9102,12 @@ pub(crate) async fn web_media_artwork(
                     .item_library(item)
                     .map(|library| library.source_index)
                     .unwrap_or_default();
-                return audiobook_item_cover(&state, source_index, item, versioned).await;
+                return audiobook_item_cover(&state, source_index, item, versioned, full).await;
             }
         }
         let book_catalog = crate::books::catalog::Catalog::load_async(&state).await;
         if let Some(book) = book_catalog.find_id(&id).cloned() {
-            return crate::books::api::book_cover_response(&book, versioned).await;
+            return crate::books::api::book_cover_response(&state, &book, versioned, full).await;
         }
         let audiobook_catalog = crate::audiobookshelf::catalog::Catalog::load_async(&state).await;
         if let Some(item) = audiobook_catalog.find_item(&id) {
@@ -9091,7 +9115,7 @@ pub(crate) async fn web_media_artwork(
                 .item_library(item)
                 .map(|library| library.source_index)
                 .unwrap_or_default();
-            return audiobook_item_cover(&state, source_index, item, versioned).await;
+            return audiobook_item_cover(&state, source_index, item, versioned, full).await;
         }
     }
     StatusCode::NOT_FOUND.into_response()
@@ -9566,6 +9590,7 @@ async fn audiobook_item_cover(
     library_index: usize,
     item: &crate::audiobookshelf::catalog::Item,
     versioned: bool,
+    full: bool,
 ) -> Response {
     let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(state, library_index, item);
     let cover = item
@@ -9582,10 +9607,35 @@ async fn audiobook_item_cover(
         return StatusCode::NOT_FOUND.into_response();
     };
     let cache_seconds = if versioned { 31_536_000 } else { 300 };
+    // The thumbnail always lives in the item's managed sidecar directory, even
+    // when the cover is a read-only folder cover in a media folder that config
+    // mode must never write beside (@rules.harbinger.config_storage_read_only).
+    // Generation is scheduled in the background and never blocks the request
+    // (@rules.harbinger.grid_artwork_small_avif); an opened item's own cover
+    // asks for the full size.
+    let thumb_path = sidecar.join("thumbnail").join("cover.avif");
+    let mut thumb_pending = false;
+    if !full {
+        if let Some(bytes) =
+            crate::harbinger::cover_thumb::cached_cover_thumb_at(&cover, &thumb_path).await
+        {
+            return image_response("image/avif", bytes, cache_seconds);
+        }
+        // The thumbnail is pending at this same URL: the full-cover fallback
+        // must not be pinned — a long or immutable cache would keep showing
+        // the full cover long after the AVIF lands. Cap the fallback so the
+        // next load picks up the thumbnail.
+        thumb_pending = true;
+    }
     match tokio::fs::read(&cover).await {
         Ok(bytes) => {
             let content_type = crate::audiobookshelf::catalog::image_content_type(&cover);
-            image_response(content_type, bytes, cache_seconds)
+            let served_cache = if thumb_pending {
+                cache_seconds.min(300)
+            } else {
+                cache_seconds
+            };
+            image_response(content_type, bytes, served_cache)
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
@@ -9878,6 +9928,28 @@ pub(crate) fn item_artwork_url_with_version(id: &str, kind: &str, version: Optio
             )
         }
         None => item_artwork_url(id, kind),
+    }
+}
+
+/// Cover URL for an item's own opened surface (item page, show hero, book
+/// overview, audiobook detail). These request the full-size cover; the grid,
+/// shelf, and search use the plain URL and get the small AVIF thumbnail
+/// (`@rules.harbinger.grid_artwork_small_avif`). One opened item loads one
+/// full cover, not a grid full of them.
+pub(crate) fn item_cover_full_url(id: &str) -> String {
+    with_full_query(&item_artwork_url(id, "cover"))
+}
+
+pub(crate) fn item_cover_full_url_with_version(id: &str, version: Option<i64>) -> String {
+    with_full_query(&item_artwork_url_with_version(id, "cover", version))
+}
+
+/// Add `full=1` to an artwork URL, keeping any existing query string.
+pub(crate) fn with_full_query(url: &str) -> String {
+    if url.contains('?') {
+        format!("{url}&full=1")
+    } else {
+        format!("{url}?full=1")
     }
 }
 
@@ -11664,8 +11736,8 @@ const replaceBrokenCoverImage = image => {
   const refreshing = card?.dataset.coverRefreshing === "1";
   placeholder.className = "media-cover-placeholder";
   placeholder.setAttribute("role", "img");
-  placeholder.setAttribute("aria-label", refreshing ? `No cover yet for ${title}, refreshing metadata` : `Cover unavailable for ${title}`);
-  placeholder.textContent = refreshing ? "No cover yet, refreshing metadata" : "No cover available";
+  placeholder.setAttribute("aria-label", refreshing ? `No cover for ${title}, fetching metadata` : `Cover unavailable for ${title}`);
+  placeholder.textContent = refreshing ? "No cover, fetching metadata" : "No cover available";
   image.replaceWith(placeholder);
 };
 bindCardAction(document, "error", event => replaceBrokenCoverImage(event.target), true);
@@ -12806,11 +12878,12 @@ fn audiobook_detail(
     let book = &item.metadata;
     let item_short_id = crate::media_store::short_id(&item.id);
     // The item id addresses the cover through the uniform artwork route
-    // (@rules.harbinger.media_artwork_ids).
+    // (@rules.harbinger.media_artwork_ids). The opened detail page's cover
+    // is full-size (@rules.harbinger.grid_artwork_small_avif).
     let cover_url = item
         .cover_path
         .as_ref()
-        .map(|_| item_artwork_url_with_version(&item.id, "cover", item.cover_version));
+        .map(|_| item_cover_full_url_with_version(&item.id, item.cover_version));
     let cover = match cover_url.as_deref() {
         Some(url) => format!(
             r#"<img src="{}" alt="Cover for {}">"#,
@@ -15494,7 +15567,10 @@ pub(crate) async fn api_web_show(
         .await
         .then(|| representative_media_id(&media_index, &show_directory))
         .flatten()
-        .map(|id| item_artwork_url(&id, "cover"));
+        // The opened show's hero poster is full-size; grid show cards keep
+        // the small thumbnail
+        // (@rules.harbinger.grid_artwork_small_avif).
+        .map(|id| item_cover_full_url(&id));
 
     // Intro/credits marker coverage for the whole series in one bounded query
     // (the "Series files" dialog), never one query per episode.

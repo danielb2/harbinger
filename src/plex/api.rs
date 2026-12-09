@@ -9147,7 +9147,10 @@ pub(crate) async fn run_gated_metadata_scan(state: &AppState, library_id: usize)
         return false;
     }
     let now = Instant::now();
-    let Ok(_metadata_guard) = state.metadata_scan_lock.try_lock() else {
+    // Per-library lock: a busy scan of one library must not refuse the gated
+    // recovery of another library (and vice versa).
+    let metadata_lock = crate::harbinger::metadata_scan_lock_for(library_id);
+    let Ok(_metadata_guard) = metadata_lock.try_lock() else {
         return false;
     };
     // The cooldown is recorded only once the scan can actually run: a blocked
@@ -9193,18 +9196,25 @@ pub(crate) fn schedule_artwork_metadata_scan(state: &AppState, library_id: usize
 }
 
 pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> Response {
-    plex_artwork_with_cache(state, id, filename, 300).await
+    plex_artwork_with_cache(state, id, filename, 300, false).await
 }
 
 /// Artwork with an explicit cache lifetime. The web surface asks for
 /// `no-cache`: a generated frame cover and the fetched poster share one URL,
 /// so a short positive cache would keep showing the frame grab after the
 /// poster arrives. Plex clients keep the short cache.
+///
+/// `prefer_thumbnail` is the web list surface's small-AVIF preference
+/// (`@rules.harbinger.grid_artwork_small_avif`): a stored cover is served as
+/// its `thumbnail/cover.avif` when ready, with generation scheduled in the
+/// background and the full cover served immediately while it is missing.
+/// Plex clients and banners keep the full-size cover.
 pub(crate) async fn plex_artwork_with_cache(
     state: &AppState,
     id: &str,
     filename: &str,
     cache_seconds: u32,
+    prefer_thumbnail: bool,
 ) -> Response {
     let Some(media) = find_media(state, id) else {
         info!(
@@ -9307,6 +9317,17 @@ pub(crate) async fn plex_artwork_with_cache(
     };
     for artwork in &artwork_paths {
         if let Ok(bytes) = tokio::fs::read(artwork).await {
+            if prefer_thumbnail && filename == "cover.jpg" {
+                // A cover exists: serve its small AVIF beside it and never a
+                // frame grab. While the AVIF is still generating, answer with
+                // the full cover at once and schedule generation in the
+                // background — the request never waits on ffmpeg.
+                if let Some(thumb_bytes) =
+                    crate::harbinger::cover_thumb::cached_cover_thumb(artwork).await
+                {
+                    return image_response("image/avif", thumb_bytes, cache_seconds);
+                }
+            }
             return image_response("image/jpeg", bytes, cache_seconds);
         }
     }
@@ -9318,12 +9339,24 @@ pub(crate) async fn plex_artwork_with_cache(
     // client shows its "no cover yet, refreshing" placeholder instead of a
     // grab the poster is about to replace; once the fetch has run and failed
     // (no poster on disk), the grab is the fallback.
+    //
+    // The request path never runs ffprobe or ffmpeg: extracting a frame from
+    // a large file takes seconds and would hold the HTTP response hostage
+    // (@rules.harbinger.interactive_priority — missing artwork returns a
+    // fallback immediately). Serve the cached grab, or answer at once and let
+    // a bounded background job generate it; the post scan warmup generates
+    // the same cache files.
     if filename == "cover.jpg"
         && !crate::harbinger::library_artwork_work_active(state, library_id - 1)
     {
-        if let Some(bytes) = plex_frame_cover(state, &media).await {
+        if let Ok(bytes) = tokio::fs::read(plex_frame_cover_cache_path(state, &media)).await {
             return image_response("image/jpeg", bytes, cache_seconds);
         }
+        let grab_state = state.clone();
+        let grab_media = media.clone();
+        tokio::spawn(async move {
+            let _ = plex_frame_cover(&grab_state, &grab_media).await;
+        });
     }
     info!(
         media_id = id,
@@ -9532,6 +9565,24 @@ fn release_frame_cover_lock(cache_path: &std::path::Path, lock: &Arc<tokio::sync
     {
         locks.remove(cache_path);
     }
+}
+
+/// Test-only: the per-item frame-cover lock. Holding it keeps the generation
+/// pipeline busy so a test can prove the artwork request path never waits on
+/// ffmpeg (@rules.harbinger.interactive_priority).
+#[cfg(test)]
+pub(crate) fn frame_cover_lock_for_test(
+    state: &AppState,
+    media: &Media,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let cache_path = plex_frame_cover_cache_path(state, media);
+    let locks = FRAME_COVER_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    locks
+        .lock()
+        .expect("frame cover locks are never poisoned")
+        .entry(cache_path)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 /// Cover frames are a fallback, so pick a frame that is representative rather

@@ -96,6 +96,15 @@ impl Book {
             .map(|_| format!("/web/artwork/media/{}/cover?v={}", self.id, self.cover_modified))
     }
 
+    /// Cover URL for the opened overview page: the full-size cover. Grid and
+    /// shelf cards use [`Self::cover_url`], which serves the small AVIF
+    /// thumbnail while it is ready
+    /// (`@rules.harbinger.grid_artwork_small_avif`).
+    pub(crate) fn cover_url_full(&self) -> Option<String> {
+        self.cover_url()
+            .map(|url| crate::harbinger::with_full_query(&url))
+    }
+
     pub(crate) fn can_read(&self) -> bool {
         self.error.is_none() && is_readable_format(&self.format)
     }
@@ -721,6 +730,9 @@ fn store_cover(bytes: &[u8], directory: &Path) -> Option<PathBuf> {
     let path = directory.join(format!("cover.{extension}"));
     if !path.is_file() {
         std::fs::write(&path, bytes).ok()?;
+        // A freshly extracted embedded cover gets its small AVIF in the
+        // background (@rules.harbinger.grid_artwork_small_avif).
+        crate::harbinger::cover_thumb::refresh_cover_thumb(path.clone());
     }
     Some(path)
 }

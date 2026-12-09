@@ -191,7 +191,6 @@ fn fixture() -> Fixture {
         root: Arc::new(media_dir),
         media: Arc::new(super::RwLock::new(Arc::new(vec![media]))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
-        metadata_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
         plex_notifications,
         media_info: Arc::new(Mutex::new(HashMap::new())),
         media_info_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -622,7 +621,6 @@ fn tv_fixture() -> Fixture {
         root: Arc::new(media_dir),
         media: Arc::new(super::RwLock::new(Arc::new(media))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
-        metadata_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
         plex_notifications,
         media_info: Arc::new(Mutex::new(HashMap::new())),
         media_info_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -4309,26 +4307,37 @@ async fn web_player_endpoints_require_an_item_id() {
 async fn web_artwork_serves_local_audiobook_cover() {
     let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-cover");
-    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
-        .libraries[0]
-        .items[0]
-        .id
-        .clone();
-    let response = send(
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    let item_id = item.id.clone();
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, &item);
+
+    // No thumbnail yet: the full cover is served and the cache is kept short
+    // so a versioned URL is never pinned while the AVIF is still generating
+    // (@rules.harbinger.grid_artwork_small_avif — a pinned full cover would
+    // outlive the thumbnail and keep showing the original size).
+    let plain = send(
         &fixture.app,
         Method::GET,
         &format!("/web/artwork/media/{item_id}/cover"),
         Body::empty(),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(plain.status(), StatusCode::OK);
+    assert_eq!(plain.headers()[header::CONTENT_TYPE], "image/png");
     assert_eq!(
-        response.headers()[header::CACHE_CONTROL],
+        plain.headers()[header::CACHE_CONTROL],
         "private, max-age=300"
     );
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let bytes = to_bytes(plain.into_body(), usize::MAX).await.unwrap();
     assert_eq!(&bytes[..], b"cover-bytes");
+
+    // Once the thumbnail exists in the managed sidecar, the versioned URL
+    // serves the small AVIF with the long immutable cache; the plain URL keeps
+    // the short revalidation cache.
+    std::fs::create_dir_all(sidecar.join("thumbnail")).unwrap();
+    let avif = [0xFFu8, 0xD8, 0xFF, 0xE0, b'A', b'V', b'I', b'F'];
+    std::fs::write(sidecar.join("thumbnail").join("cover.avif"), avif).unwrap();
 
     let versioned = send(
         &fixture.app,
@@ -4338,10 +4347,13 @@ async fn web_artwork_serves_local_audiobook_cover() {
     )
     .await;
     assert_eq!(versioned.status(), StatusCode::OK);
+    assert_eq!(versioned.headers()[header::CONTENT_TYPE], "image/avif");
     assert_eq!(
         versioned.headers()[header::CACHE_CONTROL],
         "private, max-age=31536000, immutable"
     );
+    let bytes = to_bytes(versioned.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.to_vec(), avif.to_vec());
 }
 
 #[tokio::test]
@@ -17970,7 +17982,9 @@ async fn metadata_scan_reports_its_own_progress_and_cleans_up() {
     }
     // The config guard must be released before the call: the gated scan
     // locks the same config internally and std Mutex is not reentrant.
-    let _held = fixture.state.metadata_scan_lock.lock().await;
+    // The lock is per library, so hold the one this gated scan would take.
+    let lock_999 = super::metadata_scan_lock_for(999);
+    let _held = lock_999.lock().await;
     assert!(
         !crate::plex::api::run_gated_metadata_scan(&fixture.state, 999).await,
         "a busy metadata scan lock must refuse the gated scan"
@@ -18012,7 +18026,7 @@ async fn metadata_scan_reports_its_own_progress_and_cleans_up() {
 async fn coverless_cards_say_refreshing_while_artwork_work_runs() {
     // While a library's artwork work is running (metadata pull, image
     // thumbnails, frame covers), its cards advertise backgroundWork so both
-    // client surfaces can say "No cover yet, refreshing metadata" instead of
+    // client surfaces can say "No cover, fetching metadata" instead of
     // "No cover available" — and the server card carries the flag for the
     // embedded broken-image handler.
     let movie_fixture = fixture();
@@ -18065,7 +18079,7 @@ async fn coverless_cards_say_refreshing_while_artwork_work_runs() {
     );
 
     // The SPA module and the embedded server-page script both carry the
-    // refreshing text.
+    // fetching text.
     let cards_js = body_string(
         send(
             &movie_fixture.app,
@@ -18076,7 +18090,7 @@ async fn coverless_cards_say_refreshing_while_artwork_work_runs() {
         .await,
     )
     .await;
-    assert!(cards_js.contains("No cover yet, refreshing metadata"));
+    assert!(cards_js.contains("No cover, fetching metadata"));
 
     // The server-rendered book grid (the HTML surface) flips the card data
     // attribute and the static placeholder text with the same flag.
@@ -18097,7 +18111,7 @@ async fn coverless_cards_say_refreshing_while_artwork_work_runs() {
         .begin_scan("library-1-metadata", "Ebooks", "Matching metadata", 0);
     let busy = server_page(&book_fixture, "/?library=1").await;
     assert!(busy.contains(r#"data-cover-refreshing="1""#));
-    assert!(busy.contains("No cover yet, refreshing metadata"));
+    assert!(busy.contains("No cover, fetching metadata"));
     book_fixture.state.metrics.finish_scan("library-1-metadata");
     let done = server_page(&book_fixture, "/?library=1").await;
     assert!(done.contains(r#"data-cover-refreshing="0""#));
@@ -21072,7 +21086,9 @@ async fn blocked_metadata_scan_does_not_burn_the_visit_cooldown() {
     // the other gated-scan tests.
     let library_id = 997usize;
 
-    let held = fixture.state.metadata_scan_lock.lock().await;
+    // The lock is per library: hold the one this gated scan would take.
+    let lock_997 = super::metadata_scan_lock_for(library_id);
+    let held = lock_997.lock().await;
     assert!(
         !crate::plex::api::run_gated_metadata_scan(&fixture.state, library_id).await,
         "a busy metadata scan lock must refuse the gated scan"
@@ -21246,4 +21262,363 @@ async fn generated_grab_yields_to_a_pending_metadata_fetch() {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(bytes.to_vec(), grab.to_vec());
+}
+
+#[tokio::test]
+async fn a_routine_scan_matches_a_known_but_unmatched_movie() {
+    // Regression for the 2026-12-09 incident: a movie library whose files are
+    // already inventoried but whose metadata is missing (new library, wiped
+    // store) got no covers for 13+ minutes because routine (assets-only)
+    // scans skipped every item without a stored match and only a visit
+    // triggered the recovery scan.
+    let _guard = provider_mock_context().await;
+    crate::plex::api::reset_gated_metadata_scan_cooldown();
+    super::reset_group_match_failures();
+    let fixture = tmdb_match_fixture();
+    fixture
+        .config
+        .lock()
+        .unwrap()
+        .metadata_storage = "config".to_owned();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/search/movie"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_results": 1,
+            "results": [{
+                "id": 550,
+                "title": "Demo",
+                "release_date": "1999-10-15",
+                "overview": "A mocked overview.",
+                "poster_path": "/poster.jpg"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    let poster = [0xFFu8, 0xD8, 0xFF, 0xE0, b'P', b'O', b'S', b'T', b'E', b'R'];
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"^/t/p/w780/"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(poster.to_vec()))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    crate::net::set_test_url_override("https://image.tmdb.org", &server.uri());
+
+    // The movie is indexed by the fixture but has no stored metadata — the
+    // known-but-unmatched state a new library or a wiped store leaves behind.
+    // A routine (assets-only) scan must still match it; before the fix this
+    // scan skipped every item without a stored match, so covers never arrived
+    // for a new library until a visit triggered a gated scan.
+    let media_path = fixture.root.join("media").join("Demo.mkv");
+    let media_id = super::media_snapshot(&fixture.state)
+        .iter()
+        .find(|media| media.path == media_path)
+        .map(|media| media.id.clone())
+        .expect("the movie is indexed");
+    let media_key = super::database_media_key(1, &media_id);
+    let cover_path = super::config_metadata_sidecar_path(&fixture.state, &media_key)
+        .parent()
+        .unwrap()
+        .join("cover.jpg");
+
+    let response = super::scan_library_metadata_locked(
+        axum::extract::State(fixture.state.clone()),
+        axum::http::HeaderMap::new(),
+        axum::extract::Path(0usize),
+        axum::extract::Query(super::ScanQuery {
+            force: Some(false),
+            path: None,
+            refresh: None,
+            assets_only: Some(true),
+            manual: Some(false),
+        }),
+    )
+    .await;
+    assert!(
+        response.status().is_redirection() || response.status().is_success(),
+        "the routine scan must succeed"
+    );
+
+    assert!(
+        super::read_metadata_sidecar(&fixture.state, &media_key, &media_path).is_some(),
+        "a routine scan must match a known-but-unmatched movie"
+    );
+    assert_eq!(
+        std::fs::read(&cover_path).unwrap(),
+        poster,
+        "a routine scan must restore the cover"
+    );
+}
+
+#[tokio::test]
+async fn a_busy_library_scan_does_not_refuse_another_library_recovery() {
+    // Regression for the same incident: one library's long metadata scan
+    // (the global lock held by a TV walk through TMDB) refused the gated
+    // cover recovery of every other library. The locks are per library now.
+    let fixture = fixture();
+    fixture
+        .config
+        .lock()
+        .unwrap()
+        .tmdb_bearer_token = Some("mock-tmdb-token".to_owned());
+    // Unique library ids keep the process-wide cooldown map isolated.
+    let busy_library = 994usize;
+    let quiet_library = 995usize;
+    let busy_lock = super::metadata_scan_lock_for(busy_library);
+    let held = busy_lock.lock().await;
+    assert!(
+        crate::plex::api::run_gated_metadata_scan(&fixture.state, quiet_library).await,
+        "another library's cover recovery must not be refused by a busy library"
+    );
+    assert!(
+        !crate::plex::api::run_gated_metadata_scan(&fixture.state, busy_library).await,
+        "the busy library's own gated scan is still refused"
+    );
+    drop(held);
+}
+
+#[test]
+fn a_never_matching_group_stops_being_re_searched_after_its_budget() {
+    // Routine scans must match known-but-unmatched items (covers first), but
+    // a group TMDB cannot match must not be re-searched forever: the ledger
+    // bounds it, and a match or a manual scan restarts the budget.
+    super::reset_group_match_failures();
+    let section = 993usize;
+    let group = std::path::Path::new("/library/Home Movies/Home Movie");
+    assert!(
+        !super::group_match_budget_exhausted(section, group),
+        "a group that was never searched keeps its budget"
+    );
+    for _ in 0..super::GROUP_MATCH_MAX_ATTEMPTS {
+        super::record_group_match_failure(section, group);
+    }
+    assert!(
+        super::group_match_budget_exhausted(section, group),
+        "a group TMDB cannot match stops being re-searched by routine scans"
+    );
+    super::clear_group_match_failures(section, Some(group));
+    assert!(
+        !super::group_match_budget_exhausted(section, group),
+        "a match restarts the group's budget"
+    );
+    for _ in 0..super::GROUP_MATCH_MAX_ATTEMPTS {
+        super::record_group_match_failure(section, group);
+    }
+    super::clear_group_match_failures(section, None);
+    assert!(
+        !super::group_match_budget_exhausted(section, group),
+        "a manual scan restarts the whole library's budget"
+    );
+    super::reset_group_match_failures();
+}
+
+#[tokio::test]
+async fn a_cover_request_never_waits_on_the_frame_cover_pipeline() {
+    // Regression for the 15-43s artwork responses in the same incident: the
+    // request path used to run ffprobe + ffmpeg inline (bounded by a global
+    // 2-permit semaphore), holding the HTTP response hostage. The request may
+    // only serve the cached grab or answer at once, leaving generation to the
+    // background (@rules.harbinger.interactive_priority).
+    let fixture = fixture();
+    std::fs::remove_file(fixture.root.join("media/.hbgr/cover.jpg")).unwrap();
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let frame_path = crate::plex::api::plex_frame_cover_cache_path(&fixture.state, &media);
+    // No stored artwork and no cached grab.
+    assert!(!frame_path.exists());
+    // Hold the frame-cover generation pipeline busy: if the request path ran
+    // ffmpeg inline it would block here instead of answering.
+    let lock = crate::plex::api::frame_cover_lock_for_test(&fixture.state, &media);
+    let held = lock.lock().await;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        send(
+            &fixture.app,
+            Method::GET,
+            "/web/artwork/media/1-1/cover",
+            Body::empty(),
+        ),
+    )
+    .await
+    .expect("the cover request must not wait on the frame-cover pipeline");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    drop(held);
+}
+
+#[tokio::test]
+async fn web_cover_route_prefers_the_small_avif_and_plex_keeps_the_full_cover() {
+    // @rules.harbinger.grid_artwork_small_avif: web cover routes serve the
+    // small AVIF beside the full cover; an opened item's own surface asks
+    // for the full size with `?full=1`; Plex clients keep the full cover.
+    let fixture = fixture();
+    let thumb_dir = fixture.root.join("media/.hbgr/thumbnail");
+    std::fs::create_dir_all(&thumb_dir).unwrap();
+    let thumb = [0xFFu8, 0xD8, 0xFF, 0xE0, b'A', b'V', b'I', b'F'];
+    std::fs::write(thumb_dir.join("cover.avif"), thumb).unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/artwork/media/1-1/cover",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.to_vec(), thumb.to_vec());
+
+    // The opened item's own cover request gets the full-size cover.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/artwork/media/1-1/cover?full=1",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.to_vec(), b"cover".to_vec());
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/library/metadata/1-1/thumb",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.to_vec(), b"cover".to_vec());
+}
+
+#[tokio::test]
+async fn a_cover_without_its_thumbnail_serves_the_full_cover_immediately() {
+    // The thumbnail is generated in the background; the request answers with
+    // the full cover at once and never waits on ffmpeg
+    // (@rules.harbinger.grid_artwork_small_avif, interactive_priority).
+    let fixture = fixture();
+    let thumb = fixture.root.join("media/.hbgr/thumbnail/cover.avif");
+    assert!(!thumb.exists());
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        send(
+            &fixture.app,
+            Method::GET,
+            "/web/artwork/media/1-1/cover",
+            Body::empty(),
+        ),
+    )
+    .await
+    .expect("the cover request must not wait on thumbnail generation");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.to_vec(), b"cover".to_vec());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replaced_cover_regenerates_its_thumbnail() {
+    // A replaced cover must not keep its stale thumbnail
+    // (@rules.harbinger.grid_artwork_small_avif). The fake ffmpeg only acts
+    // on sources carrying a unique marker, so parallel tests are untouched.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("hbgr-cover-thumb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("cover.jpg");
+    std::fs::write(&source, b"OLD HBGR-THUMB-MAGIC").unwrap();
+    let script = dir.join("fake-ffmpeg");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nsrc=\"\"; out=\"\"; prev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-i\" ]; then src=\"$a\"; fi\n  out=\"$a\"; prev=\"$a\"\ndone\nif grep -q HBGR-THUMB-MAGIC \"$src\" 2>/dev/null; then\n  cat \"$src\" > \"$out\"\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::harbinger::cover_thumb::set_test_ffmpeg(script.to_str().unwrap());
+
+    let thumb = crate::harbinger::cover_thumb::cover_thumb_path(&source);
+    crate::harbinger::cover_thumb::ensure_cover_thumb(&source).await;
+    assert_eq!(std::fs::read(&thumb).unwrap(), b"OLD HBGR-THUMB-MAGIC");
+
+    std::fs::write(&source, b"NEW HBGR-THUMB-MAGIC").unwrap();
+    crate::harbinger::cover_thumb::refresh_cover_thumb(source.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let regenerated = std::fs::read(&thumb)
+            .map(|bytes| bytes == b"NEW HBGR-THUMB-MAGIC")
+            .unwrap_or(false);
+        if regenerated {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the replaced cover's thumbnail must be regenerated"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audiobook_folder_cover_is_read_only_and_served_full_size() {
+    // @rules.harbinger.grid_artwork_small_avif only generates thumbnails
+    // beside covers Harbinger itself stores. A cover discovered in a media
+    // folder is a read-only source: the route serves the full cover and
+    // never writes a thumbnail beside it (@rules.harbinger
+    // .config_storage_read_only).
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("ab-folder-cover");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=0",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let grid: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    let item_id = grid["items"][0]["itemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/artwork/media/{item_id}/cover"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.to_vec(), b"cover-bytes".to_vec());
+
+    // Give any (wrongly) scheduled generation a moment: nothing may appear
+    // beside the read-only folder cover.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !fixture
+            .root
+            .join("ab-folder-cover/Author One/Book One/thumbnail/cover.avif")
+            .exists(),
+        "a folder cover is read-only: no thumbnail may be written beside it"
+    );
+}
+
+#[test]
+fn opened_item_cover_urls_request_full_size() {
+    // The opened item's own surfaces ask for the full cover; the grids use
+    // the plain URL and get the small AVIF
+    // (@rules.harbinger.grid_artwork_small_avif).
+    assert_eq!(
+        super::item_cover_full_url("1-1"),
+        "/web/artwork/media/1-1/cover?full=1"
+    );
+    assert_eq!(
+        super::item_cover_full_url_with_version("1-1", Some(7)),
+        "/web/artwork/media/1-1/cover?v=7&full=1"
+    );
 }

@@ -2,6 +2,7 @@ use crate::net::endpoint;
 use crate::plex::plex_tls;
 #[path = "api.rs"]
 mod api;
+pub(crate) mod cover_thumb;
 pub(crate) mod cross_reference;
 #[path = "hb_api.rs"]
 mod hb_api;
@@ -20,14 +21,16 @@ pub(crate) use api::{
     image_response, is_hidden_path, item_artwork_url_with_version, library_page_bounds,
     media_card_action_script, media_cover_url, media_progress_markup, settings_error,
     sidebar_nav_for, spa_navigation_script, stream_for_id, web_auth_gate, web_title_sort_key,
+    with_full_query,
 };
 #[cfg(test)]
 pub(crate) use api::{
-    contains_hidden_component, manual_search_author, media_card, ordered_continue_paths,
-    render_metadata_info_panel, render_season_description_panel, render_toml_details,
-    render_tv_show_metadata_details, schedule_tv_show_recovery,
-    show_page_rematch_attempts, show_page_rematch_in_flight, sidebar_nav_with_library_links,
-    sidebar_nav_with_settings, unwatched_episode_count, SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
+    contains_hidden_component, item_cover_full_url, item_cover_full_url_with_version,
+    manual_search_author, media_card, ordered_continue_paths, render_metadata_info_panel,
+    render_season_description_panel, render_toml_details, render_tv_show_metadata_details,
+    schedule_tv_show_recovery, show_page_rematch_attempts, show_page_rematch_in_flight,
+    sidebar_nav_with_library_links, sidebar_nav_with_settings, unwatched_episode_count,
+    SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
 };
 
 pub(crate) use crate::plex::api::{
@@ -419,7 +422,6 @@ pub(crate) struct AppState {
     pub(crate) root: Arc<PathBuf>,
     pub(crate) media: Arc<RwLock<Arc<Vec<Media>>>>,
     pub(crate) inventory_scan_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) metadata_scan_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) plex_notifications: tokio::sync::broadcast::Sender<String>,
     pub(crate) media_info: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     pub(crate) media_info_pending: Arc<Mutex<HashSet<String>>>,
@@ -1243,7 +1245,6 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         root: Arc::new(root),
         media: Arc::new(RwLock::new(Arc::new(media))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
-        metadata_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
         plex_notifications,
         media_info: Arc::new(Mutex::new(HashMap::new())),
         media_info_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -2070,8 +2071,82 @@ pub(crate) fn metadata_match_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// One metadata scan lock per library. A single global lock would let one
+/// library's long match (a TV library serially walking every show through
+/// TMDB) block another library's cover recovery for minutes on end; the
+/// locks are per library so a slow provider in one library never delays
+/// another library's discovery or matching
+/// (@rules.harbinger.automatic_media_discovery).
+static METADATA_SCAN_LOCKS: OnceLock<Mutex<HashMap<usize, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+pub(crate) fn metadata_scan_lock_for(library_id: usize) -> Arc<tokio::sync::Mutex<()>> {
+    METADATA_SCAN_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("metadata scan locks are never poisoned while held")
+        .entry(library_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 pub(crate) fn metadata_scan_assets_only(newly_found: usize, match_unmatched: bool) -> bool {
     newly_found == 0 && !match_unmatched
+}
+
+/// How often a group whose TMDB search found no confident match is
+/// re-searched by routine (assets-only) scans before the budget stops the
+/// re-searches. Covers must arrive for a new library on its first routine
+/// pass — a known-but-unmatched item is never skipped just because the
+/// inventory found nothing new — but a group TMDB cannot match must not be
+/// re-searched every scan interval forever. A restart or a manual scan
+/// starts the budget over (mirrors `SEASON_404_MAX_ATTEMPTS`).
+const GROUP_MATCH_MAX_ATTEMPTS: u32 = 5;
+
+/// Bounded per-group search ledger, keyed by (section, group path).
+static GROUP_MATCH_FAILURES: OnceLock<Mutex<HashMap<(usize, String), u32>>> = OnceLock::new();
+
+fn group_match_failures() -> &'static Mutex<HashMap<(usize, String), u32>> {
+    GROUP_MATCH_FAILURES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn group_match_budget_exhausted(section: usize, group_path: &std::path::Path) -> bool {
+    group_match_failures()
+        .lock()
+        .ok()
+        .and_then(|failures| {
+            failures
+                .get(&(section, group_path.display().to_string()))
+                .copied()
+        })
+        .is_some_and(|attempts| attempts >= GROUP_MATCH_MAX_ATTEMPTS)
+}
+
+fn record_group_match_failure(section: usize, group_path: &std::path::Path) {
+    if let Ok(mut failures) = group_match_failures().lock() {
+        *failures
+            .entry((section, group_path.display().to_string()))
+            .or_insert(0) += 1;
+    }
+}
+
+/// A successful match (or a manual scan) restarts the group's budget.
+fn clear_group_match_failures(section: usize, group_path: Option<&std::path::Path>) {
+    if let Ok(mut failures) = group_match_failures().lock() {
+        match group_path {
+            Some(path) => {
+                failures.remove(&(section, path.display().to_string()));
+            }
+            None => failures.retain(|(owner, _), _| *owner != section),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_group_match_failures() {
+    if let Ok(mut failures) = group_match_failures().lock() {
+        failures.clear();
+    }
 }
 
 pub(crate) async fn scan_library_inventory(
@@ -2611,17 +2686,24 @@ async fn library_scan_scheduler(state: AppState) {
                 continue;
             }
             *last_scan = now;
-            if let Err(error) = scan_library_inventory(
-                &state,
-                index,
-                is_audiobook_library(&library.kind) || is_book_library(&library.kind),
-                false,
-                false,
-            )
-            .await
-            {
-                warn!(library = %library.name, %error, "automatic library scan failed");
-            }
+            // Each library's scan runs as its own task: one library's slow
+            // metadata match or unavailable provider must never delay another
+            // library's inventory refresh (@rules.harbinger
+            // .automatic_media_discovery). The inventory phases still
+            // serialize on `inventory_scan_lock`; metadata matching runs
+            // under each library's own metadata scan lock.
+            let scan_state = state.clone();
+            let scan_library_name = library.name.clone();
+            let match_unmatched =
+                is_audiobook_library(&library.kind) || is_book_library(&library.kind);
+            tokio::spawn(async move {
+                if let Err(error) =
+                    scan_library_inventory(&scan_state, index, match_unmatched, false, false)
+                        .await
+                {
+                    warn!(library = %scan_library_name, %error, "automatic library scan failed");
+                }
+            });
         }
         initial_scan = false;
     }
@@ -5067,8 +5149,10 @@ pub(crate) async fn scan_library_metadata(
     // The settings route only answers to a user-initiated scan; the in-process
     // callers set `manual` explicitly.
     scan_query.manual.get_or_insert(true);
-    let metadata_scan_lock = state.metadata_scan_lock.clone();
-    let _metadata_guard = metadata_scan_lock.lock().await;
+    // The lock is per library: one library's match must never block another
+    // library's metadata scan (or the cover recovery a visit schedules).
+    let metadata_lock = metadata_scan_lock_for(library_id);
+    let _metadata_guard = metadata_lock.lock().await;
     scan_library_metadata_locked(
         State(state),
         headers,
@@ -5079,7 +5163,8 @@ pub(crate) async fn scan_library_metadata(
 }
 
 /// Metadata scanning mutates shared sidecars and object directories, so callers
-/// that already hold `metadata_scan_lock` use this entry point directly.
+/// that already hold the library's `metadata_scan_lock_for` entry use this
+/// entry point directly.
 pub(crate) async fn scan_library_metadata_locked(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5165,6 +5250,11 @@ pub(crate) async fn scan_library_metadata_locked(
     let manual = scan_query.manual.unwrap_or(false) || forced;
     let refreshing = scan_query.refresh.unwrap_or(false);
     let assets_only = scan_query.assets_only.unwrap_or(false);
+    if manual || forced {
+        // A user-initiated scan starts the group search budget over, the same
+        // way the season-404 budget resets on a manual scan.
+        clear_group_match_failures(library_id + 1, None);
+    }
     let target_path = match scan_query.path.as_deref() {
         Some(path) => match clean_relative_path(path) {
             Some(path) => Some(path),
@@ -5296,7 +5386,13 @@ pub(crate) async fn scan_library_metadata_locked(
             let stored_match = selected
                 .as_ref()
                 .is_some_and(|metadata| metadata.get("id").is_some());
-            if assets_only && !stored_match {
+            if assets_only
+                && !stored_match
+                && group_match_budget_exhausted(library_id + 1, &group_path)
+            {
+                // Budget exhausted: TMDB could not match this group
+                // repeatedly. Stay quiet until a restart or a manual scan
+                // instead of re-searching it on every routine pass.
                 continue;
             }
             if !forced || stored_match {
@@ -5356,10 +5452,16 @@ pub(crate) async fn scan_library_metadata_locked(
                 }
             }
             let Some(token) = token else {
-                warn!(tag = "match", library = %library.name, title = %group_title, "metadata matching skipped because no TMDB bearer token is configured");
-                return settings_error(
-                    "Add a TMDB bearer token before matching media without stored metadata",
-                );
+                if manual {
+                    warn!(tag = "match", library = %library.name, title = %group_title, "metadata matching skipped because no TMDB bearer token is configured");
+                    return settings_error(
+                        "Add a TMDB bearer token before matching media without stored metadata",
+                    );
+                }
+                // An automatic scan with no TMDB token configured cannot
+                // match: skip this group without aborting the rest of the
+                // library or burning the search budget.
+                continue;
             };
             let title = metadata_search_title(&group_title);
             info!(tag = "match", library = %library.name, title = %group_title, media_kind = kind, "TMDB metadata search started");
@@ -5394,13 +5496,16 @@ pub(crate) async fn scan_library_metadata_locked(
             };
             let Some(results) = payload.get("results").and_then(serde_json::Value::as_array) else {
                 info!(tag = "match", library = %library.name, title = %group_title, search = %title, "TMDB metadata search returned no results");
+                record_group_match_failure(library_id + 1, &group_path);
                 continue;
             };
             let Some((result, match_score)) = best_metadata_result(results, &group_title, kind)
             else {
                 info!(tag = "match", library = %library.name, title = %group_title, search = %title, result_count = results.len(), "TMDB results had no confident title match");
+                record_group_match_failure(library_id + 1, &group_path);
                 continue;
             };
+            clear_group_match_failures(library_id + 1, Some(&group_path));
             let full_result = result.clone();
             let result = &full_result;
             info!(tag = "match",
@@ -5608,17 +5713,22 @@ async fn scan_tv_group(
         .unwrap_or_else(|| ShowRecord::new(show_id_for(section, show_relative), group_title.to_owned()));
     let stored_match = record.tmdb_id.is_some();
     if assets_only && !stored_match {
-        // Never-matched shows stay skipped so routine scans never flood TMDB
-        // with unmatched noise. A show whose record went missing after it
-        // matched (the recovery ledger) is re-matched instead: the state of
-        // things must be recoverable, not vanish forever.
+        // Routine scans still match never-matched groups so a new library's
+        // covers arrive without waiting for a visit; only a group that
+        // already burned its search budget stays skipped, so routine scans
+        // never flood TMDB with unmatched noise. A show whose record went
+        // missing after it matched (the recovery ledger) is re-matched: the
+        // state of things must be recoverable, not vanish forever.
         if !previously_matched {
-            return Ok(false);
+            if group_match_budget_exhausted(section, group_path) {
+                return Ok(false);
+            }
+        } else {
+            if token.is_none() {
+                return Ok(false);
+            }
+            info!(library_title = %group_title, "re-matching a show whose record is missing");
         }
-        if token.is_none() {
-            return Ok(false);
-        }
-        info!(library_title = %group_title, "re-matching a show whose record is missing");
     }
     if stored_match {
         // Keep the record's facts aligned with the files on disk, then
@@ -5672,10 +5782,15 @@ async fn scan_tv_group(
         return Ok(true);
     }
     let Some(token) = token else {
-        warn!(tag = "match", library_title = %group_title, "metadata matching skipped because no TMDB bearer token is configured");
-        return Err(
-            "Add a TMDB bearer token before matching media without stored metadata".to_owned(),
-        );
+        if manual {
+            warn!(tag = "match", library_title = %group_title, "metadata matching skipped because no TMDB bearer token is configured");
+            return Err(
+                "Add a TMDB bearer token before matching media without stored metadata".to_owned(),
+            );
+        }
+        // An automatic scan with no TMDB token configured cannot match: skip
+        // this show without aborting the rest of the library.
+        return Ok(false);
     };
     let title = metadata_search_title(group_title);
     info!(tag = "match", library_title = %group_title, media_kind = "tv", "TMDB metadata search started");
@@ -5710,12 +5825,15 @@ async fn scan_tv_group(
     };
     let Some(results) = payload.get("results").and_then(serde_json::Value::as_array) else {
         info!(tag = "match", library_title = %group_title, search = %title, "TMDB metadata search returned no results");
+        record_group_match_failure(section, group_path);
         return Ok(false);
     };
     let Some((result, match_score)) = best_metadata_result(results, group_title, "tv") else {
         info!(tag = "match", library_title = %group_title, search = %title, result_count = results.len(), "TMDB results had no confident title match");
+        record_group_match_failure(section, group_path);
         return Ok(false);
     };
+    clear_group_match_failures(section, Some(group_path));
     let full_result = if let Some(details) = tmdb_tv_show_details(client, token, result).await {
         merge_tv_show_details(result, &details)
     } else {
@@ -6766,7 +6884,37 @@ struct MediaInfo {
     show_id: Option<String>,
 }
 
+/// In-process inspection cache: probing the same unchanged file repeatedly (a
+/// second scan pass, the frame-cover warm-up, an item opened twice) must not
+/// pay for ffprobe again. Entries are validated against the file's size and
+/// mtime; past the cap the whole cache is dropped — it is a convenience, not
+/// a store.
+const INSPECT_CACHE_LIMIT: usize = 4096;
+
+type InspectCacheEntry = ((u64, SystemTime), Option<serde_json::Value>);
+
+static INSPECT_CACHE: OnceLock<Mutex<HashMap<PathBuf, InspectCacheEntry>>> = OnceLock::new();
+
+fn inspect_cache() -> &'static Mutex<HashMap<PathBuf, InspectCacheEntry>> {
+    INSPECT_CACHE.get_or_init(Default::default)
+}
+
 pub(crate) async fn inspect_media(path: &std::path::Path) -> Option<serde_json::Value> {
+    let fingerprint = tokio::fs::metadata(path).await.ok().map(|metadata| {
+        (
+            metadata.len(),
+            metadata.modified().unwrap_or(UNIX_EPOCH),
+        )
+    });
+    if let Some(fingerprint) = &fingerprint {
+        if let Ok(cache) = inspect_cache().lock() {
+            if let Some((cached, result)) = cache.get(path) {
+                if cached == fingerprint {
+                    return result.clone();
+                }
+            }
+        }
+    }
     let started = Instant::now();
     let inspect_path = path.to_owned();
     let result = tokio::task::spawn_blocking(move || {
@@ -6780,6 +6928,14 @@ pub(crate) async fn inspect_media(path: &std::path::Path) -> Option<serde_json::
     .await
     .ok()
     .flatten();
+    if result.is_some() {
+        if let (Some(fingerprint), Ok(mut cache)) = (fingerprint, inspect_cache().lock()) {
+            if cache.len() >= INSPECT_CACHE_LIMIT {
+                cache.clear();
+            }
+            cache.insert(path.to_owned(), (fingerprint, result.clone()));
+        }
+    }
     let elapsed_ms = started.elapsed().as_millis();
     if elapsed_ms > 250 {
         info!(
@@ -7751,6 +7907,12 @@ async fn download_tmdb_artwork(
         }
         let bytes = response.bytes().await?;
         tokio::fs::write(&local, &bytes).await?;
+        if kind == "cover" {
+            // List surfaces serve the small AVIF beside the full cover
+            // (@rules.harbinger.grid_artwork_small_avif); generation is
+            // background-only and never blocks this scan step.
+            cover_thumb::refresh_cover_thumb(local.clone());
+        }
         info!(
             tag = "match",
             artwork = kind,
@@ -7793,6 +7955,7 @@ async fn download_tmdb_season_cover(
     tokio::fs::write(artwork.join("cover.jpg"), image.bytes().await.map_err(|error| error.to_string())?)
         .await
         .map_err(|error| error.to_string())?;
+    cover_thumb::refresh_cover_thumb(artwork.join("cover.jpg"));
     Ok(())
 }
 
@@ -9839,11 +10002,12 @@ pub(crate) fn media_card_with_options(
         )
     } else {
         // While the library's artwork work is running a missing cover is
-        // "refreshing", not "unavailable" — the user watches the pull happen.
+        // "fetching", not "unavailable" — the user watches the pull happen
+        // (@rules.harbinger.cover_display_state_machine).
         let (aria, text) = if background_work {
             (
-                format!("No cover yet for {title}, refreshing metadata"),
-                "No cover yet, refreshing metadata",
+                format!("No cover for {title}, fetching metadata"),
+                "No cover, fetching metadata",
             )
         } else {
             (

@@ -1146,6 +1146,10 @@ pub(crate) fn write_cover_file(directory: &Path, bytes: &[u8], extension: &str) 
     }
     let path = directory.join(format!("cover.{extension}"));
     fs::write(&path, bytes).ok()?;
+    // The replaced cover must not keep its stale small AVIF
+    // (@rules.harbinger.grid_artwork_small_avif); regeneration is background
+    // and never blocks the write.
+    crate::harbinger::cover_thumb::refresh_cover_thumb(path.clone());
     Some(path)
 }
 
