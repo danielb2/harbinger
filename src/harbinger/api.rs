@@ -13751,6 +13751,7 @@ async fn web_stream_audiobook_track(
             .unwrap_or("audio")
             .to_ascii_lowercase(),
         mime: file.mime.clone(),
+        modified_at: 0,
         metadata_revision: item.updated_ms.max(0) as u64,
     };
     stream_file(&media, method, headers, false).await

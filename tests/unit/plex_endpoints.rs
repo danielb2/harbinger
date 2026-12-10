@@ -175,10 +175,12 @@ fn fixture() -> Fixture {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let part_id = plex_part_id(&media);
     let subtitle_id = plex_external_subtitle_id(&media, &media_dir.join("Demo.en.srt"));
     let change_stamp = super::media_modified_at(&media);
+    media.modified_at = change_stamp;
     media.metadata_revision = change_stamp.saturating_add(60);
     let shared_config = Arc::new(Mutex::new(config));
     let shared_db = Arc::new(Mutex::new(db));
@@ -571,6 +573,7 @@ fn tv_fixture() -> Fixture {
                 container: "mkv".to_owned(),
                 mime: "video/x-matroska".to_owned(),
                 metadata_revision: 0,
+                modified_at: 0,
             }
         })
         .collect::<Vec<_>>();
@@ -1747,6 +1750,7 @@ async fn tv_artwork_uses_the_earliest_episode_object_directory() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let second = Media {
         id: "1-2".to_owned(),
@@ -1756,6 +1760,7 @@ async fn tv_artwork_uses_the_earliest_episode_object_directory() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     // Put the later episode first in the snapshot. Artwork must still be read
     // from the deterministic group representative, not the snapshot order.
@@ -1806,6 +1811,7 @@ async fn tv_artwork_finds_a_group_cover_in_any_episode_object_directory() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let second = Media {
         id: "1-2".to_owned(),
@@ -1815,6 +1821,7 @@ async fn tv_artwork_finds_a_group_cover_in_any_episode_object_directory() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     *fixture.state.media.write().unwrap() = Arc::new(vec![first.clone(), second.clone()]);
     let key = super::database_media_key(1, &second.id);
@@ -3541,6 +3548,7 @@ async fn movie_library_paginates_with_a_scroll_sentinel() {
                 container: "mkv".to_owned(),
                 mime: "video/x-matroska".to_owned(),
                 metadata_revision: 0,
+                modified_at: 0,
             }
         })
         .collect::<Vec<_>>();
@@ -3593,6 +3601,7 @@ async fn tv_library_paginates_with_a_scroll_sentinel() {
                 container: "mkv".to_owned(),
                 mime: "video/x-matroska".to_owned(),
                 metadata_revision: 0,
+                modified_at: 0,
             }
         })
         .collect::<Vec<_>>();
@@ -4720,6 +4729,7 @@ async fn marker_grouping_uses_the_same_episode_resolver_as_the_library() {
                 container: "mkv".to_owned(),
                 mime: "video/x-matroska".to_owned(),
                 metadata_revision: 0,
+                modified_at: 0,
             })
             .collect::<Vec<_>>();
         *fixture.state.media.write().unwrap() = Arc::new(inventory);
@@ -6471,6 +6481,7 @@ async fn subtitle_selection_is_not_reused_for_another_item() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let second_english = media_dir.join("Second.en.srt");
     std::fs::write(
@@ -8055,6 +8066,7 @@ async fn web_library_combines_multiple_folders_and_streams_from_the_selected_fol
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     });
     *fixture.state.media.write().unwrap() = Arc::new(media);
 
@@ -9068,6 +9080,7 @@ async fn movie_fix_match_accepts_movie_file_paths_inside_folders() {
             container: "mkv".to_owned(),
             mime: "video/x-matroska".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         });
         *media = Arc::new(items);
     }
@@ -9377,6 +9390,7 @@ fn media_cards_use_the_selected_media_cover_and_path() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let movie_metadata = serde_json::json!({
         "title": "Demo Movie",
@@ -9457,6 +9471,7 @@ fn media_cards_use_the_selected_media_cover_and_path() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let tv_config = super::ConfigLibrary {
         name: "Shows".to_owned(),
@@ -12998,6 +13013,7 @@ fn marker_fingerprints_ignore_local_identity_and_scan_revisions() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision,
+        modified_at: 0,
     };
 
     let original = episode("1-1", 100, 512);
@@ -13041,6 +13057,7 @@ fn marker_detection_groups_keep_duplicate_episode_files() {
             container: "mkv".to_owned(),
             mime: "video/x-matroska".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         });
         *fixture.state.media.write().unwrap() = Arc::new(media);
     }
@@ -15232,6 +15249,7 @@ async fn cross_reference_links_every_medium_in_both_directions() {
             container: "mkv".to_owned(),
             mime: "video/x-matroska".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         });
         items.push(Media {
             id: "cross-movie-2".to_owned(),
@@ -15241,6 +15259,7 @@ async fn cross_reference_links_every_medium_in_both_directions() {
             container: "mkv".to_owned(),
             mime: "video/x-matroska".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         });
         items.push(Media {
             id: "cross-tv-1".to_owned(),
@@ -15250,6 +15269,7 @@ async fn cross_reference_links_every_medium_in_both_directions() {
             container: "mkv".to_owned(),
             mime: "video/x-matroska".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         });
         *media = Arc::new(items);
     }
@@ -15805,6 +15825,7 @@ async fn tv_episode_title_falls_back_to_series_and_episode() {
             container: "mkv".to_owned(),
             mime: "video/x-matroska".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         });
         *media = Arc::new(items);
     }
@@ -16150,6 +16171,7 @@ async fn movie_watch_page_lists_related_movies() {
             container: "mkv".to_owned(),
             mime: "video/x-matroska".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         });
         *media = Arc::new(items);
     }
@@ -16199,6 +16221,7 @@ async fn tv_watch_page_lists_the_four_next_episodes_in_order() {
                 container: "mkv".to_owned(),
                 mime: "video/x-matroska".to_owned(),
                 metadata_revision: 0,
+                modified_at: 0,
             });
         }
         *media = Arc::new(items);
@@ -17142,6 +17165,7 @@ async fn home_shelves_cap_continue_watching_and_recently_added() {
             container: "mkv".to_owned(),
             mime: "video/x-matroska".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         });
     }
     *fixture.state.media.write().unwrap() = Arc::new(media.clone());
@@ -17293,6 +17317,7 @@ fn photo_fixture_with_exif(exif: serde_json::Value, taken_at: i64) -> (Fixture, 
         container: "jpg".to_owned(),
         mime: "image/jpeg".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
     let modified = std::fs::metadata(&path)
@@ -17344,6 +17369,7 @@ fn photo_grid_fixture(names: &[&str], taken_at: &[i64]) -> Fixture {
             container: "jpg".to_owned(),
             mime: "image/jpeg".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         };
         media.push(item);
     }
@@ -17653,6 +17679,7 @@ async fn image_grid_marks_videos_with_a_play_badge() {
         container: "mp4".to_owned(),
         mime: "video/mp4".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
     let (status, payload) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
@@ -17705,6 +17732,7 @@ async fn photo_library_paginates_with_infinite_scroll() {
             container: "jpg".to_owned(),
             mime: "image/jpeg".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         });
     }
     *fixture.state.media.write().unwrap() = Arc::new(media);
@@ -17753,6 +17781,7 @@ async fn photo_library_sorts_by_taken_date_and_added() {
             container: "jpg".to_owned(),
             mime: "image/jpeg".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         };
         let modified = std::fs::metadata(&path)
             .unwrap()
@@ -17826,6 +17855,7 @@ async fn photo_folder_browse_lists_images_with_breadcrumbs() {
             container: "jpg".to_owned(),
             mime: "image/jpeg".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         });
     }
     *fixture.state.media.write().unwrap() = Arc::new(media);
@@ -17863,6 +17893,7 @@ async fn movie_folder_browse_keeps_breadcrumbs_for_up_navigation() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     });
     *fixture.state.media.write().unwrap() = Arc::new(items);
 
@@ -18242,6 +18273,7 @@ async fn web_photo_view_streams_original_without_transcoding() {
         container: "heic".to_owned(),
         mime: "image/heif".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     *fixture.state.media.write().unwrap() = Arc::new(vec![heic.clone()]);
 
@@ -18284,6 +18316,7 @@ async fn web_photo_cover_falls_back_to_original_when_undecodable() {
         container: "heic".to_owned(),
         mime: "image/heif".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     *fixture.state.media.write().unwrap() = Arc::new(vec![heic.clone()]);
 
@@ -18373,6 +18406,7 @@ async fn movie_watch_page_uses_up_header_instead_of_breadcrumbs() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let mut list = fixture.state.media.read().unwrap().as_ref().clone();
     list.push(beach);
@@ -18444,6 +18478,7 @@ async fn absolute_episode_numbers_fetch_the_matching_tmdb_episode() {
         container: "mp4".to_owned(),
         mime: "video/mp4".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
 
     let server = wiremock::MockServer::start().await;
@@ -18525,6 +18560,7 @@ async fn season_response_seeds_explicit_episode_facts_without_per_episode_calls(
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let next = Media {
         id: "tv-p2".to_owned(),
@@ -18534,6 +18570,7 @@ async fn season_response_seeds_explicit_episode_facts_without_per_episode_calls(
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
 
     let server = wiremock::MockServer::start().await;

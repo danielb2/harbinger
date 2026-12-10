@@ -1770,6 +1770,7 @@ async fn serve_audio(
             .unwrap_or("")
             .to_owned(),
         mime: file.mime.clone(),
+        modified_at: 0,
         metadata_revision: file.modified_ms as u64,
     };
     crate::harbinger::stream_file(&media, method, headers, download).await

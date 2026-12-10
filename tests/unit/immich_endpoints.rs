@@ -153,6 +153,7 @@ fn fixture() -> Fixture {
         container: "jpg".to_owned(),
         mime: "image/jpeg".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let state = AppState {
         config: Arc::new(Mutex::new(config)),

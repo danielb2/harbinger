@@ -1679,6 +1679,12 @@ pub(crate) async fn plex_remux_resource(
         }
         .to_owned(),
         metadata_revision: 0,
+        modified_at: metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
     };
     plex_protocol_response(stream_file(&media, method, headers, false).await)
 }
@@ -3703,15 +3709,6 @@ pub(crate) async fn plex_media_providers(State(state): State<AppState>) -> Respo
     plex_json(body)
 }
 
-/// One `stat` per file, never one per comparison. `media_modified_at` touches
-/// the filesystem, so calling it inside a sort comparator costs O(n log n)
-/// syscalls and stalls every hub request on a large library.
-fn modified_times<'a>(items: impl Iterator<Item = &'a crate::harbinger::Media>) -> std::collections::HashMap<&'a str, u64> {
-    items
-        .map(|item| (item.id.as_str(), crate::harbinger::media_modified_at(item)))
-        .collect()
-}
-
 pub(crate) fn plex_library_provider_features(
     directories: Vec<serde_json::Value>,
 ) -> Vec<serde_json::Value> {
@@ -4232,10 +4229,7 @@ pub(crate) async fn plex_hubs_response(
         }
         let metadata = plex_section_metadata(state, section);
         let mut recently_added = media.clone();
-        let modified = modified_times(media.iter().copied());
-        recently_added.sort_by_key(|item| {
-            std::cmp::Reverse(*modified.get(item.id.as_str()).unwrap_or(&0))
-        });
+        recently_added.sort_by_key(|item| std::cmp::Reverse(item.modified_at));
 
         let rated_count = media
             .iter()
@@ -4254,11 +4248,7 @@ pub(crate) async fn plex_hubs_response(
                 right_rating
                     .partial_cmp(&left_rating)
                     .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| {
-                        let right = modified.get(right.id.as_str()).copied().unwrap_or(0);
-                        let left = modified.get(left.id.as_str()).copied().unwrap_or(0);
-                        right.cmp(&left)
-                    })
+                    .then_with(|| right.modified_at.cmp(&left.modified_at))
             });
         } else {
             media.clone_from(&recently_added);
@@ -4966,7 +4956,6 @@ pub(crate) async fn plex_related_hubs(
                 ))
             })
             .collect::<Vec<_>>();
-        let modified = modified_times(media_index.iter());
         candidates.sort_by(|left, right| {
             right
                 .2
@@ -4977,11 +4966,7 @@ pub(crate) async fn plex_related_hubs(
                         .partial_cmp(&left.3)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .then_with(|| {
-                    let right = modified.get(right.1.id.as_str()).copied().unwrap_or(0);
-                    let left = modified.get(left.1.id.as_str()).copied().unwrap_or(0);
-                    right.cmp(&left)
-                })
+                .then_with(|| right.1.modified_at.cmp(&left.1.modified_at))
         });
         let total = candidates.len();
         let mut related_items = Vec::new();
@@ -5001,7 +4986,6 @@ pub(crate) async fn plex_related_hubs(
                 (media, overlap, item_metadata.and_then(plex_rating))
             })
             .collect::<Vec<_>>();
-        let modified = modified_times(media_index.iter());
         candidates.sort_by(|left, right| {
             right
                 .1
@@ -5012,11 +4996,7 @@ pub(crate) async fn plex_related_hubs(
                         .partial_cmp(&left.2)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .then_with(|| {
-                    let right = modified.get(right.0.id.as_str()).copied().unwrap_or(0);
-                    let left = modified.get(left.0.id.as_str()).copied().unwrap_or(0);
-                    right.cmp(&left)
-                })
+                .then_with(|| right.0.modified_at.cmp(&left.0.modified_at))
         });
         let total = candidates.len();
         let mut related_items = Vec::new();
@@ -6665,9 +6645,8 @@ pub(crate) async fn plex_all(
             }
         });
     } else if sort_key == "addedAt" {
-        let modified = modified_times(media.iter().copied());
         media.sort_by_key(|item| {
-            let time = modified.get(item.id.as_str()).copied().unwrap_or(0);
+            let time = item.modified_at;
             if descending {
                 std::cmp::Reverse(time)
             } else {
@@ -6747,13 +6726,8 @@ pub(crate) async fn plex_photo_all(
         explicit.is_some_and(|sort| sort.ends_with(":desc"))
     };
     if requested_sort.is_empty() || sort_key == "addedAt" {
-        let modified = modified_times(media.iter().copied());
         media.sort_by(|left, right| {
-            let ordering = modified
-                .get(left.id.as_str())
-                .copied()
-                .unwrap_or(0)
-                .cmp(&modified.get(right.id.as_str()).copied().unwrap_or(0));
+            let ordering = left.modified_at.cmp(&right.modified_at);
             if descending {
                 ordering.reverse()
             } else {
@@ -9482,7 +9456,7 @@ pub(crate) fn plex_frame_cover_cache_path(state: &AppState, media: &Media) -> Pa
             "frame:v2:{}:{}:{}",
             media.id,
             media.size,
-            media_modified_at(media)
+            media.modified_at
         ))
     ));
     crate::media_store::object_dir(config_dir, "config", std::path::Path::new(""), &media.id)
@@ -9778,7 +9752,7 @@ pub(crate) fn plex_photo_json(
     library: &ConfigLibrary,
 ) -> serde_json::Value {
     let rating_key = plex_rating_key(media).to_string();
-    let modified_at = media_modified_at(media);
+    let modified_at = media.modified_at;
     let year = chrono::DateTime::from_timestamp(modified_at as i64, 0)
         .map(|time| time.format("%Y").to_string())
         .unwrap_or_default();
@@ -9837,7 +9811,7 @@ pub(crate) fn plex_video_json(
     } else {
         media.title.clone()
     };
-    let modified_at = media_modified_at(media);
+    let modified_at = media.modified_at;
     let mut item = serde_json::json!({
         "ratingKey": rating_key,
         "key": format!("/library/metadata/{rating_key}"),

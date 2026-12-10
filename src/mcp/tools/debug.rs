@@ -87,6 +87,72 @@ pub(crate) async fn server_logs(
     )
 }
 
+/// What the server knows about a library versus what its grid returns.
+async fn library_coverage(state: &AppState, library: usize) -> Value {
+    let library_config = state
+        .config
+        .lock()
+        .ok()
+        .and_then(|config| config.libraries.get(library).cloned());
+    let Some(library_config) = library_config else {
+        return json!({ "error": format!("No library at index {library}.") });
+    };
+    let inventory = crate::harbinger::media_snapshot(state)
+        .iter()
+        .filter(|media| crate::harbinger::media_in_library(media, &library_config))
+        .count();
+    let metadata = crate::harbinger::plex_section_metadata(state, library + 1).len();
+    let page = crate::harbinger::WebPath {
+        library: Some(library),
+        ..Default::default()
+    };
+    let (status, value) = handler_json(crate::harbinger::api::api_web_library(
+        State(state.clone()),
+        axum::http::HeaderMap::new(),
+        Query(page),
+    ))
+    .await;
+    let items = value
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let sample = items
+        .iter()
+        .take(5)
+        .map(|item| {
+            json!({
+                "title": item.get("title"),
+                "key": item.get("key"),
+                "path": item.get("path"),
+            })
+        })
+        .collect::<Vec<_>>();
+    let diagnosis = if status >= 400 {
+        format!("the grid route answered {status}")
+    } else if inventory == 0 && items.is_empty() {
+        "nothing is indexed and the grid is empty: the scan has not run or found no files".to_owned()
+    } else if inventory == 0 {
+        "the grid returns items but the media inventory is empty for this library".to_owned()
+    } else if items.is_empty() {
+        "the media inventory has items but the grid renders none: the page is filtered out".to_owned()
+    } else {
+        "the inventory and the grid agree".to_owned()
+    };
+    json!({
+        "name": library_config.name,
+        "kind": library_config.kind,
+        "folders": library_config.folders.iter().map(|folder| folder.to_string_lossy()).collect::<Vec<_>>(),
+        "inventoryCount": inventory,
+        "metadataCount": metadata,
+        "gridStatus": status,
+        "gridItems": items.len(),
+        "gridNextOffset": value.get("nextOffset"),
+        "gridSample": sample,
+        "diagnosis": diagnosis,
+    })
+}
+
 /// What is wrong with one item, from cached state only: no file reads, no
 /// provider calls, no scan lock.
 pub(crate) async fn diagnose_item(state: &AppState, id: &str) -> Value {
@@ -170,6 +236,10 @@ pub(crate) async fn diagnose_item(state: &AppState, id: &str) -> Value {
 }
 
 pub(crate) async fn diagnose_library(state: &AppState, library: usize) -> Value {
+    // Inventory versus what the grid actually renders is the comparison that
+    // answers "the library looks empty": items can be indexed and still be
+    // filtered out of the page.
+    let coverage = library_coverage(state, library).await;
     let (status, value) = handler_json(dashboard_stats(State(state.clone()))).await;
     let dashboard = if status >= 400 {
         json!({ "error": format!("Harbinger answered {status}") })
@@ -189,6 +259,7 @@ pub(crate) async fn diagnose_library(state: &AppState, library: usize) -> Value 
     section(
         json!({
             "library": library,
+            "coverage": coverage,
             "dashboard": dashboard,
             "failedRequests": failed,
             "warningAndErrorLines": lines,

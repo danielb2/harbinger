@@ -149,6 +149,7 @@ fn plex_media_advertises_playable_part_audio_video_and_external_subtitle() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 4_000_000_000,
+        modified_at: 0,
     };
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
@@ -301,6 +302,7 @@ fn plex_metadata_can_advertise_one_generated_bilingual_track() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
@@ -369,6 +371,7 @@ fn plex_metadata_advertises_translation_for_embedded_text_subtitles() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
@@ -434,6 +437,7 @@ fn plex_media_infers_average_bitrate_when_media_info_omits_it() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
@@ -486,6 +490,7 @@ fn plex_numeric_stream_ids_are_javascript_safe_stable_and_distinct() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let subtitle = PathBuf::from("/media/Film.en.srt");
     let id = plex_external_subtitle_id(&first, &subtitle);
@@ -850,6 +855,7 @@ fn continue_watching_picks_the_first_unwatched_episode_for_a_show() {
             container: "mkv".to_owned(),
             mime: "video/x-matroska".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         })
         .collect::<Vec<_>>();
     let library = ConfigLibrary {
@@ -1120,6 +1126,7 @@ fn plex_tv_library_groups_episode_files_under_show_and_season_items() {
             container: "mkv".to_owned(),
             mime: "video/x-matroska".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         },
         Media {
             id: "3-2".to_owned(),
@@ -1129,6 +1136,7 @@ fn plex_tv_library_groups_episode_files_under_show_and_season_items() {
             container: "mkv".to_owned(),
             mime: "video/x-matroska".to_owned(),
             metadata_revision: 0,
+            modified_at: 0,
         },
     ];
     let roots = vec![root.clone()];
@@ -1589,6 +1597,7 @@ fn plex_episode_title_summary_and_air_date_come_from_the_matched_facts() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let library = ConfigLibrary {
         name: "Shows".to_owned(),
@@ -1679,6 +1688,7 @@ fn configured_voice_languages_choose_the_default_plex_audio_track() {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     };
     let library = ConfigLibrary {
         name: "Movies".to_owned(),
@@ -1791,6 +1801,7 @@ fn unwatched_test_media(id: &str, path: &str) -> Media {
         container: "mkv".to_owned(),
         mime: "video/x-matroska".to_owned(),
         metadata_revision: 0,
+        modified_at: 0,
     }
 }
 

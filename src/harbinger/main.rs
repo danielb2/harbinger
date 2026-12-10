@@ -550,6 +550,10 @@ pub(crate) struct Media {
     pub(crate) container: String,
     pub(crate) mime: String,
     pub(crate) metadata_revision: u64,
+    /// File mtime in seconds, captured when the inventory was built. Request
+    /// paths sort and build cache stamps from this instead of calling
+    /// `fs::metadata` per item (`@rules.harbinger.no_request_storms`).
+    pub(crate) modified_at: u64,
 }
 
 pub(crate) fn media_snapshot(state: &AppState) -> Arc<Vec<Media>> {
@@ -583,6 +587,7 @@ pub(crate) fn load_cached_media(
               WHERE i.library_section = ?1
               ORDER BY i.canonical_path",
         )?;
+        let mut dropped: Vec<(String, PathBuf, &'static str)> = Vec::new();
         let rows = statement.query_map([library_index as i64 + 1], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -611,14 +616,20 @@ pub(crate) fn load_cached_media(
             let Some((container, mime)) =
                 crate::harbinger::images::library_item_type(&library.kind, &path)
             else {
+                dropped.push((media_key.clone(), path.clone(), "unsupported container"));
                 continue;
             };
-            let Ok(file_metadata) = std::fs::metadata(&path) else {
-                continue;
+            let file_metadata = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => {
+                    dropped.push((media_key.clone(), path.clone(), "not a file"));
+                    continue;
+                }
+                Err(_) => {
+                    dropped.push((media_key.clone(), path.clone(), "stat failed"));
+                    continue;
+                }
             };
-            if !file_metadata.is_file() {
-                continue;
-            }
             result.push(Media {
                 id: media_key,
                 title,
@@ -627,7 +638,26 @@ pub(crate) fn load_cached_media(
                 container: container.to_owned(),
                 mime: mime.to_owned(),
                 metadata_revision,
+                modified_at: file_metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or_default(),
             });
+        }
+        if !dropped.is_empty() {
+            warn!(
+                library = %library.name,
+                dropped = dropped.len(),
+                indexed = result.len(),
+                samples = ?dropped
+                    .iter()
+                    .take(3)
+                    .map(|(id, path, reason)| format!("{id} {} ({reason})", path.display()))
+                    .collect::<Vec<_>>(),
+                "cached media dropped while rebuilding the inventory"
+            );
         }
     }
     Ok(result)
@@ -2004,6 +2034,12 @@ async fn scan_media(dir: &PathBuf, kind: &str) -> Result<Vec<Media>, Box<dyn std
             container: container.to_owned(),
             mime: mime.to_owned(),
             metadata_revision,
+            modified_at: metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or_default(),
         });
     }
     Ok(result)
@@ -2253,9 +2289,16 @@ pub(crate) async fn scan_library_inventory(
         "Scanning configured folders",
     );
     let scan_key = format!("library-{library_id}");
-    state
-        .metrics
-        .begin_scan(&scan_key, &library.name, "Scanning files", 0);
+    // RAII: an early return (a failed folder, a failed id assignment) must not
+    // leave a permanent "scanning" entry, and the failed run belongs in the
+    // history where diagnose_library can see it.
+    let _scan_progress = metrics::ScanProgressGuard::begin(
+        &state.metrics,
+        &scan_key,
+        &library.name,
+        "Scanning files",
+        0,
+    );
     if manual {
         info!(
             tag = "scan",

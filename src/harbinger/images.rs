@@ -474,6 +474,7 @@ pub(crate) fn spawn_image_indexing(
                     container: String::new(),
                     mime: String::new(),
                     metadata_revision: 0,
+                    modified_at: 0,
                 };
                 // Cheap up-to-date check first: a file whose size and
                 // modification time still match its index row is already
@@ -1084,6 +1085,7 @@ mod tests {
             container: String::new(),
             mime: String::new(),
             metadata_revision: 0,
+            modified_at: 0,
         };
 
         // No index row: the file must be indexed.
