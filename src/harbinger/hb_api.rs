@@ -1,4 +1,5 @@
 use crate::harbinger::{media_in_library, media_snapshot, plex_section_metadata, AppState};
+use std::sync::Arc;
 use axum::{
     extract::{Query, State},
     http::HeaderMap,
@@ -141,7 +142,12 @@ pub(crate) async fn related(State(state): State<AppState>, Query(query): Query<R
 }
 
 async fn book_results(state: &AppState, title: &str, author: &str) -> Vec<Value> {
-    let catalog = crate::books::catalog::Catalog::load_async(state).await;
+    // A search answers within the request budget even when the catalog is
+    // still being built, rather than waiting out a cold full-library scan.
+    let catalog = match crate::books::catalog::Catalog::cached_or_refresh(state).await {
+        Some(catalog) => catalog,
+        None => Arc::new(crate::books::catalog::Catalog::default()),
+    };
     let mut results = Vec::new();
     for editions in catalog.works(catalog.books.iter()) {
         let book = crate::books::catalog::preferred_edition(&editions);
@@ -166,7 +172,14 @@ async fn book_results(state: &AppState, title: &str, author: &str) -> Vec<Value>
 }
 
 async fn audiobook_results(state: &AppState, title: &str, author: &str) -> Vec<Value> {
-    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
+    // A search never waits on a cold catalog build (@rules.harbinger.
+    // interactive_priority): the built catalog answers immediately, and while
+    // one is still warming the search comes back empty — the same contract the
+    // audiobook grid uses via `cached_or_refresh`.
+    let catalog = match crate::audiobookshelf::catalog::Catalog::cached_or_refresh(state) {
+        Some(catalog) => catalog,
+        None => Arc::new(crate::audiobookshelf::catalog::Catalog::empty()),
+    };
     let mut results = Vec::new();
     for library in &catalog.libraries {
         for item in &library.items {

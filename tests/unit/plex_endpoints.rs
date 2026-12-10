@@ -16950,6 +16950,9 @@ fn book_grid_fixture(name: &str) -> Fixture {
         config.libraries[0].folders = vec![root];
     }
     crate::books::catalog::clear_cache();
+    // A grid never waits for a cold catalog build, so a test that expects
+    // items primes the catalog the way a warmed server would.
+    crate::books::catalog::prime(&fixture.state);
     fixture
 }
 

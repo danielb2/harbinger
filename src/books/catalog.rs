@@ -8,6 +8,9 @@ use std::{
 };
 
 const CATALOG_TTL: Duration = Duration::from_secs(300);
+/// How long a web request may wait for a catalog build before it answers with
+/// a preparing grid instead.
+const CATALOG_REQUEST_BUDGET: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Chapter {
@@ -139,6 +142,31 @@ static CATALOG_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
 static BUILD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static CATALOG_REFRESH_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Build and cache the catalog synchronously for a test that wants items on
+/// the first request. Production never does this: a request must not wait on a
+/// cold build (@rules.harbinger.interactive_priority).
+#[cfg(test)]
+pub(crate) fn prime(state: &AppState) -> Arc<Catalog> {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return Arc::new(Catalog::default());
+    };
+    let key = cache_key(&config);
+    let config_dir = state
+        .config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let catalog = Arc::new(Catalog::build(&config, &config_dir));
+    if let Ok(mut cache) = CATALOG_CACHE.get_or_init(Default::default).lock() {
+        *cache = Some(CacheEntry {
+            key,
+            created: Instant::now(),
+            catalog: catalog.clone(),
+            stale: false,
+        });
+    }
+    catalog
+}
 
 #[cfg(test)]
 pub(crate) fn clear_cache() {
@@ -268,6 +296,38 @@ fn cache_key(config: &Config) -> String {
 impl Catalog {
     pub(crate) fn cached(state: &AppState) -> Option<Arc<Self>> {
         cached_catalog(state)
+    }
+
+    /// Serve the built catalog for a request, waiting at most
+    /// `CATALOG_REQUEST_BUDGET` for one to be built. A cold build of a large
+    /// library takes tens of seconds, so the request must not wait it out:
+    /// after the budget the caller answers with a preparing grid and the build
+    /// continues in the background (@rules.harbinger.interactive_priority).
+    /// `None` means the grid should report the catalog as still warming.
+    pub(crate) async fn cached_or_refresh(state: &AppState) -> Option<Arc<Self>> {
+        let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+            return None;
+        };
+        let key = cache_key(&config);
+        if let Some(stale) = stale_entry_for(&key) {
+            refresh_in_background(state.clone());
+            return Some(stale);
+        }
+        if let Some(catalog) = cached_for(&key) {
+            return Some(catalog);
+        }
+        match tokio::time::timeout(
+            CATALOG_REQUEST_BUDGET,
+            load_async_catalog(state),
+        )
+        .await
+        {
+            Ok(catalog) => Some(catalog),
+            Err(_) => {
+                refresh_in_background(state.clone());
+                None
+            }
+        }
     }
 
     pub(crate) async fn load_async(state: &AppState) -> Arc<Self> {

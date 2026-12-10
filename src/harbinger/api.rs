@@ -15850,7 +15850,18 @@ async fn api_web_book_grid(
     sort_mode: crate::harbinger::library_sort::LibrarySort,
     offset: usize,
 ) -> Response {
-    let catalog = crate::books::catalog::Catalog::load_async(s).await;
+    // Never wait for a cold catalog build on a web request
+    // (@rules.harbinger.interactive_priority): the last built catalog answers
+    // immediately, and a missing one is rebuilt in the background while the
+    // client renders a preparing note.
+    let Some(catalog) = crate::books::catalog::Catalog::cached_or_refresh(s).await else {
+        tracing::info!(
+            tag = "hb",
+            library = %library.name,
+            "book catalog still warming; serving a preparing grid"
+        );
+        return library_grid_preparing_response(library, library_index, sort_mode);
+    };
     let user_id = crate::books::progress::web_user_id(s, headers);
     let progress = crate::books::progress::progress_map(s, &user_id);
     let prefix = relative.to_string_lossy().replace('\\', "/");
