@@ -41,9 +41,7 @@ Commits since the latest tag:
    `git add Cargo.toml Cargo.lock CHANGELOG.md`
    If another release file changed, stage it explicitly by name. Never use
    `git add -A` or `git add .`.
-7. Use the `committer` subagent with: "Commit the staged changes. This is the
-   X.Y.Z release bump..." Tell it not to create a tag. Do not write the commit
-   message or commit yourself.
+7. Commit the staged changes.
 8. After the commit exists, create an annotated tag:
    `git tag -a vX.Y.Z -m "Release X.Y.Z"`
 9. Verify that `HEAD` and `vX.Y.Z` point to the same commit, the tag annotation
