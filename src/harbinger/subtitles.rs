@@ -102,7 +102,7 @@ pub async fn translate_bilingual_resumable_cancellable(
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> Result<String, String> {
-    translate_bilingual_resumable_at(
+    translate_resumable_at(
         client,
         "https://translate.googleapis.com/translate_a/single",
         contents,
@@ -110,12 +110,40 @@ pub async fn translate_bilingual_resumable_cancellable(
         first_language,
         second_language,
         output_part_path,
+        false,
         cancellation,
         progress,
     )
     .await
 }
 
+/// Translate into one target language only: the checkpoint and the returned
+/// VTT carry no copy of the source line.
+pub async fn translate_single_resumable_cancellable(
+    client: &reqwest::Client,
+    contents: &str,
+    source_language: &str,
+    target_language: &str,
+    output_part_path: &Path,
+    cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<String, String> {
+    translate_resumable_at(
+        client,
+        "https://translate.googleapis.com/translate_a/single",
+        contents,
+        source_language,
+        source_language,
+        target_language,
+        output_part_path,
+        true,
+        cancellation,
+        progress,
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn translate_bilingual_resumable_at(
     client: &reqwest::Client,
     endpoint: &str,
@@ -124,6 +152,59 @@ async fn translate_bilingual_resumable_at(
     first_language: &str,
     second_language: &str,
     output_part_path: &Path,
+    cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<String, String> {
+    translate_resumable_at(
+        client,
+        endpoint,
+        contents,
+        source_language,
+        first_language,
+        second_language,
+        output_part_path,
+        false,
+        cancellation,
+        progress,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn translate_single_resumable_at(
+    client: &reqwest::Client,
+    endpoint: &str,
+    contents: &str,
+    source_language: &str,
+    target_language: &str,
+    output_part_path: &Path,
+    cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<String, String> {
+    translate_resumable_at(
+        client,
+        endpoint,
+        contents,
+        source_language,
+        source_language,
+        target_language,
+        output_part_path,
+        true,
+        cancellation,
+        progress,
+    )
+    .await
+}
+
+async fn translate_resumable_at(
+    client: &reqwest::Client,
+    endpoint: &str,
+    contents: &str,
+    source_language: &str,
+    first_language: &str,
+    second_language: &str,
+    output_part_path: &Path,
+    single_language: bool,
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> Result<String, String> {
@@ -136,7 +217,8 @@ async fn translate_bilingual_resumable_at(
         source_language,
         first_language,
         second_language,
-        "bilingual subtitle translation started (concurrent batched requests)"
+        single_language,
+        "subtitle translation started (concurrent batched requests)"
     );
     for cue in &staged_cues {
         if let Some(progress) = progress.as_ref() {
@@ -156,7 +238,7 @@ async fn translate_bilingual_resumable_at(
             }
         }
     }
-    let first_needed = source_language != first_language;
+    let first_needed = !single_language && source_language != first_language;
     let second_needed = source_language != second_language && first_language != second_language;
     // Two target languages share the request budget. Each target still gets up
     // to four concurrent cues, so the pair stays at eight requests in flight.
@@ -237,15 +319,30 @@ async fn translate_bilingual_resumable_at(
                 info!(cue_number, "playback stopped; checkpoint was not advanced");
                 return Err("Bilingual translation stopped with playback".to_owned());
             }
-            append_staged_vtt_cue(output_part_path, cue, &first[offset], &second[offset]).await?;
+            append_staged_vtt_cue(
+                output_part_path,
+                cue,
+                &first[offset],
+                &second[offset],
+                single_language,
+            )
+            .await?;
             if let Some(progress) = progress.as_ref() {
-                if progress
-                    .send(format!(
-                        "{} --> {}\n{}\n{}\n\n",
-                        cue.start.replace(',', "."),
-                        cue.end.replace(',', "."),
+                let line = if single_language {
+                    escape_vtt(&second[offset])
+                } else {
+                    format!(
+                        "{}\n{}",
                         escape_vtt(&first[offset]),
                         escape_vtt(&second[offset])
+                    )
+                };
+                if progress
+                    .send(format!(
+                        "{} --> {}\n{}\n\n",
+                        cue.start.replace(',', "."),
+                        cue.end.replace(',', "."),
+                        line
                     ))
                     .is_err()
                 {
@@ -378,14 +475,24 @@ async fn append_staged_vtt_cue(
     cue: &Cue,
     first: &str,
     second: &str,
+    single_language: bool,
 ) -> Result<(), String> {
-    let cue_text = format!(
-        "{} --> {}\n{}\n{}\n\n",
-        cue.start.replace(',', "."),
-        cue.end.replace(',', "."),
-        escape_vtt(first),
-        escape_vtt(second)
-    );
+    let cue_text = if single_language {
+        format!(
+            "{} --> {}\n{}\n\n",
+            cue.start.replace(',', "."),
+            cue.end.replace(',', "."),
+            escape_vtt(second)
+        )
+    } else {
+        format!(
+            "{} --> {}\n{}\n{}\n\n",
+            cue.start.replace(',', "."),
+            cue.end.replace(',', "."),
+            escape_vtt(first),
+            escape_vtt(second)
+        )
+    };
     let contents = match tokio::fs::read_to_string(output_path).await {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => "WEBVTT\n\n".to_owned(),
@@ -667,7 +774,7 @@ mod tests {
             text: "Hello".to_owned(),
         };
 
-        append_staged_vtt_cue(&output, &cue, "Hello", "Xin chào")
+        append_staged_vtt_cue(&output, &cue, "Hello", "Xin chào", false)
             .await
             .unwrap();
 
@@ -810,6 +917,43 @@ mod tests {
         let staged = tokio::fs::read_to_string(output_part).await.unwrap();
         assert!(staged.contains("Hello\nXin chào"));
         assert!(staged.contains("World\nvi:World"));
+    }
+
+    #[tokio::test]
+    async fn single_language_translation_keeps_only_the_target_text() {
+        use axum::routing::get;
+        let requested_texts = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/",
+            get(recording_translation_stub).with_state(requested_texts.clone()),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory = tempfile::tempdir().unwrap();
+        let output_part = directory.path().join("Movie.vi.vtt.part");
+
+        let output = translate_single_resumable_at(
+            &reqwest::Client::new(),
+            &format!("http://{address}/"),
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n\n2\n00:00:02,000 --> 00:00:03,000\nWorld\n",
+            "en",
+            "vi",
+            &output_part,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(output.contains("vi:Hello"), "{output}");
+        assert!(output.contains("vi:World"), "{output}");
+        assert!(!output.contains("\nHello\n"), "{output}");
+        assert!(!output.contains("\nWorld\n"), "{output}");
+        let cues = parse_subtitles(&output).unwrap();
+        assert_eq!(cues.len(), 2);
+        assert!(cues.iter().all(|cue| !cue.text.contains('\n')));
+        assert_eq!(*requested_texts.lock().unwrap(), vec!["Hello", "World"]);
     }
 
     #[tokio::test]

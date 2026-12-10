@@ -7416,6 +7416,7 @@ async fn bilingual_sidecar_is_recognized_and_reused_without_translation() {
         "srt",
         "en",
         "vi",
+        false,
     )
     .await
     .unwrap();
@@ -7945,6 +7946,82 @@ async fn web_translation_progress_reports_staged_cues_and_completed_srt() {
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(progress["percent"], 100);
     assert_eq!(progress["complete"], true);
+}
+
+#[tokio::test]
+async fn single_language_translations_are_listed_and_served() {
+    let fixture = fixture();
+    fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let path = super::configured_single_subtitle_path(&fixture.state, &media, "es", "srt");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHola\n").unwrap();
+
+    let page = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", demo_nav()),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let body =
+        String::from_utf8(to_bytes(page.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+    assert!(
+        body.contains("Translated: Spanish"),
+        "the player must offer the generated translation"
+    );
+    assert!(body.contains("translated=es"), "{body}");
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/subtitle?id={}&translated=es", demo_nav()),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body =
+        String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("Hola"), "{body}");
+    assert!(!body.contains("Hello"), "{body}");
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/subtitle?id={}&translated=../../x", demo_nav()),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/web/translation-progress")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": demo_nav(),
+                        "first_language": "en",
+                        "second_language": "es",
+                        "single_language": true,
+                        "total_cues": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let progress: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(progress["complete"], true);
+    assert_eq!(progress["percent"], 100);
 }
 
 #[tokio::test]

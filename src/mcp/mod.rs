@@ -218,6 +218,24 @@ struct LogLevelParams {
     level: String,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct SubtitleParams {
+    /// The item MID (7-character media id).
+    id: String,
+    /// Source language code (two letters). Defaults to the primary subtitle language in Settings.
+    #[serde(default)]
+    first_language: Option<String>,
+    /// Translation language code (two letters). Defaults to the secondary subtitle language in Settings.
+    #[serde(default)]
+    second_language: Option<String>,
+    /// Source subtitle stream id. Omit to prefer an embedded track, then an external sidecar.
+    #[serde(default)]
+    stream_id: Option<u64>,
+    /// Keep the source language too (bilingual pair). Set false for a target-language-only subtitle. Defaults to true.
+    #[serde(default)]
+    bilingual: Option<bool>,
+}
+
 #[tool_router]
 impl HarbingerMcp {
     #[tool(description = "What this server is and what it is doing: identity, libraries, scans in progress, recent warnings.")]
@@ -408,6 +426,76 @@ impl HarbingerMcp {
         )
         .await;
         self.finish(&ctx, "update_item", &arguments, "Updated:", value)
+    }
+
+    #[tool(description = "Start a subtitle translation for one video item from its subtitle track. Prefers an embedded track; external sidecars are the fallback. Defaults to the Settings language pair as a bilingual sidecar; set bilingual=false for the target language only. Returns immediately; bilingual_subtitle_status reports progress.")]
+    async fn generate_bilingual_subtitle(
+        &self,
+        ctx: RequestContext<rmcp::RoleServer>,
+        rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<SubtitleParams>,
+    ) -> CallToolResult {
+        let single_language = !params.bilingual.unwrap_or(true);
+        let arguments = json!({
+            "id": params.id,
+            "first_language": params.first_language,
+            "second_language": params.second_language,
+            "stream_id": params.stream_id,
+            "bilingual": params.bilingual,
+        });
+        if let Err(denied) = tools::require(&ctx, auth::McpScope::Manage) {
+            return denied;
+        }
+        let value = tools::subtitles::generate(
+            &self.state,
+            &params.id,
+            params.first_language,
+            params.second_language,
+            params.stream_id,
+            single_language,
+        )
+        .await;
+        self.finish(
+            &ctx,
+            "generate_bilingual_subtitle",
+            &arguments,
+            "Subtitle translation:",
+            value,
+        )
+    }
+
+    #[tool(description = "Subtitle translation progress for one item: completed and total cues, percent, and whether the finished sidecar exists. Pass the same bilingual flag used to start it.")]
+    async fn bilingual_subtitle_status(
+        &self,
+        ctx: RequestContext<rmcp::RoleServer>,
+        rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<SubtitleParams>,
+    ) -> CallToolResult {
+        let single_language = !params.bilingual.unwrap_or(true);
+        let arguments = json!({
+            "id": params.id,
+            "first_language": params.first_language,
+            "second_language": params.second_language,
+            "stream_id": params.stream_id,
+            "bilingual": params.bilingual,
+        });
+        if let Err(denied) = tools::require(&ctx, auth::McpScope::Read) {
+            return denied;
+        }
+        let value = tools::subtitles::status(
+            &self.state,
+            &params.id,
+            params.first_language,
+            params.second_language,
+            params.stream_id,
+            single_language,
+        )
+        .await;
+        self.finish(
+            &ctx,
+            "bilingual_subtitle_status",
+            &arguments,
+            "Subtitle translation progress:",
+            value,
+        )
     }
 
     #[tool(description = "Change the server log level, for example to capture a debug trace.")]

@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 pub(crate) mod debug;
 pub(crate) mod manage;
 pub(crate) mod observe;
+pub(crate) mod subtitles;
 
 /// Largest response body a tool will read back from a handler.
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -83,6 +84,20 @@ where
         .unwrap_or_default();
     let value = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
     (status, value)
+}
+
+/// Run a handler whose body is text or VTT instead of JSON, keeping its status
+/// so a tool can report the handler's own error message.
+pub(crate) async fn handler_text<F>(future: F) -> (u16, String)
+where
+    F: std::future::Future<Output = Response>,
+{
+    let response = future.await;
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), MAX_BODY_BYTES)
+        .await
+        .unwrap_or_default();
+    (status, String::from_utf8_lossy(&body).into_owned())
 }
 
 /// The standard shape every diagnostics tool returns: a payload that is always

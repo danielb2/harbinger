@@ -47,7 +47,8 @@ pub(crate) use crate::plex::api::{
     plex_resources_contain_local_https, plex_root, plex_scrobble, plex_section_metadata,
     plex_server_registration_url, plex_server_registration_xml, plex_startup_registration,
     plex_timeline, plex_track_label, plex_track_label_with_fallback, plex_track_language,
-    plex_translated_subtitle_id, plex_tv_season_groups, plex_tv_season_key, plex_tv_show_groups,
+    plex_translated_single_subtitle_id, plex_translated_subtitle_id, plex_tv_season_groups,
+    plex_tv_season_key, plex_tv_show_groups,
     plex_user_avatar, plex_user_avatar_source, plex_video_level, plex_video_profile,
     plex_video_resolution, plex_webhook_access_tokens, plex_webhook_account,
     plex_webhook_account_from_access_tokens, plex_webhook_destinations,
@@ -3669,6 +3670,9 @@ pub(crate) struct WebTranslatedSubtitleRequest {
     pub(crate) source_key: Option<String>,
     pub(crate) first_language: String,
     pub(crate) second_language: String,
+    /// Keep only the second language instead of a bilingual pair.
+    #[serde(default)]
+    pub(crate) single_language: bool,
     #[serde(default)]
     pub(crate) prepared: bool,
 }
@@ -3680,6 +3684,8 @@ pub(crate) struct WebTranslationProgressRequest {
     pub(crate) stream_id: u64,
     pub(crate) first_language: String,
     pub(crate) second_language: String,
+    #[serde(default)]
+    pub(crate) single_language: bool,
     #[serde(default)]
     pub(crate) source_key: Option<String>,
     #[serde(default)]
@@ -3887,9 +3893,19 @@ async fn translate_subtitle_cached(
     extension: &str,
     first: &str,
     second: &str,
+    single_language: bool,
 ) -> Result<String, String> {
     translate_subtitle_cached_cancellable(
-        state, media, contents, source, extension, first, second, None, None,
+        state,
+        media,
+        contents,
+        source,
+        extension,
+        first,
+        second,
+        single_language,
+        None,
+        None,
     )
     .await
 }
@@ -3902,6 +3918,7 @@ async fn translate_subtitle_cached_cancellable(
     extension: &str,
     first: &str,
     second: &str,
+    single_language: bool,
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
     source_key: Option<&str>,
 ) -> Result<String, String> {
@@ -3913,6 +3930,7 @@ async fn translate_subtitle_cached_cancellable(
         extension,
         first,
         second,
+        single_language,
         cancellation,
         None,
         source_key,
@@ -3955,6 +3973,7 @@ async fn translate_subtitle_cached_with_progress(
     extension: &str,
     first: &str,
     second: &str,
+    single_language: bool,
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
     progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     source_key: Option<&str>,
@@ -3963,35 +3982,58 @@ async fn translate_subtitle_cached_with_progress(
         "srt" | "vtt" | "ass" => extension.to_ascii_lowercase(),
         _ => return Err("This subtitle format cannot be translated".to_owned()),
     };
-    let sidecar_path =
-        configured_bilingual_subtitle_path(state, media, first, second, &output_extension);
-    let media_sidecar_path = bilingual_subtitle_path(media, first, second, &output_extension);
-    if media_sidecar_path != sidecar_path
-        && tokio::fs::metadata(&media_sidecar_path).await.is_ok()
-        && tokio::fs::metadata(&sidecar_path).await.is_err()
-    {
-        if let Ok(contents) = tokio::fs::read(&media_sidecar_path).await {
-            if let Some(parent) = sidecar_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            let _ = tokio::fs::write(&sidecar_path, contents).await;
-            let old_marker = subtitle_source_marker_path(&media_sidecar_path);
-            if let Ok(marker) = tokio::fs::read(old_marker).await {
-                let _ = tokio::fs::write(subtitle_source_marker_path(&sidecar_path), marker).await;
+    let sidecar_path = if single_language {
+        configured_single_subtitle_path(state, media, second, &output_extension)
+    } else {
+        configured_bilingual_subtitle_path(state, media, first, second, &output_extension)
+    };
+    if single_language {
+        // A user's own `<video>.<lang>.srt` beside the video is never a
+        // translation artifact; refuse rather than overwrite it.
+        let config_mode = state
+            .config
+            .lock()
+            .is_ok_and(|config| config.metadata_storage == "config");
+        if !config_mode
+            && tokio::fs::metadata(&sidecar_path).await.is_ok()
+            && tokio::fs::metadata(subtitle_source_marker_path(&sidecar_path))
+                .await
+                .is_err()
+        {
+            return Err(format!(
+                "A {} subtitle already exists beside the video; refusing to overwrite it",
+                second
+            ));
+        }
+    } else {
+        let media_sidecar_path = bilingual_subtitle_path(media, first, second, &output_extension);
+        if media_sidecar_path != sidecar_path
+            && tokio::fs::metadata(&media_sidecar_path).await.is_ok()
+            && tokio::fs::metadata(&sidecar_path).await.is_err()
+        {
+            if let Ok(contents) = tokio::fs::read(&media_sidecar_path).await {
+                if let Some(parent) = sidecar_path.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                let _ = tokio::fs::write(&sidecar_path, contents).await;
+                let old_marker = subtitle_source_marker_path(&media_sidecar_path);
+                if let Ok(marker) = tokio::fs::read(old_marker).await {
+                    let _ = tokio::fs::write(subtitle_source_marker_path(&sidecar_path), marker).await;
+                }
             }
         }
-    }
-    if tokio::fs::metadata(&sidecar_path).await.is_ok()
-        && tokio::fs::metadata(subtitle_source_marker_path(&sidecar_path))
-            .await
-            .is_err()
-    {
-        if let Ok(contents) = tokio::fs::read_to_string(&sidecar_path).await {
-            if let Ok(vtt) =
-                subtitles::parse_subtitles(&subtitle_to_vtt(&contents, &output_extension))
-            {
-                if !vtt.is_empty() {
-                    return Ok(subtitle_to_vtt(&contents, &output_extension));
+        if tokio::fs::metadata(&sidecar_path).await.is_ok()
+            && tokio::fs::metadata(subtitle_source_marker_path(&sidecar_path))
+                .await
+                .is_err()
+        {
+            if let Ok(contents) = tokio::fs::read_to_string(&sidecar_path).await {
+                if let Ok(vtt) =
+                    subtitles::parse_subtitles(&subtitle_to_vtt(&contents, &output_extension))
+                {
+                    if !vtt.is_empty() {
+                        return Ok(subtitle_to_vtt(&contents, &output_extension));
+                    }
                 }
             }
         }
@@ -4001,8 +4043,12 @@ async fn translate_subtitle_cached_with_progress(
         "ass" => ass_to_vtt(contents),
         _ => return Err("This subtitle format cannot be translated".to_owned()),
     };
-    let sidecar_part_path = configured_bilingual_subtitle_path(state, media, first, second, "vtt");
-    let sidecar_part_path = PathBuf::from(format!("{}.part", sidecar_part_path.to_string_lossy()));
+    let sidecar_part_path = if single_language {
+        single_checkpoint_path(state, media, second)
+    } else {
+        let path = configured_bilingual_subtitle_path(state, media, first, second, "vtt");
+        PathBuf::from(format!("{}.part", path.to_string_lossy()))
+    };
     let fingerprint = subtitle_translation_fingerprint(
         media,
         &translation_input,
@@ -4041,7 +4087,18 @@ async fn translate_subtitle_cached_with_progress(
     )
     .await?;
     ensure_generating_checkpoint_exists(&sidecar_part_path, &translation_input, false).await;
-    let translated = if cancellation.is_some() || progress.is_some() {
+    let translated = if single_language {
+        subtitles::translate_single_resumable_cancellable(
+            &client,
+            &translation_input,
+            source,
+            second,
+            &sidecar_part_path,
+            cancellation.clone(),
+            progress,
+        )
+        .await
+    } else if cancellation.is_some() || progress.is_some() {
         subtitles::translate_bilingual_resumable_cancellable(
             &client,
             &translation_input,
@@ -4376,6 +4433,63 @@ async fn staged_bilingual_vtt(
         .ok()
 }
 
+pub(crate) fn single_checkpoint_path(state: &AppState, media: &Media, language: &str) -> PathBuf {
+    let path = configured_single_subtitle_path(state, media, language, "vtt");
+    PathBuf::from(format!("{}.part", path.to_string_lossy()))
+}
+
+pub(crate) async fn staged_single_vtt(state: &AppState, media: &Media, language: &str) -> Option<String> {
+    tokio::fs::read_to_string(single_checkpoint_path(state, media, language))
+        .await
+        .ok()
+}
+
+/// Target languages with a finished single-language translation in config
+/// mode. The per-item directory keeps this to one small listing.
+pub(crate) async fn generated_single_languages(state: &AppState, media: &Media) -> Vec<String> {
+    let config_mode = state
+        .config
+        .lock()
+        .is_ok_and(|config| config.metadata_storage == "config");
+    if !config_mode {
+        return Vec::new();
+    }
+    let directory = state
+        .subtitle_checkpoints_dir
+        .join("single")
+        .join(&media.id);
+    let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+        return Vec::new();
+    };
+    let mut languages = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(extension.as_str(), "srt" | "vtt" | "ass") {
+            continue;
+        }
+        let Some(language) = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if language.len() == 2
+            && isolang::Language::from_639_1(&language).is_some()
+            && !languages.contains(&language)
+        {
+            languages.push(language);
+        }
+    }
+    languages.sort();
+    languages
+}
+
 pub(crate) async fn spawn_bilingual_generation(
     state: &AppState,
     media: &Media,
@@ -4384,14 +4498,23 @@ pub(crate) async fn spawn_bilingual_generation(
     contents: String,
     source_language: String,
     format: String,
+    single_language: bool,
     explicit: bool,
 ) -> bool {
-    let job_key = bilingual_translation_job_key(media, first, second);
+    let job_key = if single_language {
+        format!("{}:single:{}", media.id, second)
+    } else {
+        bilingual_translation_job_key(media, first, second)
+    };
     let Some(cancellation) = start_translation_job(job_key.clone(), media.id.clone(), explicit)
     else {
         return false;
     };
-    let checkpoint = bilingual_checkpoint_path(state, media, first, second);
+    let checkpoint = if single_language {
+        single_checkpoint_path(state, media, second)
+    } else {
+        bilingual_checkpoint_path(state, media, first, second)
+    };
     let translation_input = match format.as_str() {
         "srt" | "vtt" => contents.clone(),
         "ass" => ass_to_vtt(&contents),
@@ -4411,6 +4534,7 @@ pub(crate) async fn spawn_bilingual_generation(
             &format,
             &first,
             &second,
+            single_language,
             Some(cancellation),
             None,
         )
@@ -4422,15 +4546,17 @@ pub(crate) async fn spawn_bilingual_generation(
                 source_language,
                 first_language = %first,
                 second_language = %second,
-                "Plex bilingual subtitle generation completed"
+                single_language,
+                "subtitle generation completed"
             ),
             Err(error) => warn!(
                 media = %media.title,
                 source_language,
                 first_language = %first,
                 second_language = %second,
+                single_language,
                 error = %error,
-                "Plex bilingual subtitle generation failed"
+                "subtitle generation failed"
             ),
         }
     });
@@ -4467,6 +4593,7 @@ pub(crate) async fn start_bilingual_generation_for_plex_selection(
         contents,
         source_language,
         source_format,
+        false,
         true,
     )
     .await;
@@ -4522,6 +4649,7 @@ pub(crate) async fn translated_subtitle_stream_response(
             contents,
             source_language,
             source_format,
+            false,
             false,
         )
         .await;
@@ -8776,6 +8904,8 @@ pub(crate) struct WebPath {
     pub(crate) series: Option<String>,
     pub(crate) genre: Option<String>,
     pub(crate) bilingual: Option<bool>,
+    /// Target language for a generated single-language subtitle.
+    pub(crate) translated: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -8848,11 +8978,23 @@ pub(crate) struct AudioTrack {
     pub(crate) index: usize,
 }
 
+/// Where a subtitle track comes from. The order matters: a tool that picks a
+/// translation source prefers an embedded track over an external sidecar, and
+/// never translates a sidecar this server generated.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum SubtitleSource {
+    Embedded,
+    External,
+    Generated,
+}
+
+#[derive(Clone)]
 pub(crate) struct SubtitleTrack {
     pub(crate) label: String,
     pub(crate) url: String,
     pub(crate) stream_id: u64,
     pub(crate) language: Option<String>,
+    pub(crate) source: SubtitleSource,
     pub(crate) bilingual: bool,
     pub(crate) pending_bilingual: bool,
     pub(crate) generating: bool,
@@ -9469,6 +9611,50 @@ pub(crate) fn configured_bilingual_subtitle_path(
     bilingual_subtitle_path(media, first, second, extension)
 }
 
+fn single_subtitle_path(media: &Media, language: &str, extension: &str) -> PathBuf {
+    let stem = media
+        .path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("subtitle");
+    media
+        .path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join(format!(
+            "{stem}.{}.{}",
+            language.to_ascii_lowercase(),
+            extension.to_ascii_lowercase()
+        ))
+}
+
+/// A single-language translation. In config mode it lives under a per-item
+/// directory so listing one item never scans every translation ever made;
+/// in media mode it is an ordinary external subtitle beside the video.
+pub(crate) fn configured_single_subtitle_path(
+    state: &AppState,
+    media: &Media,
+    language: &str,
+    extension: &str,
+) -> PathBuf {
+    let config_mode = state
+        .config
+        .lock()
+        .is_ok_and(|config| config.metadata_storage == "config");
+    if config_mode {
+        return state
+            .subtitle_checkpoints_dir
+            .join("single")
+            .join(&media.id)
+            .join(format!(
+                "{}.{}",
+                language.to_ascii_lowercase(),
+                extension.to_ascii_lowercase()
+            ));
+    }
+    single_subtitle_path(media, language, extension)
+}
+
 fn merged_bilingual_subtitle_path(
     media: &Media,
     first: &str,
@@ -9759,7 +9945,7 @@ pub(crate) async fn web_audio_tracks(state: &AppState, media: &Media) -> Vec<Aud
         .collect()
 }
 
-async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<SubtitleTrack> {
+pub(crate) async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<SubtitleTrack> {
     let started = Instant::now();
     let mut tracks = Vec::new();
     let (bilingual_enabled, subtitle_primary, subtitle_secondary) =
@@ -9795,6 +9981,7 @@ async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<SubtitleTrack> 
             url: web_subtitle_stream_url(media, plex_external_subtitle_id(media, &path)),
             stream_id: plex_external_subtitle_id(media, &path),
             language: Some(external_subtitle_language(&media.path, &path).0.to_owned()),
+            source: SubtitleSource::External,
             bilingual: external_subtitle_pair(&media.path, &path).is_some(),
             pending_bilingual: false,
             generating: false,
@@ -9817,6 +10004,7 @@ async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<SubtitleTrack> 
                     url: web_bilingual_subtitle_url(media),
                     stream_id,
                     language: Some(first.clone()),
+                    source: SubtitleSource::Generated,
                     bilingual: true,
                     pending_bilingual: false,
                     generating: false,
@@ -9827,6 +10015,7 @@ async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<SubtitleTrack> 
                     url: web_bilingual_subtitle_url(media),
                     stream_id,
                     language: Some(first.clone()),
+                    source: SubtitleSource::Generated,
                     bilingual: true,
                     pending_bilingual: false,
                     generating: true,
@@ -9837,12 +10026,25 @@ async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<SubtitleTrack> 
                     url: web_bilingual_subtitle_url(media),
                     stream_id,
                     language: None,
+                    source: SubtitleSource::Generated,
                     bilingual: false,
                     pending_bilingual: true,
                     generating: false,
                 });
             }
         }
+    }
+    for language in generated_single_languages(state, media).await {
+        tracks.push(SubtitleTrack {
+            label: format!("Translated: {}", plex_language(&language).1),
+            url: format!("{}&translated={language}", web_subtitle_url(media)),
+            stream_id: plex_translated_single_subtitle_id(media, &language),
+            language: Some(language),
+            source: SubtitleSource::Generated,
+            bilingual: false,
+            pending_bilingual: false,
+            generating: false,
+        });
     }
     let info = media_info_for(state, media).await;
     if supports_embedded_subtitle_extraction(media) {
@@ -9861,6 +10063,7 @@ async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<SubtitleTrack> 
                     url: web_subtitle_stream_url(media, stream_id),
                     stream_id,
                     language: Some(plex_track_language(track).0.to_owned()),
+                    source: SubtitleSource::Embedded,
                     bilingual: false,
                     pending_bilingual: false,
                     generating: false,

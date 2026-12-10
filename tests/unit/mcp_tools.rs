@@ -3,7 +3,10 @@
 //! HTTP transport is exercised the way a client uses it.
 
 use crate::{
-    harbinger::{AppState, Config, ConfigLibrary, PlexTls, metrics, open_database, push_log_line},
+    harbinger::{
+        AppState, Config, ConfigLibrary, Media, PlexTls, SubtitleSource, SubtitleTrack,
+        configured_bilingual_subtitle_path, metrics, open_database, push_log_line,
+    },
     mcp::{
         auth::{self, McpScope},
         traces,
@@ -103,6 +106,76 @@ fn fixture() -> Fixture {
     Fixture { state, root }
 }
 
+/// A movie with one external English sidecar and no embedded tracks, laid out
+/// the way a real library folder would be.
+fn add_conan_movie(fixture: &Fixture) -> (Media, String) {
+    let folder = fixture.root.join("media/Conan (1982)");
+    std::fs::create_dir_all(&folder).unwrap();
+    let video = folder.join("Conan (1982).mkv");
+    std::fs::write(&video, b"not a real video").unwrap();
+    std::fs::write(
+        folder.join("Conan (1982).en.srt"),
+        "1\n00:00:01,000 --> 00:00:02,000\nBy Crom!\n",
+    )
+    .unwrap();
+    let media = Media {
+        id: "1-1".to_owned(),
+        title: "Conan (1982)".to_owned(),
+        path: video,
+        size: 17,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+        modified_at: 0,
+    };
+    // Keep the fixture off the FFprobe path: there are no embedded tracks.
+    fixture
+        .state
+        .media_info
+        .lock()
+        .unwrap()
+        .insert(media.id.clone(), json!({ "media": { "track": [] } }));
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+    let nav = crate::media_store::short_id(&media.id);
+    (media, nav)
+}
+
+/// Write a finished bilingual sidecar for the fixture movie and return its path.
+fn write_finished_sidecar(fixture: &Fixture, media: &Media) -> PathBuf {
+    let output = configured_bilingual_subtitle_path(&fixture.state, media, "en", "vi", "srt");
+    std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+    std::fs::write(
+        &output,
+        "1\n00:00:01,000 --> 00:00:02,000\nBy Crom!\nXin chào!\n",
+    )
+    .unwrap();
+    output
+}
+
+/// Write a finished single-language sidecar for the fixture movie.
+fn write_finished_single_sidecar(fixture: &Fixture, media: &Media, language: &str) -> PathBuf {
+    let output = crate::harbinger::configured_single_subtitle_path(
+        &fixture.state, media, language, "srt",
+    );
+    std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+    std::fs::write(&output, "1\n00:00:01,000 --> 00:00:02,000\nHola\n").unwrap();
+    output
+}
+
+/// A track with everything the source-preference test needs.
+fn subtitle_track(stream_id: u64, language: &str, source: SubtitleSource) -> SubtitleTrack {
+    SubtitleTrack {
+        label: format!("{source:?}: {language}"),
+        url: String::new(),
+        stream_id,
+        language: Some(language.to_owned()),
+        source,
+        bilingual: false,
+        pending_bilingual: false,
+        generating: false,
+    }
+}
+
 fn jsonrpc_with_host(body: Value, token: Option<&str>, host: &str) -> Request<Body> {
     let mut builder = Request::builder()
         .method(Method::POST)
@@ -173,6 +246,29 @@ fn result_from(value: Value) -> Value {
         return result.clone();
     }
     Value::Null
+}
+
+/// Call one tool and return the text it produced (success or error).
+async fn call_tool(app: axum::Router, token: &str, name: &str, arguments: Value) -> String {
+    let response = app
+        .oneshot(jsonrpc(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+            Some(token),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 #[test]
@@ -267,11 +363,13 @@ async fn mcp_handshake_lists_tools_and_audits_the_call() {
         .iter()
         .filter_map(|tool| tool.get("name").and_then(Value::as_str))
         .collect();
-    assert_eq!(names.len(), 8, "{names:?}");
+    assert_eq!(names.len(), 10, "{names:?}");
     assert!(names.contains(&"server_status"), "{names:?}");
     assert!(names.contains(&"server_logs"), "{names:?}");
     assert!(names.contains(&"scan_library"), "{names:?}");
     assert!(names.contains(&"update_item"), "{names:?}");
+    assert!(names.contains(&"generate_bilingual_subtitle"), "{names:?}");
+    assert!(names.contains(&"bilingual_subtitle_status"), "{names:?}");
 }
 
 #[tokio::test]
@@ -760,4 +858,162 @@ fn scan_history_is_bounded() {
         50,
         "history must not grow without bound"
     );
+}
+
+#[test]
+fn embedded_subtitles_outrank_external_sidecars_when_choosing_a_source() {
+    use crate::mcp::tools::subtitles::choose_source_track;
+
+    let embedded = subtitle_track(3, "en", SubtitleSource::Embedded);
+    let external = subtitle_track(9_000, "en", SubtitleSource::External);
+    assert_eq!(
+        choose_source_track(&[external.clone(), embedded.clone()], "en"),
+        Some(3),
+        "an embedded track wins over an external sidecar in the same language"
+    );
+
+    let embedded_other = subtitle_track(4, "ja", SubtitleSource::Embedded);
+    assert_eq!(
+        choose_source_track(&[embedded_other.clone(), external.clone()], "en"),
+        Some(9_000),
+        "a language match outranks the embedded preference"
+    );
+
+    let external_other = subtitle_track(9_001, "fr", SubtitleSource::External);
+    assert_eq!(
+        choose_source_track(&[external_other.clone(), embedded_other.clone()], "en"),
+        Some(4),
+        "with no language match, the embedded track is still the fallback before an external one"
+    );
+    assert_eq!(
+        choose_source_track(&[external_other], "en"),
+        Some(9_001),
+        "an external sidecar is the last resort"
+    );
+
+    let pending = SubtitleTrack {
+        pending_bilingual: true,
+        ..subtitle_track(5, "en", SubtitleSource::Generated)
+    };
+    assert_eq!(
+        choose_source_track(&[pending], "en"),
+        None,
+        "a not-yet-generated bilingual track is never a source"
+    );
+
+    let finished_translation = subtitle_track(6, "es", SubtitleSource::Generated);
+    assert_eq!(
+        choose_source_track(&[finished_translation], "es"),
+        None,
+        "a finished single-language translation is never a translation source"
+    );
+}
+
+#[tokio::test]
+async fn generate_bilingual_subtitle_reports_an_existing_sidecar() {
+    let fixture = fixture();
+    let (media, nav) = add_conan_movie(&fixture);
+    write_finished_sidecar(&fixture, &media);
+    let (token, _) =
+        auth::create_token(&fixture.state, "operator", McpScope::Manage, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+
+    let text = call_tool(
+        app,
+        &token,
+        "generate_bilingual_subtitle",
+        json!({ "id": nav }),
+    )
+    .await;
+
+    assert!(text.contains("\"accepted\": false"), "{text}");
+    assert!(text.contains("\"alreadyComplete\": true"), "{text}");
+    assert!(text.contains("\"firstLanguage\": \"en\""), "{text}");
+    assert!(text.contains("\"secondLanguage\": \"vi\""), "{text}");
+    assert!(!text.contains("\"streamId\": 0"), "{text}");
+}
+
+#[tokio::test]
+async fn bilingual_subtitle_status_reports_a_finished_sidecar() {
+    let fixture = fixture();
+    let (media, nav) = add_conan_movie(&fixture);
+    write_finished_sidecar(&fixture, &media);
+    let (token, _) =
+        auth::create_token(&fixture.state, "viewer", McpScope::Read, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+
+    let text = call_tool(
+        app,
+        &token,
+        "bilingual_subtitle_status",
+        json!({ "id": nav }),
+    )
+    .await;
+
+    assert!(text.contains("\"complete\": true"), "{text}");
+    assert!(text.contains("\"percent\": 100"), "{text}");
+}
+
+#[tokio::test]
+async fn generate_bilingual_subtitle_respects_the_settings_switch() {
+    let fixture = fixture();
+    fixture
+        .state
+        .config
+        .lock()
+        .unwrap()
+        .bilingual_subtitles_enabled = false;
+    let (token, _) =
+        auth::create_token(&fixture.state, "operator", McpScope::Manage, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+
+    let text = call_tool(
+        app,
+        &token,
+        "generate_bilingual_subtitle",
+        json!({ "id": "abcdefg" }),
+    )
+    .await;
+
+    assert!(text.contains("disabled"), "{text}");
+}
+
+#[tokio::test]
+async fn generate_bilingual_subtitle_rejects_an_unknown_item() {
+    let fixture = fixture();
+    let (token, _) =
+        auth::create_token(&fixture.state, "operator", McpScope::Manage, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+
+    let text = call_tool(
+        app,
+        &token,
+        "generate_bilingual_subtitle",
+        json!({ "id": "ZZZZZZZ" }),
+    )
+    .await;
+
+    assert!(text.contains("was not found"), "{text}");
+}
+
+#[tokio::test]
+async fn generate_bilingual_subtitle_can_target_a_single_language() {
+    let fixture = fixture();
+    let (media, nav) = add_conan_movie(&fixture);
+    write_finished_single_sidecar(&fixture, &media, "es");
+    let (token, _) =
+        auth::create_token(&fixture.state, "operator", McpScope::Manage, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+
+    let text = call_tool(
+        app,
+        &token,
+        "generate_bilingual_subtitle",
+        json!({ "id": nav, "second_language": "es", "bilingual": false }),
+    )
+    .await;
+
+    assert!(text.contains("\"accepted\": false"), "{text}");
+    assert!(text.contains("\"alreadyComplete\": true"), "{text}");
+    assert!(text.contains("\"secondLanguage\": \"es\""), "{text}");
 }

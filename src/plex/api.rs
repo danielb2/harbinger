@@ -1169,6 +1169,12 @@ pub(crate) fn plex_translated_subtitle_id(media: &Media, first: &str, second: &s
     plex_safe_numeric_id(&format!("translated:{}:{}:{}", media.id, first, second))
 }
 
+/// Stream id for a target-language-only translation. The extra segment keeps
+/// it distinct from the bilingual pair ids above.
+pub(crate) fn plex_translated_single_subtitle_id(media: &Media, language: &str) -> u64 {
+    plex_safe_numeric_id(&format!("translated-single:{}:{}", media.id, language))
+}
+
 pub(crate) fn plex_language(language: &str) -> (&'static str, &'static str) {
     let input = language.trim();
     if input.is_empty()

@@ -935,21 +935,33 @@ pub(crate) async fn web_translation_progress(
     let Some(media) = media_for_nav_id(&state, &request.id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let final_path = configured_bilingual_subtitle_path(
-        &state,
-        &media,
-        &request.first_language,
-        &request.second_language,
-        "srt",
-    );
-    let checkpoint_path = configured_bilingual_subtitle_path(
-        &state,
-        &media,
-        &request.first_language,
-        &request.second_language,
-        "vtt",
-    );
-    let checkpoint_path = PathBuf::from(format!("{}.part", checkpoint_path.to_string_lossy()));
+    let (final_path, checkpoint_path) = if request.single_language {
+        (
+            configured_single_subtitle_path(&state, &media, &request.second_language, "srt"),
+            single_checkpoint_path(&state, &media, &request.second_language),
+        )
+    } else {
+        (
+            configured_bilingual_subtitle_path(
+                &state,
+                &media,
+                &request.first_language,
+                &request.second_language,
+                "srt",
+            ),
+            PathBuf::from(format!(
+                "{}.part",
+                configured_bilingual_subtitle_path(
+                    &state,
+                    &media,
+                    &request.first_language,
+                    &request.second_language,
+                    "vtt"
+                )
+                .to_string_lossy()
+            )),
+        )
+    };
     let total = match request.total_cues {
         Some(total) if total <= 20_000 => total,
         Some(_) => {
@@ -1096,15 +1108,23 @@ pub(crate) async fn web_translated_subtitle(
     } else {
         (contents, format)
     };
+    if request.single_language && request.second_language == source_language {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Choose a target language different from the subtitle's own language",
+        )
+            .into_response();
+    }
     let generation_started = std::time::Instant::now();
     info!(
         media = %media.title,
         prepared = request.prepared,
+        single_language = request.single_language,
         source_stream_id = request.stream_id,
         first_language = %request.first_language,
         second_language = %request.second_language,
         client_source_cues = request.source_cues.len(),
-        "bilingual subtitle generation started"
+        "subtitle generation started"
     );
     let started = spawn_bilingual_generation(
         &state,
@@ -1114,23 +1134,29 @@ pub(crate) async fn web_translated_subtitle(
         contents,
         source_language,
         format,
+        request.single_language,
         true,
     )
     .await;
-    let checkpoint = staged_bilingual_vtt(
-        &state,
-        &media,
-        &request.first_language,
-        &request.second_language,
-    )
-    .await;
+    let checkpoint = if request.single_language {
+        staged_single_vtt(&state, &media, &request.second_language).await
+    } else {
+        staged_bilingual_vtt(
+            &state,
+            &media,
+            &request.first_language,
+            &request.second_language,
+        )
+        .await
+    };
     if let Some(vtt) = checkpoint {
         info!(
             media = %media.title,
             prepared = request.prepared,
+            single_language = request.single_language,
             started,
             elapsed_ms = generation_started.elapsed().as_millis(),
-            "bilingual subtitle generation checkpoint ready"
+            "subtitle generation checkpoint ready"
         );
         return (
             [
@@ -1141,10 +1167,10 @@ pub(crate) async fn web_translated_subtitle(
         )
             .into_response();
     }
-    warn!(media = %media.title, "bilingual subtitle generation could not create a checkpoint");
+    warn!(media = %media.title, "subtitle generation could not create a checkpoint");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        "Bilingual subtitle generation could not be started",
+        "Subtitle generation could not be started",
     )
         .into_response()
 }
@@ -5104,7 +5130,7 @@ fn media_for_item_id(state: &AppState, id: &str) -> Option<(usize, usize, PathBu
 }
 
 /// Resolve a video/image media item by its 7-char navigation id or full id.
-fn media_for_nav_id(state: &AppState, id: &str) -> Option<Media> {
+pub(crate) fn media_for_nav_id(state: &AppState, id: &str) -> Option<Media> {
     media_snapshot(state)
         .iter()
         .find(|media| {
@@ -8521,6 +8547,31 @@ pub(crate) async fn web_subtitle(
     let Some(media) = media_for_nav_id(&s, id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Some(language) = query
+        .translated
+        .as_deref()
+        .map(str::trim)
+        .filter(|language| !language.is_empty())
+    {
+        let language = language.to_ascii_lowercase();
+        if language.len() != 2 || isolang::Language::from_639_1(&language).is_none() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        for extension in ["srt", "vtt", "ass"] {
+            let path = configured_single_subtitle_path(&s, &media, &language, extension);
+            let Ok(contents) = tokio::fs::read_to_string(&path).await else {
+                continue;
+            };
+            let vtt = match extension {
+                "vtt" => contents,
+                "srt" => srt_to_vtt(&contents),
+                "ass" => ass_to_vtt(&contents),
+                _ => continue,
+            };
+            return ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], vtt).into_response();
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if query.bilingual.unwrap_or(false) {
         let languages = s.config.lock().ok().and_then(|config| {
             config.bilingual_subtitles_enabled.then(|| {
