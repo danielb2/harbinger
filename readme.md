@@ -67,7 +67,7 @@ The media mount is read-only by default. Remove `:ro` to let server actions dele
 
 ## Standalone binaries
 
-Each [release](https://github.com/danielb2/harbinger/releases) publishes Linux archives (`linux-x86_64`, `linux-aarch64`, and static musl builds) and macOS archives (Intel and Apple Silicon), each with a `.sha256`. Extract one and run:
+Each [release](https://github.com/danielb2/harbinger/releases) publishes Linux archives (`linux-x86_64`, `linux-aarch64`, and static musl builds), macOS archives (Intel and Apple Silicon), and a `windows-x86_64` archive, each with a `.sha256`. Extract one and run:
 
 ```sh
 ./harbinger --config /path/to/config --bind 0.0.0.0:32400
