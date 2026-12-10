@@ -3,7 +3,7 @@
 //! apart. The catalog is deliberately small: these answer what an agent cannot
 //! see on its own, not every read the web API offers.
 
-use super::{handler_json, section, omitted};
+use super::{handler_json, section};
 use crate::harbinger::{
     AppState, WebPath,
     api::{api_web_library, dashboard_stats},
@@ -53,6 +53,27 @@ pub(crate) async fn server_status(state: &AppState) -> Value {
             })
         })
         .collect::<Vec<_>>();
+    // Finished scans used to vanish; keep the recent ones so "what was it
+    // doing when it froze" is answerable after the fact.
+    let recent_scans = snapshot
+        .scan_history
+        .iter()
+        .take(10)
+        .map(|run| {
+            json!({
+                "library": run.library,
+                "phase": run.phase,
+                "processed": run.processed,
+                "total": run.total,
+                "durationSeconds": run.duration_seconds,
+                "completed": run.completed,
+                "startedAt": run.started_at,
+                "finishedAt": run.finished_at,
+            })
+        })
+        .collect::<Vec<_>>();
+    let now = crate::clock::now_seconds();
+    let uptime_seconds = now.saturating_sub(snapshot.started_at);
     let (errors, _) = crate::harbinger::query_log_lines(crate::harbinger::LogQueryFilter {
         contains: None,
         levels: &["warn".to_owned(), "error".to_owned()],
@@ -76,14 +97,59 @@ pub(crate) async fn server_status(state: &AppState) -> Value {
             "enabledLibraries": enabled,
             "items": items,
             "scanning": work,
+            "recentScans": recent_scans,
+            "uptimeSeconds": uptime_seconds,
+            "startedAt": snapshot.started_at,
+            "datastore": datastore_stats(state),
             "dashboard": if status < 400 { dashboard } else { Value::Null },
             "recentWarnings": errors,
         }),
-        vec![omitted(
-            "uptime",
-            "the server does not track a process start time yet",
-        )],
+        Vec::new(),
     )
+}
+
+/// SQLite facts that matter when the server stalls: how large the file is and
+/// what journal mode it uses. Size is read from the filesystem, mode from the
+/// shared connection, both briefly.
+fn datastore_stats(state: &AppState) -> Value {
+    let path = state
+        .config_path
+        .parent()
+        .map(|directory| directory.join("state.sqlite"));
+    let (size_bytes, wal_bytes) = path
+        .as_ref()
+        .map(|path| {
+            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            let wal = std::fs::metadata(path.with_extension("sqlite-wal"))
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            (size, wal)
+        })
+        .unwrap_or((0, 0));
+    let (journal_mode, page_count, page_size) = state
+        .db
+        .lock()
+        .map(|db| {
+            let mode = db
+                .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                .unwrap_or_else(|_| "unknown".to_owned());
+            let count = db
+                .query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
+                .unwrap_or(0);
+            let size = db
+                .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+                .unwrap_or(0);
+            (mode, count, size)
+        })
+        .unwrap_or_else(|_| ("unknown".to_owned(), 0, 0));
+    json!({
+        "path": path.map(|path| path.to_string_lossy().to_string()),
+        "sizeBytes": size_bytes,
+        "walBytes": wal_bytes,
+        "journalMode": journal_mode,
+        "pageCount": page_count,
+        "pageSize": page_size,
+    })
 }
 
 /// Search every library, or read one bounded page of a single library.

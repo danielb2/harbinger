@@ -724,3 +724,40 @@ async fn tokens_can_be_revoked_reinstated_and_deleted() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[test]
+fn finished_scans_are_kept_in_history() {
+    let metrics = metrics::Metrics::new();
+    metrics.begin_scan("library-1", "tv", "Scanning files", 10);
+    metrics.update_scan("library-1", "Syncing marker sidecars", 4, 10);
+    metrics.finish_scan("library-1");
+
+    let snapshot = metrics.snapshot();
+    assert!(snapshot.scans.is_empty(), "the active map is cleared");
+    let run = snapshot
+        .scan_history
+        .first()
+        .expect("the finished scan must be remembered");
+    assert_eq!(run.library, "tv");
+    assert_eq!(run.phase, "Syncing marker sidecars");
+    assert_eq!(run.processed, 4);
+    assert_eq!(run.total, 10);
+    assert!(!run.completed, "4 of 10 is not a clean finish");
+    assert!(run.duration_seconds >= 0);
+    assert!(snapshot.started_at > 0, "uptime needs a start time");
+}
+
+#[test]
+fn scan_history_is_bounded() {
+    let metrics = metrics::Metrics::new();
+    for index in 0..70 {
+        let key = format!("library-{index}");
+        metrics.begin_scan(&key, "tv", "Scanning files", 1);
+        metrics.finish_scan(&key);
+    }
+    assert_eq!(
+        metrics.snapshot().scan_history.len(),
+        50,
+        "history must not grow without bound"
+    );
+}

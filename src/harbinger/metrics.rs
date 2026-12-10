@@ -11,6 +11,7 @@ use sysinfo::{
 use tracing::warn;
 
 const MAX_SAMPLES: usize = 120;
+const MAX_SCAN_HISTORY: usize = 50;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 fn safe_rate(bytes: u64, previous: Option<u64>, elapsed_seconds: f64) -> f64 {
@@ -74,12 +75,31 @@ pub(crate) struct ScanProgress {
     pub(crate) updated_at: i64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ScanRun {
+    pub(crate) key: String,
+    pub(crate) library: String,
+    pub(crate) phase: String,
+    pub(crate) processed: u64,
+    pub(crate) total: u64,
+    pub(crate) started_at: i64,
+    pub(crate) finished_at: i64,
+    pub(crate) duration_seconds: i64,
+    /// Whether every item the phase announced was processed before it ended.
+    pub(crate) completed: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MetricsSnapshot {
     pub(crate) latest: Option<MetricSample>,
     pub(crate) series: Vec<MetricSample>,
     pub(crate) activities: Vec<ActiveActivity>,
     pub(crate) scans: Vec<ScanProgress>,
+    /// Most recent completed scans, newest first. Finished scans leave the
+    /// active map, so without this a lockup during a scan is invisible after
+    /// the fact.
+    pub(crate) scan_history: Vec<ScanRun>,
+    pub(crate) started_at: i64,
     pub(crate) disks: Vec<DiskInfo>,
 }
 
@@ -88,6 +108,8 @@ struct MetricsInner {
     samples: VecDeque<MetricSample>,
     activities: BTreeMap<String, (String, String, String, i64)>,
     scans: BTreeMap<String, ScanProgress>,
+    scan_history: VecDeque<ScanRun>,
+    started_at: i64,
     disks: Vec<DiskInfo>,
 }
 
@@ -99,7 +121,10 @@ pub(crate) struct Metrics {
 impl Metrics {
     pub(crate) fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(MetricsInner::default())),
+            inner: Arc::new(Mutex::new(MetricsInner {
+                started_at: crate::clock::now_seconds(),
+                ..MetricsInner::default()
+            })),
         }
     }
 
@@ -177,7 +202,23 @@ impl Metrics {
 
     pub(crate) fn finish_scan(&self, key: &str) {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.scans.remove(key);
+            if let Some(scan) = inner.scans.remove(key) {
+                let finished_at = crate::clock::now_seconds();
+                inner.scan_history.push_front(ScanRun {
+                    key: scan.key,
+                    library: scan.library,
+                    phase: scan.phase,
+                    processed: scan.processed,
+                    total: scan.total,
+                    started_at: scan.started_at,
+                    finished_at,
+                    duration_seconds: finished_at.saturating_sub(scan.started_at),
+                    completed: scan.total > 0 && scan.processed >= scan.total,
+                });
+                while inner.scan_history.len() > MAX_SCAN_HISTORY {
+                    inner.scan_history.pop_back();
+                }
+            }
         }
     }
 
@@ -212,6 +253,8 @@ impl Metrics {
             series: inner.samples.iter().cloned().collect(),
             activities,
             scans: inner.scans.values().cloned().collect(),
+            scan_history: inner.scan_history.iter().cloned().collect(),
+            started_at: inner.started_at,
             disks: inner.disks.clone(),
         }
     }
