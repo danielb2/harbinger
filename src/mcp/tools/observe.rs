@@ -58,7 +58,13 @@ pub(crate) async fn server_status(state: &AppState) -> Value {
         levels: &["warn".to_owned(), "error".to_owned()],
         limit: 10,
     });
-    let (status, dashboard) = handler_json(dashboard_stats(State(state.clone()))).await;
+    let (status, mut dashboard) = handler_json(dashboard_stats(State(state.clone()))).await;
+    // `server_status` answers "what is happening now". The sampled series is
+    // history and is available from `get_metrics`; inlining it here made a
+    // status call return tens of kilobytes of one-second samples.
+    if let Some(object) = dashboard.as_object_mut() {
+        object.remove("series");
+    }
     section(
         json!({
             "serverName": crate::harbinger::server_name(state),

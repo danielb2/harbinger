@@ -164,6 +164,9 @@ struct LogsParams {
     /// Only traces at or above this status.
     #[serde(default)]
     min_status: Option<u16>,
+    /// Only responses at or above this duration, in milliseconds.
+    #[serde(default)]
+    min_duration_ms: Option<u64>,
     /// Narrow to one request id from a previous result.
     #[serde(default)]
     request_id: Option<u64>,
@@ -289,6 +292,7 @@ impl HarbingerMcp {
             "path_prefix": params.path_prefix,
             "surface": params.surface,
             "min_status": params.min_status,
+            "min_duration_ms": params.min_duration_ms,
             "request_id": params.request_id,
             "limit": params.limit,
         });
@@ -302,6 +306,7 @@ impl HarbingerMcp {
             params.path_prefix.as_deref(),
             params.surface.as_deref(),
             params.min_status,
+            params.min_duration_ms.map(u128::from),
             params.request_id,
             params.limit.unwrap_or(50),
         )

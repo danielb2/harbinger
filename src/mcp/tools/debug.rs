@@ -21,6 +21,7 @@ pub(crate) async fn server_logs(
     path_prefix: Option<&str>,
     surface: Option<&str>,
     min_status: Option<u16>,
+    min_duration_ms: Option<u128>,
     request_id: Option<u64>,
     limit: usize,
 ) -> Value {
@@ -54,6 +55,7 @@ pub(crate) async fn server_logs(
         path_prefix,
         surface,
         min_status,
+        min_duration_ms,
         limit,
         ..Default::default()
     });
@@ -63,6 +65,10 @@ pub(crate) async fn server_logs(
             "returned": lines.len(),
             "scanned": scanned,
             "traces": matched,
+            // Started and not answered yet: the place a stall shows up first.
+            "inFlight": traces::in_flight(),
+            // Slowest retained, even after the ring rolled over them.
+            "slowest": traces::slowest(10),
             "uiErrors": super::super::uerrors::query(limit),
             "oldestRetainedId": oldest,
             "retained": retained,

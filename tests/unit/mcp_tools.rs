@@ -22,6 +22,9 @@ use std::{
 use http_body_util::BodyExt as _;
 use tower::ServiceExt;
 
+/// Mirrors the ring cap in src/mcp/traces.rs.
+const MAX_TRACES_TEST: usize = 500;
+
 struct Fixture {
     state: AppState,
     root: PathBuf,
@@ -354,6 +357,74 @@ fn trace_ring_is_bounded_and_filters() {
     });
     assert!(!failures.is_empty());
     assert!(failures.iter().all(|trace| trace.status >= 500));
+
+    // Duration filtering answers "what was slow", not "what failed".
+    let (slow, _, _) = traces::query(traces::TraceFilter {
+        min_duration_ms: Some(1),
+        limit: 200,
+        ..Default::default()
+    });
+    assert!(!slow.is_empty());
+    assert!(slow.iter().all(|trace| trace.duration_ms >= 1));
+}
+
+#[test]
+fn in_flight_requests_are_visible_until_they_answer() {
+    traces::start(9_001, "hb", "GET", "/api/web/home");
+    traces::start(9_002, "plex", "POST", "/library/metadata/1");
+    let pending = traces::in_flight();
+    assert!(pending.iter().any(|trace| trace.id == 9_001));
+    assert!(pending.iter().any(|trace| trace.id == 9_002));
+    // Slowest first: a stalled request sorts above a fresh one.
+    assert!(pending[0].elapsed_ms >= pending[pending.len() - 1].elapsed_ms);
+
+    traces::finish(9_001);
+    traces::finish(9_002);
+    let pending = traces::in_flight();
+    assert!(!pending.iter().any(|trace| trace.id == 9_001));
+    assert!(!pending.iter().any(|trace| trace.id == 9_002));
+}
+
+#[test]
+fn the_slowest_requests_survive_the_ring_rolling_over() {
+    // One slow request, then enough fast traffic to evict it from the ring.
+    traces::record(traces::HttpTrace {
+        id: 9_100,
+        at: 1,
+        surface: "hb",
+        method: "GET".to_owned(),
+        path: "/api/web/library".to_owned(),
+        query: None,
+        status: 200,
+        duration_ms: 7_500,
+        client: "test".to_owned(),
+        token_present: false,
+    });
+    for index in 0..(MAX_TRACES_TEST + 10) {
+        traces::record(traces::HttpTrace {
+            id: 20_000 + index as u64,
+            at: 2,
+            surface: "hb",
+            method: "GET".to_owned(),
+            path: "/web/background".to_owned(),
+            query: None,
+            status: 200,
+            duration_ms: 1,
+            client: "test".to_owned(),
+            token_present: false,
+        });
+    }
+    let (_, _, retained) = traces::query(traces::TraceFilter {
+        limit: 1,
+        ..Default::default()
+    });
+    assert_eq!(retained, MAX_TRACES_TEST, "the ring must stay bounded");
+
+    let slowest = traces::slowest(10);
+    assert!(
+        slowest.iter().any(|trace| trace.id == 9_100 && trace.duration_ms == 7_500),
+        "the slow request must outlive the ring: {slowest:?}"
+    );
 }
 
 #[test]

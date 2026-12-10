@@ -1729,8 +1729,13 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
             token_present
         );
     }
+    // The in-flight map makes a hung request visible while it is hung: a
+    // request that never answers records no trace, so without this a stall
+    // behind a lock looks like silence.
+    crate::mcp::traces::start(request_id, tag, method.as_str(), path.as_str());
     let started = Instant::now();
     let response = next.run(request).await;
+    crate::mcp::traces::finish(request_id);
     if response
         .extensions()
         .get::<SuppressHttpResponseLog>()
