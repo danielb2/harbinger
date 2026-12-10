@@ -25,12 +25,12 @@ pub(crate) use api::{
 };
 #[cfg(test)]
 pub(crate) use api::{
-    contains_hidden_component, item_artwork_url, item_cover_full_url,
-    item_cover_full_url_with_version, manual_search_author, media_card, ordered_continue_paths, render_metadata_info_panel,
-    render_season_description_panel, render_toml_details, render_tv_show_metadata_details,
-    schedule_tv_show_recovery, show_page_rematch_attempts, show_page_rematch_in_flight,
-    sidebar_nav_with_library_links, sidebar_nav_with_settings, unwatched_episode_count,
-    SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
+    contains_hidden_component, folder_card_json, folder_card_with_badge, item_artwork_url,
+    item_cover_full_url, item_cover_full_url_with_version, manual_search_author, media_card,
+    ordered_continue_paths, render_metadata_info_panel, render_season_description_panel,
+    render_toml_details, render_tv_show_metadata_details, schedule_tv_show_recovery,
+    show_page_rematch_attempts, show_page_rematch_in_flight, sidebar_nav_with_library_links,
+    sidebar_nav_with_settings, unwatched_episode_count, SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
 };
 
 pub(crate) use crate::plex::api::{

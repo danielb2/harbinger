@@ -7374,29 +7374,11 @@ async fn web_client(
     // File/stream information opens the shared #media-info-dialog
     // (media_card_action_script), which handles data-info-url buttons,
     // chapter sections, and skip markers.
+    // Videos never seek to fabricate a poster: the player video carries the
+    // server-side cover URL (poster or generated frame grab) and folder
+    // previews do the same, so opening a movie starts at 0:00 or its saved
+    // resume position.
     document.querySelectorAll("video").forEach(video => {{
-      video.volume = 1;
-      video.muted = !video.controls && !video.closest(".player-card");
-      const capturePoster = () => {{
-        if (video.poster || video.videoWidth === 0 || video.videoHeight === 0) return;
-        const canvas = document.createElement("canvas");
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        const context = canvas.getContext("2d");
-        if (!context) return;
-        context.drawImage(video, 0, 0, canvas.width, canvas.height);
-        try {{ video.poster = canvas.toDataURL("image/jpeg", 0.78); }} catch (_) {{}}
-      }};
-      if (video.controls) {{
-        video.addEventListener("loadeddata", capturePoster, {{ once: true }});
-      }} else {{
-        video.addEventListener("loadedmetadata", () => {{
-          if (Number.isFinite(video.duration) && video.duration > 0) {{
-            video.currentTime = video.duration * 0.1;
-            video.addEventListener("seeked", capturePoster, {{ once: true }});
-          }}
-        }}, {{ once: true }});
-      }}
       const itemId = video.dataset.itemId;
       let skipMarkers = [];
       try {{ skipMarkers = JSON.parse(video.dataset.skipMarkers || "[]"); }} catch (_) {{ skipMarkers = []; }}
@@ -12742,9 +12724,14 @@ pub(crate) fn folder_card_with_badge(
         preview_id
     }
     .map(|id| {
+        // The preview still comes from the server-side cover URL — the
+        // fetched poster or the generated frame grab behind it — addressed
+        // by the preview's media id (@rules.harbinger.media_artwork_ids).
+        // The video element never seeks to fabricate its own poster.
         format!(
-            r#"<video class="folder-preview-video" muted playsinline preload="auto" src="{}" aria-label="Preview of {}"></video>"#,
+            r#"<video class="folder-preview-video" muted playsinline preload="auto" src="{}" poster="{}" aria-label="Preview of {}"></video>"#,
             html(&web_stream_url(id)),
+            html(&item_artwork_url(id, "cover")),
             html(name)
         )
     })
@@ -14621,7 +14608,7 @@ fn show_card_json(
 }
 
 /// Folder card JSON — mirrors `folder_card`.
-fn folder_card_json(
+pub(crate) fn folder_card_json(
     name: &str,
     relative: &std::path::Path,
     library: Option<usize>,
@@ -14648,6 +14635,10 @@ fn folder_card_json(
         // The folder's preview plays by media id like every other stream
         // (@rules.harbinger.media_artwork_ids).
         "preview": preview_id.map(web_stream_url),
+        // The preview card's still comes from the same server-side cover URL
+        // the SSR card uses — poster or generated frame grab, never a
+        // client-side seek.
+        "previewCover": preview_id.map(|id| item_artwork_url(id, "cover")),
         // Folder artwork is addressed by a media id in the folder
         // (@rules.harbinger.media_artwork_ids).
         "cover": cover_id.map(|id| item_artwork_url(id, "cover")),

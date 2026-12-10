@@ -21891,3 +21891,82 @@ async fn artwork_urls_address_items_by_mid_and_live_under_api() {
         "/api/artwork/episode/1-1"
     );
 }
+
+// The poster-capture fallback used to seek every <video> without native
+// controls to 10% of its runtime to fabricate a poster frame — and never
+// seeked back, so opening a movie parked the player about ten minutes in.
+// Posters are server-side only now: the cover URL (fetched poster or the
+// generated frame grab behind it).
+#[tokio::test]
+async fn the_watch_page_does_not_seek_the_player_to_fabricate_a_poster() {
+    let fixture = fixture();
+    let mid = crate::media_store::short_id("1-1");
+    let web_app = build_web_listener_app(fixture.state.clone())
+        .layer(axum::middleware::from_fn(inject_test_cookie));
+    let response = web_app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/?id={mid}"))
+                .header("X-Harbinger-View", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("player-card"), "the item page lost its player");
+    assert!(
+        !body.contains("capturePoster"),
+        "the client-side poster-capture hack is back"
+    );
+    assert!(
+        !body.contains("duration * 0.1"),
+        "the player must not seek to fabricate a poster"
+    );
+}
+
+#[test]
+fn the_folder_preview_card_uses_the_server_cover_as_its_poster() {
+    // A cover-less folder shows a muted preview video; its still is the
+    // server-side cover URL of the preview's media id, never a client seek.
+    let card = super::folder_card_with_badge(
+        "Sub",
+        Path::new("Sub"),
+        None,
+        None,
+        Some("1-1"),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let mid = crate::media_store::short_id("1-1");
+    assert!(card.contains("folder-preview-video"));
+    assert!(card.contains(&format!(
+        r#"poster="/api/artwork/media/{mid}/cover""#
+    )));
+    assert!(card.contains(&format!(r#"src="/web/stream?id={mid}""#)));
+}
+
+#[test]
+fn the_folder_card_json_offers_the_preview_cover() {
+    let json =
+        super::folder_card_json("Sub", Path::new("Sub"), None, None, Some("1-1"), None, None, 3);
+    let mid = crate::media_store::short_id("1-1");
+    assert_eq!(
+        json["preview"],
+        serde_json::json!(format!("/web/stream?id={mid}"))
+    );
+    assert_eq!(
+        json["previewCover"],
+        serde_json::json!(format!("/api/artwork/media/{mid}/cover"))
+    );
+}

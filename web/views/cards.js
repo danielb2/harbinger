@@ -363,7 +363,11 @@ function folderElement(folder) {
   if (folder.cover) {
     previewHtml += `<img class="folder-cover" src="${esc(folder.cover)}" alt="Cover for ${esc(folder.name)}">`;
   } else if (folder.preview) {
-    previewHtml += `<video class="folder-preview-video" muted playsinline preload="auto" src="${esc(folder.preview)}" aria-label="Preview of ${esc(folder.name)}"></video>`;
+    // The still comes from the server-side cover URL (poster or generated
+    // frame grab) in folder.previewCover; the video never seeks to fabricate
+    // its own poster.
+    const posterAttr = folder.previewCover ? ` poster="${esc(folder.previewCover)}"` : "";
+    previewHtml += `<video class="folder-preview-video" muted playsinline preload="auto" src="${esc(folder.preview)}"${posterAttr} aria-label="Preview of ${esc(folder.name)}"></video>`;
   } else {
     previewHtml += `<span class="folder-preview-icon" aria-hidden="true">📁</span>`;
   }
