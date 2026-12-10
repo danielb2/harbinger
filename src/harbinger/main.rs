@@ -4447,17 +4447,15 @@ pub(crate) async fn staged_single_vtt(state: &AppState, media: &Media, language:
 /// Target languages with a finished single-language translation in config
 /// mode. The per-item directory keeps this to one small listing.
 pub(crate) async fn generated_single_languages(state: &AppState, media: &Media) -> Vec<String> {
-    let config_mode = state
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "config");
-    if !config_mode {
+    if !crate::harbinger::metadata_records::config_mode(state) {
         return Vec::new();
     }
-    let directory = state
-        .subtitle_checkpoints_dir
-        .join("single")
-        .join(&media.id);
+    let config_dir = state
+        .config_path
+        .parent()
+        .unwrap_or(std::path::Path::new("."));
+    let directory =
+        crate::media_store::object_dir(config_dir, "config", &media.path, &media.id);
     let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
         return Vec::new();
     };
@@ -5373,8 +5371,13 @@ fn copy_metadata_storage(
                         .to_path_buf(),
                 )
             };
-            if source != destination && copy_sidecar_tree(&from, &to)? {
-                copied += 1;
+            if source != destination {
+                if copy_sidecar_tree(&from, &to)? {
+                    copied += 1;
+                }
+                if source == "config" && destination == "media" {
+                    copy_single_subtitles_to_media(&from, &media)?;
+                }
             }
         }
     }
@@ -5401,12 +5404,70 @@ fn copy_sidecar_tree(
         if file_type.is_dir() {
             copied |= copy_sidecar_tree(&entry.path(), &target)?;
         } else if file_type.is_file() && std::fs::metadata(&target).is_err() {
+            // Subtitles are not metadata records; a generated single-language
+            // subtitle is copied beside the video under the media name instead.
+            if is_subtitle_artifact(&entry.path()) {
+                continue;
+            }
             std::fs::create_dir_all(destination)?;
             std::fs::copy(entry.path(), target)?;
             copied = true;
         }
     }
     Ok(copied)
+}
+
+fn is_subtitle_artifact(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "srt" | "vtt" | "ass"
+    )
+}
+
+/// Copy generated single-language translations out of the config object
+/// directory and beside the video under the media name, where external
+/// subtitle discovery and Plex clients find them.
+fn copy_single_subtitles_to_media(
+    object_dir: &std::path::Path,
+    media: &Media,
+) -> Result<(), std::io::Error> {
+    let entries = match std::fs::read_dir(object_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !is_subtitle_artifact(&path) {
+            continue;
+        }
+        let Some(language) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let language = language.to_ascii_lowercase();
+        if language.len() != 2 || isolang::Language::from_639_1(&language).is_none() {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let target = single_subtitle_path(media, &language, &extension);
+        if std::fs::metadata(&target).is_ok() {
+            continue;
+        }
+        std::fs::copy(&path, &target)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn server_name(state: &AppState) -> String {
@@ -9628,24 +9689,22 @@ fn single_subtitle_path(media: &Media, language: &str, extension: &str) -> PathB
         ))
 }
 
-/// A single-language translation. In config mode it lives under a per-item
-/// directory so listing one item never scans every translation ever made;
-/// in media mode it is an ordinary external subtitle beside the video.
+/// A single-language translation. Config mode stores it in the item's sharded
+/// object directory (`data/<shard>/<MID>/<language>.<ext>`,
+/// @rules.harbinger.media_id_format), which is one small directory per item;
+/// media mode writes an ordinary external subtitle beside the video.
 pub(crate) fn configured_single_subtitle_path(
     state: &AppState,
     media: &Media,
     language: &str,
     extension: &str,
 ) -> PathBuf {
-    let config_mode = state
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "config");
-    if config_mode {
-        return state
-            .subtitle_checkpoints_dir
-            .join("single")
-            .join(&media.id)
+    if crate::harbinger::metadata_records::config_mode(state) {
+        let config_dir = state
+            .config_path
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
+        return crate::media_store::object_dir(config_dir, "config", &media.path, &media.id)
             .join(format!(
                 "{}.{}",
                 language.to_ascii_lowercase(),

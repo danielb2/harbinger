@@ -8024,6 +8024,30 @@ async fn single_language_translations_are_listed_and_served() {
     assert_eq!(progress["percent"], 100);
 }
 
+#[test]
+fn storage_copy_renames_single_subtitles_to_the_media_name() {
+    let fixture = fixture();
+    fixture.state.config.lock().unwrap().metadata_storage = "config".to_owned();
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let source = super::configured_single_subtitle_path(&fixture.state, &media, "sv", "srt");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"1\n00:00:01,000 --> 00:00:02,000\nHej\n").unwrap();
+
+    super::copy_metadata_storage(&fixture.state, "config", "media").unwrap();
+
+    let beside = media.path.parent().unwrap().join("Demo.sv.srt");
+    assert!(
+        beside.is_file(),
+        "the translation must sit beside the video under the media name"
+    );
+    let inside = media.path.parent().unwrap().join(".hbgr").join("sv.srt");
+    assert!(
+        !inside.exists(),
+        "the object-directory name must not leak into the media folder"
+    );
+    assert!(source.is_file(), "the config copy is kept");
+}
+
 #[tokio::test]
 async fn plex_metadata_and_selection_expose_configured_bilingual_track() {
     let fixture = fixture();
