@@ -154,10 +154,14 @@ jobs:
               found {print}
             ' CHANGELOG.md | awk 'NF {nonblank = 1} nonblank {print}' > "$notes"
           fi
+          # Link a discussion to every new release. GitHub only offers this at
+          # release creation time and cannot attach one afterwards, so the
+          # category is passed explicitly instead of relying on the web UI box.
+          discussion=(--discussion-category "Announcements")
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" dist/* --clobber
           elif [ -n "$notes" ] && [ -s "$notes" ]; then
-            gh release create "$tag" dist/* --verify-tag --title "$tag" --notes-file "$notes"
+            gh release create "$tag" dist/* --verify-tag --title "$tag" --notes-file "$notes" "${discussion[@]}"
           else
-            gh release create "$tag" dist/* --verify-tag --title "$tag" --generate-notes
+            gh release create "$tag" dist/* --verify-tag --title "$tag" --generate-notes "${discussion[@]}"
           fi
