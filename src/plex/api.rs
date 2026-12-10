@@ -3703,6 +3703,15 @@ pub(crate) async fn plex_media_providers(State(state): State<AppState>) -> Respo
     plex_json(body)
 }
 
+/// One `stat` per file, never one per comparison. `media_modified_at` touches
+/// the filesystem, so calling it inside a sort comparator costs O(n log n)
+/// syscalls and stalls every hub request on a large library.
+fn modified_times<'a>(items: impl Iterator<Item = &'a crate::harbinger::Media>) -> std::collections::HashMap<&'a str, u64> {
+    items
+        .map(|item| (item.id.as_str(), crate::harbinger::media_modified_at(item)))
+        .collect()
+}
+
 pub(crate) fn plex_library_provider_features(
     directories: Vec<serde_json::Value>,
 ) -> Vec<serde_json::Value> {
@@ -4223,7 +4232,10 @@ pub(crate) async fn plex_hubs_response(
         }
         let metadata = plex_section_metadata(state, section);
         let mut recently_added = media.clone();
-        recently_added.sort_by_key(|item| std::cmp::Reverse(media_modified_at(item)));
+        let modified = modified_times(media.iter().copied());
+        recently_added.sort_by_key(|item| {
+            std::cmp::Reverse(*modified.get(item.id.as_str()).unwrap_or(&0))
+        });
 
         let rated_count = media
             .iter()
@@ -4242,7 +4254,11 @@ pub(crate) async fn plex_hubs_response(
                 right_rating
                     .partial_cmp(&left_rating)
                     .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| media_modified_at(right).cmp(&media_modified_at(left)))
+                    .then_with(|| {
+                        let right = modified.get(right.id.as_str()).copied().unwrap_or(0);
+                        let left = modified.get(left.id.as_str()).copied().unwrap_or(0);
+                        right.cmp(&left)
+                    })
             });
         } else {
             media.clone_from(&recently_added);
@@ -4950,6 +4966,7 @@ pub(crate) async fn plex_related_hubs(
                 ))
             })
             .collect::<Vec<_>>();
+        let modified = modified_times(media_index.iter());
         candidates.sort_by(|left, right| {
             right
                 .2
@@ -4960,7 +4977,11 @@ pub(crate) async fn plex_related_hubs(
                         .partial_cmp(&left.3)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .then_with(|| media_modified_at(right.1).cmp(&media_modified_at(left.1)))
+                .then_with(|| {
+                    let right = modified.get(right.1.id.as_str()).copied().unwrap_or(0);
+                    let left = modified.get(left.1.id.as_str()).copied().unwrap_or(0);
+                    right.cmp(&left)
+                })
         });
         let total = candidates.len();
         let mut related_items = Vec::new();
@@ -4980,6 +5001,7 @@ pub(crate) async fn plex_related_hubs(
                 (media, overlap, item_metadata.and_then(plex_rating))
             })
             .collect::<Vec<_>>();
+        let modified = modified_times(media_index.iter());
         candidates.sort_by(|left, right| {
             right
                 .1
@@ -4990,7 +5012,11 @@ pub(crate) async fn plex_related_hubs(
                         .partial_cmp(&left.2)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .then_with(|| media_modified_at(right.0).cmp(&media_modified_at(left.0)))
+                .then_with(|| {
+                    let right = modified.get(right.0.id.as_str()).copied().unwrap_or(0);
+                    let left = modified.get(left.0.id.as_str()).copied().unwrap_or(0);
+                    right.cmp(&left)
+                })
         });
         let total = candidates.len();
         let mut related_items = Vec::new();
@@ -6639,8 +6665,9 @@ pub(crate) async fn plex_all(
             }
         });
     } else if sort_key == "addedAt" {
+        let modified = modified_times(media.iter().copied());
         media.sort_by_key(|item| {
-            let time = media_modified_at(item);
+            let time = modified.get(item.id.as_str()).copied().unwrap_or(0);
             if descending {
                 std::cmp::Reverse(time)
             } else {
@@ -6720,8 +6747,13 @@ pub(crate) async fn plex_photo_all(
         explicit.is_some_and(|sort| sort.ends_with(":desc"))
     };
     if requested_sort.is_empty() || sort_key == "addedAt" {
+        let modified = modified_times(media.iter().copied());
         media.sort_by(|left, right| {
-            let ordering = media_modified_at(left).cmp(&media_modified_at(right));
+            let ordering = modified
+                .get(left.id.as_str())
+                .copied()
+                .unwrap_or(0)
+                .cmp(&modified.get(right.id.as_str()).copied().unwrap_or(0));
             if descending {
                 ordering.reverse()
             } else {
