@@ -86,7 +86,7 @@ function actionStatus(message, isError) {
 }
 
 /** Re-fetch /api/web/settings and rebuild the current tab in place. */
-async function refreshTab() {
+async function refreshTab(after) {
   const root = document.getElementById("app");
   const href = root?.dataset.href || location.href;
   const url = new URL(href, location.href);
@@ -114,6 +114,7 @@ async function refreshTab() {
     document.getElementById(id)?.setAttribute("open", "");
   });
   window.scrollTo(0, scrollTop);
+  after?.();
 }
 
 function run(action) {
@@ -1882,12 +1883,16 @@ async function wireIntegrationsTab(section) {
     ? tokens
         .map((token) => {
           const state = token.revoked ? "Revoked" : "Active";
+          const actions = token.revoked
+            ? `<button type="button" data-token-action="reinstate" data-token-id="${esc(token.id)}" id="mcp-token-reinstate-${esc(token.id)}" aria-label="Reinstate ${esc(token.name)}" title="Reinstate">Reinstate</button>
+               <button type="button" class="button-secondary" data-token-action="delete" data-token-id="${esc(token.id)}" id="mcp-token-delete-${esc(token.id)}" aria-label="Delete ${esc(token.name)}" title="Delete">Delete</button>`
+            : `<button type="button" class="button-secondary" data-token-action="revoke" data-token-id="${esc(token.id)}" id="mcp-token-revoke-${esc(token.id)}" aria-label="Revoke ${esc(token.name)}" title="Revoke">Revoke</button>`;
           return `<tr id="mcp-token-row-${esc(token.id)}">
             <td>${esc(token.name)}</td>
             <td><span class="type-pill">${esc(token.scope)}</span></td>
             <td>${state}</td>
             <td>${token.last_used_at ? esc(new Date(token.last_used_at * 1000).toLocaleString()) : "never"}</td>
-            <td>${token.revoked ? "" : `<button type="button" class="button-secondary" id="mcp-token-revoke-${esc(token.id)}" data-token-id="${esc(token.id)}" aria-label="Revoke ${esc(token.name)}" title="Revoke">Revoke</button>`}</td>
+            <td>${actions}</td>
           </tr>`;
         })
         .join("")
@@ -1916,8 +1921,8 @@ async function wireIntegrationsTab(section) {
       </form>
     </details>
     <div class="mcp-token-reveal" id="mcp-token-reveal" role="status" hidden>
-      <p class="note" id="mcp-token-reveal-note">This token is shown once. Harbinger stores only a hash, so copy it now.</p>
-      <code class="mcp-token-value" id="mcp-token-value"></code>
+      <p class="note" id="mcp-token-reveal-note">This token is shown once and cannot be recovered. Select it and copy it now.</p>
+      <input class="mcp-token-value" id="mcp-token-value" type="text" readonly spellcheck="false" aria-label="New MCP token">
       <div class="action-row">
         <button type="button" id="mcp-token-copy">Copy token</button>
         <button type="button" class="button-secondary" id="mcp-token-done">Done</button>
@@ -1948,39 +1953,24 @@ async function wireIntegrationsTab(section) {
       actionStatus(result.message, true);
       return;
     }
-    actionStatus(`Token "${result.record.name}" created. Copy it now; it is shown once.`, false);
-    const reveal = section.querySelector("#mcp-token-reveal");
-    const value = section.querySelector("#mcp-token-value");
-    value.textContent = result.token;
-    reveal.hidden = false;
-    reveal.scrollIntoView({ block: "nearest" });
-    section.querySelector("#mcp-token-copy").addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(result.token);
-        actionStatus("Token copied to the clipboard.", false);
-      } catch (_) {
-        actionStatus("Could not copy; select the token and copy it manually.", true);
-      }
-    });
-    section.querySelector("#mcp-token-done").addEventListener("click", () => {
-      reveal.hidden = true;
-      value.textContent = "";
-    });
-    withBusy(submit, refreshTab());
+    actionStatus(`Token "${result.record.name}" created.`, false);
+    // The panel is already on screen when the form submits, so reveal into it
+    // directly and refresh only the table. Nothing re-renders over the token.
+    revealMcpToken(result.token);
+    withBusy(submit, refreshMcpTokenRows(section));
   });
 
-  section.querySelectorAll("[data-token-id]").forEach((button) => {
-    button.addEventListener("click", () => {
-      withBusy(
-        button,
-        postJson(`/api/web/mcp/tokens/${encodeURIComponent(button.dataset.tokenId)}/revoke`, {}).then(
-          (result) => {
-            actionStatus(result.ok ? "Token revoked." : result.message, !result.ok);
-            if (result.ok) refreshTab();
-          },
-        ),
-      );
-    });
+  // Token actions refresh the table in place: a full tab rebuild would wipe a
+  // token that is still on screen because it was just created.
+  section.querySelector("#mcp-tokens-body")?.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-token-action]");
+    if (!button) return;
+    const action = button.dataset.tokenAction;
+    const id = encodeURIComponent(button.dataset.tokenId);
+    const labels = { revoke: "revoked", reinstate: "reinstated", delete: "deleted" };
+    const result = await postJson(`/api/web/mcp/tokens/${id}/${action}`, {});
+    actionStatus(result.ok ? `Token ${labels[action]}.` : result.message, !result.ok);
+    if (result.ok) refreshMcpTokenRows(section);
   });
 
   const audit = await (await fetch("/api/web/mcp/audit?limit=20", {
@@ -2002,6 +1992,83 @@ async function wireIntegrationsTab(section) {
         })
       : [Object.assign(document.createElement("li"), { textContent: "No MCP tool calls yet." })],
   );
+}
+
+/** Refresh just the token table, leaving a freshly revealed token alone. */
+async function refreshMcpTokenRows(section) {
+  const body = section.querySelector("#mcp-tokens-body");
+  if (!body) return;
+  const response = await fetch(MCP_STATUS_URL, {
+    cache: "no-store",
+    credentials: "same-origin",
+  });
+  if (!response.ok) {
+    actionStatus("Could not refresh the token list.", true);
+    return;
+  }
+  const json = await response.json();
+  body.innerHTML = mcpTokenRows(json.tokens || []);
+}
+
+function mcpTokenRows(tokens) {
+  if (!tokens.length) {
+    return `<tr id="mcp-tokens-empty"><td colspan="5">No tokens yet. Create one for the client that needs access.</td></tr>`;
+  }
+  return tokens
+    .map((token) => {
+      const state = token.revoked ? "Revoked" : "Active";
+      const actions = token.revoked
+        ? `<button type="button" data-token-action="reinstate" data-token-id="${esc(token.id)}" id="mcp-token-reinstate-${esc(token.id)}" aria-label="Reinstate ${esc(token.name)}" title="Reinstate">Reinstate</button>
+           <button type="button" class="button-secondary" data-token-action="delete" data-token-id="${esc(token.id)}" id="mcp-token-delete-${esc(token.id)}" aria-label="Delete ${esc(token.name)}" title="Delete">Delete</button>`
+        : `<button type="button" class="button-secondary" data-token-action="revoke" data-token-id="${esc(token.id)}" id="mcp-token-revoke-${esc(token.id)}" aria-label="Revoke ${esc(token.name)}" title="Revoke">Revoke</button>`;
+      return `<tr id="mcp-token-row-${esc(token.id)}">
+        <td>${esc(token.name)}</td>
+        <td><span class="type-pill">${esc(token.scope)}</span></td>
+        <td>${state}</td>
+        <td>${token.last_used_at ? esc(new Date(token.last_used_at * 1000).toLocaleString()) : "never"}</td>
+        <td>${actions}</td>
+      </tr>`;
+    })
+    .join("");
+}
+
+/** Show a freshly created token in the reveal block of the current panel. */
+function revealMcpToken(token) {
+  const reveal = document.getElementById("mcp-token-reveal");
+  const value = document.getElementById("mcp-token-value");
+  if (!reveal || !value) return;
+  value.value = token;
+  reveal.hidden = false;
+  reveal.scrollIntoView({ block: "nearest" });
+  value.focus();
+  value.select();
+  document.getElementById("mcp-token-copy")?.addEventListener("click", async () => {
+    // navigator.clipboard needs a secure context; a LAN address over plain
+    // HTTP is not one, so fall back to selecting the value for a manual copy.
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(token);
+        actionStatus("Token copied to the clipboard.", false);
+        return;
+      }
+    } catch (_) {}
+    value.focus();
+    value.select();
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch (_) {
+      copied = false;
+    }
+    actionStatus(
+      copied ? "Token copied to the clipboard." : "Token selected — press ⌘C / Ctrl+C to copy.",
+      false,
+    );
+  });
+  document.getElementById("mcp-token-done")?.addEventListener("click", () => {
+    reveal.hidden = true;
+    value.value = "";
+  });
 }
 
 /** Operator approvals for destructive MCP tool calls. */

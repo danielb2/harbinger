@@ -35,6 +35,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/web/mcp", get(status))
         .route("/api/web/mcp/tokens", post(create_token))
         .route("/api/web/mcp/tokens/:id/revoke", post(revoke_token))
+        .route("/api/web/mcp/tokens/:id/reinstate", post(reinstate_token))
+        .route("/api/web/mcp/tokens/:id/delete", post(delete_token))
         .route("/api/web/mcp/enabled", post(set_enabled))
         .route("/api/web/mcp/audit", get(audit))
         .route("/api/web/mcp/confirmations", get(confirmations))
@@ -100,6 +102,20 @@ async fn create_token(
             // The plaintext is returned once and never stored.
             Json(json!({ "token": token, "record": record })).into_response()
         }
+        Err(error) => error_response(&error),
+    }
+}
+
+async fn reinstate_token(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match auth::reinstate_token(&state, &id) {
+        Ok(()) => Json(json!({ "reinstate": true })).into_response(),
+        Err(error) => error_response(&error),
+    }
+}
+
+async fn delete_token(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match auth::delete_token(&state, &id) {
+        Ok(()) => Json(json!({ "deleted": true })).into_response(),
         Err(error) => error_response(&error),
     }
 }

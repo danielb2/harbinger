@@ -608,3 +608,48 @@ async fn only_configured_hosts_reach_the_mcp_endpoint() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn tokens_can_be_revoked_reinstated_and_deleted() {
+    let fixture = fixture();
+    let (token, record) =
+        auth::create_token(&fixture.state, "lifecycle", McpScope::Read, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+
+    // Active token authenticates.
+    let response = app
+        .clone()
+        .oneshot(jsonrpc(initialize(), Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Deleting an active token is refused: revoke first.
+    assert!(auth::delete_token(&fixture.state, &record.id).is_err());
+
+    // Revoked tokens are rejected, and can be restored.
+    auth::revoke_token(&fixture.state, &record.id).unwrap();
+    let response = app
+        .clone()
+        .oneshot(jsonrpc(initialize(), Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    auth::reinstate_token(&fixture.state, &record.id).unwrap();
+    let response = app
+        .clone()
+        .oneshot(jsonrpc(initialize(), Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // After revocation a token can be deleted for good.
+    auth::revoke_token(&fixture.state, &record.id).unwrap();
+    auth::delete_token(&fixture.state, &record.id).unwrap();
+    assert!(auth::list_tokens(&fixture.state).unwrap().is_empty());
+    let response = app
+        .oneshot(jsonrpc(initialize(), Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

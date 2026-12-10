@@ -369,11 +369,6 @@ const updateChrome = (url) => {
   });
   document.querySelector(".sidebar-settings")?.classList.toggle("active", isSettings);
 
-  // Integrations is a navbar entry of its own, so SPA navigation has to light
-  // it up the same way the server-rendered markup does on a full load.
-  const integrationsLink = document.getElementById("sidebar-integrations-link");
-  integrationsLink?.classList.toggle("active", isSettings && tab === "integrations");
-
   updateTopbarSort(url);
   const search = document.getElementById("global-media-search");
   if (search && document.activeElement !== search) {

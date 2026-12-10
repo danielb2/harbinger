@@ -468,3 +468,37 @@ pub(crate) fn consume_confirmation(
     .map_err(|error| error.to_string())?;
     Ok(Some(confirmation))
 }
+
+/// Re-enable a revoked token. The plaintext never changed, so whoever still
+/// holds it can use it again; the audit keeps the gap in the record.
+pub(crate) fn reinstate_token(state: &AppState, id: &str) -> Result<(), String> {
+    let db = state.db.lock().map_err(|_| "Server is busy; try again.".to_owned())?;
+    let changed = db
+        .execute(
+            "UPDATE mcp_tokens SET revoked_at = NULL WHERE id = ?1 AND revoked_at IS NOT NULL",
+            [id],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed == 0 {
+        return Err("That token is not revoked.".to_owned());
+    }
+    Ok(())
+}
+
+/// Delete a token for good. An active token must be revoked first: deleting a
+/// live credential would hide what it did from the token list while the audit
+/// rows survive, and an accidental click would cut off a running client with
+/// no way back.
+pub(crate) fn delete_token(state: &AppState, id: &str) -> Result<(), String> {
+    let db = state.db.lock().map_err(|_| "Server is busy; try again.".to_owned())?;
+    let changed = db
+        .execute(
+            "DELETE FROM mcp_tokens WHERE id = ?1 AND revoked_at IS NOT NULL",
+            [id],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed == 0 {
+        return Err("Revoke the token before deleting it.".to_owned());
+    }
+    Ok(())
+}
