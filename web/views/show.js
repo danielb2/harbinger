@@ -288,6 +288,16 @@ window.__harbingerRegisterView(
     root.append(layout);
     document.title = `${show.title || "Show"} · harbinger`;
 
+    // A missing cover still carries its URL so the server can trigger the
+    // artwork fetch chain; when the URL answers 404 the hero falls back to
+    // the same placeholder the null-cover render uses.
+    root.querySelector("#show-hero-poster")?.addEventListener("error", () => {
+      const wrap = root.querySelector("#show-hero-poster-wrap");
+      if (!wrap) return;
+      wrap.innerHTML =
+        '<div class="show-hero-poster-placeholder" role="img" aria-label="No cover available">No cover available</div>';
+    });
+
     // ---------------------------------------------------------------------
     // Render pipeline (the mock's renderAll split into its parts).
     // ---------------------------------------------------------------------

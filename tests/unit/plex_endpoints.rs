@@ -18932,6 +18932,66 @@ async fn web_show_endpoint_answers_the_unified_show_view() {
 }
 
 #[tokio::test]
+async fn web_show_endpoint_emits_cover_url_even_when_no_cover_exists() {
+    // Regression (0d90a26): the unified show view gated the hero cover
+    // behind an on-disk existence check, so a show without a stored poster
+    // never requested artwork at all and the endpoint's fetch chain
+    // (poster -> frame grab -> background generate) never ran. Visiting a
+    // page with a missing cover must always attempt to get one; the client
+    // falls back to the placeholder when the URL answers 404.
+    let fixture = tv_fixture();
+    // The fixture writes no cover.jpg anywhere: neither `.hbgr` sidecars nor
+    // config metadata.
+    let nav = crate::media_store::short_id(&"tv-0");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/show?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        payload["show"]["cover"],
+        format!(
+            "/api/artwork/media/{}/cover?full=1",
+            crate::media_store::short_id("tv-0")
+        )
+    );
+}
+
+#[tokio::test]
+async fn hbweb_season_view_emits_cover_url_even_when_no_cover_exists() {
+    // Same regression as the unified show view, on the server-rendered
+    // season panel: the cover URL must be emitted without an on-disk cover
+    // so the artwork fetch chain gets its chance.
+    let fixture = tv_fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&path=Example%20Show%2FSeason%2001",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        body.contains("class=\"metadata-panel-cover\""),
+        "the season panel must emit the cover URL even with no cover on disk"
+    );
+}
+
+#[tokio::test]
 async fn web_show_endpoint_reports_web_watch_state() {
     let fixture = tv_fixture();
     let nav = crate::media_store::short_id(&"tv-0");

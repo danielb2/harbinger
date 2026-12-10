@@ -5755,11 +5755,12 @@ async fn web_client(
         let cover_url = if tv_show_view {
             // The opened show's hero poster is full-size
             // (@rules.harbinger.grid_artwork_small_avif); show cards in grids
-            // keep the small thumbnail URL.
-            group_cover_exists(&s, &media_index, &show_metadata_directory)
-                .await
-                .then(|| representative_media_id(&media_index, &show_metadata_directory))
-                .flatten()
+            // keep the small thumbnail URL. The URL is emitted unconditionally
+            // whenever the show has media: a missing cover must trigger the
+            // artwork endpoint's fetch chain (poster -> frame grab ->
+            // background generate) instead of silently suppressing the
+            // request, so a reload lands on the artwork once it exists.
+            representative_media_id(&media_index, &show_metadata_directory)
                 .map(|id| item_cover_full_url(&id))
         } else if tv_season_view {
             let season = query
@@ -5781,28 +5782,20 @@ async fn web_client(
             } else {
                 tv_season_directory(&directory, season, &directory)
             };
-            let season_cover_exists = tokio::fs::metadata(season_directory.join(".hbgr/cover.jpg"))
-                .await
-                .is_ok();
             let show_relative = relative
                 .components()
                 .next()
                 .map(|component| PathBuf::from(component.as_os_str()))
                 .unwrap_or_default();
             let show_directory = library_root.join(&show_relative);
-            let show_cover_exists =
-                group_cover_exists(&s, &media_index, &show_directory).await;
             // Season/show covers are addressed by a media id in the group
-            // (@rules.harbinger.media_artwork_ids).
-            if season_cover_exists {
-                representative_media_id(&media_index, &season_directory)
-                    .map(|id| item_artwork_url(&id, "cover"))
-            } else if show_cover_exists {
-                representative_media_id(&media_index, &show_directory)
-                    .map(|id| item_artwork_url(&id, "cover"))
-            } else {
-                None
-            }
+            // (@rules.harbinger.media_artwork_ids). The URL is emitted
+            // unconditionally (season first, then show): a missing cover
+            // triggers the artwork endpoint's fetch chain instead of
+            // suppressing the request.
+            representative_media_id(&media_index, &season_directory)
+                .or_else(|| representative_media_id(&media_index, &show_directory))
+                .map(|id| item_artwork_url(&id, "cover"))
         } else {
             media_index
                 .iter()
@@ -8862,33 +8855,6 @@ pub(crate) fn render_season_description_panel(
         html(description),
         details
     )
-}
-
-async fn group_cover_exists(
-    state: &AppState,
-    media_index: &[Media],
-    directory: &std::path::Path,
-) -> bool {
-    if tokio::fs::metadata(directory.join(".hbgr/cover.jpg"))
-        .await
-        .is_ok()
-    {
-        return true;
-    }
-    let config_cover = media_index
-        .iter()
-        .find(|media| media.path.starts_with(directory))
-        .and_then(|media| {
-            let (library_id, _) = media_library(state, media)?;
-            let media_key = database_media_key(library_id, &media.id);
-            config_metadata_sidecar_path(state, &media_key)
-                .parent()
-                .map(|directory| directory.join("cover.jpg"))
-        });
-    match config_cover {
-        Some(path) => tokio::fs::metadata(path).await.is_ok(),
-        None => false,
-    }
 }
 
 /// First media id inside a group directory. Show, season, and folder
@@ -15684,10 +15650,12 @@ pub(crate) async fn api_web_show(
         })
         .filter(|summary| !summary.is_empty())
         .map(str::to_owned);
-    let show_cover = group_cover_exists(&s, &media_index, &show_directory)
-        .await
-        .then(|| representative_media_id(&media_index, &show_directory))
-        .flatten()
+    // The hero poster URL is emitted unconditionally whenever the show has
+    // media: a missing cover must reach the artwork endpoint so its fetch
+    // chain (poster -> frame grab -> background generate) can run, and a
+    // reload lands on the artwork once it exists. The client falls back to
+    // the placeholder when the URL answers 404.
+    let show_cover = representative_media_id(&media_index, &show_directory)
         // The opened show's hero poster is full-size; grid show cards keep
         // the small thumbnail
         // (@rules.harbinger.grid_artwork_small_avif).
