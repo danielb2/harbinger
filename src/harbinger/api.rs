@@ -1220,20 +1220,27 @@ pub(crate) async fn update_web_progress(
     State(state): State<AppState>,
     Json(update): Json<ProgressUpdate>,
 ) -> Response {
-    let Some(media_key) = web_progress_key_for_id(&state, &update.id).await else {
+    let Some((dir, media_key)) = progress_target(&state, &update.id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(connection) = state.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
     let updated_at = crate::clock::now_seconds();
-    if connection
-        .execute(
-            "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at, finished_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, CASE WHEN ?5 THEN ?6 ELSE NULL END) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = excluded.position_ms, duration_ms = excluded.duration_ms, watched = excluded.watched, hidden_from_continue = 0, updated_at = excluded.updated_at, finished_at = CASE WHEN excluded.watched = 1 THEN COALESCE(watch_progress.finished_at, excluded.updated_at) ELSE NULL END",
-            (USER_ID, media_key.as_str(), update.position_ms.max(0), update.duration_ms, update.watched, updated_at),
-        )
-        .is_err()
-    {
+    let existing = {
+        let Ok(db) = state.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        crate::progress::index_get(&db, USER_ID, &media_key).unwrap_or_default()
+    };
+    // The shared save writes the sidecar record first (the durable home),
+    // then the index row (@rules.harbinger.media_progress_portable).
+    let progress = crate::progress::ItemProgress {
+        position_ms: update.position_ms.max(0),
+        duration_ms: update.duration_ms,
+        watched: update.watched,
+        finished_at: update.watched.then(|| existing.finished_at.unwrap_or(updated_at)),
+        updated_at,
+        ..Default::default()
+    };
+    if crate::progress::save(&state, &dir, USER_ID, &media_key, &progress).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     StatusCode::NO_CONTENT.into_response()
@@ -1248,7 +1255,13 @@ pub(crate) async fn web_watch_action(
     // lookup; audiobooks resolve through their catalog; otherwise the id is
     // an ebook.
     let mut audiobook_scope = false;
+    // Sidecar-directory context for the shared progress writer: the video
+    // branch carries its library root; the audiobook branch resolves the
+    // item's sidecar directory immediately.
+    let mut video_root: Option<PathBuf> = None;
+    let mut audiobook_dir: Option<PathBuf> = None;
     let media_keys = if let Some(address) = video_media_address(&state, &update.id) {
+        video_root = Some(address.root.clone());
         let media_key = address.relative.to_string_lossy().into_owned();
         if update.scope.as_deref() == Some("show") {
             let library_config = state
@@ -1331,6 +1344,7 @@ pub(crate) async fn web_watch_action(
         }
     } else if let Some((item, ..)) = audiobook_item_for_id(&state, &update.id).await {
         audiobook_scope = true;
+        audiobook_dir = Some(crate::audiobookshelf::catalog::item_sidecar_dir(&state, 0, &item));
         vec![item.id]
     } else {
         let catalog = crate::books::catalog::Catalog::load_async(&state).await;
@@ -1342,26 +1356,22 @@ pub(crate) async fn web_watch_action(
         // of that work. Apply read/unread/remove to all editions, otherwise a
         // second edition's progress row brings the card straight back after a
         // reload.
-        let mut keys = catalog
-            .editions_of(&book)
-            .into_iter()
-            .map(|edition| edition.key.clone())
-            .collect::<Vec<_>>();
-        if keys.is_empty() {
-            keys.push(book.key.clone());
+        let mut editions: Vec<&crate::books::catalog::Book> = catalog.editions_of(&book);
+        if editions.is_empty() {
+            editions.push(&book);
         }
         let result = match update.action.as_str() {
             // Marking a book unread is a full reset: the card returns to 0%
             // and the work leaves Continue Reading. Remove from Continue
             // Reading hides it without touching the saved position.
-            "watched" => keys.iter().try_for_each(|key| {
-                crate::books::progress::set_finished(&state, &user_id, key, true)
+            "watched" => editions.iter().try_for_each(|edition| {
+                crate::books::progress::set_finished(&state, edition, &user_id, true)
             }),
-            "unwatched" => keys.iter().try_for_each(|key| {
-                crate::books::progress::set_finished(&state, &user_id, key, false)
+            "unwatched" => editions.iter().try_for_each(|edition| {
+                crate::books::progress::set_finished(&state, edition, &user_id, false)
             }),
-            "remove_from_continue" => keys.iter().try_for_each(|key| {
-                crate::books::progress::set_hidden_from_continue(&state, &user_id, key, true)
+            "remove_from_continue" => editions.iter().try_for_each(|edition| {
+                crate::books::progress::set_hidden_from_continue(&state, edition, &user_id, true)
             }),
             _ => return StatusCode::BAD_REQUEST.into_response(),
         };
@@ -1371,21 +1381,55 @@ pub(crate) async fn web_watch_action(
         };
     };
     let updated_at = crate::clock::now_seconds();
-    let Ok(connection) = state.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let sql = match update.action.as_str() {
-        "watched" => "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at, finished_at) VALUES (?1, ?2, 0, NULL, 1, 0, ?3, ?3) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = 0, watched = 1, hidden_from_continue = 0, updated_at = excluded.updated_at, finished_at = COALESCE(watch_progress.finished_at, excluded.updated_at)",
-        // An audiobook marked unread returns to 0% and leaves Continue
-        // Listening, matching the ABS client's reset-progress action.
-        "unwatched" if audiobook_scope => "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at, finished_at) VALUES (?1, ?2, 0, NULL, 0, 1, ?3, NULL) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = 0, watched = 0, hidden_from_continue = 1, updated_at = excluded.updated_at, finished_at = NULL",
-        "unwatched" => "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at, finished_at) VALUES (?1, ?2, 0, NULL, 0, 0, ?3, NULL) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = 0, watched = 0, hidden_from_continue = 0, updated_at = excluded.updated_at, finished_at = NULL",
-        "remove_from_continue" => "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES (?1, ?2, 0, NULL, 0, 1, ?3) ON CONFLICT(user_id, media_key) DO UPDATE SET hidden_from_continue = 1, updated_at = excluded.updated_at",
-        _ => return StatusCode::BAD_REQUEST.into_response(),
-    };
     for media_key in &media_keys {
-        if let Err(error) = connection.execute(sql, (USER_ID, media_key, updated_at)) {
-            warn!(action = %update.action, error = %error, "Web watch action database update failed");
+        let dir = if let Some(root) = &video_root {
+            video_progress_dir(&state, &root.join(media_key), media_key)
+        } else if let Some(dir) = &audiobook_dir {
+            dir.clone()
+        } else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let existing = {
+            let Ok(db) = state.db.lock() else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            crate::progress::index_get(&db, USER_ID, media_key).unwrap_or_default()
+        };
+        // The shared save writes the sidecar record first (the durable home),
+        // then the index row (@rules.harbinger.media_progress_portable), with
+        // the same semantics the raw upserts had: marking resets the position,
+        // the duration keeps its stored value, hiding keeps everything else.
+        let progress = match (update.action.as_str(), audiobook_scope) {
+            ("watched", _) => crate::progress::ItemProgress {
+                watched: true,
+                duration_ms: existing.duration_ms,
+                finished_at: Some(existing.finished_at.unwrap_or(updated_at)),
+                updated_at,
+                ..Default::default()
+            },
+            // An audiobook marked unread returns to 0% and leaves Continue
+            // Listening, matching the ABS client's reset-progress action.
+            ("unwatched", true) => crate::progress::ItemProgress {
+                hidden_from_continue: true,
+                duration_ms: existing.duration_ms,
+                updated_at,
+                ..Default::default()
+            },
+            ("unwatched", false) => crate::progress::ItemProgress {
+                duration_ms: existing.duration_ms,
+                updated_at,
+                ..Default::default()
+            },
+            ("remove_from_continue", _) => {
+                let mut progress = existing;
+                progress.hidden_from_continue = true;
+                progress.updated_at = updated_at;
+                progress
+            }
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        if crate::progress::save(&state, &dir, USER_ID, media_key, &progress).is_err() {
+            warn!(action = %update.action, "Web watch action progress save failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
@@ -2883,7 +2927,7 @@ pub(crate) async fn book_match_search(
     }
     // Legacy fallback: the audiobook addressed by library/folder/path. The id
     // resolution above is the primary address; the path stays readable so
-    // pre-id callers keep working (@rules.bookorbit.book_identity).
+    // pre-id callers keep working.
     let Some(relative) = query.path.as_deref().and_then(clean_relative_path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -3039,6 +3083,7 @@ pub(crate) async fn book_match_select(
             &client,
             !selection.keep_cover,
             true,
+            false,
         )
         .await
         {
@@ -4722,9 +4767,10 @@ fn home_book_continue_shelves(
         }
     }
 
-    // Continue reading: book_reading_progress is keyed by book key, and a
-    // work can have several editions — group by work and order by the
-    // most recent activity across its editions.
+    // Continue reading: watch_progress is the shared index keyed by item id,
+    // and a work can have several editions — group by work and order by the
+    // most recent activity across its editions. Rows that are not books fall
+    // out at the catalog membership check below.
     let mut reading = Vec::new();
     if let Some(catalog) = crate::books::catalog::Catalog::cached(state) {
         let mut rows = state
@@ -4734,8 +4780,8 @@ fn home_book_continue_shelves(
             .and_then(|db| {
                 let mut statement = db
                     .prepare(
-                        "SELECT book_key, updated_at FROM book_reading_progress
-                          WHERE user_id = ?1 AND finished = 0
+                        "SELECT media_key, updated_at FROM watch_progress
+                          WHERE user_id = ?1 AND watched = 0
                             AND percent > 0 AND hidden_from_continue = 0",
                     )
                     .ok()?;
@@ -5249,6 +5295,43 @@ async fn web_progress_key_for_id(state: &AppState, id: &str) -> Option<String> {
     audiobook_item_for_id(state, id)
         .await
         .map(|(item, ..)| item.id)
+}
+
+/// The sidecar directory holding one video item's `progress.json`: the item's
+/// object directory in the active storage mode, keyed by the same media_key
+/// the progress index uses (`@rules.harbinger.media_progress_portable`).
+pub(crate) fn video_progress_dir(
+    state: &AppState,
+    media_path: &std::path::Path,
+    media_key: &str,
+) -> PathBuf {
+    let config_dir = state
+        .config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let storage = if crate::harbinger::metadata_records::config_mode(state) {
+        "config"
+    } else {
+        "media"
+    };
+    crate::media_store::object_dir(config_dir, storage, media_path, media_key)
+}
+
+/// Resolve a nav id to its progress target: the item's sidecar directory and
+/// its index key. Video items resolve through their media address (the key is
+/// the library-relative path); audiobooks through their catalog (the key is
+/// the item id).
+pub(crate) async fn progress_target(state: &AppState, id: &str) -> Option<(PathBuf, String)> {
+    if let Some(address) = video_media_address(state, id) {
+        let media_key = address.relative.to_string_lossy().into_owned();
+        let dir = video_progress_dir(state, &address.root.join(&address.relative), &media_key);
+        return Some((dir, media_key));
+    }
+    if let Some((item, ..)) = audiobook_item_for_id(state, id).await {
+        let dir = crate::audiobookshelf::catalog::item_sidecar_dir(state, 0, &item);
+        return Some((dir, item.id.clone()));
+    }
+    None
 }
 
 /// Resolve an audiobook item id (7-char nav id or full stable id) to the web
@@ -6186,7 +6269,7 @@ async fn web_client(
                 // (@rules.harbinger.interactive_priority): the last built
                 // catalog answers immediately, or the server-rendered grid
                 // shows its preparing note while the build runs.
-                let catalog = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(&s);
+                let catalog = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(&s).await;
                 if let Some(catalog) = catalog {
                     if let Some(abs_library) = catalog
                         .libraries
@@ -15971,7 +16054,7 @@ async fn api_web_audiobook_grid(
     // (@rules.harbinger.interactive_priority): the last built catalog answers
     // immediately, and a missing/stale one is rebuilt in the background while
     // the client renders a preparing note.
-    let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(s) else {
+    let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(s).await else {
         tracing::info!(
             tag = "hb",
             library = %library.name,

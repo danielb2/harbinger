@@ -176,7 +176,7 @@ async fn audiobook_results(state: &AppState, title: &str, author: &str) -> Vec<V
     // interactive_priority): the built catalog answers immediately, and while
     // one is still warming the search comes back empty — the same contract the
     // audiobook grid uses via `cached_or_refresh`.
-    let catalog = match crate::audiobookshelf::catalog::Catalog::cached_or_refresh(state) {
+    let catalog = match crate::audiobookshelf::catalog::Catalog::cached_or_refresh(state).await {
         Some(catalog) => catalog,
         None => Arc::new(crate::audiobookshelf::catalog::Catalog::empty()),
     };

@@ -1,18 +1,17 @@
+use crate::catalog_cache::CatalogCache;
 use crate::harbinger::{AppState, Config};
 use ebook_rs::Book as EbookBook;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const CATALOG_TTL: Duration = Duration::from_secs(300);
-/// How long a web request may wait for a catalog build before it answers with
-/// a preparing grid instead.
-const CATALOG_REQUEST_BUDGET: Duration = Duration::from_millis(250);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Chapter {
     pub(crate) title: String,
 }
@@ -124,24 +123,17 @@ pub(crate) struct Catalog {
     pub(crate) books: Vec<Book>,
 }
 
-#[derive(Clone)]
-struct CacheEntry {
-    key: String,
-    created: Instant,
-    catalog: Arc<Catalog>,
-    /// Set by `invalidate_cache`: the catalog is known-stale (a scan, match,
-    /// or edit changed the library) but is still served immediately while a
-    /// background rebuild runs. Wiping the entry instead would leave a
-    /// window where every request blocks on the in-flight build — exactly
-    /// what stalled the books grid for ~6 s against a 17 s scan
-    /// (@rules.harbinger.interactive_priority).
-    stale: bool,
-}
+/// The one cache-policy instance (@rules.harbinger.dry): the
+/// stale-while-revalidate machinery is the shared
+/// `crate::catalog_cache::CatalogCache`; the books-specific part is only the
+/// build closure.
+static CATALOG_CACHE: OnceLock<Arc<CatalogCache<Catalog>>> = OnceLock::new();
 
-static CATALOG_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
-static BUILD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-static CATALOG_REFRESH_RUNNING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+fn cache() -> Arc<CatalogCache<Catalog>> {
+    CATALOG_CACHE
+        .get_or_init(|| CatalogCache::new(CATALOG_TTL, crate::catalog_cache::REQUEST_BUDGET))
+        .clone()
+}
 /// Build and cache the catalog synchronously for a test that wants items on
 /// the first request. Production never does this: a request must not wait on a
 /// cold build (@rules.harbinger.interactive_priority).
@@ -157,122 +149,85 @@ pub(crate) fn prime(state: &AppState) -> Arc<Catalog> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let catalog = Arc::new(Catalog::build(&config, &config_dir));
-    if let Ok(mut cache) = CATALOG_CACHE.get_or_init(Default::default).lock() {
-        *cache = Some(CacheEntry {
-            key,
-            created: Instant::now(),
-            catalog: catalog.clone(),
-            stale: false,
-        });
-    }
+    cache().store(&key, catalog.clone());
     catalog
 }
 
 #[cfg(test)]
 pub(crate) fn clear_cache() {
-    if let Ok(mut cache) = CATALOG_CACHE.get_or_init(Default::default).lock() {
-        *cache = None;
-    }
+    cache().clear();
 }
 
 pub(crate) fn invalidate_cache() {
     // Keep the last built catalog as a stale-while-revalidate fallback; only
     // expire it, never drop it.
-    if let Ok(mut cache) = CATALOG_CACHE.get_or_init(Default::default).lock() {
-        if let Some(entry) = cache.as_mut() {
-            entry.stale = true;
-        }
-    }
+    cache().invalidate();
 }
 
-fn cached_catalog(state: &AppState) -> Option<Arc<Catalog>> {
-    let config = state.config.lock().ok()?.clone();
-    let key = cache_key(&config);
-    cached_for(&key)
-}
-
-pub(crate) async fn load_async_catalog(state: &AppState) -> Arc<Catalog> {
-    load_inner(state, false).await
-}
-
-/// Rebuild the catalog off the request path so the next request hits a fresh
-/// cache. At most one refresh runs at a time. Call this right after a
-/// user-initiated change (cover upload, match save, scan) invalidates the
-/// cache, so follow-up requests aren't still serving the stale catalog.
-pub(crate) fn refresh_in_background(state: AppState) {
-    use std::sync::atomic::Ordering;
-    if CATALOG_REFRESH_RUNNING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    tokio::spawn(async move {
-        let _ = load_inner(&state, true).await;
-        CATALOG_REFRESH_RUNNING.store(false, Ordering::Release);
-    });
-}
-
-async fn load_inner(state: &AppState, background: bool) -> Arc<Catalog> {
+/// The cache primitive's build closure: a full folder scan with per-file
+/// metadata extraction, kept off the async runtime's workers. Each book's
+/// file-derived metadata is extracted into its sidecar exactly once
+/// (@rules.bookorbit.book_metadata_extraction); later builds read the stored
+/// record and never parse the file.
+async fn build_catalog(state: AppState) -> Arc<Catalog> {
     let Ok(config) = state.config.lock().map(|config| config.clone()) else {
         return Arc::new(Catalog::default());
     };
-    let key = cache_key(&config);
-    if let Some(catalog) = cached_for(&key) {
-        return catalog;
-    }
-    if !background {
-        // Stale-while-revalidate: a catalog for this exact configuration that
-        // is past its TTL is returned immediately and rebuilt in the
-        // background, so a request never blocks on a cold full-library scan
-        // (@rules.harbinger.interactive_priority).
-        if let Some(stale) = stale_entry_for(&key) {
-            refresh_in_background(state.clone());
-            return stale;
-        }
-    }
-    let _guard = BUILD_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
-    if let Some(catalog) = cached_for(&key) {
-        return catalog;
-    }
     let config_dir = state
         .config_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let build_config = config.clone();
-    let catalog = tokio::task::spawn_blocking(move || Catalog::build(&build_config, &config_dir))
+    let storage = config.metadata_storage.clone();
+    let sync_state = state.clone();
+    let catalog = tokio::task::spawn_blocking(move || {
+        let catalog = Catalog::build(&config, &config_dir);
+        // Reconcile every book's two progress homes while this build-style
+        // pass is already off the async workers
+        // (@rules.harbinger.media_progress_portable).
+        for book in catalog.books.iter() {
+            let dir =
+                super::metadata::sidecar_dir_for(&config_dir, &storage, &book.path, &book.id);
+            crate::progress::sync_item(&sync_state, &dir, &book.key);
+        }
+        catalog
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "book catalog build task failed");
+        Catalog::default()
+    });
+    Arc::new(catalog)
+}
+
+pub(crate) async fn load_async_catalog(state: &AppState) -> Arc<Catalog> {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return Arc::new(Catalog::default());
+    };
+    let key = cache_key(&config);
+    let state = state.clone();
+    cache()
+        .load(key, move || {
+            let state = state.clone();
+            build_catalog(state)
+        })
         .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "book catalog build task failed");
-            Catalog::default()
-        });
-    let catalog = Arc::new(catalog);
-    if let Ok(mut cache) = CATALOG_CACHE.get_or_init(Default::default).lock() {
-        *cache = Some(CacheEntry {
-            key,
-            created: Instant::now(),
-            catalog: catalog.clone(),
-            stale: false,
-        });
-    }
-    catalog
 }
 
-fn stale_entry_for(key: &str) -> Option<Arc<Catalog>> {
-    let guard = CATALOG_CACHE.get_or_init(Default::default).lock().ok()?;
-    guard.as_ref().and_then(|entry| {
-        (entry.key == key && (entry.stale || entry.created.elapsed() >= CATALOG_TTL))
-            .then(|| entry.catalog.clone())
-    })
-}
-
-fn cached_for(key: &str) -> Option<Arc<Catalog>> {
-    let guard = CATALOG_CACHE.get_or_init(Default::default).lock().ok()?;
-    guard.as_ref().and_then(|entry| {
-        (entry.key == key && !entry.stale && entry.created.elapsed() < CATALOG_TTL)
-            .then(|| entry.catalog.clone())
-    })
+/// Rebuild the catalog off the request path so the next request hits a fresh
+/// cache; the primitive coalesces so at most one refresh runs at a time. Call
+/// this right after a user-initiated change (cover upload, match save, scan)
+/// invalidates the cache, so follow-up requests aren't still serving the stale
+/// catalog.
+pub(crate) fn refresh_in_background(state: AppState) {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return;
+    };
+    let key = cache_key(&config);
+    cache().refresh_in_background(key, move || {
+        let state = state.clone();
+        build_catalog(state)
+    });
 }
 
 fn cache_key(config: &Config) -> String {
@@ -295,39 +250,28 @@ fn cache_key(config: &Config) -> String {
 
 impl Catalog {
     pub(crate) fn cached(state: &AppState) -> Option<Arc<Self>> {
-        cached_catalog(state)
+        let config = state.config.lock().ok()?;
+        cache().fresh(&cache_key(&config))
     }
 
     /// Serve the built catalog for a request, waiting at most
-    /// `CATALOG_REQUEST_BUDGET` for one to be built. A cold build of a large
-    /// library takes tens of seconds, so the request must not wait it out:
-    /// after the budget the caller answers with a preparing grid and the build
-    /// continues in the background (@rules.harbinger.interactive_priority).
-    /// `None` means the grid should report the catalog as still warming.
+    /// `REQUEST_BUDGET` for one to be built. A cold build of a large library
+    /// takes tens of seconds, so the request must not wait it out: after the
+    /// budget the caller answers with a preparing grid and the build continues
+    /// in the background (@rules.harbinger.interactive_priority). `None` means
+    /// the grid should report the catalog as still warming.
     pub(crate) async fn cached_or_refresh(state: &AppState) -> Option<Arc<Self>> {
         let Ok(config) = state.config.lock().map(|config| config.clone()) else {
             return None;
         };
         let key = cache_key(&config);
-        if let Some(stale) = stale_entry_for(&key) {
-            refresh_in_background(state.clone());
-            return Some(stale);
-        }
-        if let Some(catalog) = cached_for(&key) {
-            return Some(catalog);
-        }
-        match tokio::time::timeout(
-            CATALOG_REQUEST_BUDGET,
-            load_async_catalog(state),
-        )
-        .await
-        {
-            Ok(catalog) => Some(catalog),
-            Err(_) => {
-                refresh_in_background(state.clone());
-                None
-            }
-        }
+        let state = state.clone();
+        cache()
+            .serve(key, move || {
+                let state = state.clone();
+                build_catalog(state)
+            })
+            .await
     }
 
     pub(crate) async fn load_async(state: &AppState) -> Arc<Self> {
@@ -459,6 +403,220 @@ fn collect_books(directory: &Path, output: &mut Vec<PathBuf>) {
     }
 }
 
+/// File-derived metadata for one ebook, extracted from the file exactly once
+/// and stored in the sidecar record (@rules.bookorbit.book_metadata_extraction).
+/// Later builds read the stored record and never parse the file.
+#[derive(Clone, Debug)]
+struct EmbeddedMetadata {
+    title: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
+    publisher: Option<String>,
+    isbn: Option<String>,
+    year: Option<String>,
+    series: Option<String>,
+    chapters: Vec<Chapter>,
+    error: Option<String>,
+}
+
+/// The result of one parse: the embedded metadata plus any cover extracted
+/// into the sidecar directory during it.
+struct ParsedBook {
+    embedded: EmbeddedMetadata,
+    cover: Option<PathBuf>,
+}
+
+/// Parse an ebook file into its embedded metadata, extracting an embedded
+/// cover into the sidecar directory when `extract_cover` is set. This is the
+/// expensive part of a build, and it runs at most once per file identity:
+/// the record it produces is the book's durable metadata store.
+fn parse_book_file(path: &Path, format: &str, sidecar: &Path, extract_cover: bool) -> ParsedBook {
+    let mobi_info = if super::mobi::is_mobi_family(format) {
+        super::mobi::read_info(path)
+    } else {
+        None
+    };
+    // Embedded file metadata is the highest-trust source; the mobi header is
+    // the fallback when the container parse does not provide a field.
+    let embedded_of = |title: Option<String>,
+                       authors: Option<String>,
+                       description: Option<String>,
+                       publisher: Option<String>| {
+        let non_empty = |value: Option<String>| value.filter(|text| !text.trim().is_empty());
+        (
+            non_empty(title).or_else(|| mobi_info.as_ref().and_then(|info| info.title.clone())),
+            non_empty(authors).or_else(|| mobi_info.as_ref().and_then(|info| info.author.clone())),
+            non_empty(description)
+                .or_else(|| mobi_info.as_ref().and_then(|info| info.description.clone())),
+            non_empty(publisher)
+                .or_else(|| mobi_info.as_ref().and_then(|info| info.publisher.clone())),
+        )
+    };
+    match super::mobi::open_book(path, format) {
+        Ok(document) => {
+            let metadata = document.metadata();
+            let (embedded_title, embedded_author, embedded_description, embedded_publisher) =
+                embedded_of(
+                    Some(metadata.title.clone()),
+                    metadata.creators.first().cloned(),
+                    metadata.description.clone(),
+                    metadata.publisher().map(str::to_owned),
+                );
+            let embedded_series = if format.eq_ignore_ascii_case("EPUB") {
+                super::reader::document_series(&document)
+            } else {
+                None
+            };
+            let chapters = document_chapters(&document, format);
+            let cover = if extract_cover {
+                extract_document_cover(&document, sidecar).or_else(|| {
+                    mobi_info
+                        .as_ref()
+                        .and_then(|info| info.cover.as_deref())
+                        .and_then(|bytes| store_cover(bytes, sidecar))
+                })
+            } else {
+                None
+            };
+            ParsedBook {
+                embedded: EmbeddedMetadata {
+                    title: embedded_title,
+                    author: embedded_author,
+                    description: embedded_description,
+                    publisher: embedded_publisher,
+                    isbn: mobi_info.as_ref().and_then(|info| info.isbn.clone()),
+                    year: mobi_info
+                        .as_ref()
+                        .and_then(|info| info.published_year.clone()),
+                    series: embedded_series,
+                    chapters,
+                    error: None,
+                },
+                cover,
+            }
+        }
+        Err(error) => {
+            let info = mobi_info.as_ref();
+            let cover = if extract_cover {
+                info.and_then(|info| info.cover.as_deref())
+                    .and_then(|bytes| store_cover(bytes, sidecar))
+            } else {
+                None
+            };
+            ParsedBook {
+                embedded: EmbeddedMetadata {
+                    title: info.and_then(|info| info.title.clone()),
+                    author: info.and_then(|info| info.author.clone()),
+                    description: info.and_then(|info| info.description.clone()),
+                    publisher: info.and_then(|info| info.publisher.clone()),
+                    isbn: info.and_then(|info| info.isbn.clone()),
+                    year: info.and_then(|info| info.published_year.clone()),
+                    series: None,
+                    chapters: Vec::new(),
+                    error: Some(error),
+                },
+                cover,
+            }
+        }
+    }
+}
+
+/// Persist the extracted record after a one-time parse. A legacy record
+/// (written by a match action before extraction existed) is merged, not
+/// replaced: chapters are added, match evidence is kept, and embedded fields
+/// follow the precedence rules — embedded metadata wins unless the stored
+/// match was manually confirmed (@rules.harbinger.embedded_metadata_first).
+fn write_extracted_record(
+    sidecar: &Path,
+    embedded: &EmbeddedMetadata,
+    stored: Option<&serde_json::Value>,
+    id: &str,
+    content_hash: &str,
+) {
+    let mut record = stored.cloned().unwrap_or_else(|| serde_json::json!({}));
+    let Some(object) = record.as_object_mut() else {
+        return;
+    };
+    let manual = object
+        .get("matchManual")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let overwrite = !manual;
+    let set = |object: &mut serde_json::Map<String, serde_json::Value>,
+              key: &str,
+              value: Option<serde_json::Value>,
+              overwrite: bool| {
+        let Some(value) = value else {
+            return;
+        };
+        let missing = object.get(key).map_or(true, |current| {
+            current.is_null()
+                || current
+                    .as_str()
+                    .is_some_and(|text| text.trim().is_empty())
+        });
+        if overwrite || missing {
+            object.insert(key.to_owned(), value);
+        }
+    };
+    set(object, "title", embedded.title.clone().map(|value| serde_json::json!(value)), overwrite);
+    set(
+        object,
+        "authors",
+        embedded
+            .author
+            .as_ref()
+            .map(|author| serde_json::json!([author])),
+        overwrite,
+    );
+    set(
+        object,
+        "description",
+        embedded.description.clone().map(|value| serde_json::json!(value)),
+        overwrite,
+    );
+    set(
+        object,
+        "publisher",
+        embedded.publisher.clone().map(|value| serde_json::json!(value)),
+        overwrite,
+    );
+    set(object, "isbn", embedded.isbn.clone().map(|value| serde_json::json!(value)), overwrite);
+    set(
+        object,
+        "publishedYear",
+        embedded.year.clone().map(|value| serde_json::json!(value)),
+        overwrite,
+    );
+    set(
+        object,
+        "series",
+        embedded.series.as_ref().map(|series| serde_json::json!([series])),
+        overwrite,
+    );
+    if let Some(error) = &embedded.error {
+        object.insert("error".to_owned(), serde_json::json!(error));
+    }
+    if let Ok(chapters) = serde_json::to_value(&embedded.chapters) {
+        object.insert("chapters".to_owned(), chapters);
+    }
+    object.insert("id".to_owned(), serde_json::json!(id));
+    object.insert("contentHash".to_owned(), serde_json::json!(content_hash));
+    let source = if manual {
+        "manual"
+    } else if object
+        .get("matchProvider")
+        .and_then(serde_json::Value::as_str)
+        .is_some()
+    {
+        "matched"
+    } else {
+        "extracted"
+    };
+    object.insert("source".to_owned(), serde_json::json!(source));
+    let _ = super::metadata::write(sidecar, &record);
+}
+
 fn load_book(
     library_index: usize,
     library_name: &str,
@@ -467,6 +625,20 @@ fn load_book(
     config_dir: &Path,
     storage: &str,
 ) -> Book {
+    // Identity is content-derived: the file is read to hash it, which is what
+    // locates the sidecar. A book with a stored record is never parsed
+    // (@rules.bookorbit.book_metadata_extraction).
+    let stat = std::fs::metadata(path).ok();
+    let modified = stat
+        .as_ref()
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let size = stat
+        .as_ref()
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
     let content_hash = file_content_hash(path).unwrap_or_else(|| fallback_content_hash(rel_path));
     let id = content_book_id(library_index, &content_hash);
     let sidecar = super::metadata::sidecar_dir_for(config_dir, storage, path, &id);
@@ -487,7 +659,6 @@ fn load_book(
     let ratings_count = super::metadata::count(stored.as_ref(), "ratingsCount");
     let provider = super::metadata::text(stored.as_ref(), "matchProvider");
     let provider_id = super::metadata::text(stored.as_ref(), "matchProviderId");
-    let matched_title = stored_title.clone();
     let manual_match = stored
         .as_ref()
         .and_then(|metadata| metadata.get("matchManual"))
@@ -498,23 +669,24 @@ fn load_book(
         .and_then(|metadata| metadata.get("coverKept"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    // Only match evidence marks a record as matched; an extracted record's
+    // title is file-derived, so unmatched books stay badge-free
+    // (@rules.bookorbit.book_match_source).
+    let source = super::metadata::text(stored.as_ref(), "source");
+    let is_matched = manual_match || provider.is_some() || source.as_deref() == Some("matched");
+    // The matched title is the provider's own title, which merge-mode
+    // matching keeps alongside an embedded display title; a record without
+    // the field falls back to its stored title.
+    let matched_title_field = super::metadata::text(stored.as_ref(), "matchedTitle");
+    let matched_title = is_matched
+        .then(|| matched_title_field.or_else(|| stored_title.clone()))
+        .flatten();
     let stored_isbn = super::metadata::text(stored.as_ref(), "isbn");
     let format = path
         .extension()
         .and_then(|extension| extension.to_str())
         .unwrap_or("ebook")
         .to_ascii_uppercase();
-    let metadata = std::fs::metadata(path).ok();
-    let modified = metadata
-        .as_ref()
-        .and_then(|metadata| metadata.modified().ok())
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
-    let size = metadata
-        .as_ref()
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
     let key = id.clone();
     let fallback_title = stored_title.clone().unwrap_or_else(|| {
         path.file_stem()
@@ -525,7 +697,7 @@ fn load_book(
     let mut book = Book {
         id: id.clone(),
         key,
-        content_hash,
+        content_hash: content_hash.clone(),
         library_index,
         library_name: library_name.to_owned(),
         rel_path: rel_path.to_owned(),
@@ -561,141 +733,84 @@ fn load_book(
         cover_modified: 0,
         error: None,
     };
-    if is_readable_format(&format) {
-        let mobi_info = if super::mobi::is_mobi_family(&format) {
-            super::mobi::read_info(path)
-        } else {
-            None
-        };
-        match super::mobi::open_book(path, &format) {
-            Ok(document) => {
-                let metadata = document.metadata();
-                let embedded_title = Some(metadata.title.clone())
-                    .filter(|title| !title.trim().is_empty())
-                    .or_else(|| mobi_info.as_ref().and_then(|info| info.title.clone()));
-                let embedded_author = metadata
-                    .creators
-                    .first()
-                    .cloned()
-                    .filter(|author| !author.trim().is_empty())
-                    .or_else(|| mobi_info.as_ref().and_then(|info| info.author.clone()));
-                let embedded_description = metadata
-                    .description
-                    .clone()
-                    .filter(|description| !description.trim().is_empty())
-                    .or_else(|| mobi_info.as_ref().and_then(|info| info.description.clone()));
-                let embedded_publisher = metadata
-                    .publisher()
-                    .map(str::to_owned)
-                    .filter(|publisher| !publisher.trim().is_empty())
-                    .or_else(|| mobi_info.as_ref().and_then(|info| info.publisher.clone()));
-                let embedded_isbn = mobi_info.as_ref().and_then(|info| info.isbn.clone());
-                let embedded_year = mobi_info
-                    .as_ref()
-                    .and_then(|info| info.published_year.clone());
-                // Embedded file metadata is the highest-trust source. A match the
-                // user explicitly confirmed may override it; discovered metadata
-                // only fills fields the file does not provide.
-                book.title = if manual_match {
-                    stored_title.or(embedded_title)
-                } else {
-                    embedded_title.or(stored_title)
-                }
-                .unwrap_or(fallback_title);
-                book.author = if manual_match {
-                    stored_author.or(embedded_author)
-                } else {
-                    embedded_author.or(stored_author)
-                };
-                book.description = if manual_match {
-                    description.or(embedded_description)
-                } else {
-                    embedded_description.or(description)
-                };
-                book.publisher = if manual_match {
-                    publisher.or(embedded_publisher)
-                } else {
-                    embedded_publisher.or(publisher)
-                };
-                book.isbn = if manual_match {
-                    stored_isbn.clone().or(embedded_isbn)
-                } else {
-                    embedded_isbn.or_else(|| stored_isbn.clone())
-                };
-                let stored_year = book.published_year.take();
-                book.published_year = if manual_match {
-                    stored_year.or(embedded_year)
-                } else {
-                    embedded_year.or(stored_year)
-                };
-                book.chapters = document_chapters(&document, &format);
-                let embedded_series = if format.eq_ignore_ascii_case("EPUB") {
-                    super::reader::document_series(&document)
-                } else {
-                    None
-                };
-                let title_series = series_with_index_from_title(&book.title);
-                book.series = merge_series(
-                    embedded_series,
-                    stored_series,
-                    filename_series.or(title_series),
-                );
-                book.cover_path = book
-                    .cover_path
-                    .take()
-                    .or_else(|| extract_document_cover(&document, &sidecar))
-                    .or_else(|| {
-                        mobi_info
-                            .as_ref()
-                            .and_then(|info| info.cover.as_deref())
-                            .and_then(|bytes| store_cover(bytes, &sidecar))
-                    });
-            }
-            Err(error) => {
-                if let Some(info) = &mobi_info {
-                    book.title = if manual_match {
-                        stored_title.clone().or_else(|| info.title.clone())
-                    } else {
-                        info.title.clone().or_else(|| stored_title.clone())
-                    }
-                    .unwrap_or(fallback_title);
-                    book.author = if manual_match {
-                        stored_author.clone().or_else(|| info.author.clone())
-                    } else {
-                        info.author.clone().or_else(|| stored_author.clone())
-                    };
-                    book.description = if manual_match {
-                        description.clone().or_else(|| info.description.clone())
-                    } else {
-                        info.description.clone().or_else(|| description.clone())
-                    };
-                    book.publisher = if manual_match {
-                        publisher.clone().or_else(|| info.publisher.clone())
-                    } else {
-                        info.publisher.clone().or_else(|| publisher.clone())
-                    };
-                    book.isbn = if manual_match {
-                        stored_isbn.clone().or_else(|| info.isbn.clone())
-                    } else {
-                        info.isbn.clone().or_else(|| stored_isbn.clone())
-                    };
-                    let stored_year = book.published_year.take();
-                    book.published_year = if manual_match {
-                        stored_year.or_else(|| info.published_year.clone())
-                    } else {
-                        info.published_year.clone().or(stored_year)
-                    };
-                    book.cover_path = book.cover_path.take().or_else(|| {
-                        info.cover
-                            .as_deref()
-                            .and_then(|bytes| store_cover(bytes, &sidecar))
-                    });
-                }
-                book.error = Some(error);
-            }
-        }
-    } else {
+    if !is_readable_format(&format) {
         book.error = Some("This format is not supported yet.".to_owned());
+    } else if let Some(record) = stored
+        .as_ref()
+        .filter(|record| record.get("chapters").is_some())
+    {
+        // The stored record is the single source of truth: the catalog reads
+        // it and never opens the book file beyond the identity hash.
+        book.title = stored_title.unwrap_or(fallback_title);
+        book.author = stored_author;
+        book.description = description;
+        book.publisher = publisher;
+        book.isbn = stored_isbn;
+        book.chapters = serde_json::from_value(
+            record.get("chapters").cloned().unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        let title_series = series_with_index_from_title(&book.title);
+        book.series = merge_series(None, stored_series, filename_series.or(title_series));
+        book.error = super::metadata::text(Some(record), "error");
+    } else {
+        // First build, or a legacy record written before extraction existed:
+        // parse once, extract the cover and embedded metadata, and persist
+        // the record so no later build parses this file again
+        // (@rules.bookorbit.book_metadata_extraction).
+        let parsed = parse_book_file(path, &format, &sidecar, book.cover_path.is_none());
+        write_extracted_record(
+            &sidecar,
+            &parsed.embedded,
+            stored.as_ref(),
+            &id,
+            &content_hash,
+        );
+        let embedded = &parsed.embedded;
+        // Embedded file metadata is the highest-trust source. A match the
+        // user explicitly confirmed may override it; discovered metadata
+        // only fills fields the file does not provide.
+        book.title = if manual_match {
+            stored_title.or_else(|| embedded.title.clone())
+        } else {
+            embedded.title.clone().or(stored_title)
+        }
+        .unwrap_or(fallback_title);
+        book.author = if manual_match {
+            stored_author.or_else(|| embedded.author.clone())
+        } else {
+            embedded.author.clone().or(stored_author)
+        };
+        book.description = if manual_match {
+            description.or_else(|| embedded.description.clone())
+        } else {
+            embedded.description.clone().or(description)
+        };
+        book.publisher = if manual_match {
+            publisher.or_else(|| embedded.publisher.clone())
+        } else {
+            embedded.publisher.clone().or(publisher)
+        };
+        book.isbn = if manual_match {
+            stored_isbn.or_else(|| embedded.isbn.clone())
+        } else {
+            embedded.isbn.clone().or_else(|| stored_isbn)
+        };
+        let stored_year = book.published_year.take();
+        book.published_year = if manual_match {
+            stored_year.or_else(|| embedded.year.clone())
+        } else {
+            embedded.year.clone().or(stored_year)
+        };
+        book.chapters = embedded.chapters.clone();
+        let title_series = series_with_index_from_title(&book.title);
+        book.series = merge_series(
+            embedded.series.clone(),
+            stored_series,
+            filename_series.or(title_series),
+        );
+        book.cover_path = book.cover_path.take().or(parsed.cover);
+        book.error = embedded.error.clone();
     }
     book.cover_modified = cover_version(book.cover_path.as_ref());
     book

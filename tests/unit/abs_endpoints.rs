@@ -109,6 +109,10 @@ fn fixture() -> Fixture {
              hidden_from_continue INTEGER NOT NULL DEFAULT 0,
              updated_at INTEGER NOT NULL,
              finished_at INTEGER,
+             chapter INTEGER,
+             char_offset INTEGER,
+             offset_ratio REAL,
+             percent REAL,
              PRIMARY KEY (user_id, media_key)
          );
          CREATE TABLE abs_collections (

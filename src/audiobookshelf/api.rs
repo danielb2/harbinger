@@ -2037,37 +2037,29 @@ fn save_progress(
         None
     };
     let updated = now_seconds();
-    {
+    let existing = {
         let db = state
             .db
             .lock()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        db.execute(
-            "INSERT INTO watch_progress
-                (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CASE WHEN ?5 THEN ?7 ELSE NULL END)
-             ON CONFLICT(user_id, media_key) DO UPDATE SET
-                position_ms = excluded.position_ms,
-                duration_ms = COALESCE(excluded.duration_ms, watch_progress.duration_ms),
-                finished_at = CASE
-                    WHEN excluded.watched = 1 THEN COALESCE(watch_progress.finished_at, excluded.updated_at)
-                    ELSE NULL
-                END,
-                watched = excluded.watched,
-                hidden_from_continue = excluded.hidden_from_continue,
-                updated_at = excluded.updated_at",
-            params![
-                user_id,
-                item.id,
-                position_ms,
-                duration_ms,
-                finished,
-                hidden,
-                updated
-            ],
-        )
+        crate::progress::index_get(&db, user_id, &item.id).unwrap_or_default()
+    };
+    // The shared save writes the sidecar record first (the durable home),
+    // then the index row (@rules.harbinger.media_progress_portable). The
+    // duration keeps its known value when the client reports none, exactly
+    // as the old upsert's COALESCE did.
+    let progress = crate::progress::ItemProgress {
+        position_ms,
+        duration_ms: duration_ms.or(existing.duration_ms),
+        watched: finished,
+        hidden_from_continue: hidden,
+        finished_at: finished.then(|| existing.finished_at.unwrap_or(updated)),
+        updated_at: updated,
+        ..Default::default()
+    };
+    let dir = crate::audiobookshelf::catalog::item_sidecar_dir(state, 0, item);
+    crate::progress::save(state, &dir, user_id, &item.id, &progress)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
     Ok(media_progress_json(
         user_id,
         item,

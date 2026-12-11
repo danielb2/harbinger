@@ -21,8 +21,10 @@ pub(crate) async fn match_library(
     let mut matched_count = 0usize;
     let books = catalog.for_library(library_index).collect::<Vec<_>>();
     // Pre-filter from the catalog (it already carries the sidecar's stored
-    // title/provider): already-matched books and recently attempted failures
-    // need no work. The "Matching books" phase is started — and the progress
+    // provider): books already matched with a provider and recently attempted
+    // failures need no work. Extracted records are still eligible; the fresh
+    // sidecar read below suppresses books whose record already carries a
+    // match. The "Matching books" phase is started — and the progress
     // bar sized — only for the books that will actually be matched, so a
     // fully matched library finishes this phase instantly instead of looking
     // like it is re-scanning (and re-matching) every book.
@@ -30,7 +32,7 @@ pub(crate) async fn match_library(
         .iter()
         .copied()
         .filter(|book| book.error.is_none())
-        .filter(|book| book.matched_title.is_none() && book.provider.is_none())
+        .filter(|book| book.provider.is_none())
         .filter(|book| {
             manual || !metadata::recently_attempted(&metadata::sidecar_dir(state, book))
         })
@@ -51,12 +53,20 @@ pub(crate) async fn match_library(
         // A fresh sidecar read guards against a concurrent manual match that
         // landed after this scan's catalog snapshot.
         let stored = metadata::read(&dir);
+        // Only a stored *match* suppresses automatic matching; an extracted
+        // record is still eligible, and automatic matching never overwrites
+        // stored or user-chosen metadata
+        // (@rules.bookorbit.automatic_book_matching).
         if stored.as_ref().is_some_and(|metadata| {
             metadata
-                .get("title")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|title| !title.trim().is_empty())
-                || metadata.get("matchProvider").is_some()
+                .get("matchManual")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                || metadata
+                    .get("matchProvider")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+                || metadata.get("source").and_then(serde_json::Value::as_str) == Some("matched")
         }) {
             continue;
         }
@@ -70,6 +80,7 @@ pub(crate) async fn match_library(
                     &client,
                     book.cover_path.is_none(),
                     false,
+                    true,
                 )
                 .await
                 {
@@ -150,7 +161,9 @@ pub(crate) async fn rematch_library(
         let matched = match_book_with(&client, book, provider).await;
         match matched {
             Some(matched) => {
-                if metadata::persist_match(state, book, &matched, &client, true, false).await {
+                if metadata::persist_match(state, book, &matched, &client, true, false, false)
+                    .await
+                {
                     matched_count += 1;
                     metadata::record_attempt(&dir);
                     tracing::info!(tag = "match",

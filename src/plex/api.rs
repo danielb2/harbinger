@@ -2186,16 +2186,30 @@ pub(crate) fn plex_timeline(
     let watched =
         duration.is_some_and(|duration| plex_scrobble_threshold_reached(position, duration));
     let stored_position = if watched { 0 } else { position };
-    let Ok(connection) = state.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let Some(media) = find_media(state, &media_id) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    if connection.execute(
-        "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = excluded.position_ms, duration_ms = COALESCE(excluded.duration_ms, watch_progress.duration_ms), watched = excluded.watched, hidden_from_continue = 0, updated_at = excluded.updated_at",
-        (USER_ID, path, stored_position, duration, watched, updated_at),
-    ).is_err() {
+    let existing = {
+        let Ok(db) = state.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        crate::progress::index_get(&db, USER_ID, &path).unwrap_or_default()
+    };
+    // The shared save writes the sidecar record first (the durable home),
+    // then the index row (@rules.harbinger.media_progress_portable). The
+    // timeline never touched finished_at, so it stays as it was.
+    let progress = crate::progress::ItemProgress {
+        position_ms: stored_position,
+        duration_ms: duration.or(existing.duration_ms),
+        watched,
+        finished_at: existing.finished_at,
+        updated_at,
+        ..Default::default()
+    };
+    let dir = crate::harbinger::api::video_progress_dir(state, &media.path, &path);
+    if crate::progress::save(state, &dir, USER_ID, &path, &progress).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    drop(connection);
     if let Some(playback_state) = query.playback_state.as_deref() {
         if let Some(event) = plex_playback_webhook_event(state, &media_id, playback_state, &headers)
         {
@@ -2244,31 +2258,28 @@ pub(crate) fn plex_scrobble(
         return StatusCode::NOT_FOUND.into_response();
     };
     let updated_at = crate::clock::now_seconds();
-    let Ok(connection) = state.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let existing = {
+        let Ok(db) = state.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        crate::progress::index_get(&db, USER_ID, &path).unwrap_or_default()
     };
-    let (position, duration, was_watched) = connection
-        .query_row(
-            "SELECT position_ms, duration_ms, watched FROM watch_progress WHERE user_id = ?1 AND media_key = ?2",
-            (USER_ID, &path),
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, bool>(2)?)),
-        )
-        .unwrap_or((0, None, false));
-    let result = if watched {
-        connection.execute(
-            "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES (?1, ?2, 0, NULL, 1, 0, ?3) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = 0, watched = 1, hidden_from_continue = 0, updated_at = excluded.updated_at",
-            (USER_ID, path, updated_at),
-        )
-    } else {
-        connection.execute(
-            "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES (?1, ?2, 0, NULL, 0, 0, ?3) ON CONFLICT(user_id, media_key) DO UPDATE SET position_ms = 0, watched = 0, hidden_from_continue = 0, updated_at = excluded.updated_at",
-            (USER_ID, path, updated_at),
-        )
+    let (position, duration, was_watched) =
+        (existing.position_ms, existing.duration_ms, existing.watched);
+    let Some(media) = find_media(state, &media_id) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    if result.is_err() {
+    let dir = crate::harbinger::api::video_progress_dir(state, &media.path, &path);
+    // Marking watched or unwatched resets the position; the duration keeps
+    // its stored value, exactly as the old upsert did.
+    let mut progress = existing;
+    progress.position_ms = 0;
+    progress.watched = watched;
+    progress.hidden_from_continue = false;
+    progress.updated_at = updated_at;
+    if crate::progress::save(state, &dir, USER_ID, &path, &progress).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    drop(connection);
     if watched {
         if !was_watched && plex_scrobble_webhook_once(state, &media_id, &headers) {
             spawn_plex_webhook_delivery(
@@ -2301,16 +2312,24 @@ pub(crate) async fn plex_remove_from_continue_watching(
         return StatusCode::NOT_FOUND.into_response();
     };
     let updated_at = crate::clock::now_seconds();
-    let Ok(connection) = state.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let Some(media) = find_media(&state, &media_id) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    match connection.execute(
-        "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES (?1, ?2, 0, NULL, 0, 1, ?3) ON CONFLICT(user_id, media_key) DO UPDATE SET hidden_from_continue = 1, updated_at = excluded.updated_at",
-        (USER_ID, path, updated_at),
-    ) {
-        Ok(_) => StatusCode::OK.into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let dir = crate::harbinger::api::video_progress_dir(&state, &media.path, &path);
+    let existing = {
+        let Ok(db) = state.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        crate::progress::index_get(&db, USER_ID, &path).unwrap_or_default()
+    };
+    // Hiding keeps the saved position; only the flag and stamp change.
+    let mut progress = existing;
+    progress.hidden_from_continue = true;
+    progress.updated_at = updated_at;
+    if crate::progress::save(&state, &dir, USER_ID, &path, &progress).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    StatusCode::OK.into_response()
 }
 
 pub(crate) fn plex_photo_source(source: &str) -> Option<(String, &'static str)> {
