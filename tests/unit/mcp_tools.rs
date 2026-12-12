@@ -468,19 +468,67 @@ fn trace_ring_is_bounded_and_filters() {
 
 #[test]
 fn in_flight_requests_are_visible_until_they_answer() {
-    traces::start(9_001, "hb", "GET", "/api/web/home");
-    traces::start(9_002, "plex", "POST", "/library/metadata/1");
+    traces::start(
+        9_001,
+        "hb",
+        "GET",
+        "/api/web/home",
+        None,
+        "127.0.0.1",
+        None,
+    );
+    traces::start(
+        9_002,
+        "plex",
+        "POST",
+        "/library/metadata/1",
+        Some("section=1"),
+        "10.0.0.5",
+        Some("Plex/1.0"),
+    );
     let pending = traces::in_flight();
     assert!(pending.iter().any(|trace| trace.id == 9_001));
     assert!(pending.iter().any(|trace| trace.id == 9_002));
     // Slowest first: a stalled request sorts above a fresh one.
     assert!(pending[0].elapsed_ms >= pending[pending.len() - 1].elapsed_ms);
+    // The captured context travels with the in-flight entry so a stall report
+    // is self-contained even after the text log ring has rolled over it.
+    let plex = pending.iter().find(|trace| trace.id == 9_002).unwrap();
+    assert_eq!(plex.query.as_deref(), Some("section=1"));
+    assert_eq!(plex.remote_ip, "10.0.0.5");
+    assert_eq!(plex.user_agent.as_deref(), Some("Plex/1.0"));
+    let hb = pending.iter().find(|trace| trace.id == 9_001).unwrap();
+    assert_eq!(hb.query, None);
+    assert_eq!(hb.remote_ip, "127.0.0.1");
+    assert_eq!(hb.user_agent, None);
 
     traces::finish(9_001);
     traces::finish(9_002);
     let pending = traces::in_flight();
     assert!(!pending.iter().any(|trace| trace.id == 9_001));
     assert!(!pending.iter().any(|trace| trace.id == 9_002));
+}
+
+#[test]
+fn stalled_isolates_in_flight_requests_past_a_threshold() {
+    traces::start(
+        9_200,
+        "hb",
+        "GET",
+        "/api/web/library",
+        Some("library=3&sort=title"),
+        "127.0.0.1",
+        None,
+    );
+    // A zero threshold treats every pending request as stalled ...
+    let all = traces::stalled(0);
+    assert!(all.iter().any(|trace| trace.id == 9_200));
+    // ... and an unreachable threshold treats nothing as stalled. The filter is
+    // purely on elapsed time, so a request only crosses the stall threshold
+    // once it has genuinely been in flight that long.
+    let none = traces::stalled(u128::MAX);
+    assert!(!none.iter().any(|trace| trace.id == 9_200));
+    traces::finish(9_200);
 }
 
 #[test]

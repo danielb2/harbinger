@@ -1365,6 +1365,10 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         });
     });
     let metrics_task = tokio::spawn(metrics::run_sampler(state.metrics.clone()));
+    // Background watchdog: logs any request still in flight past the stall
+    // threshold so a wedged request is captured in the act with full context.
+    let stall_watchdog_state = state.clone();
+    let stall_watchdog_task = tokio::spawn(run_stall_watchdog(stall_watchdog_state));
     let remux_cleanup_state = state.clone();
     let remux_cleanup_task = tokio::spawn(async move {
         loop {
@@ -1624,6 +1628,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     inventory_scan_task.abort();
     catalog_prewarm_task.abort();
     metrics_task.abort();
+    stall_watchdog_task.abort();
     remux_cleanup_task.abort();
     Ok(outcome)
 }
@@ -1766,7 +1771,15 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
     // The in-flight map makes a hung request visible while it is hung: a
     // request that never answers records no trace, so without this a stall
     // behind a lock looks like silence.
-    crate::mcp::traces::start(request_id, tag, method.as_str(), path.as_str());
+    crate::mcp::traces::start(
+        request_id,
+        tag,
+        method.as_str(),
+        path.as_str(),
+        query.as_deref(),
+        &remote_ip,
+        user_agent.as_deref(),
+    );
     let started = Instant::now();
     let response = next.run(request).await;
     crate::mcp::traces::finish(request_id);
@@ -1830,6 +1843,54 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
         }
     }
     response
+}
+
+/// A request still in flight after this long is anomalous: every served
+/// request answers in well under a second, so one still in flight here is
+/// wedged. The cold-start grid hang that motivated this hook ran 800+ seconds
+/// with the server otherwise idle and no response ever recorded. A background
+/// watchdog logs the first time each such request is seen, with its full
+/// context and what else the server is doing, so a stall is captured in the
+/// act instead of leaving no trace (@rules.harbinger.interactive_priority:
+/// this is the evidence trail for a request that was never allowed to wait on
+/// a scan, and for the orphan that still escaped it).
+const STALL_THRESHOLD: Duration = Duration::from_secs(15);
+const STALL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// Safety valve: each wedged request is reported once, so this only grows on
+/// a genuine stall. Cleared past the cap rather than bounding memory forever.
+const STALL_REPORTED_CAP: usize = 1000;
+
+async fn run_stall_watchdog(state: AppState) {
+    let mut reported = std::collections::HashSet::new();
+    loop {
+        tokio::time::sleep(STALL_CHECK_INTERVAL).await;
+        let in_flight = crate::mcp::traces::in_flight();
+        let stalled = crate::mcp::traces::stalled(STALL_THRESHOLD.as_millis());
+        for trace in &stalled {
+            if !reported.insert(trace.id) {
+                continue;
+            }
+            let snapshot = state.metrics.snapshot();
+            warn!(
+                tag = "stall",
+                event = "request_stalled",
+                id = trace.id,
+                surface = %trace.surface,
+                method = %trace.method,
+                path = %trace.path,
+                elapsed_ms = u64::try_from(trace.elapsed_ms).unwrap_or(u64::MAX),
+                query = ?trace.query,
+                remote_ip = %trace.remote_ip,
+                user_agent = ?trace.user_agent,
+                in_flight = %serde_json::to_string(&in_flight).unwrap_or_default(),
+                scans = %serde_json::to_string(&snapshot.scans).unwrap_or_default(),
+                activities = %serde_json::to_string(&snapshot.activities).unwrap_or_default(),
+            );
+        }
+        if reported.len() > STALL_REPORTED_CAP {
+            reported.clear();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
