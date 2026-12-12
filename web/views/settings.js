@@ -21,6 +21,10 @@ const ICONS = {
   chevron: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 6l6 6-6 6"/></svg>',
   folder: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>',
   gear: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"/></svg>',
+  terminal: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>',
+  key: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"/></svg>',
+  shield: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"/></svg>',
+  book: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"/></svg>',
 };
 
 // ---------------------------------------------------------------------------
@@ -327,10 +331,19 @@ function bindScanMenuOutsideClick() {
 
 /** Quick-jump pills in the page header scroll to their section. */
 function wireJumpPills(stack) {
-  stack.querySelectorAll(".settings-jump-pill").forEach((pill) => {
+  const pills = stack.querySelectorAll(".settings-jump-pill");
+  pills.forEach((pill) => {
     pill.addEventListener("click", (event) => {
       event.preventDefault();
+      pills.forEach((p) => {
+        const active = p === pill;
+        p.classList.toggle("is-active", active);
+        if (active) p.setAttribute("aria-current", "true");
+        else p.removeAttribute("aria-current");
+      });
       const target = stack.querySelector(`#${pill.dataset.jump}`) || document.getElementById(pill.dataset.jump);
+      const accordion = target?.tagName === "DETAILS" ? target : target?.querySelector?.("details.hb-accordion");
+      if (accordion) accordion.open = true;
       target?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   });
@@ -1845,12 +1858,19 @@ window.__harbingerRegisterView(
 const MCP_STATUS_URL = "/api/web/mcp";
 
 function integrationsTab() {
-  const section = document.createElement("section");
-  section.className = "settings-card integrations-panel";
+  const section = document.createElement("div");
+  // buildTab already wraps every non-general tab in a #settings-stack grid;
+  // this element only carries the panel hook and its own id.
+  section.className = "integrations-panel";
   section.id = "integrations-panel";
   section.setAttribute("aria-labelledby", "integrations-heading");
   section.innerHTML = `
-    <div class="section-heading"><div><h2 id="integrations-heading">Integrations</h2><p class="section-description">Model Context Protocol access for AI clients. Tokens are named, scoped, and revocable; every tool call is audited.</p></div></div>
+    <header class="settings-page-header" id="integrations-page-header">
+      <div class="settings-page-heading" id="integrations-page-heading">
+        <h1 class="settings-page-title" id="integrations-heading">Integrations</h1>
+        <p class="settings-page-subtitle" id="integrations-subtitle">Model Context Protocol access for AI clients and the OPDS book catalog. Tokens are named, scoped, and revocable; every tool call is audited.</p>
+      </div>
+    </header>
     <p class="empty-note" id="integrations-loading">Loading MCP settings…</p>`;
   wireIntegrationsTab(section);
   return section;
@@ -1859,17 +1879,25 @@ function integrationsTab() {
 async function wireIntegrationsTab(section) {
   const status = section.querySelector("#integrations-loading");
   let json;
+  let opdsStatus = null;
+  let audit = { actions: [] };
+  let pendingConfirmations = [];
   try {
-    const response = await fetch(MCP_STATUS_URL, {
-      cache: "no-store",
-      credentials: "same-origin",
-    });
-    if (response.status === 401) {
+    const [mcpResp, opdsResp, auditResp, confResp] = await Promise.all([
+      fetch(MCP_STATUS_URL, { cache: "no-store", credentials: "same-origin" }),
+      fetch("/api/web/opds", { cache: "no-store", credentials: "same-origin" }).catch(() => null),
+      fetch("/api/web/mcp/audit?limit=20", { cache: "no-store", credentials: "same-origin" }).catch(() => null),
+      fetch("/api/web/mcp/confirmations", { cache: "no-store", credentials: "same-origin" }).catch(() => null),
+    ]);
+    if (mcpResp.status === 401) {
       window.location.assign("/auth");
       return;
     }
-    if (!response.ok) throw new Error(`Request failed (${response.status}).`);
-    json = await response.json();
+    if (!mcpResp.ok) throw new Error(`Request failed (${mcpResp.status}).`);
+    json = await mcpResp.json();
+    if (opdsResp?.ok) opdsStatus = await opdsResp.json().catch(() => null);
+    if (auditResp?.ok) audit = await auditResp.json().catch(() => ({ actions: [] }));
+    if (confResp?.ok) pendingConfirmations = ((await confResp.json().catch(() => ({}))).confirmations) || [];
   } catch (error) {
     status.textContent = `Could not load MCP settings: ${error.message}`;
     status.className = "flash-error";
@@ -1878,58 +1906,134 @@ async function wireIntegrationsTab(section) {
   }
 
   const endpoint = `${location.origin}/mcp`;
+  const opdsEndpoint = `${location.origin}/opds`;
+  const opdsIsEnabled = Boolean(opdsStatus?.enabled);
   const tokens = json.tokens || [];
+  const activeTokens = tokens.filter((t) => !t.revoked).length;
   const rows = mcpTokenRows(tokens);
+  const auditActions = audit.actions || [];
+  const auditSummary = `${pendingConfirmations.length} pending · ${auditActions.length} recent ${auditActions.length === 1 ? "call" : "calls"}`;
 
   section.innerHTML = `
-    <div class="section-heading">
-      <div><h2 id="integrations-heading">Integrations</h2><p class="section-description">Model Context Protocol access for AI clients. Tokens are named, scoped, and revocable; every tool call is audited.</p></div>
-      <span class="hb-badge hb-badge-status ${json.enabled ? "is-connected" : ""}" id="mcp-enabled-badge"><span class="hb-badge-dot" id="mcp-enabled-badge-dot"></span><span id="mcp-enabled-badge-text">${json.enabled ? "Enabled" : "Disabled"}</span></span>
-    </div>
-    <div class="hb-field-row" id="mcp-endpoint-row">
-      <label class="field" id="mcp-endpoint-field"><span>Endpoint</span><input id="mcp-endpoint" type="text" readonly value="${esc(endpoint)}"></label>
-      <label class="hb-checkbox" id="mcp-enabled-field"><input type="checkbox" id="mcp-enabled" ${json.enabled ? "checked" : ""}><span id="mcp-enabled-label">MCP endpoint is enabled</span></label>
-    </div>
-    <p class="note" id="mcp-endpoint-note">Point an MCP client at this Streamable HTTP endpoint and send the token as <code>Authorization: Bearer</code>. Clients that only speak stdio can bridge it with <code>mcp-remote</code>.</p>
-    <div class="hb-form-divider" id="mcp-tokens-divider"></div>
-    <h4 id="mcp-tokens-heading">Tokens</h4>
-    <table id="mcp-tokens-table" aria-labelledby="mcp-tokens-heading">
-      <thead><tr><th>Name</th><th>Scope</th><th>State</th><th>Last used</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
-      <tbody id="mcp-tokens-body">${rows}</tbody>
-    </table>
-    <form class="hb-field-row" id="mcp-token-form" data-spa-native>
-      <label class="field" id="mcp-token-name-field"><span>Name</span><input id="mcp-token-name" name="name" type="text" maxlength="64" required autocomplete="off"></label>
-      <label class="field" id="mcp-token-scope-field"><span>Scope</span><select id="mcp-token-scope" name="scope"><option value="read">read — inspect and diagnose</option><option value="manage">manage — scans, matches, watch state</option><option value="admin">admin — change the server log level</option></select></label>
-      <button type="submit" class="settings-primary-button" id="mcp-token-submit">Create token</button>
-    </form>
-    <div class="mcp-token-reveal" id="mcp-token-reveal" role="status" hidden>
-      <p class="note" id="mcp-token-reveal-note">This token is shown once and cannot be recovered. Select it and copy it now.</p>
-      <input class="mcp-token-value" id="mcp-token-value" type="text" readonly spellcheck="false" aria-label="New MCP token">
-      <div class="action-row">
-        <button type="button" class="settings-primary-button" id="mcp-token-copy">Copy token</button>
-        <button type="button" class="button-secondary" id="mcp-token-done">Done</button>
+    <header class="settings-page-header" id="integrations-page-header">
+      <div class="settings-page-heading" id="integrations-page-heading">
+        <h1 class="settings-page-title" id="integrations-heading">Integrations</h1>
+        <p class="settings-page-subtitle" id="integrations-subtitle">Model Context Protocol access for AI clients and the OPDS book catalog. Tokens are named, scoped, and revocable; every tool call is audited.</p>
       </div>
+      <nav class="settings-jump-pills" id="integrations-jump-pills" aria-label="Integrations sections">
+        <a href="#mcp-group-section" class="settings-jump-pill is-active" id="integrations-jump-mcp" data-jump="mcp-group-section" aria-current="true">Model Context Protocol <span class="settings-jump-count" id="integrations-tab-token-count">${tokens.length}</span></a>
+        <a href="#mcp-activity-accordion" class="settings-jump-pill" id="integrations-jump-activity" data-jump="mcp-activity-accordion">Audit &amp; Approvals</a>
+        <a href="#opds-group-section" class="settings-jump-pill" id="integrations-jump-opds" data-jump="opds-group-section">OPDS Catalog</a>
+      </nav>
+    </header>
+    <div id="mcp-group-section" data-section="mcp">
+      <div class="settings-group-label" id="mcp-group-label">Model Context Protocol (MCP)</div>
+      <details id="mcp-endpoint-accordion" class="hb-accordion" open>
+        <summary class="hb-accordion-summary" id="mcp-endpoint-summary">
+          <span class="hb-accordion-icon hb-accordion-icon-sky" id="mcp-endpoint-summary-icon" aria-hidden="true">${ICONS.terminal}</span>
+          <span class="hb-accordion-copy" id="mcp-endpoint-summary-copy">
+            <span class="hb-accordion-title-row" id="mcp-endpoint-title-row">
+              <span class="hb-accordion-title" id="mcp-endpoint-heading">MCP Server Endpoint</span>
+              <span class="hb-badge hb-badge-status ${json.enabled ? "is-connected" : ""}" id="mcp-enabled-badge"><span class="hb-badge-dot" id="mcp-enabled-badge-dot"></span><span id="mcp-enabled-badge-text">${json.enabled ? "Enabled" : "Disabled"}</span></span>
+              <span class="hb-mono hb-accordion-summary-value" id="mcp-endpoint-summary-url">${esc(endpoint)}</span>
+            </span>
+            <small class="hb-accordion-subtitle" id="mcp-endpoint-subtitle">Streamable HTTP endpoint for AI agents and MCP-compatible tools.</small>
+          </span>
+          <span class="hb-chevron" id="mcp-endpoint-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="mcp-endpoint-body">
+          <div class="hb-field-row" id="mcp-endpoint-row">
+            <label class="field" id="mcp-endpoint-field"><span>Endpoint</span><input id="mcp-endpoint" type="text" readonly value="${esc(endpoint)}"></label>
+            <label class="hb-checkbox" id="mcp-enabled-field"><input type="checkbox" id="mcp-enabled" ${json.enabled ? "checked" : ""}><span id="mcp-enabled-label">MCP endpoint is enabled</span></label>
+          </div>
+          <p class="settings-note" id="mcp-endpoint-note">Point an MCP client at this Streamable HTTP endpoint and send the token as <code>Authorization: Bearer</code>. Clients that only speak stdio can bridge it with <code>mcp-remote</code>.</p>
+        </div>
+      </details>
+      <details id="mcp-tokens-accordion" class="hb-accordion" open>
+        <summary class="hb-accordion-summary" id="mcp-tokens-summary">
+          <span class="hb-accordion-icon hb-accordion-icon-amber" id="mcp-tokens-summary-icon" aria-hidden="true">${ICONS.key}</span>
+          <span class="hb-accordion-copy" id="mcp-tokens-summary-copy">
+            <span class="hb-accordion-title-row" id="mcp-tokens-title-row">
+              <span class="hb-accordion-title" id="mcp-tokens-heading">Access Tokens</span>
+              <span class="settings-count-badge" id="mcp-tokens-count-badge">${activeTokens} active · ${tokens.length} total</span>
+            </span>
+            <small class="hb-accordion-subtitle" id="mcp-tokens-subtitle">Create, scope, and revoke bearer tokens for individual AI clients.</small>
+          </span>
+          <span class="hb-chevron" id="mcp-tokens-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="mcp-tokens-body-panel">
+          <table id="mcp-tokens-table" aria-labelledby="mcp-tokens-heading">
+            <thead><tr><th>Name</th><th>Scope</th><th>State</th><th>Last used</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+            <tbody id="mcp-tokens-body">${rows}</tbody>
+          </table>
+          <form class="hb-field-row hb-form-divider" id="mcp-token-form" data-spa-native>
+            <label class="field" id="mcp-token-name-field"><span>Name</span><input id="mcp-token-name" name="name" type="text" placeholder="e.g. Claude Desktop" maxlength="64" required autocomplete="off"></label>
+            <label class="field" id="mcp-token-scope-field"><span>Scope</span><select id="mcp-token-scope" name="scope"><option value="read">read — inspect and diagnose</option><option value="manage">manage — scans, matches, watch state</option><option value="admin">admin — change the server log level</option></select></label>
+            <button type="submit" class="settings-primary-button" id="mcp-token-submit">${ICONS.plus}<span>Create token</span></button>
+          </form>
+          <div class="mcp-token-reveal" id="mcp-token-reveal" role="status" hidden>
+            <p class="note" id="mcp-token-reveal-note">This token is shown once and cannot be recovered. Select it and copy it now.</p>
+            <input class="mcp-token-value" id="mcp-token-value" type="text" readonly spellcheck="false" aria-label="New MCP token">
+            <div class="action-row" id="mcp-token-reveal-actions">
+              <button type="button" class="settings-primary-button" id="mcp-token-copy">Copy token</button>
+              <button type="button" class="button-secondary" id="mcp-token-done">Done</button>
+            </div>
+          </div>
+        </div>
+      </details>
+      <details id="mcp-activity-accordion" class="hb-accordion" ${pendingConfirmations.length ? "open" : ""}>
+        <summary class="hb-accordion-summary" id="mcp-activity-summary">
+          <span class="hb-accordion-icon hb-accordion-icon-indigo" id="mcp-activity-summary-icon" aria-hidden="true">${ICONS.shield}</span>
+          <span class="hb-accordion-copy" id="mcp-activity-summary-copy">
+            <span class="hb-accordion-title-row" id="mcp-activity-title-row">
+              <span class="hb-accordion-title" id="mcp-activity-heading">Approvals &amp; Audit Log</span>
+              ${pendingConfirmations.length ? `<span class="hb-badge hb-badge-status is-pending" id="mcp-confirmations-badge"><span class="hb-badge-dot" id="mcp-confirmations-badge-dot"></span><span id="mcp-confirmations-badge-text">${pendingConfirmations.length} waiting</span></span>` : ""}
+              <span class="hb-mono hb-accordion-summary-value" id="mcp-activity-summary-value">${esc(auditSummary)}</span>
+            </span>
+            <small class="hb-accordion-subtitle" id="mcp-activity-subtitle">Operator confirmations for destructive tool calls and recent MCP execution history.</small>
+          </span>
+          <span class="hb-chevron" id="mcp-activity-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="mcp-activity-body">
+          <h4 id="mcp-confirmations-heading">Pending confirmations</h4>
+          <ul id="mcp-confirmations-list"><li class="mcp-list-empty" id="mcp-confirmations-loading">Loading…</li></ul>
+          <div class="hb-form-divider" id="mcp-actions-divider"></div>
+          <h4 id="mcp-actions-heading">Recent actions</h4>
+          <div class="mcp-audit-scroll" id="mcp-audit-scroll">
+            <table id="mcp-audit-table" aria-labelledby="mcp-actions-heading">
+              <thead><tr><th>Result</th><th>Tool</th><th>Token</th><th>Time</th></tr></thead>
+              <tbody id="mcp-audit-body"></tbody>
+            </table>
+          </div>
+          <p class="note" id="mcp-audit-empty" hidden>No MCP tool calls yet.</p>
+        </div>
+      </details>
     </div>
-    <div class="hb-form-divider" id="mcp-activity-divider"></div>
-    <h4 id="mcp-confirmations-heading">Pending confirmations</h4>
-    <ul id="mcp-confirmations-list"><li class="mcp-list-empty" id="mcp-confirmations-loading">Loading…</li></ul>
-    <div class="hb-form-divider" id="mcp-actions-divider"></div>
-    <h4 id="mcp-actions-heading">Recent actions</h4>
-    <div class="mcp-audit-scroll" id="mcp-audit-scroll">
-      <table id="mcp-audit-table" aria-labelledby="mcp-actions-heading">
-        <thead><tr><th>Result</th><th>Tool</th><th>Token</th><th>Time</th></tr></thead>
-        <tbody id="mcp-audit-body"></tbody>
-      </table>
-    </div>
-    <p class="note" id="mcp-audit-empty" hidden>No MCP tool calls yet.</p>
-    <div class="hb-form-divider" id="opds-divider"></div>
-    <h4 id="opds-heading">OPDS catalog</h4>
-    <div class="hb-field-row" id="opds-row">
-      <label class="field" id="opds-endpoint-field"><span>Catalog URL</span><input id="opds-endpoint" type="text" readonly value="${esc(`${location.origin}/opds`)}"></label>
-      <label class="hb-checkbox" id="opds-enabled-field"><input type="checkbox" id="opds-enabled"><span>OPDS catalog is enabled</span></label>
-    </div>
-    <p class="note" id="opds-note">Point an OPDS reader app at this catalog URL. Readers sign in with a Harbinger web account from the Users tab; covers and downloads serve the same stored files as the web UI.</p>`;
-  renderMcpConfirmations(section);
+    <div id="opds-group-section" data-section="opds">
+      <div class="settings-group-label" id="opds-group-label">Catalog Feeds</div>
+      <details id="opds-accordion" class="hb-accordion" open>
+        <summary class="hb-accordion-summary" id="opds-summary">
+          <span class="hb-accordion-icon hb-accordion-icon-emerald" id="opds-summary-icon" aria-hidden="true">${ICONS.book}</span>
+          <span class="hb-accordion-copy" id="opds-summary-copy">
+            <span class="hb-accordion-title-row" id="opds-title-row">
+              <span class="hb-accordion-title" id="opds-heading">OPDS Catalog</span>
+              <span class="hb-badge hb-badge-status ${opdsIsEnabled ? "is-connected" : ""}" id="opds-enabled-badge"><span class="hb-badge-dot" id="opds-enabled-badge-dot"></span><span id="opds-enabled-badge-text">${opdsIsEnabled ? "Enabled" : "Disabled"}</span></span>
+              <span class="hb-mono hb-accordion-summary-value" id="opds-summary-url">${esc(opdsEndpoint)}</span>
+            </span>
+            <small class="hb-accordion-subtitle" id="opds-subtitle">Atom feed for e-book and audiobook reader applications.</small>
+          </span>
+          <span class="hb-chevron" id="opds-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="opds-body">
+          <div class="hb-field-row" id="opds-row">
+            <label class="field" id="opds-endpoint-field"><span>Catalog URL</span><input id="opds-endpoint" type="text" readonly value="${esc(opdsEndpoint)}"></label>
+            <label class="hb-checkbox" id="opds-enabled-field"><input type="checkbox" id="opds-enabled" ${opdsIsEnabled ? "checked" : ""}><span id="opds-enabled-label">OPDS catalog is enabled</span></label>
+          </div>
+          <p class="settings-note" id="opds-note">Point an OPDS reader app at this catalog URL. Readers sign in with a Harbinger web account from the Users tab; covers and downloads serve the same stored files as the web UI.</p>
+        </div>
+      </details>
+    </div>`;
+  wireJumpPills(section);
 
   const enabled = section.querySelector("#mcp-enabled");
   // The header badge mirrors the checkbox so the panel's state is readable
@@ -1989,13 +2093,8 @@ async function wireIntegrationsTab(section) {
     refreshMcpTokenRows(section);
   });
 
-  const audit = await (await fetch("/api/web/mcp/audit?limit=20", {
-    cache: "no-store",
-    credentials: "same-origin",
-  })).json().catch(() => ({ actions: [] }));
   const auditBody = section.querySelector("#mcp-audit-body");
   const auditEmpty = section.querySelector("#mcp-audit-empty");
-  const auditActions = audit.actions || [];
   auditEmpty.hidden = auditActions.length > 0;
   auditBody.replaceChildren(
     ...auditActions.map((action) => {
@@ -2012,20 +2111,26 @@ async function wireIntegrationsTab(section) {
       return row;
     }),
   );
+  // After the audit rows land, so the summary line counts them correctly.
+  renderMcpConfirmations(section, pendingConfirmations);
 
   // The OPDS catalog gate mirrors the MCP endpoint toggle: the checkbox is
   // the live switch, and a rejected change snaps it back.
   const opdsEnabled = section.querySelector("#opds-enabled");
-  const opdsStatus = await fetch("/api/web/opds", {
-    cache: "no-store",
-    credentials: "same-origin",
-  }).then((response) => (response.ok ? response.json() : null)).catch(() => null);
+  const syncOpdsBadge = () => {
+    const badge = section.querySelector("#opds-enabled-badge");
+    badge?.classList.toggle("is-connected", opdsEnabled.checked);
+    const text = section.querySelector("#opds-enabled-badge-text");
+    if (text) text.textContent = opdsEnabled.checked ? "Enabled" : "Disabled";
+  };
   if (opdsStatus) {
     opdsEnabled.checked = Boolean(opdsStatus.enabled);
+    syncOpdsBadge();
     opdsEnabled.addEventListener("change", async () => {
       const result = await postJson("/api/web/opds/enabled", { enabled: opdsEnabled.checked });
       actionStatus(result.ok ? "OPDS catalog updated." : result.message, !result.ok);
       if (!result.ok) opdsEnabled.checked = !opdsEnabled.checked;
+      syncOpdsBadge();
     });
   }
 }
@@ -2043,7 +2148,13 @@ async function refreshMcpTokenRows(section) {
     return;
   }
   const json = await response.json();
-  body.innerHTML = mcpTokenRows(json.tokens || []);
+  const tokens = json.tokens || [];
+  body.innerHTML = mcpTokenRows(tokens);
+  const activeTokens = tokens.filter((t) => !t.revoked).length;
+  const countBadge = section.querySelector("#mcp-tokens-count-badge");
+  if (countBadge) countBadge.textContent = `${activeTokens} active · ${tokens.length} total`;
+  const jumpCount = section.querySelector("#integrations-tab-token-count");
+  if (jumpCount) jumpCount.textContent = String(tokens.length);
 }
 
 function mcpTokenRows(tokens) {
@@ -2118,18 +2229,32 @@ function revealMcpToken(token) {
 }
 
 /** Operator approvals for destructive MCP tool calls. */
-async function renderMcpConfirmations(section) {
+async function renderMcpConfirmations(section, initialPending) {
   const list = section.querySelector("#mcp-confirmations-list");
   if (!list) return;
-  let pending = [];
-  try {
-    const response = await fetch("/api/web/mcp/confirmations", {
-      cache: "no-store",
-      credentials: "same-origin",
-    });
-    if (response.ok) pending = (await response.json()).confirmations || [];
-  } catch (_) {
+  let pending = initialPending;
+  if (!Array.isArray(pending)) {
     pending = [];
+    try {
+      const response = await fetch("/api/web/mcp/confirmations", {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (response.ok) pending = (await response.json()).confirmations || [];
+    } catch (_) {
+      pending = [];
+    }
+  }
+  const summaryValue = section.querySelector("#mcp-activity-summary-value");
+  if (summaryValue) {
+    const auditCount = section.querySelectorAll("#mcp-audit-body tr").length;
+    summaryValue.textContent = `${pending.length} pending · ${auditCount} recent ${auditCount === 1 ? "call" : "calls"}`;
+  }
+  const badge = section.querySelector("#mcp-confirmations-badge");
+  if (badge) {
+    badge.hidden = pending.length === 0;
+    const badgeText = section.querySelector("#mcp-confirmations-badge-text");
+    if (badgeText) badgeText.textContent = `${pending.length} waiting`;
   }
   if (!pending.length) {
     list.replaceChildren(

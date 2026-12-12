@@ -1205,10 +1205,15 @@ a.show-chip-matched:hover, a.show-chip-matched:focus-visible { border-color: rgb
 .show-series-footer button:hover { background: #3b82f6; }
 @media (max-width: 480px) { .show-series-cells { grid-template-columns: minmax(0, 1fr); } }
 
-/* Integrations tab: MCP endpoint, token table, and audit log (design v3).
-   Tables match the dashboard's; every control in the panel is compact so no
-   button towers over another. */
+/* Integrations tab: the same design v3 chrome as the main Settings tab —
+   page header with jump pills, group labels, and compact accordion sections
+   (endpoint, tokens, approvals/audit, OPDS). Tables inside the accordions
+   match the dashboard's; every control in the panel is compact so no button
+   towers over another. */
 .visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.settings-page .settings-note { margin: 0; color: #98a6bb; font-size: .8rem; line-height: 1.6; }
+.settings-page .integrations-panel { display: grid; gap: 1.4rem; }
+.settings-page #mcp-group-section, .settings-page #opds-group-section { display: grid; gap: .625rem; }
 .settings-page .integrations-panel table { width: 100%; border-collapse: collapse; font-size: .84rem; }
 .settings-page .integrations-panel th, .settings-page .integrations-panel td { padding: .55rem .5rem; border-bottom: 1px solid #243248; text-align: left; vertical-align: middle; }
 .settings-page .integrations-panel th { color: #93a4bd; font-size: .72rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
@@ -1218,8 +1223,9 @@ a.show-chip-matched:hover, a.show-chip-matched:focus-visible { border-color: rgb
 .settings-page .integrations-panel td select { min-height: 2rem; padding: .3rem .5rem; font-size: .75rem; }
 .settings-page .integrations-panel .mcp-token-actions { white-space: nowrap; }
 .settings-page .integrations-panel .mcp-token-actions button { min-height: 1.9rem; padding: .28rem .55rem; font-size: .7rem; }
-/* Inline create-token row: name + scope fields and one small primary button. */
-.settings-page .integrations-panel #mcp-token-form { max-width: none; margin-top: .9rem; }
+/* Inline create-token row inside the tokens accordion: name + scope fields
+   and one small primary button with the plus icon. */
+.settings-page .integrations-panel #mcp-token-form { max-width: none; }
 .settings-page .integrations-panel #mcp-token-form .field { flex: 1 1 12rem; }
 /* Audit log: monospace tool and time columns, left-aligned like every table.
    The list is bounded (the API returns the newest 20 rows) and scrolls inside
