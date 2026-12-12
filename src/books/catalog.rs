@@ -49,6 +49,10 @@ pub(crate) struct Book {
     pub(crate) isbn: Option<String>,
     pub(crate) cover_modified: u64,
     pub(crate) error: Option<String>,
+    /// The book has no stored record yet: the catalog published a
+    /// filename-derived entry and the extraction sweep owes this file one
+    /// parse (@rules.bookorbit.book_metadata_extraction).
+    pub(crate) needs_extraction: bool,
 }
 
 impl Book {
@@ -164,30 +168,20 @@ pub(crate) fn invalidate_cache() {
     cache().invalidate();
 }
 
-/// The cache primitive's build closure: a full folder scan with per-file
-/// metadata extraction, kept off the async runtime's workers. Each book's
-/// file-derived metadata is extracted into its sidecar exactly once
-/// (@rules.bookorbit.book_metadata_extraction); later builds read the stored
-/// record and never parse the file.
-async fn build_catalog(state: AppState) -> Arc<Catalog> {
-    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
-        return Arc::new(Catalog::default());
-    };
-    let config_dir = state
-        .config_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let storage = config.metadata_storage.clone();
-    let sync_state = state.clone();
-    let catalog = tokio::task::spawn_blocking(move || {
+/// One off-worker build pass: the fast folder scan plus the progress-home
+/// reconciliation it carries (@rules.harbinger.media_progress_portable). A
+/// build never parses a book file; books without a stored record are
+/// published from their filename and flagged for the extraction sweep.
+async fn build_catalog_sync(config: Config, config_dir: PathBuf, state: AppState) -> Arc<Catalog> {
+    let sync_state = state;
+    tokio::task::spawn_blocking(move || {
         let catalog = Catalog::build(&config, &config_dir);
         // Reconcile every book's two progress homes while this build-style
         // pass is already off the async workers
         // (@rules.harbinger.media_progress_portable).
         for book in catalog.books.iter() {
             let dir =
-                super::metadata::sidecar_dir_for(&config_dir, &storage, &book.path, &book.id);
+                super::metadata::sidecar_dir_for(&config_dir, &config.metadata_storage, &book.path, &book.id);
             crate::progress::sync_item(&sync_state, &dir, &book.key);
         }
         catalog
@@ -196,8 +190,43 @@ async fn build_catalog(state: AppState) -> Arc<Catalog> {
     .unwrap_or_else(|error| {
         tracing::warn!(%error, "book catalog build task failed");
         Catalog::default()
-    });
-    Arc::new(catalog)
+    })
+    .into()
+}
+
+fn build_inputs(state: &AppState) -> Option<(Config, PathBuf)> {
+    let config = state.config.lock().ok()?.clone();
+    let config_dir = state
+        .config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    Some((config, config_dir))
+}
+
+/// The cache primitive's build closure: a fast folder scan that never parses
+/// a book file, so the grid is never gated on metadata extraction
+/// (@rules.harbinger.interactive_priority). Books without a stored record are
+/// published from their filename and flagged; the detached sweep parses each
+/// one exactly once and writes its record
+/// (@rules.bookorbit.book_metadata_extraction), then expires this entry so the
+/// next build reads the stored records instead of the filename placeholders.
+async fn build_catalog(state: AppState) -> Arc<Catalog> {
+    let Some((config, config_dir)) = build_inputs(&state) else {
+        return Arc::new(Catalog::default());
+    };
+    let catalog = build_catalog_sync(config, config_dir, state.clone()).await;
+    if catalog.books.iter().any(|book| book.needs_extraction) {
+        let sweep_state = state.clone();
+        let sweep_catalog = Arc::clone(&catalog);
+        tokio::spawn(async move {
+            extract_pending_books(&sweep_state, &sweep_catalog).await;
+            // The sweep's records are on disk: expire the filename-only entry
+            // so the next build reads them.
+            invalidate_cache();
+        });
+    }
+    catalog
 }
 
 pub(crate) async fn load_async_catalog(state: &AppState) -> Arc<Catalog> {
@@ -205,13 +234,114 @@ pub(crate) async fn load_async_catalog(state: &AppState) -> Arc<Catalog> {
         return Arc::new(Catalog::default());
     };
     let key = cache_key(&config);
-    let state = state.clone();
-    cache()
-        .load(key, move || {
-            let state = state.clone();
+    // A stale entry answers immediately even when it still owes extraction:
+    // the background refresh it schedules enriches it, and a request must
+    // never block on catalog work (@rules.harbinger.interactive_priority).
+    if let Some((catalog, true)) = cache().lookup(&key) {
+        refresh_in_background(state.clone());
+        return catalog;
+    }
+    let load_state = state.clone();
+    let catalog = cache()
+        .load(key.clone(), move || {
+            let state = load_state.clone();
             build_catalog(state)
         })
-        .await
+        .await;
+    if !catalog.books.iter().any(|book| book.needs_extraction) {
+        return catalog;
+    }
+    // A cold or fresh-but-pending entry is filename-only (the grid's fast
+    // build). `load` callers — the reader, matching, progress — wait for a
+    // real catalog, so extract the owed books now and rebuild from the
+    // records that landed.
+    extract_pending_books(state, &catalog).await;
+    let Some((config, config_dir)) = build_inputs(state) else {
+        return catalog;
+    };
+    let rebuilt = build_catalog_sync(config, config_dir, state.clone()).await;
+    cache().store(&key, Arc::clone(&rebuilt));
+    rebuilt
+}
+
+/// How many books the extraction sweep parses at once. Parsing is CPU- and
+/// IO-heavy, so a cold start with hundreds of books stays bounded instead of
+/// saturating the workers and the disk (@rules.harbinger.no_request_storms).
+const EXTRACTION_CONCURRENCY: usize = 4;
+
+/// One book owed a first parse by the extraction sweep.
+struct ExtractionTarget {
+    path: PathBuf,
+    rel_path: String,
+    format: String,
+    id: String,
+}
+
+/// Parse every book the catalog flagged as owed a first record, exactly once
+/// each (@rules.bookorbit.book_metadata_extraction), with bounded concurrency.
+/// A book that gained a record while the sweep was queued (a concurrent sweep,
+/// a match, a user edit) is skipped without parsing: the stored record stays
+/// the single source of truth.
+pub(crate) async fn extract_pending_books(state: &AppState, catalog: &Catalog) {
+    let Some((config, config_dir)) = build_inputs(state) else {
+        return;
+    };
+    let storage = config.metadata_storage.clone();
+    let pending = catalog
+        .books
+        .iter()
+        .filter(|book| book.needs_extraction)
+        .map(|book| ExtractionTarget {
+            path: book.path.clone(),
+            rel_path: book.rel_path.clone(),
+            format: book.format.clone(),
+            // The sidecar record lives under the content-derived id even when
+            // a colliding copy's published id is the path-derived duplicate
+            // id — the same id `load_book` reads the stored record with.
+            id: book.content_id(),
+        })
+        .collect::<Vec<_>>();
+    if pending.is_empty() {
+        return;
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(EXTRACTION_CONCURRENCY));
+    let mut sweep = tokio::task::JoinSet::new();
+    for target in pending {
+        let Ok(permit) = semaphore.clone().acquire_owned().await else {
+            break;
+        };
+        let config_dir = config_dir.clone();
+        let storage = storage.clone();
+        sweep.spawn(async move {
+            let _permit = permit;
+            let _ = tokio::task::spawn_blocking(move || {
+                let sidecar =
+                    super::metadata::sidecar_dir_for(&config_dir, &storage, &target.path, &target.id);
+                let stored = super::metadata::read(&sidecar);
+                if stored
+                    .as_ref()
+                    .is_some_and(|record| record.get("chapters").is_some())
+                {
+                    // Extracted while this sweep was queued: never re-parse.
+                    return;
+                }
+                let content_hash = file_content_hash(&target.path)
+                    .unwrap_or_else(|| fallback_content_hash(&target.rel_path));
+                let extract_cover = super::metadata::cover(&sidecar).is_none();
+                let parsed =
+                    parse_book_file(&target.path, &target.format, &sidecar, extract_cover);
+                write_extracted_record(
+                    &sidecar,
+                    &parsed.embedded,
+                    stored.as_ref(),
+                    &target.id,
+                    &content_hash,
+                );
+            })
+            .await;
+        });
+    }
+    while sweep.join_next().await.is_some() {}
 }
 
 /// Rebuild the catalog off the request path so the next request hits a fresh
@@ -419,11 +549,11 @@ struct EmbeddedMetadata {
     error: Option<String>,
 }
 
-/// The result of one parse: the embedded metadata plus any cover extracted
-/// into the sidecar directory during it.
+/// The result of one parse: the embedded metadata. Any cover extracted
+/// during the parse is already persisted into the sidecar directory, so the
+/// next build reads it from there like every other stored field.
 struct ParsedBook {
     embedded: EmbeddedMetadata,
-    cover: Option<PathBuf>,
 }
 
 /// Parse an ebook file into its embedded metadata, extracting an embedded
@@ -468,16 +598,16 @@ fn parse_book_file(path: &Path, format: &str, sidecar: &Path, extract_cover: boo
                 None
             };
             let chapters = document_chapters(&document, format);
-            let cover = if extract_cover {
-                extract_document_cover(&document, sidecar).or_else(|| {
+            // The extracted cover is persisted into the sidecar directory as a
+            // side effect; the next build reads it from there.
+            if extract_cover {
+                let _ = extract_document_cover(&document, sidecar).or_else(|| {
                     mobi_info
                         .as_ref()
                         .and_then(|info| info.cover.as_deref())
                         .and_then(|bytes| store_cover(bytes, sidecar))
-                })
-            } else {
-                None
-            };
+                });
+            }
             ParsedBook {
                 embedded: EmbeddedMetadata {
                     title: embedded_title,
@@ -492,17 +622,15 @@ fn parse_book_file(path: &Path, format: &str, sidecar: &Path, extract_cover: boo
                     chapters,
                     error: None,
                 },
-                cover,
             }
         }
         Err(error) => {
             let info = mobi_info.as_ref();
-            let cover = if extract_cover {
-                info.and_then(|info| info.cover.as_deref())
-                    .and_then(|bytes| store_cover(bytes, sidecar))
-            } else {
-                None
-            };
+            if extract_cover {
+                let _ = info
+                    .and_then(|info| info.cover.as_deref())
+                    .and_then(|bytes| store_cover(bytes, sidecar));
+            }
             ParsedBook {
                 embedded: EmbeddedMetadata {
                     title: info.and_then(|info| info.title.clone()),
@@ -515,7 +643,6 @@ fn parse_book_file(path: &Path, format: &str, sidecar: &Path, extract_cover: boo
                     chapters: Vec::new(),
                     error: Some(error),
                 },
-                cover,
             }
         }
     }
@@ -732,6 +859,7 @@ fn load_book(
         isbn: stored_isbn.clone(),
         cover_modified: 0,
         error: None,
+        needs_extraction: false,
     };
     if !is_readable_format(&format) {
         book.error = Some("This format is not supported yet.".to_owned());
@@ -755,62 +883,12 @@ fn load_book(
         book.error = super::metadata::text(Some(record), "error");
     } else {
         // First build, or a legacy record written before extraction existed:
-        // parse once, extract the cover and embedded metadata, and persist
-        // the record so no later build parses this file again
-        // (@rules.bookorbit.book_metadata_extraction).
-        let parsed = parse_book_file(path, &format, &sidecar, book.cover_path.is_none());
-        write_extracted_record(
-            &sidecar,
-            &parsed.embedded,
-            stored.as_ref(),
-            &id,
-            &content_hash,
-        );
-        let embedded = &parsed.embedded;
-        // Embedded file metadata is the highest-trust source. A match the
-        // user explicitly confirmed may override it; discovered metadata
-        // only fills fields the file does not provide.
-        book.title = if manual_match {
-            stored_title.or_else(|| embedded.title.clone())
-        } else {
-            embedded.title.clone().or(stored_title)
-        }
-        .unwrap_or(fallback_title);
-        book.author = if manual_match {
-            stored_author.or_else(|| embedded.author.clone())
-        } else {
-            embedded.author.clone().or(stored_author)
-        };
-        book.description = if manual_match {
-            description.or_else(|| embedded.description.clone())
-        } else {
-            embedded.description.clone().or(description)
-        };
-        book.publisher = if manual_match {
-            publisher.or_else(|| embedded.publisher.clone())
-        } else {
-            embedded.publisher.clone().or(publisher)
-        };
-        book.isbn = if manual_match {
-            stored_isbn.or_else(|| embedded.isbn.clone())
-        } else {
-            embedded.isbn.clone().or_else(|| stored_isbn)
-        };
-        let stored_year = book.published_year.take();
-        book.published_year = if manual_match {
-            stored_year.or_else(|| embedded.year.clone())
-        } else {
-            embedded.year.clone().or(stored_year)
-        };
-        book.chapters = embedded.chapters.clone();
-        let title_series = series_with_index_from_title(&book.title);
-        book.series = merge_series(
-            embedded.series.clone(),
-            stored_series,
-            filename_series.or(title_series),
-        );
-        book.cover_path = book.cover_path.take().or(parsed.cover);
-        book.error = embedded.error.clone();
+        // publish the filename-derived entry above immediately and let the
+        // background extraction sweep parse the file exactly once and write
+        // the record (@rules.bookorbit.book_metadata_extraction,
+        // @rules.harbinger.interactive_priority). The sweep's record is what
+        // upgrades this book on a later build; this branch never parses.
+        book.needs_extraction = true;
     }
     book.cover_modified = cover_version(book.cover_path.as_ref());
     book

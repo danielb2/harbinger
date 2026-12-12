@@ -14125,6 +14125,51 @@ async fn book_metadata_is_extracted_once_into_the_sidecar() {
 }
 
 #[tokio::test]
+async fn book_build_publishes_filename_entries_and_the_sweep_extracts_once() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("defer-books");
+    std::fs::create_dir_all(books_dir.join("Author")).unwrap();
+    write_test_epub_named(
+        &books_dir.join("Author/Book.epub"),
+        "Embedded Title",
+        "Embedded Author",
+    );
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    crate::books::catalog::clear_cache();
+
+    // A build never parses a book file: the catalog publishes the
+    // filename-derived entry immediately, so the grid is never gated on
+    // metadata extraction (@rules.harbinger.interactive_priority).
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog.find(1, "Author/Book.epub").expect("book missing");
+    assert_eq!(book.title, "Book");
+    assert!(
+        book.needs_extraction,
+        "a book without a stored record must be flagged for extraction"
+    );
+    assert!(book.chapters.is_empty());
+    let record_path = book_record_path(&fixture, book);
+    assert!(
+        !record_path.exists(),
+        "the build parsed the file instead of deferring extraction"
+    );
+
+    // The sweep parses each owed book exactly once and writes the record;
+    // the next build reads the stored record instead of the filename
+    // (@rules.bookorbit.book_metadata_extraction).
+    crate::books::catalog::extract_pending_books(&fixture.state, &catalog).await;
+    let record = read_book_record(&record_path).expect("the sweep did not write the record");
+    assert_eq!(record["title"], "Embedded Title");
+    assert_eq!(record["source"], "extracted");
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog.find(1, "Author/Book.epub").expect("book missing");
+    assert_eq!(book.title, "Embedded Title");
+    assert!(!book.needs_extraction);
+}
+
+#[tokio::test]
 async fn legacy_matched_record_is_upgraded_with_chapters_and_keeps_the_match() {
     let _book_guard = BOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
