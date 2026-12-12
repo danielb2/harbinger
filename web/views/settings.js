@@ -1882,46 +1882,68 @@ async function wireIntegrationsTab(section) {
   const rows = mcpTokenRows(tokens);
 
   section.innerHTML = `
-    <div class="section-heading"><div><h2 id="integrations-heading">Integrations</h2><p class="section-description">Model Context Protocol access for AI clients. Tokens are named, scoped, and revocable; every tool call is audited.</p></div></div>
-    <div class="form-grid">
-      <label class="field"><span>Endpoint</span><input id="mcp-endpoint" type="text" readonly value="${esc(endpoint)}"></label>
-      <label class="settings-toggle"><input type="checkbox" id="mcp-enabled" ${json.enabled ? "checked" : ""}> MCP endpoint is enabled</label>
+    <div class="section-heading">
+      <div><h2 id="integrations-heading">Integrations</h2><p class="section-description">Model Context Protocol access for AI clients. Tokens are named, scoped, and revocable; every tool call is audited.</p></div>
+      <span class="hb-badge hb-badge-status ${json.enabled ? "is-connected" : ""}" id="mcp-enabled-badge"><span class="hb-badge-dot" id="mcp-enabled-badge-dot"></span><span id="mcp-enabled-badge-text">${json.enabled ? "Enabled" : "Disabled"}</span></span>
+    </div>
+    <div class="hb-field-row" id="mcp-endpoint-row">
+      <label class="field" id="mcp-endpoint-field"><span>Endpoint</span><input id="mcp-endpoint" type="text" readonly value="${esc(endpoint)}"></label>
+      <label class="hb-checkbox" id="mcp-enabled-field"><input type="checkbox" id="mcp-enabled" ${json.enabled ? "checked" : ""}><span id="mcp-enabled-label">MCP endpoint is enabled</span></label>
     </div>
     <p class="note" id="mcp-endpoint-note">Point an MCP client at this Streamable HTTP endpoint and send the token as <code>Authorization: Bearer</code>. Clients that only speak stdio can bridge it with <code>mcp-remote</code>.</p>
-    <h3 id="mcp-tokens-heading">Tokens</h3>
-    <table class="settings-table" id="mcp-tokens-table" aria-labelledby="mcp-tokens-heading">
+    <div class="hb-form-divider" id="mcp-tokens-divider"></div>
+    <h4 id="mcp-tokens-heading">Tokens</h4>
+    <table id="mcp-tokens-table" aria-labelledby="mcp-tokens-heading">
       <thead><tr><th>Name</th><th>Scope</th><th>State</th><th>Last used</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
       <tbody id="mcp-tokens-body">${rows}</tbody>
     </table>
-    <details class="add-library" id="mcp-token-create" open>
-      <summary>Create token</summary>
-      <form class="settings-form" id="mcp-token-form" data-spa-native>
-        <div class="form-grid">
-          <label class="field"><span>Name</span><input id="mcp-token-name" name="name" type="text" maxlength="64" required autocomplete="off"></label>
-          <label class="field"><span>Scope</span><select id="mcp-token-scope" name="scope"><option value="read">read — inspect and diagnose</option><option value="manage">manage — scans, matches, watch state</option><option value="admin">admin — change the server log level</option></select></label>
-        </div>
-        <div class="action-row"><button type="submit" id="mcp-token-submit">Create token</button></div>
-      </form>
-    </details>
+    <form class="hb-field-row" id="mcp-token-form" data-spa-native>
+      <label class="field" id="mcp-token-name-field"><span>Name</span><input id="mcp-token-name" name="name" type="text" maxlength="64" required autocomplete="off"></label>
+      <label class="field" id="mcp-token-scope-field"><span>Scope</span><select id="mcp-token-scope" name="scope"><option value="read">read — inspect and diagnose</option><option value="manage">manage — scans, matches, watch state</option><option value="admin">admin — change the server log level</option></select></label>
+      <button type="submit" class="settings-primary-button" id="mcp-token-submit">Create token</button>
+    </form>
     <div class="mcp-token-reveal" id="mcp-token-reveal" role="status" hidden>
       <p class="note" id="mcp-token-reveal-note">This token is shown once and cannot be recovered. Select it and copy it now.</p>
       <input class="mcp-token-value" id="mcp-token-value" type="text" readonly spellcheck="false" aria-label="New MCP token">
       <div class="action-row">
-        <button type="button" id="mcp-token-copy">Copy token</button>
+        <button type="button" class="settings-primary-button" id="mcp-token-copy">Copy token</button>
         <button type="button" class="button-secondary" id="mcp-token-done">Done</button>
       </div>
     </div>
-    <h3 id="mcp-audit-heading">Pending confirmations</h3>
-    <ul class="empty-note" id="mcp-confirmations-list">Loading…</ul>
-    <h3 id="mcp-actions-heading">Recent actions</h3>
-    <ul class="empty-note" id="mcp-audit-list">Loading…</ul>`;
+    <div class="hb-form-divider" id="mcp-activity-divider"></div>
+    <h4 id="mcp-confirmations-heading">Pending confirmations</h4>
+    <ul id="mcp-confirmations-list"><li class="mcp-list-empty" id="mcp-confirmations-loading">Loading…</li></ul>
+    <div class="hb-form-divider" id="mcp-actions-divider"></div>
+    <h4 id="mcp-actions-heading">Recent actions</h4>
+    <div class="mcp-audit-scroll" id="mcp-audit-scroll">
+      <table id="mcp-audit-table" aria-labelledby="mcp-actions-heading">
+        <thead><tr><th>Result</th><th>Tool</th><th>Token</th><th>Time</th></tr></thead>
+        <tbody id="mcp-audit-body"></tbody>
+      </table>
+    </div>
+    <p class="note" id="mcp-audit-empty" hidden>No MCP tool calls yet.</p>
+    <div class="hb-form-divider" id="opds-divider"></div>
+    <h4 id="opds-heading">OPDS catalog</h4>
+    <div class="hb-field-row" id="opds-row">
+      <label class="field" id="opds-endpoint-field"><span>Catalog URL</span><input id="opds-endpoint" type="text" readonly value="${esc(`${location.origin}/opds`)}"></label>
+      <label class="hb-checkbox" id="opds-enabled-field"><input type="checkbox" id="opds-enabled"><span>OPDS catalog is enabled</span></label>
+    </div>
+    <p class="note" id="opds-note">Point an OPDS reader app at this catalog URL. Readers sign in with a Harbinger web account from the Users tab; covers and downloads serve the same stored files as the web UI.</p>`;
   renderMcpConfirmations(section);
 
   const enabled = section.querySelector("#mcp-enabled");
+  // The header badge mirrors the checkbox so the panel's state is readable
+  // at a glance; a rejected toggle snaps both back together.
+  const syncEnabledBadge = () => {
+    const badge = section.querySelector("#mcp-enabled-badge");
+    badge.classList.toggle("is-connected", enabled.checked);
+    section.querySelector("#mcp-enabled-badge-text").textContent = enabled.checked ? "Enabled" : "Disabled";
+  };
   enabled.addEventListener("change", async () => {
     const result = await postJson("/api/web/mcp/enabled", { enabled: enabled.checked });
     actionStatus(result.ok ? "MCP endpoint updated." : result.message, !result.ok);
     if (!result.ok) enabled.checked = !enabled.checked;
+    syncEnabledBadge();
   });
 
   const form = section.querySelector("#mcp-token-form");
@@ -1971,21 +1993,41 @@ async function wireIntegrationsTab(section) {
     cache: "no-store",
     credentials: "same-origin",
   })).json().catch(() => ({ actions: [] }));
-  const list = section.querySelector("#mcp-audit-list");
-  list.className = "empty-note";
-  list.replaceChildren(
-    ...(audit.actions || []).length
-      ? audit.actions.map((action) => {
-          const item = document.createElement("li");
-          item.id = `mcp-audit-${esc(action.tool)}-${esc(String(action.at))}`;
-          // Which token acted is the point of the audit: without it a row only
-          // says something ran, not who ran it.
-          const token = action.tokenName || action.token || "unknown token";
-          item.textContent = `${action.ok ? "ok" : "failed"} · ${action.tool} · ${token} · ${new Date(action.at * 1000).toLocaleString()}`;
-          return item;
-        })
-      : [Object.assign(document.createElement("li"), { textContent: "No MCP tool calls yet." })],
+  const auditBody = section.querySelector("#mcp-audit-body");
+  const auditEmpty = section.querySelector("#mcp-audit-empty");
+  const auditActions = audit.actions || [];
+  auditEmpty.hidden = auditActions.length > 0;
+  auditBody.replaceChildren(
+    ...auditActions.map((action) => {
+      const row = document.createElement("tr");
+      row.id = `mcp-audit-row-${esc(action.tool)}-${esc(String(action.at))}`;
+      // Which token acted is the point of the audit: without it a row only
+      // says something ran, not who ran it.
+      const token = action.tokenName || action.token || "unknown token";
+      row.innerHTML = `
+        <td><span class="type-pill ${action.ok ? "is-emerald" : "is-rose"}" id="mcp-audit-result-${esc(action.tool)}-${esc(String(action.at))}">${action.ok ? "ok" : "failed"}</span></td>
+        <td class="hb-mono">${esc(action.tool)}</td>
+        <td>${esc(token)}</td>
+        <td class="hb-mono mcp-audit-time">${esc(new Date(action.at * 1000).toLocaleString())}</td>`;
+      return row;
+    }),
   );
+
+  // The OPDS catalog gate mirrors the MCP endpoint toggle: the checkbox is
+  // the live switch, and a rejected change snaps it back.
+  const opdsEnabled = section.querySelector("#opds-enabled");
+  const opdsStatus = await fetch("/api/web/opds", {
+    cache: "no-store",
+    credentials: "same-origin",
+  }).then((response) => (response.ok ? response.json() : null)).catch(() => null);
+  if (opdsStatus) {
+    opdsEnabled.checked = Boolean(opdsStatus.enabled);
+    opdsEnabled.addEventListener("change", async () => {
+      const result = await postJson("/api/web/opds/enabled", { enabled: opdsEnabled.checked });
+      actionStatus(result.ok ? "OPDS catalog updated." : result.message, !result.ok);
+      if (!result.ok) opdsEnabled.checked = !opdsEnabled.checked;
+    });
+  }
 }
 
 /** Refresh just the token table, leaving a freshly revealed token alone. */
@@ -2012,9 +2054,9 @@ function mcpTokenRows(tokens) {
     .map((token) => {
       const state = token.revoked ? "Revoked" : "Active";
       const actions = token.revoked
-        ? `<button type="button" data-token-action="reinstate" data-token-id="${esc(token.id)}" id="mcp-token-reinstate-${esc(token.id)}" aria-label="Reinstate ${esc(token.name)}" title="Reinstate">Reinstate</button>
-           <button type="button" class="button-secondary" data-token-action="delete" data-token-id="${esc(token.id)}" id="mcp-token-delete-${esc(token.id)}" aria-label="Delete ${esc(token.name)}" title="Delete">Delete</button>`
-        : `<button type="button" class="button-secondary" data-token-action="revoke" data-token-id="${esc(token.id)}" id="mcp-token-revoke-${esc(token.id)}" aria-label="Revoke ${esc(token.name)}" title="Revoke">Revoke</button>`;
+        ? `<button type="button" class="button-quiet" data-token-action="reinstate" data-token-id="${esc(token.id)}" id="mcp-token-reinstate-${esc(token.id)}" aria-label="Reinstate ${esc(token.name)}" title="Reinstate">Reinstate</button>
+           <button type="button" class="button-danger-quiet" data-token-action="delete" data-token-id="${esc(token.id)}" id="mcp-token-delete-${esc(token.id)}" aria-label="Delete ${esc(token.name)}" title="Delete">Delete</button>`
+        : `<button type="button" class="button-quiet" data-token-action="revoke" data-token-id="${esc(token.id)}" id="mcp-token-revoke-${esc(token.id)}" aria-label="Revoke ${esc(token.name)}" title="Revoke">Revoke</button>`;
       // An active token's scope is editable in place: the same token keeps
       // working and the new privilege applies from its next call. A revoked
       // token keeps a static pill — revocation is final.
@@ -2030,7 +2072,7 @@ function mcpTokenRows(tokens) {
         <td>${scope}</td>
         <td>${state}</td>
         <td>${token.last_used_at ? esc(new Date(token.last_used_at * 1000).toLocaleString()) : "never"}</td>
-        <td>${actions}</td>
+        <td class="mcp-token-actions">${actions}</td>
       </tr>`;
     })
     .join("");
@@ -2089,10 +2131,11 @@ async function renderMcpConfirmations(section) {
   } catch (_) {
     pending = [];
   }
-  list.className = "empty-note";
   if (!pending.length) {
     list.replaceChildren(
       Object.assign(document.createElement("li"), {
+        className: "mcp-list-empty",
+        id: "mcp-confirmations-empty",
         textContent: "No MCP tool is waiting for approval.",
       }),
     );
@@ -2107,13 +2150,14 @@ async function renderMcpConfirmations(section) {
       summary.textContent = `${confirmation.tool}: ${confirmation.summary} (expires ${new Date(confirmation.expires_at * 1000).toLocaleTimeString()})`;
       const approve = document.createElement("button");
       approve.type = "button";
+      approve.className = "settings-primary-button";
       approve.id = `mcp-confirmation-approve-${esc(confirmation.id)}`;
       approve.textContent = "Approve";
       approve.setAttribute("aria-label", `Approve ${confirmation.tool}`);
       approve.addEventListener("click", () => decideConfirmation(section, confirmation.id, true));
       const deny = document.createElement("button");
       deny.type = "button";
-      deny.className = "button-secondary";
+      deny.className = "button-quiet";
       deny.id = `mcp-confirmation-deny-${esc(confirmation.id)}`;
       deny.textContent = "Deny";
       deny.setAttribute("aria-label", `Deny ${confirmation.tool}`);

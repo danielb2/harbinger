@@ -731,6 +731,7 @@ a { color: #93c5fd; }
 .settings-page .type-pill.is-amber { border-color: rgba(245, 158, 11, .3); color: #fcd34d; background: rgba(245, 158, 11, .12); }
 .settings-page .type-pill.is-emerald { border-color: rgba(52, 211, 153, .3); color: #6ee7b7; background: rgba(52, 211, 153, .12); }
 .settings-page .type-pill.is-slate { border-color: rgba(100, 116, 139, .3); color: #cbd5e1; background: rgba(100, 116, 139, .12); }
+.settings-page .type-pill.is-rose { border-color: rgba(244, 63, 94, .3); color: #fda4af; background: rgba(244, 63, 94, .12); }
 
 /* Scan segmented control (primary action + options menu) used by the
    section toolbar and each library's detail header. */
@@ -1204,19 +1205,37 @@ a.show-chip-matched:hover, a.show-chip-matched:focus-visible { border-color: rgb
 .show-series-footer button:hover { background: #3b82f6; }
 @media (max-width: 480px) { .show-series-cells { grid-template-columns: minmax(0, 1fr); } }
 
-/* Integrations: MCP tokens and audit list */
-.settings-page .integrations-panel table { width: 100%; border-collapse: collapse; font-size: .84rem; }
-.settings-page .integrations-panel th, .settings-page .integrations-panel td { text-align: left; padding: .45rem .5rem; border-bottom: 1px solid rgba(148, 163, 184, .18); }
-.settings-page .integrations-panel th { color: #98a6bb; font-weight: 600; }
-.settings-page .integrations-panel #mcp-token-reveal { word-break: break-all; font-family: ui-monospace, SFMono-Regular, monospace; font-size: .78rem; }
-.settings-page .integrations-panel #mcp-audit-list { list-style: none; padding: 0; margin: 0; display: grid; gap: .3rem; font-size: .78rem; color: #98a6bb; }
+/* Integrations tab: MCP endpoint, token table, and audit log (design v3).
+   Tables match the dashboard's; every control in the panel is compact so no
+   button towers over another. */
 .visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
-.settings-page .integrations-panel #mcp-confirmations-list { list-style: none; padding: 0; margin: 0 0 1rem; display: grid; gap: .4rem; font-size: .8rem; }
+.settings-page .integrations-panel table { width: 100%; border-collapse: collapse; font-size: .84rem; }
+.settings-page .integrations-panel th, .settings-page .integrations-panel td { padding: .55rem .5rem; border-bottom: 1px solid #243248; text-align: left; vertical-align: middle; }
+.settings-page .integrations-panel th { color: #93a4bd; font-size: .72rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.settings-page .integrations-panel td { color: #d7e0ee; }
+.settings-page .integrations-panel tbody tr:last-child td { border-bottom: 0; }
+/* Compact controls inside table rows: scope select and quiet row actions. */
+.settings-page .integrations-panel td select { min-height: 2rem; padding: .3rem .5rem; font-size: .75rem; }
+.settings-page .integrations-panel .mcp-token-actions { white-space: nowrap; }
+.settings-page .integrations-panel .mcp-token-actions button { min-height: 1.9rem; padding: .28rem .55rem; font-size: .7rem; }
+/* Inline create-token row: name + scope fields and one small primary button. */
+.settings-page .integrations-panel #mcp-token-form { max-width: none; margin-top: .9rem; }
+.settings-page .integrations-panel #mcp-token-form .field { flex: 1 1 12rem; }
+/* Audit log: monospace tool and time columns, left-aligned like every table.
+   The list is bounded (the API returns the newest 20 rows) and scrolls inside
+   its own box so recent activity never stretches the settings page. */
+.settings-page .integrations-panel .mcp-audit-scroll { max-height: 15rem; overflow-y: auto; }
+.settings-page .integrations-panel .mcp-audit-time { color: #94a3b8; white-space: nowrap; }
+.settings-page .integrations-panel #mcp-audit-empty { margin-top: .6rem; }
+/* Pending confirmations and their shared empty state. */
+.settings-page .integrations-panel #mcp-confirmations-list { list-style: none; padding: 0; margin: 0; display: grid; gap: .4rem; font-size: .8rem; }
 .settings-page .integrations-panel .mcp-confirmation { display: flex; align-items: center; justify-content: space-between; gap: .6rem; padding: .45rem .6rem; border: 1px solid rgba(148, 163, 184, .25); border-radius: .5rem; }
-.settings-page .integrations-panel .mcp-confirmation button { flex: none; }
+.settings-page .integrations-panel .mcp-confirmation button { flex: none; min-height: 1.9rem; padding: .28rem .6rem; font-size: .7rem; }
+.settings-page .integrations-panel .mcp-list-empty { padding: .5rem .2rem; color: #7f8ea3; font-size: .78rem; }
 
 /* MCP token reveal: a readable, selectable block, not a transient flash */
-.settings-page .mcp-token-reveal { display: grid; gap: .5rem; margin: 0 0 1rem; padding: .75rem .85rem; border: 1px solid rgba(148, 163, 184, .3); border-radius: .6rem; background: rgba(15, 23, 42, .55); }
+.settings-page .mcp-token-reveal { display: grid; gap: .5rem; margin: .9rem 0 0; padding: .75rem .85rem; border: 1px solid rgba(148, 163, 184, .3); border-radius: .6rem; background: rgba(15, 23, 42, .55); }
 .settings-page .mcp-token-reveal[hidden] { display: none; }
 .settings-page .mcp-token-value { display: block; width: 100%; box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, monospace; font-size: .82rem; line-height: 1.5; color: #e2e8f0; background: rgba(2, 6, 23, .65); border: 1px solid rgba(148, 163, 184, .25); border-radius: .45rem; padding: .6rem .7rem; }
 .settings-page .mcp-token-reveal .action-row { margin: 0; }
+.settings-page .mcp-token-reveal .action-row button { min-height: 2.1rem; padding: 0 .8rem; font-size: .75rem; }
