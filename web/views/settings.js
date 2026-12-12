@@ -1898,7 +1898,7 @@ async function wireIntegrationsTab(section) {
       <form class="settings-form" id="mcp-token-form" data-spa-native>
         <div class="form-grid">
           <label class="field"><span>Name</span><input id="mcp-token-name" name="name" type="text" maxlength="64" required autocomplete="off"></label>
-          <label class="field"><span>Scope</span><select id="mcp-token-scope" name="scope"><option value="read">read — inspect and diagnose</option><option value="manage">manage — scans, matches, watch state</option><option value="admin">admin — logs, config, and audit</option></select></label>
+          <label class="field"><span>Scope</span><select id="mcp-token-scope" name="scope"><option value="read">read — inspect and diagnose</option><option value="manage">manage — scans, matches, watch state</option><option value="admin">admin — change the server log level</option></select></label>
         </div>
         <div class="action-row"><button type="submit" id="mcp-token-submit">Create token</button></div>
       </form>
