@@ -1928,7 +1928,7 @@ async function wireIntegrationsTab(section) {
     </header>
     <div id="mcp-group-section" data-section="mcp">
       <div class="settings-group-label" id="mcp-group-label">Model Context Protocol (MCP)</div>
-      <details id="mcp-endpoint-accordion" class="hb-accordion" open>
+      <details id="mcp-endpoint-accordion" class="hb-accordion">
         <summary class="hb-accordion-summary" id="mcp-endpoint-summary">
           <span class="hb-accordion-icon hb-accordion-icon-sky" id="mcp-endpoint-summary-icon" aria-hidden="true">${ICONS.terminal}</span>
           <span class="hb-accordion-copy" id="mcp-endpoint-summary-copy">
@@ -1949,7 +1949,7 @@ async function wireIntegrationsTab(section) {
           <p class="settings-note" id="mcp-endpoint-note">Point an MCP client at this Streamable HTTP endpoint and send the token as <code>Authorization: Bearer</code>. Clients that only speak stdio can bridge it with <code>mcp-remote</code>.</p>
         </div>
       </details>
-      <details id="mcp-tokens-accordion" class="hb-accordion" open>
+      <details id="mcp-tokens-accordion" class="hb-accordion">
         <summary class="hb-accordion-summary" id="mcp-tokens-summary">
           <span class="hb-accordion-icon hb-accordion-icon-amber" id="mcp-tokens-summary-icon" aria-hidden="true">${ICONS.key}</span>
           <span class="hb-accordion-copy" id="mcp-tokens-summary-copy">
@@ -1981,7 +1981,7 @@ async function wireIntegrationsTab(section) {
           </div>
         </div>
       </details>
-      <details id="mcp-activity-accordion" class="hb-accordion" ${pendingConfirmations.length ? "open" : ""}>
+      <details id="mcp-activity-accordion" class="hb-accordion">
         <summary class="hb-accordion-summary" id="mcp-activity-summary">
           <span class="hb-accordion-icon hb-accordion-icon-indigo" id="mcp-activity-summary-icon" aria-hidden="true">${ICONS.shield}</span>
           <span class="hb-accordion-copy" id="mcp-activity-summary-copy">
@@ -2011,7 +2011,7 @@ async function wireIntegrationsTab(section) {
     </div>
     <div id="opds-group-section" data-section="opds">
       <div class="settings-group-label" id="opds-group-label">Catalog Feeds</div>
-      <details id="opds-accordion" class="hb-accordion" open>
+      <details id="opds-accordion" class="hb-accordion">
         <summary class="hb-accordion-summary" id="opds-summary">
           <span class="hb-accordion-icon hb-accordion-icon-emerald" id="opds-summary-icon" aria-hidden="true">${ICONS.book}</span>
           <span class="hb-accordion-copy" id="opds-summary-copy">
