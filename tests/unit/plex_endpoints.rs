@@ -164,6 +164,7 @@ fn fixture() -> Fixture {
         marker_detection_enabled: true,
         mcp_enabled: true,
         mcp_allowed_hosts: Vec::new(),
+        opds_enabled: true,
         plex_account_preferences: BTreeMap::new(),
     };
     sync_config_libraries(&db, &config).unwrap();
@@ -610,6 +611,7 @@ fn tv_fixture() -> Fixture {
         marker_detection_enabled: true,
         mcp_enabled: true,
         mcp_allowed_hosts: Vec::new(),
+        opds_enabled: true,
         plex_account_preferences: BTreeMap::new(),
     };
     sync_config_libraries(&db, &config).unwrap();

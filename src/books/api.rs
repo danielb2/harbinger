@@ -1,5 +1,5 @@
 use super::{
-    catalog::{preferred_edition, Catalog},
+    catalog::{preferred_edition, Book, Catalog},
     progress::{self, Bookmark, ReadingProgress},
     reader,
 };
@@ -1216,28 +1216,31 @@ pub(crate) async fn delete_bookmark(
     }
 }
 
-pub(crate) async fn download_book(
-    State(state): State<AppState>,
-    Query(query): Query<BookQuery>,
-) -> Response {
-    if query.id.is_none()
-        && query
-            .path
-            .as_deref()
-            .and_then(clean_relative_path)
-            .is_none()
+/// The original file content type for an ebook edition, by extension. Shared
+/// by the web download, the OPDS acquisition route, and the feed links.
+pub(crate) fn ebook_content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
     {
-        return StatusCode::BAD_REQUEST.into_response();
+        "epub" => "application/epub+zip",
+        "pdf" => "application/pdf",
+        "cbz" => "application/vnd.comicbook+zip",
+        "cbr" => "application/vnd.comicbook-rar",
+        "mobi" => "application/x-mobipocket-ebook",
+        "azw" | "azw3" => "application/vnd.amazon.ebook",
+        "fb2" => "application/x-fictionbook+xml",
+        _ => "application/octet-stream",
     }
-    let catalog = Catalog::load_async(&state).await;
-    let Some(book) = resolve_book(
-        &catalog,
-        query.id.as_deref(),
-        query.library,
-        query.path.as_deref(),
-    ) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+}
+
+/// Stream one ebook edition's original file as an attachment. Shared by the
+/// web download route and the OPDS acquisition route; the library kind and
+/// configured-folder checks keep it to files the server actually indexes.
+pub(crate) async fn serve_book_file(state: &AppState, book: &Book) -> Response {
     let library = state
         .config
         .lock()
@@ -1265,22 +1268,6 @@ pub(crate) async fn download_book(
         .and_then(|name| name.to_str())
         .unwrap_or("book")
         .replace('"', "");
-    let content_type = match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "epub" => "application/epub+zip",
-        "pdf" => "application/pdf",
-        "cbz" => "application/vnd.comicbook+zip",
-        "cbr" => "application/vnd.comicbook-rar",
-        "mobi" => "application/x-mobipocket-ebook",
-        "azw" | "azw3" => "application/vnd.amazon.ebook",
-        "fb2" => "application/x-fictionbook+xml",
-        _ => "application/octet-stream",
-    };
     let disposition =
         header::HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
             .unwrap_or_else(|_| header::HeaderValue::from_static("attachment"));
@@ -1288,7 +1275,7 @@ pub(crate) async fn download_book(
         [
             (
                 header::CONTENT_TYPE,
-                header::HeaderValue::from_static(content_type),
+                header::HeaderValue::from_static(ebook_content_type(&path)),
             ),
             (header::CONTENT_DISPOSITION, disposition),
             (
@@ -1304,6 +1291,31 @@ pub(crate) async fn download_book(
         Body::from_stream(ReaderStream::new(file)),
     )
         .into_response()
+}
+
+pub(crate) async fn download_book(
+    State(state): State<AppState>,
+    Query(query): Query<BookQuery>,
+) -> Response {
+    if query.id.is_none()
+        && query
+            .path
+            .as_deref()
+            .and_then(clean_relative_path)
+            .is_none()
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let catalog = Catalog::load_async(&state).await;
+    let Some(book) = resolve_book(
+        &catalog,
+        query.id.as_deref(),
+        query.library,
+        query.path.as_deref(),
+    ) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    serve_book_file(&state, &book).await
 }
 
 fn reader_font_faces(state: &AppState) -> String {

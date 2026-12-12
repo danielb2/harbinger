@@ -16,12 +16,12 @@ pub(crate) mod metrics;
 mod subtitles;
 
 pub(crate) use api::{
-    admin_password_valid, app_shell_script, app_shell_style, book_cover_dialog_markup,
-    clean_relative_path, description_html, episode_artwork_url, fix_match_dialog_markup,
-    global_topbar_markup, image_response, is_hidden_path, item_artwork_url_with_version,
-    library_page_bounds, media_card_action_script, media_cover_url, media_progress_markup,
-    settings_error, sidebar_nav_for, spa_navigation_script, stream_for_id, web_auth_gate,
-    web_title_sort_key, with_full_query,
+    admin_password_valid, app_shell_script, app_shell_style, audiobook_item_cover,
+    audiobook_item_matches, book_cover_dialog_markup, clean_relative_path, description_html,
+    episode_artwork_url, fix_match_dialog_markup, global_topbar_markup, image_response,
+    is_hidden_path, item_artwork_url_with_version, library_page_bounds, media_card_action_script,
+    media_cover_url, media_progress_markup, settings_error, sidebar_nav_for, spa_navigation_script,
+    stream_for_id, web_auth_gate, web_title_sort_key, with_full_query,
 };
 #[cfg(test)]
 pub(crate) use api::{
@@ -254,6 +254,10 @@ pub(crate) struct Config {
     /// name or through a reverse proxy must list it here.
     #[serde(default)]
     pub(crate) mcp_allowed_hosts: Vec<String>,
+    /// Whether the OPDS catalog answers on the web surface. Like MCP, this is
+    /// a live gate on a shared listener rather than a startup-only bind.
+    #[serde(default = "default_true")]
+    pub(crate) opds_enabled: bool,
     #[serde(default)]
     pub(crate) plex_account_preferences: BTreeMap<String, String>,
 }
@@ -1901,7 +1905,8 @@ pub(crate) enum ListenerSurface {
 
 fn build_web_listener_app(state: AppState) -> Router {
     build_base_app(state.clone())
-        .merge(crate::mcp::router(state))
+        .merge(crate::mcp::router(state.clone()))
+        .merge(crate::opds::router(state))
         .layer(middleware::from_fn(
             |mut request: Request<Body>, next: Next| async move {
                 if !is_web_surface_path(request.uri().path()) {
@@ -1980,6 +1985,11 @@ fn is_web_surface_path(path: &str) -> bool {
         // compatibility listener (`@rules.protocol_isolation`).
         || path == "/mcp"
         || path.starts_with("/mcp/")
+        // The OPDS catalog is Harbinger's own distribution surface too: it
+        // serves ebook and audiobook feeds to OPDS reader apps, and never a
+        // compatibility listener.
+        || path == "/opds"
+        || path.starts_with("/opds/")
 }
 
 async fn run_gdm_responder(
@@ -2924,6 +2934,7 @@ fn load_config(path: &std::path::Path) -> Result<Config, Box<dyn std::error::Err
             marker_detection_enabled: default_true(),
             mcp_enabled: default_true(),
             mcp_allowed_hosts: Vec::new(),
+            opds_enabled: default_true(),
             plex_account_preferences: BTreeMap::new(),
         });
     }

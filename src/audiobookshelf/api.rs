@@ -1751,7 +1751,9 @@ async fn stream_track(
     serve_audio(item, file, method, headers, false).await
 }
 
-async fn serve_audio(
+/// Stream one audiobook track file, range-enabled. Shared by the
+/// Audiobookshelf file routes and the OPDS acquisition route.
+pub(crate) async fn serve_audio(
     item: &Item,
     file: &super::catalog::AudioFile,
     method: Method,
@@ -1826,7 +1828,9 @@ fn revoke_token(state: &crate::harbinger::AppState, token: &str) {
     }
 }
 
-fn authenticate(
+/// Verify a username plus password against the active `users` rows (Argon2).
+/// Shared by the Audiobookshelf login and the OPDS catalog's HTTP Basic auth.
+pub(crate) fn authenticate(
     state: &crate::harbinger::AppState,
     username: &str,
     password: &str,

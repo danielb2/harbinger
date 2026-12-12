@@ -1,0 +1,387 @@
+//! OPDS surface tests: the Basic-auth gate, the root navigation document,
+//! the books and audiobooks feeds, search, and the cover/acquisition routes.
+//! These run against the real OPDS router the way a reader app uses it.
+
+use crate::{
+    harbinger::{AppState, Config, ConfigLibrary, PlexTls, metrics, open_database},
+    opds::{auth, router, web},
+};
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHasher, SaltString, rand_core::OsRng},
+};
+use axum::{
+    body::Body,
+    http::{HeaderValue, Request, StatusCode, header},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http_body_util::BodyExt as _;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+};
+use tower::ServiceExt as _;
+
+const TEST_PASSWORD: &str = "opds-test-password";
+
+/// The catalog caches hold a single entry per process (one production
+/// config), so parallel fixtures would overwrite each other's slot. Every
+/// test that seeds a catalog takes this lock for its whole body.
+static CATALOG_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct Fixture {
+    state: AppState,
+    root: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn fixture() -> Fixture {
+    let root = std::env::temp_dir().join(format!("harbinger-opds-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    let config_path = root.join("config/config.toml");
+    let (db, machine_identifier) = open_database(&config_path).unwrap();
+    let config = Config {
+        bind: "127.0.0.1:0".to_owned(),
+        libraries: vec![
+            ConfigLibrary {
+                name: "Books".to_owned(),
+                kind: "books".to_owned(),
+                enabled: true,
+                folders: vec![root.join("media/books")],
+                show_recently_added: true,
+                show_continue_watching: true,
+                scan_enabled: true,
+                scan_interval_value: 5,
+                scan_interval_unit: "minutes".to_owned(),
+                plex_agent: None,
+                plex_scanner: None,
+                plex_language: None,
+                metadata_agent_provider_group_id: None,
+                plex_preferences: None,
+            },
+            ConfigLibrary {
+                name: "Audiobooks".to_owned(),
+                kind: "audiobooks".to_owned(),
+                enabled: true,
+                folders: vec![root.join("media/audiobooks")],
+                show_recently_added: true,
+                show_continue_watching: true,
+                scan_enabled: true,
+                scan_interval_value: 5,
+                scan_interval_unit: "minutes".to_owned(),
+                plex_agent: None,
+                plex_scanner: None,
+                plex_language: None,
+                metadata_agent_provider_group_id: None,
+                plex_preferences: None,
+            },
+            ConfigLibrary {
+                name: "Movies".to_owned(),
+                kind: "movie".to_owned(),
+                enabled: true,
+                folders: vec![root.join("media/movies")],
+                show_recently_added: true,
+                show_continue_watching: true,
+                scan_enabled: true,
+                scan_interval_value: 5,
+                scan_interval_unit: "minutes".to_owned(),
+                plex_agent: None,
+                plex_scanner: None,
+                plex_language: None,
+                metadata_agent_provider_group_id: None,
+                plex_preferences: None,
+            },
+        ],
+        metadata_storage: "config".to_owned(),
+        tmdb_bearer_token: None,
+        audio_language_primary: "en".to_owned(),
+        audio_language_secondary: None,
+        subtitle_language_primary: "en".to_owned(),
+        subtitle_language_secondary: "vi".to_owned(),
+        bilingual_subtitles_enabled: true,
+        skip_intro_mode: crate::harbinger::SkipMode::Manual,
+        skip_credits_mode: crate::harbinger::SkipMode::Manual,
+        marker_detection_enabled: true,
+        mcp_enabled: true,
+        mcp_allowed_hosts: Vec::new(),
+        opds_enabled: true,
+        plex_account_preferences: BTreeMap::new(),
+    };
+    let state = AppState {
+        config: Arc::new(Mutex::new(config)),
+        subtitle_checkpoints_dir: Arc::new(root.join("config/translated_subtitles")),
+        config_path: Arc::new(config_path),
+        db: Arc::new(Mutex::new(db)),
+        server_name: Arc::new(RwLock::new("harbinger".to_owned())),
+        machine_identifier: Arc::from(machine_identifier),
+        root: Arc::new(root.join("media")),
+        media: Arc::new(RwLock::new(Arc::new(Vec::new()))),
+        inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        plex_notifications: {
+            let (sender, _) = tokio::sync::broadcast::channel(64);
+            sender
+        },
+        media_info: Arc::new(Mutex::new(HashMap::new())),
+        media_info_pending: Arc::new(Mutex::new(HashSet::new())),
+        media_info_inspection_lock: Arc::new(tokio::sync::Mutex::new(())),
+        plex_stream_selections: Arc::new(Mutex::new(HashMap::new())),
+        plex_play_queues: Arc::new(Mutex::new(HashMap::new())),
+        next_plex_play_queue_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        plex_playback_states: Arc::new(Mutex::new(HashMap::new())),
+        plex_remux_sessions: Arc::new(Mutex::new(HashMap::new())),
+        plex_scrobbled_sessions: Arc::new(Mutex::new(HashSet::new())),
+        plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
+        metrics: metrics::Metrics::new(),
+        plex_tls: PlexTls::load(root.join("config/certs")).unwrap(),
+    };
+    // One web account, the way Settings → Users creates it: OPDS Basic auth
+    // verifies against these rows.
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(TEST_PASSWORD.as_bytes(), &salt)
+        .unwrap()
+        .to_string();
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO users (id, name, username, password_hash, user_type, is_active)
+             VALUES ('admin', 'Administrator', 'admin', ?1, 'admin', 1)",
+            [hash],
+        )
+        .unwrap();
+    Fixture { state, root }
+}
+
+/// A dummy ebook and a dummy audiobook track, laid out like real folders.
+/// Returns the ebook MID and the audiobook MID (the canonical client-visible
+/// ids the acquisition links carry).
+async fn seed_library_files(fixture: &Fixture) -> (String, String) {
+    let book_dir = fixture.root.join("media/books/Some Author");
+    std::fs::create_dir_all(&book_dir).unwrap();
+    std::fs::write(book_dir.join("Dune.epub"), b"not a real epub").unwrap();
+    let album_dir = fixture.root.join("media/audiobooks/Some Author/Dune");
+    std::fs::create_dir_all(&album_dir).unwrap();
+    std::fs::write(album_dir.join("Track 01.mp3"), b"not a real track").unwrap();
+    // Warm both catalogs so the feeds answer from the cache like a running
+    // server's prewarmed catalogs.
+    let book_catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = book_catalog
+        .books
+        .iter()
+        .find(|book| book.title.contains("Dune"))
+        .expect("book catalog lists the seeded epub");
+    let book_mid = book.id.clone();
+    let audiobook_catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = audiobook_catalog
+        .libraries
+        .iter()
+        .flat_map(|library| &library.items)
+        .find(|item| item.title.contains("Dune"))
+        .expect("audiobook catalog lists the seeded album");
+    let audiobook_mid = crate::media_store::short_id(&item.id);
+    (book_mid, audiobook_mid)
+}
+
+fn basic_header(username: &str, password: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "Basic {}",
+        STANDARD.encode(format!("{username}:{password}"))
+    ))
+    .unwrap()
+}
+
+fn get(uri: &str, authorization: Option<HeaderValue>) -> Request<Body> {
+    let mut builder = Request::builder().uri(uri);
+    if let Some(authorization) = authorization {
+        builder = builder.header(header::AUTHORIZATION, authorization);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+async fn body_text(response: axum::response::Response) -> String {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn authed() -> HeaderValue {
+    basic_header("admin", TEST_PASSWORD)
+}
+
+#[tokio::test]
+async fn unauthenticated_opds_is_challenged_with_basic_auth() {
+    let fixture = fixture();
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+        "Basic realm=\"harbinger\""
+    );
+}
+
+#[tokio::test]
+async fn wrong_credentials_are_rejected() {
+    let fixture = fixture();
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds", Some(basic_header("admin", "wrong"))))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn disabled_catalog_answers_404_even_with_valid_credentials() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.state.config.lock().unwrap();
+        config.opds_enabled = false;
+    }
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn root_document_lists_only_enabled_books_and_audiobook_libraries() {
+    let fixture = fixture();
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/atom+xml;profile=opds-catalog"
+    );
+    let body = body_text(response).await;
+    assert!(body.contains("<title>harbinger</title>"));
+    assert!(body.contains("Books"));
+    assert!(body.contains("Audiobooks"));
+    assert!(body.contains("href=\"/opds/library/0\""));
+    assert!(body.contains("href=\"/opds/library/1\""));
+    // The movies library is not OPDS-servable.
+    assert!(!body.contains("Movies"));
+    assert!(!body.contains("/opds/library/2"));
+    // Readers get a search template.
+    assert!(body.contains("href=\"/opds/search?q={searchTerms}\""));
+}
+
+#[tokio::test]
+async fn book_feed_lists_works_with_epub_acquisition_links() {
+    let _gate = CATALOG_GATE.lock().await;
+    let fixture = fixture();
+    let (book_mid, _) = seed_library_files(&fixture).await;
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/0", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert!(body.contains("Dune"));
+    assert!(body.contains(&format!("href=\"/opds/acquire/{book_mid}\"")));
+    assert!(body.contains("application/epub+zip"));
+}
+
+#[tokio::test]
+async fn audiobook_feed_lists_tracks_as_acquisition_links() {
+    let _gate = CATALOG_GATE.lock().await;
+    let fixture = fixture();
+    let (_, audiobook_mid) = seed_library_files(&fixture).await;
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/1", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert!(body.contains("Dune"));
+    assert!(body.contains(&format!("href=\"/opds/acquire/{audiobook_mid}/1\"")));
+}
+
+#[tokio::test]
+async fn search_feed_matches_titles_and_stays_empty_without_hits() {
+    let _gate = CATALOG_GATE.lock().await;
+    let fixture = fixture();
+    seed_library_files(&fixture).await;
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/search?q=dune", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert!(body.contains("Dune"));
+
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/search?q=nothing-matches-this", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert!(!body.contains("<entry>"));
+}
+
+#[tokio::test]
+async fn acquire_and_cover_routes_resolve_items_and_reject_unknown_ids() {
+    let _gate = CATALOG_GATE.lock().await;
+    let fixture = fixture();
+    let (book_mid, audiobook_mid) = seed_library_files(&fixture).await;
+
+    let response = router(fixture.state.clone())
+        .oneshot(get(&format!("/opds/acquire/{book_mid}"), Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/epub+zip"
+    );
+    assert!(response
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("attachment;"));
+
+    let response = router(fixture.state.clone())
+        .oneshot(get(&format!("/opds/acquire/{audiobook_mid}/1"), Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Unknown ids are 404s on every item route.
+    for uri in [
+        "/opds/acquire/unknown",
+        "/opds/acquire/unknown/1",
+        "/opds/cover/unknown",
+    ] {
+        let response = router(fixture.state.clone())
+            .oneshot(get(uri, Some(authed())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn management_routes_report_and_toggle_the_live_gate() {
+    let fixture = fixture();
+    assert!(web::panel_value(&fixture.state)["enabled"].as_bool().unwrap());
+    {
+        let mut config = fixture.state.config.lock().unwrap();
+        config.opds_enabled = false;
+    }
+    assert!(!web::panel_value(&fixture.state)["enabled"].as_bool().unwrap());
+    assert!(!auth::enabled(&fixture.state));
+}

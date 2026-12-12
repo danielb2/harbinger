@@ -18,6 +18,8 @@ pub(crate) mod mcp;
 pub(crate) mod media_store;
 #[path = "net.rs"]
 pub(crate) mod net;
+#[path = "opds/mod.rs"]
+pub(crate) mod opds;
 #[path = "progress.rs"]
 pub(crate) mod progress;
 #[path = "plex/main.rs"]

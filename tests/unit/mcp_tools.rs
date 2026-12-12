@@ -74,6 +74,7 @@ fn fixture() -> Fixture {
         marker_detection_enabled: true,
         mcp_enabled: true,
         mcp_allowed_hosts: Vec::new(),
+        opds_enabled: true,
         plex_account_preferences: BTreeMap::new(),
     };
     let state = AppState {

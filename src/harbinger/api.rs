@@ -459,6 +459,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/api/web/settings", get(api_web_settings))
         .route("/api/web/browse", get(api_web_browse))
         .merge(crate::mcp::web::routes())
+        .merge(crate::opds::web::routes())
         .route("/auth", get(auth_page))
         .route("/auth/setup", post(auth_setup))
         .route("/auth/login", post(auth_login))
@@ -4881,7 +4882,9 @@ async fn all_book_search_cards(state: &AppState, user_id: &str, query: &str) -> 
     cards
 }
 
-fn audiobook_item_matches(item: &crate::audiobookshelf::catalog::Item, needle: &str) -> bool {
+/// One audiobook item matches a lowercase search needle. Shared by the web
+/// search and the OPDS search feed.
+pub(crate) fn audiobook_item_matches(item: &crate::audiobookshelf::catalog::Item, needle: &str) -> bool {
     let title = item.metadata.title.as_deref().unwrap_or(&item.title);
     let contains = |value: &str| value.to_lowercase().contains(needle);
     contains(title)
@@ -9717,7 +9720,8 @@ const PHOTO_VIEW_SCRIPT: &str = r#"
 /// Stored cover for an audiobook item: sidecar cover first, then a cover
 /// extracted from the embedded audio metadata. Missing covers spawn the
 /// background extraction and 404 so the client falls back to a placeholder.
-async fn audiobook_item_cover(
+/// Shared by the web artwork route and the OPDS cover route.
+pub(crate) async fn audiobook_item_cover(
     state: &AppState,
     library_index: usize,
     item: &crate::audiobookshelf::catalog::Item,
