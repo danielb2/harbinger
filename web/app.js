@@ -34,6 +34,14 @@ let pendingRetry = null;
 let lastScrollSave = 0;
 let shellData = null;
 
+// A view fetch must never hang the UI. If the server does not answer within
+// this budget the request is aborted and the navigation is retried a bounded
+// number of times, so a wedged server request self-heals instead of freezing
+// the view on `spa-loading` forever. The client never waits on a stalled
+// request either (@rules.harbinger.interactive_priority).
+const VIEW_FETCH_TIMEOUT_MS = 12000;
+const VIEW_FETCH_MAX_RETRIES = 2;
+
 // JSON view registry. Phase 3 view modules register renderers here:
 //   window.__harbingerRegisterView(matcher, renderer, { fallbackHtml })
 // matcher:  (url: URL) => string | null  — the /api/web/* JSON URL to fetch
@@ -561,11 +569,20 @@ const fetchJson = async (url, signal, silentNotFound = false) => {
 const navigate = async (
   url,
   { push = false, restoreScroll = false, scrollY = 0, keepScroll = false, method = "GET", body = null } = {},
+  attempt = 0,
 ) => {
   const sequence = ++navigationSequence;
   activeController?.abort();
   const controller = new AbortController();
   activeController = controller;
+  // Abort the fetch if the server stops answering, so a wedged request cannot
+  // pin the view. `timedOut` distinguishes this self-inflicted abort from a
+  // user navigation aborting this one.
+  let timedOut = false;
+  const fetchTimeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, VIEW_FETCH_TIMEOUT_MS);
   clearStatus();
   document.documentElement.classList.add("spa-loading");
   try {
@@ -667,6 +684,22 @@ const navigate = async (
       );
     }
   } catch (error) {
+    if (timedOut && error?.name === "AbortError") {
+      // The server stopped answering mid-navigation. Retry a bounded number
+      // of times so a transient stall self-heals; GET only, so a retry can
+      // never double-submit a non-idempotent action. If it persists, surface
+      // an actionable banner instead of freezing on the spinner.
+      const retryOptions = { push, restoreScroll, scrollY, keepScroll, method, body };
+      if (method === "GET" && attempt < VIEW_FETCH_MAX_RETRIES && sequence === navigationSequence) {
+        return navigate(url, retryOptions, attempt + 1);
+      }
+      showStatus(
+        "Harbinger did not respond in time.",
+        () => navigate(url, retryOptions),
+        true,
+      );
+      return;
+    }
     if (error?.name === "AbortError" || error?.name === "NotFound") return;
     if (error?.viewError) {
       showStatus(error.message, () =>
@@ -685,6 +718,7 @@ const navigate = async (
       );
     }
   } finally {
+    clearTimeout(fetchTimeout);
     if (sequence === navigationSequence) {
       document.documentElement.classList.remove("spa-loading");
     }
