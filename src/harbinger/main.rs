@@ -1355,6 +1355,9 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         let books_state = catalog_prewarm_state.clone();
         tokio::spawn(async move {
             let _ = crate::books::catalog::Catalog::load_async(&books_state).await;
+            // Retire the legacy bookmark table into sidecar records once the
+            // catalog is warm (@rules.bookorbit.ebook_bookmarks).
+            crate::books::progress::migrate_legacy_bookmarks(&books_state).await;
         });
         let audiobooks_state = catalog_prewarm_state;
         tokio::spawn(async move {
@@ -1362,6 +1365,10 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         });
     });
     let metrics_task = tokio::spawn(metrics::run_sampler(state.metrics.clone()));
+    // Background watchdog: logs any request still in flight past the stall
+    // threshold so a wedged request is captured in the act with full context.
+    let stall_watchdog_state = state.clone();
+    let stall_watchdog_task = tokio::spawn(run_stall_watchdog(stall_watchdog_state));
     let remux_cleanup_state = state.clone();
     let remux_cleanup_task = tokio::spawn(async move {
         loop {
@@ -1621,6 +1628,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     inventory_scan_task.abort();
     catalog_prewarm_task.abort();
     metrics_task.abort();
+    stall_watchdog_task.abort();
     remux_cleanup_task.abort();
     Ok(outcome)
 }
@@ -1763,7 +1771,15 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
     // The in-flight map makes a hung request visible while it is hung: a
     // request that never answers records no trace, so without this a stall
     // behind a lock looks like silence.
-    crate::mcp::traces::start(request_id, tag, method.as_str(), path.as_str());
+    crate::mcp::traces::start(
+        request_id,
+        tag,
+        method.as_str(),
+        path.as_str(),
+        query.as_deref(),
+        &remote_ip,
+        user_agent.as_deref(),
+    );
     let started = Instant::now();
     let response = next.run(request).await;
     crate::mcp::traces::finish(request_id);
@@ -1827,6 +1843,54 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
         }
     }
     response
+}
+
+/// A request still in flight after this long is anomalous: every served
+/// request answers in well under a second, so one still in flight here is
+/// wedged. The cold-start grid hang that motivated this hook ran 800+ seconds
+/// with the server otherwise idle and no response ever recorded. A background
+/// watchdog logs the first time each such request is seen, with its full
+/// context and what else the server is doing, so a stall is captured in the
+/// act instead of leaving no trace (@rules.harbinger.interactive_priority:
+/// this is the evidence trail for a request that was never allowed to wait on
+/// a scan, and for the orphan that still escaped it).
+const STALL_THRESHOLD: Duration = Duration::from_secs(15);
+const STALL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// Safety valve: each wedged request is reported once, so this only grows on
+/// a genuine stall. Cleared past the cap rather than bounding memory forever.
+const STALL_REPORTED_CAP: usize = 1000;
+
+async fn run_stall_watchdog(state: AppState) {
+    let mut reported = std::collections::HashSet::new();
+    loop {
+        tokio::time::sleep(STALL_CHECK_INTERVAL).await;
+        let in_flight = crate::mcp::traces::in_flight();
+        let stalled = crate::mcp::traces::stalled(STALL_THRESHOLD.as_millis());
+        for trace in &stalled {
+            if !reported.insert(trace.id) {
+                continue;
+            }
+            let snapshot = state.metrics.snapshot();
+            warn!(
+                tag = "stall",
+                event = "request_stalled",
+                id = trace.id,
+                surface = %trace.surface,
+                method = %trace.method,
+                path = %trace.path,
+                elapsed_ms = u64::try_from(trace.elapsed_ms).unwrap_or(u64::MAX),
+                query = ?trace.query,
+                remote_ip = %trace.remote_ip,
+                user_agent = ?trace.user_agent,
+                in_flight = %serde_json::to_string(&in_flight).unwrap_or_default(),
+                scans = %serde_json::to_string(&snapshot.scans).unwrap_or_default(),
+                activities = %serde_json::to_string(&snapshot.activities).unwrap_or_default(),
+            );
+        }
+        if reported.len() > STALL_REPORTED_CAP {
+            reported.clear();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2522,6 +2586,16 @@ pub(crate) async fn scan_library_inventory(
     {
         warn!(library = %library.name, %error, "skip marker sidecar sync failed");
     }
+    let progress_state = state.clone();
+    let progress_items = scanned.clone();
+    let progress_roots = roots.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        sync_video_progress_sidecars(&progress_state, &progress_roots, &progress_items);
+    })
+    .await
+    {
+        warn!(library = %library.name, %error, "progress sidecar sync failed");
+    }
     let scanned_count = scanned.len();
     let belongs_to_library = |media: &Media| {
         roots.iter().any(|(configured_root, canonical_root)| {
@@ -3076,6 +3150,94 @@ pub(crate) fn library_catalog_updated_at(state: &AppState) -> u64 {
         .unwrap_or_default()
 }
 
+/// One-time migration: fold the audiobook-only `audio_durations` cache into the
+/// unified `media_facts` table (kind = "audiobook"), then retire it, so every
+/// media kind shares one derived-data cache and no per-type table remains
+/// (@rules.harbinger.dry). `media_facts` is a rebuildable cache, so this is a
+/// no-op once `audio_durations` is gone.
+fn migrate_audio_durations_to_media_facts(
+    connection: &Connection,
+) -> Result<(), rusqlite::Error> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audio_durations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    let rows: Vec<(String, u64, i64, Option<f64>, Option<String>)> = connection
+        .prepare("SELECT path, size, modified, duration, chapters FROM audio_durations")?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<f64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .flatten()
+        .collect();
+    {
+        let transaction = connection.unchecked_transaction()?;
+        for (path, size, modified, duration, chapters) in rows {
+            // The old `chapters` column was a JSON array string or NULL; embed it
+            // as a nested JSON value so the payload matches AudioProbe's
+            // serialization ({duration, chapters}) exactly.
+            let chapters_value = chapters
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+            let payload = serde_json::json!({
+                "duration": duration,
+                "chapters": chapters_value,
+            })
+            .to_string();
+            transaction.execute(
+                "INSERT OR IGNORE INTO media_facts (path, size, modified, kind, payload)
+                 VALUES (?1, ?2, ?3, 'audiobook', ?4)",
+                rusqlite::params![path, size, modified, payload],
+            )?;
+        }
+        transaction.commit()?;
+    }
+    connection.execute("DROP TABLE audio_durations", [])?;
+    Ok(())
+}
+
+/// One-time migration: fold the book-only `book_reading_progress` table into
+/// the shared `watch_progress` index and retire it, so every media kind shares
+/// one progress mechanism (`@rules.harbinger.media_progress_portable`). The
+/// reading locators map onto the locator columns; the book "finished" flag is
+/// the shared completion flag (`watched`). A no-op once the table is gone.
+fn migrate_book_progress_to_watch_progress(
+    connection: &Connection,
+) -> Result<(), rusqlite::Error> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'book_reading_progress')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    {
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO watch_progress
+                (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue,
+                 updated_at, finished_at, chapter, char_offset, offset_ratio, percent)
+             SELECT user_id, book_key, 0, NULL, finished, hidden_from_continue,
+                    updated_at, NULL, chapter, char_offset, offset_ratio, percent
+             FROM book_reading_progress",
+            [],
+        )?;
+        transaction.execute("DROP TABLE book_reading_progress", [])?;
+        transaction.commit()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn open_database(
     config_path: &std::path::Path,
 ) -> Result<(Connection, String), Box<dyn std::error::Error>> {
@@ -3184,6 +3346,10 @@ pub(crate) fn open_database(
              hidden_from_continue INTEGER NOT NULL DEFAULT 0,
              updated_at INTEGER NOT NULL,
              finished_at INTEGER,
+             chapter INTEGER,
+             char_offset INTEGER,
+             offset_ratio REAL,
+             percent REAL,
              PRIMARY KEY (user_id, media_key)
          );
          CREATE TABLE IF NOT EXISTS stream_selections (
@@ -3197,12 +3363,12 @@ pub(crate) fn open_database(
              value TEXT NOT NULL,
              updated_at INTEGER NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS audio_durations (
+         CREATE TABLE IF NOT EXISTS media_facts (
              path TEXT PRIMARY KEY,
              size INTEGER NOT NULL,
              modified INTEGER NOT NULL,
-             duration REAL,
-             chapters TEXT
+             kind TEXT NOT NULL,
+             payload TEXT NOT NULL
          );
          CREATE TABLE IF NOT EXISTS marker_sidecar_state (
              path TEXT PRIMARY KEY,
@@ -3323,29 +3489,6 @@ pub(crate) fn open_database(
              series_id TEXT NOT NULL,
              PRIMARY KEY (user_id, series_id)
          );
-         CREATE TABLE IF NOT EXISTS book_reading_progress (
-             user_id TEXT NOT NULL,
-             book_key TEXT NOT NULL,
-             chapter INTEGER NOT NULL DEFAULT 0,
-             char_offset INTEGER NOT NULL DEFAULT 0,
-             offset_ratio REAL NOT NULL DEFAULT 0,
-             percent REAL NOT NULL DEFAULT 0,
-             finished INTEGER NOT NULL DEFAULT 0,
-             hidden_from_continue INTEGER NOT NULL DEFAULT 0,
-             updated_at INTEGER NOT NULL,
-             PRIMARY KEY (user_id, book_key)
-         );
-         CREATE TABLE IF NOT EXISTS book_bookmarks (
-             id TEXT PRIMARY KEY,
-             user_id TEXT NOT NULL,
-             book_key TEXT NOT NULL,
-             chapter INTEGER NOT NULL,
-             char_offset INTEGER NOT NULL DEFAULT 0,
-             offset_ratio REAL NOT NULL,
-             label TEXT NOT NULL DEFAULT '',
-             created_at INTEGER NOT NULL,
-             UNIQUE (user_id, book_key, chapter, offset_ratio)
-         );
          CREATE TABLE IF NOT EXISTS image_info (
              media_key TEXT PRIMARY KEY,
              width INTEGER NOT NULL DEFAULT 0,
@@ -3419,6 +3562,14 @@ pub(crate) fn open_database(
         "ALTER TABLE book_reading_progress ADD COLUMN hidden_from_continue INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    // Reading locators joined the shared progress index when books moved onto
+    // it (@rules.harbinger.media_progress_portable). `ALTER TABLE ... ADD
+    // COLUMN` errors when the column already exists; ignoring that keeps
+    // fresh schemas working.
+    let _ = connection.execute("ALTER TABLE watch_progress ADD COLUMN chapter INTEGER", []);
+    let _ = connection.execute("ALTER TABLE watch_progress ADD COLUMN char_offset INTEGER", []);
+    let _ = connection.execute("ALTER TABLE watch_progress ADD COLUMN offset_ratio REAL", []);
+    let _ = connection.execute("ALTER TABLE watch_progress ADD COLUMN percent REAL", []);
     // The owner's Plex username arrives in the claim exchange answer (rex
     // reads `username` from the exchange root); persist it so `/` and
     // `/media/providers` report `myPlexUsername` for a claimed server.
@@ -3433,6 +3584,14 @@ pub(crate) fn open_database(
         "ALTER TABLE server_identity ADD COLUMN plex_owner_features TEXT",
         [],
     );
+    // One-time: fold the old audiobook-only `audio_durations` cache into the
+    // unified `media_facts` table and retire it, so every media kind shares one
+    // derived-data cache (@rules.harbinger.dry). A no-op once the table is gone.
+    migrate_audio_durations_to_media_facts(&connection)?;
+    // One-time: fold `book_reading_progress` into the shared `watch_progress`
+    // index and retire the book-only table, so every kind shares one progress
+    // mechanism (@rules.harbinger.media_progress_portable). A no-op once gone.
+    migrate_book_progress_to_watch_progress(&connection)?;
 
     connection.execute(
         "INSERT OR IGNORE INTO library_catalog_state (id, updated_at) VALUES (1, strftime('%s', 'now'))",
@@ -11331,6 +11490,31 @@ fn cached_current_stamp(
     *cache
         .entry(path.to_path_buf())
         .or_insert_with(|| current_sidecar_stamp(path))
+}
+
+/// Reconcile every scanned video item's two progress homes
+/// (`@rules.harbinger.media_progress_portable`): a fresh host seeds missing
+/// index rows from copied `progress.json` sidecars; an upgrade backfills a
+/// missing sidecar from an existing index row. The progress index key is the
+/// library-relative path, the same key the player routes use.
+pub(crate) fn sync_video_progress_sidecars(
+    state: &AppState,
+    roots: &[(PathBuf, PathBuf)],
+    media: &[Media],
+) {
+    for item in media {
+        let Some(relative) = roots.iter().find_map(|(configured, canonical)| {
+            item.path
+                .strip_prefix(configured)
+                .or_else(|_| item.path.strip_prefix(canonical))
+                .ok()
+        }) else {
+            continue;
+        };
+        let media_key = relative.to_string_lossy().into_owned();
+        let dir = crate::harbinger::api::video_progress_dir(state, &item.path, &media_key);
+        crate::progress::sync_item(state, &dir, &media_key);
+    }
 }
 
 pub(crate) fn sync_marker_sidecars(state: &AppState, items: &[Media]) {

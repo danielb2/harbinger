@@ -145,7 +145,7 @@ fn bookmarks_for_book(
     user_id: &str,
     book: &super::catalog::Book,
 ) -> Vec<Bookmark> {
-    progress::bookmarks(state, user_id, &book.key)
+    progress::bookmarks(state, book, user_id)
 }
 
 fn delete_bookmark_for_book(
@@ -154,7 +154,7 @@ fn delete_bookmark_for_book(
     book: &super::catalog::Book,
     bookmark_id: &str,
 ) -> Result<(), ()> {
-    progress::delete_bookmark(state, user_id, &book.key, bookmark_id)
+    progress::delete_bookmark(state, book, user_id, bookmark_id)
 }
 
 fn map_progress<'a>(
@@ -1050,14 +1050,13 @@ pub(crate) async fn save_book_progress(
             })
     };
     let user_id = progress::web_user_id(&state, &headers);
-    let key = book.key.clone();
     let finished = update
         .finished
         .or_else(|| (percent >= 0.995).then_some(true));
     if progress::save_progress(
         &state,
+        &book,
         &user_id,
-        &key,
         chapter,
         char_offset,
         offset,
@@ -1164,8 +1163,8 @@ pub(crate) async fn create_bookmark(
     let user_id = progress::web_user_id(&state, &headers);
     match progress::add_bookmark(
         &state,
+        &book,
         &user_id,
-        &book.key,
         chapter,
         update.char_offset,
         update.offset,

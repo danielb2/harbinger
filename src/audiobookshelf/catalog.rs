@@ -1,4 +1,5 @@
 use super::scanner::{self, BookFiles, ParsedBookPath};
+use crate::catalog_cache::CatalogCache;
 use crate::harbinger::{is_audiobook_library, is_hidden_path, AppState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -145,21 +146,25 @@ pub(crate) struct Catalog {
     pub(crate) nav_ids: HashMap<String, String>,
 }
 
-#[derive(Clone)]
-struct CacheEntry {
-    key: String,
-    created: Instant,
-    catalog: Arc<Catalog>,
-    /// `invalidate_cache` sets this instead of wiping the entry, so a
-    /// request arriving mid-rebuild still gets the last built catalog
-    /// immediately (@rules.harbinger.interactive_priority).
-    stale: bool,
+/// The one cache-policy instance (@rules.harbinger.dry): the
+/// stale-while-revalidate machinery is the shared
+/// `crate::catalog_cache::CatalogCache`; the audiobook-specific part is only
+/// the build closure.
+static CATALOG_CACHE: OnceLock<Arc<CatalogCache<Catalog>>> = OnceLock::new();
+
+fn cache() -> Arc<CatalogCache<Catalog>> {
+    // Budget ZERO, not the shared REQUEST_BUDGET: the audiobook grid's
+    // contract is that a cold catalog answers `preparing` immediately and
+    // never waits, because an audio-library scan probes files and can run for
+    // minutes (see the preparing-grid regression test). Books use the shared
+    // bounded budget because their builds are cheap enough to finish inside
+    // it for small libraries. The mechanism is shared; the tuning is per-kind.
+    CATALOG_CACHE
+        .get_or_init(|| CatalogCache::new(CATALOG_TTL, Duration::ZERO))
+        .clone()
 }
 
-static CATALOG_CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
-static CATALOG_BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct AudioProbe {
     duration: Option<f64>,
     /// `None` means embedded chapters have not been probed yet; `Some(vec![])`
@@ -171,7 +176,6 @@ type AudioDurationCache = Mutex<HashMap<PathBuf, (u64, i64, AudioProbe)>>;
 static AUDIO_DURATION_CACHE: OnceLock<AudioDurationCache> = OnceLock::new();
 static AUDIO_DURATION_CACHE_LOADED: AtomicBool = AtomicBool::new(false);
 static AUDIO_DURATION_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
-static CATALOG_REFRESH_RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn load_audio_duration_cache(state: &AppState) {
     if AUDIO_DURATION_CACHE_LOADED.swap(true, Ordering::AcqRel) {
@@ -181,7 +185,7 @@ fn load_audio_duration_cache(state: &AppState) {
         return;
     };
     let Ok(mut statement) =
-        db.prepare("SELECT path, size, modified, duration, chapters FROM audio_durations")
+        db.prepare("SELECT path, size, modified, payload FROM media_facts WHERE kind = 'audiobook'")
     else {
         return;
     };
@@ -190,8 +194,7 @@ fn load_audio_duration_cache(state: &AppState) {
             row.get::<_, String>(0)?,
             row.get::<_, u64>(1)?,
             row.get::<_, i64>(2)?,
-            row.get::<_, Option<f64>>(3)?,
-            row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(3)?,
         ))
     }) else {
         return;
@@ -199,20 +202,12 @@ fn load_audio_duration_cache(state: &AppState) {
     let cache = AUDIO_DURATION_CACHE.get_or_init(Default::default);
     if let Ok(mut guard) = cache.lock() {
         for row in rows.flatten() {
-            let chapters = row
-                .4
-                .and_then(|raw| serde_json::from_str::<Vec<BookChapter>>(&raw).ok());
-            guard.insert(
-                PathBuf::from(row.0),
-                (
-                    row.1,
-                    row.2,
-                    AudioProbe {
-                        duration: row.3,
-                        chapters,
-                    },
-                ),
-            );
+            // A payload that no longer deserializes is a stale cache row; skip
+            // it so the file is re-probed rather than poisoning the catalog.
+            let Ok(probe) = serde_json::from_str::<AudioProbe>(&row.3) else {
+                continue;
+            };
+            guard.insert(PathBuf::from(row.0), (row.1, row.2, probe));
         }
     }
 }
@@ -225,17 +220,14 @@ fn save_audio_duration_cache(state: &AppState) {
     let snapshot = match cache.lock() {
         Ok(guard) => guard
             .iter()
-            .map(|(path, (size, modified, probe))| {
-                (
+            .filter_map(|(path, (size, modified, probe))| {
+                let payload = serde_json::to_string(probe).ok()?;
+                Some((
                     path.to_string_lossy().into_owned(),
                     *size,
                     *modified,
-                    probe.duration,
-                    probe
-                        .chapters
-                        .as_ref()
-                        .and_then(|chapters| serde_json::to_string(chapters).ok()),
-                )
+                    payload,
+                ))
             })
             .collect::<Vec<_>>(),
         Err(_) => return,
@@ -246,28 +238,78 @@ fn save_audio_duration_cache(state: &AppState) {
     let Ok(transaction) = db.transaction() else {
         return;
     };
-    for (path, size, modified, duration, chapters) in snapshot {
+    for (path, size, modified, payload) in snapshot {
         let _ = transaction.execute(
-            "INSERT INTO audio_durations (path, size, modified, duration, chapters)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO media_facts (path, size, modified, kind, payload)
+             VALUES (?1, ?2, ?3, 'audiobook', ?4)
              ON CONFLICT(path) DO UPDATE SET
-                size = excluded.size,
-                modified = excluded.modified,
-                duration = excluded.duration,
-                chapters = excluded.chapters",
-            rusqlite::params![path, size, modified, duration, chapters],
+                 size = excluded.size,
+                 modified = excluded.modified,
+                 payload = excluded.payload",
+            rusqlite::params![path, size, modified, payload],
         );
     }
     let _ = transaction.commit();
 }
 
-pub(crate) fn refresh_catalog_in_background(state: AppState) {
-    if CATALOG_REFRESH_RUNNING.swap(true, Ordering::AcqRel) {
-        return;
+/// The cache primitive's build closure: the blocking library walk stays off
+/// the async runtime's workers.
+async fn build_task(state: AppState) -> Arc<Catalog> {
+    match tokio::task::spawn_blocking(move || build_uncached(&state)).await {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            tracing::error!(error = %error, "audiobook catalog build task failed");
+            Arc::new(Catalog::empty())
+        }
     }
-    tokio::task::spawn_blocking(move || {
-        let _ = Catalog::load(&state);
-        CATALOG_REFRESH_RUNNING.store(false, Ordering::Release);
+}
+
+/// The pure build: duration-cache read, library walk, sidecar reads, cover
+/// resolution. Filesystem and process work — callers run it on a blocking
+/// thread, never on a request.
+fn build_uncached(state: &AppState) -> Arc<Catalog> {
+    let config = state
+        .config
+        .lock()
+        .map(|config| (*config).clone())
+        .unwrap_or_else(|poison| (*poison.into_inner()).clone());
+    let cover_settings = CoverSettings {
+        config_mode: config.metadata_storage == "config",
+        config_dir: state
+            .config_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf(),
+    };
+    load_audio_duration_cache(state);
+    let abs_ids = library_abs_ids(state, &config.libraries);
+    let catalog = Arc::new(build_catalog(&config.libraries, &abs_ids, &cover_settings));
+    save_audio_duration_cache(state);
+    sync_progress_sidecars(state, &catalog);
+    catalog
+}
+
+/// Reconcile every item's two progress homes during the build
+/// (`@rules.harbinger.media_progress_portable`): a fresh host seeds missing
+/// index rows from copied `progress.json` sidecars; an upgrade backfills a
+/// missing sidecar from an existing index row.
+fn sync_progress_sidecars(state: &AppState, catalog: &Catalog) {
+    for library in &catalog.libraries {
+        for item in &library.items {
+            let dir = item_sidecar_dir(state, library.source_index, item);
+            crate::progress::sync_item(state, &dir, &item.id);
+        }
+    }
+}
+
+pub(crate) fn refresh_catalog_in_background(state: AppState) {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return;
+    };
+    let key = catalog_cache_key(&config);
+    cache().refresh_in_background(key, move || {
+        let state = state.clone();
+        build_task(state)
     });
 }
 
@@ -335,14 +377,13 @@ impl Catalog {
 
     /// Return the cached catalog without starting a build. Use this on hot
     /// paths such as artwork and dashboard counters, where waiting for a cold
-    /// catalog build would stall the request for minutes.
+    /// catalog build would stall the request for minutes. Any stored entry
+    /// matches, even a stale one: these callers take what exists rather than
+    /// fall back mid-rebuild.
     pub(crate) fn cached(state: &AppState) -> Option<Arc<Catalog>> {
         let config = state.config.lock().ok()?.clone();
         let key = catalog_cache_key(&config);
-        let cache = CATALOG_CACHE.get_or_init(Default::default);
-        let guard = cache.lock().ok()?;
-        let entry = guard.as_ref()?;
-        (entry.key == key).then(|| entry.catalog.clone())
+        cache().lookup(&key).map(|(catalog, _)| catalog)
     }
 
     /// Request-path read: hand back the last built catalog immediately and
@@ -350,35 +391,16 @@ impl Catalog {
     /// stale. Never awaits a cold full-library scan, so a web request cannot
     /// block behind startup or scan catalog work
     /// (@rules.harbinger.interactive_priority).
-    pub(crate) fn cached_or_refresh(state: &AppState) -> Option<Arc<Catalog>> {
+    pub(crate) async fn cached_or_refresh(state: &AppState) -> Option<Arc<Catalog>> {
         let config = state.config.lock().ok()?.clone();
         let key = catalog_cache_key(&config);
-        let cached = CATALOG_CACHE
-            .get_or_init(Default::default)
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard.as_ref().and_then(|entry| {
-                    (entry.key == key).then(|| {
-                        (
-                            entry.catalog.clone(),
-                            entry.stale || entry.created.elapsed() >= CATALOG_TTL,
-                        )
-                    })
-                })
-            });
-        match cached {
-            Some((catalog, needs_refresh)) => {
-                if needs_refresh {
-                    refresh_catalog_in_background(state.clone());
-                }
-                Some(catalog)
-            }
-            None => {
-                refresh_catalog_in_background(state.clone());
-                None
-            }
-        }
+        let state = state.clone();
+        cache()
+            .serve(key, move || {
+                let state = state.clone();
+                build_task(state)
+            })
+            .await
     }
 
     pub(crate) async fn load_async(state: &AppState) -> Arc<Catalog> {
@@ -388,33 +410,18 @@ impl Catalog {
             .map(|config| (*config).clone())
             .unwrap_or_else(|poison| (*poison.into_inner()).clone());
         let key = catalog_cache_key(&config);
-        let cache = CATALOG_CACHE.get_or_init(Default::default);
-        let cached = cache.lock().ok().and_then(|guard| {
-            guard.as_ref().and_then(|entry| {
-                (entry.key == key).then(|| {
-                    (
-                        entry.catalog.clone(),
-                        !entry.stale && entry.created.elapsed() < CATALOG_TTL,
-                    )
-                })
-            })
-        });
-        if let Some((catalog, fresh)) = cached {
-            if !fresh {
-                refresh_catalog_in_background(state.clone());
-            }
-            return catalog;
-        }
         let state = state.clone();
-        match tokio::task::spawn_blocking(move || Catalog::load(&state)).await {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                tracing::error!(error = %error, "audiobook catalog build task failed");
-                Arc::new(Catalog::empty())
-            }
-        }
+        cache()
+            .load(key, move || {
+                let state = state.clone();
+                build_task(state)
+            })
+            .await
     }
 
+    /// Synchronous build-and-store, for the callers that are already on a
+    /// blocking thread and want a real catalog now: startup warm-up and tests.
+    /// Request paths use [`Self::load_async`] or [`Self::cached_or_refresh`].
     pub(crate) fn load(state: &AppState) -> Arc<Catalog> {
         let config = state
             .config
@@ -422,52 +429,11 @@ impl Catalog {
             .map(|config| (*config).clone())
             .unwrap_or_else(|poison| (*poison.into_inner()).clone());
         let key = catalog_cache_key(&config);
-        let cache = CATALOG_CACHE.get_or_init(Default::default);
-        if let Ok(guard) = cache.lock() {
-            if let Some(entry) = guard.as_ref() {
-                if entry.key == key
-                    && !entry.stale
-                    && entry.created.elapsed() < CATALOG_TTL
-                {
-                    return entry.catalog.clone();
-                }
-            }
+        if let Some(catalog) = cache().fresh(&key) {
+            return catalog;
         }
-        let build_lock = CATALOG_BUILD_LOCK.get_or_init(Default::default);
-        let _build_guard = match build_lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Ok(guard) = cache.lock() {
-            if let Some(entry) = guard.as_ref() {
-                if entry.key == key
-                    && !entry.stale
-                    && entry.created.elapsed() < CATALOG_TTL
-                {
-                    return entry.catalog.clone();
-                }
-            }
-        }
-        let cover_settings = CoverSettings {
-            config_mode: config.metadata_storage == "config",
-            config_dir: state
-                .config_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .to_path_buf(),
-        };
-        load_audio_duration_cache(state);
-        let abs_ids = library_abs_ids(state, &config.libraries);
-        let catalog = Arc::new(build_catalog(&config.libraries, &abs_ids, &cover_settings));
-        save_audio_duration_cache(state);
-        if let Ok(mut guard) = cache.lock() {
-            *guard = Some(CacheEntry {
-                key,
-                created: Instant::now(),
-                catalog: catalog.clone(),
-                stale: false,
-            });
-        }
+        let catalog = build_uncached(state);
+        cache().store(&key, catalog.clone());
         catalog
     }
 
@@ -535,11 +501,7 @@ pub(crate) fn invalidate_cache() {
     // Keep the last built catalog as a stale-while-revalidate fallback;
     // only expire it, never drop it, so requests never block on the
     // in-flight rebuild (@rules.harbinger.interactive_priority).
-    if let Ok(mut guard) = CATALOG_CACHE.get_or_init(Default::default).lock() {
-        if let Some(entry) = guard.as_mut() {
-            entry.stale = true;
-        }
-    }
+    cache().invalidate();
 }
 
 pub(crate) fn count_audio_files(library: &crate::harbinger::ConfigLibrary) -> usize {

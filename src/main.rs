@@ -4,6 +4,8 @@
 mod audiobookshelf;
 #[path = "books/main.rs"]
 mod books;
+#[path = "catalog_cache.rs"]
+pub(crate) mod catalog_cache;
 #[path = "clock.rs"]
 pub(crate) mod clock;
 #[path = "harbinger/main.rs"]
@@ -16,6 +18,8 @@ pub(crate) mod mcp;
 pub(crate) mod media_store;
 #[path = "net.rs"]
 pub(crate) mod net;
+#[path = "progress.rs"]
+pub(crate) mod progress;
 #[path = "plex/main.rs"]
 mod plex;
 

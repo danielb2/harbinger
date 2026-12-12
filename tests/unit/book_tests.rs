@@ -238,7 +238,7 @@ fn progress_helpers_do_not_panic_without_a_database() {
     let _ = progress::save_progress
         as fn(
             &crate::harbinger::AppState,
-            &str,
+            &crate::books::catalog::Book,
             &str,
             usize,
             usize,

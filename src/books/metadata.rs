@@ -107,6 +107,19 @@ pub(crate) fn read(dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Atomically write the sidecar's `metadata.json` record: a same-directory
+/// temporary file, then a rename, so a reader never observes a partial write.
+pub(crate) fn write(dir: &Path, record: &serde_json::Value) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let temp = dir.join("metadata.json.tmp");
+    std::fs::write(
+        &temp,
+        serde_json::to_vec_pretty(record)
+            .map_err(|error| std::io::Error::other(error.to_string()))?,
+    )?;
+    std::fs::rename(temp, dir.join("metadata.json"))
+}
+
 pub(crate) fn text(metadata: Option<&serde_json::Value>, key: &str) -> Option<String> {
     metadata
         .and_then(|metadata| metadata.get(key))
@@ -226,13 +239,16 @@ pub(crate) async fn persist_match(
     client: &reqwest::Client,
     overwrite_cover: bool,
     manual: bool,
+    merge: bool,
 ) -> bool {
     let dir = sidecar_dir(state, book);
     if std::fs::create_dir_all(&dir).is_err() {
         tracing::warn!(path = %dir.display(), "Book metadata folder could not be created");
         return false;
     }
-    let existing_cover = read(&dir)
+    let existing = read(&dir);
+    let existing_cover = existing
+        .as_ref()
         .and_then(|metadata| metadata.get("cover").cloned())
         .or_else(|| {
             cover(&dir).and_then(|path| {
@@ -240,6 +256,9 @@ pub(crate) async fn persist_match(
                     .map(|name| serde_json::json!(name.to_string_lossy()))
             })
         });
+    let existing_chapters = existing
+        .as_ref()
+        .and_then(|record| record.get("chapters").cloned());
     let mut replacement_cover = None;
     if overwrite_cover {
         if let Some(url) = matched.cover_url.as_deref() {
@@ -266,8 +285,50 @@ pub(crate) async fn persist_match(
             }
         }
     }
-    let mut matched_metadata = matched.metadata_json();
-    if let Some(object) = matched_metadata.as_object_mut() {
+    // A merge (automatic matching) starts from the stored record so extracted
+    // fields and chapters survive and fills only the fields the record does
+    // not provide (@rules.harbinger.embedded_metadata_first). A manual match
+    // or a wholesale re-match is the user's explicit choice and replaces the
+    // stored values.
+    let mut record = if merge {
+        let mut base = existing.unwrap_or_else(|| matched.metadata_json());
+        if let (Some(base), Some(incoming)) =
+            (base.as_object_mut(), matched.metadata_json().as_object())
+        {
+            for (key, value) in incoming {
+                if value.is_null() {
+                    continue;
+                }
+                let missing = base.get(key).map_or(true, |current| {
+                    current.is_null()
+                        || current
+                            .as_str()
+                            .is_some_and(|text| text.trim().is_empty())
+                });
+                if missing {
+                    base.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        base
+    } else {
+        matched.metadata_json()
+    };
+    if let Some(object) = record.as_object_mut() {
+        if let Some(chapters) = existing_chapters {
+            object.insert("chapters".to_owned(), chapters);
+        }
+        // The provider's own title stays visible as the matched title even
+        // when an embedded title outranks it for display
+        // (@rules.bookorbit.book_match_source).
+        object.insert(
+            "matchedTitle".to_owned(),
+            serde_json::json!(matched.title),
+        );
+        object.insert(
+            "source".to_owned(),
+            serde_json::json!(if manual { "manual" } else { "matched" }),
+        );
         object.insert("matchManual".to_owned(), serde_json::json!(manual));
         object.insert("coverKept".to_owned(), serde_json::json!(!overwrite_cover));
         object.insert("id".to_owned(), serde_json::json!(book.content_id()));
@@ -279,7 +340,7 @@ pub(crate) async fn persist_match(
             object.insert("cover".to_owned(), cover);
         }
     }
-    let metadata = match serde_json::to_vec_pretty(&matched_metadata) {
+    let metadata = match serde_json::to_vec_pretty(&record) {
         Ok(metadata) => metadata,
         Err(error) => {
             tracing::warn!(title = %book.title, %error, "Book metadata could not be serialized");

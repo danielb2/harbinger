@@ -163,7 +163,80 @@ pub(crate) fn query_terms(title: &str, author: &str) -> Vec<(String, String)> {
             }
         }
     }
+    if let Some((cleaned_title, cleaned_author)) = cleaned_scene_spelling(title, author) {
+        push(&cleaned_title, &cleaned_author);
+    }
     terms
+}
+
+/// Format markers and release boilerplate that carry no title meaning in
+/// scene-style release names. Bare numbers (sequence positions, years) are
+/// dropped separately.
+const SCENE_NOISE_WORDS: &[&str] = &[
+    "bk", "book", "books", "vol", "vols", "volume", "part", "disc", "cd", "disk", "audio",
+    "audiobook", "audiobooks", "unabridged", "abridged", "complete", "unlocked", "retail",
+];
+
+/// Drop `(...)`, `[...]`, and `{...}` spans, including a trailing span that
+/// never closes (`The.Black.Prism.(NMR`): release-group tags never hold
+/// title words.
+fn without_bracket_tags(value: &str) -> String {
+    let mut result = String::with_capacity(value.len());
+    let mut depth = 0usize;
+    for character in value.chars() {
+        match character {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {
+                if depth == 0 {
+                    result.push(character);
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Scene-style release names pack their words behind punctuation
+/// (`Brent.Weeks-Lightbringer.Bk.1-The.Black.Prism.(NMR`): searched verbatim
+/// they are one unbreakable token, every provider returns nothing, and the
+/// item never matches and never gains a cover. This spelling replaces the
+/// punctuation with spaces, drops bracketed release tags, format noise, and
+/// bare numbers, and removes the leading author tokens — a relevance search
+/// only gets stricter with them — so the same item is searched again as
+/// readable words. The raw spelling stays tried first, so anything that
+/// matches today is unchanged.
+fn cleaned_scene_spelling(title: &str, author: &str) -> Option<(String, String)> {
+    if !title.contains(['.', '_']) {
+        return None;
+    }
+    let mut words = without_bracket_tags(title)
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .filter(|word| {
+            let lower = word.to_lowercase();
+            !SCENE_NOISE_WORDS.contains(&lower.as_str())
+                && !word.chars().all(|character| character.is_ascii_digit())
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let author_tokens = author
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| word.to_lowercase())
+        .collect::<Vec<_>>();
+    if !author_tokens.is_empty() {
+        let mut start = 0;
+        while start < words.len() && author_tokens.contains(&words[start].to_lowercase()) {
+            start += 1;
+        }
+        words.drain(..start);
+    }
+    if words.is_empty() {
+        return None;
+    }
+    let cleaned_author = author_tokens.join(" ");
+    Some((words.join(" "), cleaned_author))
 }
 
 fn plausible_author(value: &str) -> bool {
@@ -1258,6 +1331,36 @@ mod tests {
             1
         );
         assert_eq!(query_terms("1945 - Animal Farm", "").len(), 1);
+    }
+
+    #[test]
+    fn scene_style_names_are_searched_as_readable_words() {
+        let terms = query_terms(
+            "Brent.Weeks-Lightbringer.Bk.1-The.Black.Prism.(NMR",
+            "brent_weeks",
+        );
+        // The raw spelling stays first and unchanged.
+        assert_eq!(
+            terms.first().map(|term| term.0.as_str()),
+            Some("Brent.Weeks-Lightbringer.Bk.1-The.Black.Prism.(NMR")
+        );
+        // The cleaned spelling drops the release tag, the sequence noise,
+        // and the leading author tokens — the spelling Audible's relevance
+        // search actually answers for this item (verified against the live
+        // API: the raw name returns zero products, the cleaned one returns
+        // the book).
+        assert!(terms.contains(&(
+            "Lightbringer The Black Prism".to_owned(),
+            "brent weeks".to_owned(),
+        )));
+    }
+
+    #[test]
+    fn ordinary_titles_do_not_gain_a_scene_spelling() {
+        // A title without scene punctuation keeps exactly its existing
+        // spellings: the cleaned variant is only for dot/underscore names.
+        assert_eq!(query_terms("The Hobbit", "J.R.R. Tolkien").len(), 1);
+        assert_eq!(query_terms("Project Hail Mary", "Andy Weir").len(), 1);
     }
 
     #[test]

@@ -14064,6 +14064,159 @@ async fn book_request_serves_stale_catalog_instead_of_blocking_on_rebuild() {
     );
 }
 
+/// The sidecar `metadata.json` path for a book, through the shared object-dir
+/// mechanism, so a test can read the durable record directly.
+fn book_record_path(fixture: &Fixture, book: &crate::books::catalog::Book) -> PathBuf {
+    let config_dir = fixture
+        .state
+        .config_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let storage = fixture.config.lock().unwrap().metadata_storage.clone();
+    crate::books::metadata::sidecar_dir_for(&config_dir, &storage, &book.path, &book.content_id())
+        .join("metadata.json")
+}
+
+fn read_book_record(path: &Path) -> Option<serde_json::Value> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[tokio::test]
+async fn book_metadata_is_extracted_once_into_the_sidecar() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("extract-books");
+    std::fs::create_dir_all(books_dir.join("Author")).unwrap();
+    write_test_epub_named(&books_dir.join("Author/Book.epub"), "Cached Book", "Author One");
+    add_books_library(&fixture, "Ebooks", &books_dir);
+
+    // The first build extracts once and writes the durable sidecar record
+    // (@rules.bookorbit.book_metadata_extraction).
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog.find(1, "Author/Book.epub").expect("book missing");
+    assert_eq!(book.title, "Cached Book");
+    assert!(!book.chapters.is_empty(), "extraction did not store chapters");
+    let record_path = book_record_path(&fixture, book);
+    let record = read_book_record(&record_path)
+        .expect("the first build did not write the sidecar record");
+    assert_eq!(record["source"], "extracted");
+    assert_eq!(record["title"], "Cached Book");
+    assert_eq!(record["id"], book.id);
+    assert!(record["chapters"].is_array());
+
+    // The stored record is the single source of truth: change it the way a
+    // user edit or a match would, and rebuild. The file still carries
+    // "Cached Book"; the catalog must show the record, proving the build
+    // read the sidecar instead of re-parsing the file.
+    let mut edited = record.clone();
+    edited["title"] = serde_json::json!("Sidecar Title");
+    std::fs::write(&record_path, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    assert_eq!(
+        catalog
+            .find(1, "Author/Book.epub")
+            .map(|book| book.title.as_str()),
+        Some("Sidecar Title"),
+        "the build re-derived metadata from the file instead of reading the stored record"
+    );
+}
+
+#[tokio::test]
+async fn book_build_publishes_filename_entries_and_the_sweep_extracts_once() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("defer-books");
+    std::fs::create_dir_all(books_dir.join("Author")).unwrap();
+    write_test_epub_named(
+        &books_dir.join("Author/Book.epub"),
+        "Embedded Title",
+        "Embedded Author",
+    );
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    crate::books::catalog::clear_cache();
+
+    // A build never parses a book file: the catalog publishes the
+    // filename-derived entry immediately, so the grid is never gated on
+    // metadata extraction (@rules.harbinger.interactive_priority).
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog.find(1, "Author/Book.epub").expect("book missing");
+    assert_eq!(book.title, "Book");
+    assert!(
+        book.needs_extraction,
+        "a book without a stored record must be flagged for extraction"
+    );
+    assert!(book.chapters.is_empty());
+    let record_path = book_record_path(&fixture, book);
+    assert!(
+        !record_path.exists(),
+        "the build parsed the file instead of deferring extraction"
+    );
+
+    // The sweep parses each owed book exactly once and writes the record;
+    // the next build reads the stored record instead of the filename
+    // (@rules.bookorbit.book_metadata_extraction).
+    crate::books::catalog::extract_pending_books(&fixture.state, &catalog).await;
+    let record = read_book_record(&record_path).expect("the sweep did not write the record");
+    assert_eq!(record["title"], "Embedded Title");
+    assert_eq!(record["source"], "extracted");
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog.find(1, "Author/Book.epub").expect("book missing");
+    assert_eq!(book.title, "Embedded Title");
+    assert!(!book.needs_extraction);
+}
+
+#[tokio::test]
+async fn legacy_matched_record_is_upgraded_with_chapters_and_keeps_the_match() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("legacy-books");
+    std::fs::create_dir_all(books_dir.join("Author")).unwrap();
+    write_test_epub_named(
+        &books_dir.join("Author/Book.epub"),
+        "Embedded Title",
+        "Embedded Author",
+    );
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog.find(1, "Author/Book.epub").expect("book missing");
+    let record_path = book_record_path(&fixture, book);
+
+    // A record written by a match action before extraction existed: match
+    // evidence, no chapters, no source.
+    let legacy = serde_json::json!({
+        "title": "Matched Title",
+        "authors": ["Matched Author"],
+        "matchProvider": "google",
+        "matchProviderId": "xyz",
+        "matchManual": false,
+        "id": book.id,
+        "contentHash": book.content_hash,
+    });
+    std::fs::write(&record_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+    // The next build parses once, merges the embedded fields, keeps the match
+    // evidence, and upgrades the record so later builds never parse again.
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog.find(1, "Author/Book.epub").expect("book missing");
+    assert!(
+        !book.chapters.is_empty(),
+        "the legacy record was not upgraded with chapters"
+    );
+    assert_eq!(book.provider.as_deref(), Some("google"));
+    let record = read_book_record(&record_path).expect("record missing");
+    assert!(record["chapters"].is_array());
+    assert_eq!(record["matchProvider"], "google");
+    assert_eq!(record["source"], "matched");
+    // Embedded metadata wins over the discovered match unless the match was
+    // manual (@rules.harbinger.embedded_metadata_first).
+    assert_eq!(record["title"], "Embedded Title");
+}
+
 #[tokio::test]
 async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let _book_guard = BOOK_TEST_LOCK.lock().await;
@@ -14289,13 +14442,27 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT chapter, offset_ratio FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            "SELECT chapter, offset_ratio FROM watch_progress WHERE user_id = 'admin' AND media_key = ?1",
             [book_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
     assert_eq!(chapter, 1);
     assert!((offset - 0.25).abs() < 0.0001);
+
+    // The sidecar is the durable home: the save also wrote progress.json
+    // beside the media, carrying the same position
+    // (@rules.harbinger.media_progress_portable).
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog.find_id(&book_id).expect("book for sidecar check");
+    let dir = crate::books::metadata::sidecar_dir(&fixture.state, book);
+    let sidecar: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.join("progress.json")).expect("progress.json sidecar missing"),
+    )
+    .unwrap();
+    let entry = &sidecar["admin"];
+    assert_eq!(entry["chapter"], 1);
+    assert!((entry["offset_ratio"].as_f64().unwrap() - 0.25).abs() < 0.0001);
 
     let response = send(&fixture.app, Method::GET, &reader_uri, Body::empty()).await;
     let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
@@ -14369,7 +14536,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT finished FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            "SELECT watched FROM watch_progress WHERE user_id = 'admin' AND media_key = ?1",
             [book_id.as_str()],
             |row| row.get(0),
         )
@@ -14398,7 +14565,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT char_offset, percent FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            "SELECT char_offset, percent FROM watch_progress WHERE user_id = 'admin' AND media_key = ?1",
             [book_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -14451,7 +14618,8 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
             &matched,
             &client,
             true,
-            false
+            false,
+            true,
         )
         .await
     );
@@ -14576,7 +14744,8 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
             &matched,
             &client,
             false,
-            true
+            true,
+            false,
         )
         .await
     );
@@ -14685,7 +14854,7 @@ async fn book_unread_resets_progress_and_both_book_shelves_remove_cards() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT percent, finished FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            "SELECT percent, watched FROM watch_progress WHERE user_id = 'admin' AND media_key = ?1",
             [book_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -14718,7 +14887,7 @@ async fn book_unread_resets_progress_and_both_book_shelves_remove_cards() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT chapter, offset_ratio, percent FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            "SELECT chapter, offset_ratio, percent FROM watch_progress WHERE user_id = 'admin' AND media_key = ?1",
             [book_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -14758,7 +14927,7 @@ async fn book_unread_resets_progress_and_both_book_shelves_remove_cards() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT percent, hidden_from_continue FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            "SELECT percent, hidden_from_continue FROM watch_progress WHERE user_id = 'admin' AND media_key = ?1",
             [book_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -14789,7 +14958,7 @@ async fn book_unread_resets_progress_and_both_book_shelves_remove_cards() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT percent, hidden_from_continue FROM book_reading_progress WHERE user_id = 'admin' AND book_key = ?1",
+            "SELECT percent, hidden_from_continue FROM watch_progress WHERE user_id = 'admin' AND media_key = ?1",
             [book_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -14868,9 +15037,9 @@ async fn removing_a_book_edition_hides_the_whole_work_until_it_is_reopened() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT COUNT(*) FROM book_reading_progress
+            "SELECT COUNT(*) FROM watch_progress
               WHERE user_id = 'admin' AND hidden_from_continue = 1
-                AND book_key IN (?1, ?2)",
+                AND media_key IN (?1, ?2)",
             [keys[0].as_str(), keys[1].as_str()],
             |row| row.get(0),
         )
@@ -15123,6 +15292,7 @@ async fn embedded_book_metadata_outranks_automatic_match_until_manual_override()
             &client,
             false,
             false,
+            true,
         )
         .await
     );
@@ -15147,6 +15317,7 @@ async fn embedded_book_metadata_outranks_automatic_match_until_manual_override()
             &client,
             false,
             true,
+            false,
         )
         .await
     );
@@ -15624,35 +15795,26 @@ async fn book_rename_keeps_content_identity_and_sidecar_metadata() {
     assert!(body_string(response).await.contains("data-offset=\"0.5\""));
 }
 
-#[test]
-fn book_progress_and_bookmarks_are_scoped_per_user() {
-    let fixture = fixture();
+#[tokio::test]
+async fn book_progress_and_bookmarks_are_scoped_per_user() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = book_grid_fixture("scoped-progress");
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(0, "Author One/Book One.epub")
+        .cloned()
+        .expect("scoped-progress book");
+    let key = book.key.clone();
     crate::books::progress::save_progress(
-        &fixture.state,
-        "admin",
-        "2:Author/Book.epub",
-        1,
-        120,
-        0.4,
-        0.7,
-        None,
+        &fixture.state, &book, "admin", 1, 120, 0.4, 0.7, None,
     )
     .unwrap();
     crate::books::progress::save_progress(
-        &fixture.state,
-        "guest",
-        "2:Author/Book.epub",
-        0,
-        0,
-        0.0,
-        0.0,
-        None,
+        &fixture.state, &book, "guest", 0, 0, 0.0, 0.0, None,
     )
     .unwrap();
-    let admin = crate::books::progress::get_progress(&fixture.state, "admin", "2:Author/Book.epub")
-        .unwrap();
-    let guest = crate::books::progress::get_progress(&fixture.state, "guest", "2:Author/Book.epub")
-        .unwrap();
+    let admin = crate::books::progress::get_progress(&fixture.state, "admin", &key).unwrap();
+    let guest = crate::books::progress::get_progress(&fixture.state, "guest", &key).unwrap();
     assert_eq!(admin.chapter, 1);
     assert_eq!(admin.char_offset, 120);
     assert!((admin.offset - 0.4).abs() < 0.0001);
@@ -15661,28 +15823,182 @@ fn book_progress_and_bookmarks_are_scoped_per_user() {
 
     let id = crate::books::progress::add_bookmark(
         &fixture.state,
+        &book,
         "admin",
-        "2:Author/Book.epub",
         1,
         220,
         0.5,
         "Admin bookmark",
     )
     .unwrap();
+    let again =
+        crate::books::progress::add_bookmark(&fixture.state, &book, "admin", 1, 220, 0.5, "Dup")
+            .unwrap();
+    assert_eq!(again, id, "a second bookmark at the same locator must collapse");
     assert_eq!(
-        crate::books::progress::bookmarks(&fixture.state, "guest", "2:Author/Book.epub").len(),
+        crate::books::progress::bookmarks(&fixture.state, &book, "guest").len(),
         0
     );
     assert_eq!(
-        crate::books::progress::bookmarks(&fixture.state, "admin", "2:Author/Book.epub").len(),
+        crate::books::progress::bookmarks(&fixture.state, &book, "admin").len(),
         1
     );
-    crate::books::progress::delete_bookmark(&fixture.state, "guest", "2:Author/Book.epub", &id)
-        .unwrap();
+    crate::books::progress::delete_bookmark(&fixture.state, &book, "guest", &id).unwrap();
     assert_eq!(
-        crate::books::progress::bookmarks(&fixture.state, "admin", "2:Author/Book.epub").len(),
+        crate::books::progress::bookmarks(&fixture.state, &book, "admin").len(),
         1
     );
+}
+
+#[tokio::test]
+async fn legacy_bookmark_rows_migrate_into_the_sidecar_record() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = book_grid_fixture("legacy-bookmarks");
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(0, "Author One/Book One.epub")
+        .cloned()
+        .expect("legacy-bookmarks book");
+
+    // Simulate a pre-migration database: the retired table with one row.
+    {
+        let db = fixture.state.db.lock().unwrap();
+        db.execute_batch(
+            "CREATE TABLE book_bookmarks (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                book_key TEXT NOT NULL,
+                chapter INTEGER NOT NULL,
+                char_offset INTEGER NOT NULL DEFAULT 0,
+                offset_ratio REAL NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                UNIQUE (user_id, book_key, chapter, offset_ratio)
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO book_bookmarks (id, user_id, book_key, chapter, char_offset, offset_ratio, label, created_at)
+             VALUES ('bm1', 'admin', ?1, 2, 30, 0.6, 'Legacy mark', 99)",
+            [book.key.as_str()],
+        )
+        .unwrap();
+    }
+
+    // The first access migrates the row into the sidecar record.
+    let found = crate::books::progress::bookmarks(&fixture.state, &book, "admin");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "bm1");
+    assert_eq!(found[0].chapter, 2);
+    let record = read_book_record(&book_record_path(&fixture, &book)).expect("record missing");
+    assert_eq!(record["bookmarks"]["admin"][0]["id"], "bm1");
+
+    // The startup migration retires the table; reads keep working from the
+    // sidecar afterwards.
+    crate::books::progress::migrate_legacy_bookmarks(&fixture.state).await;
+    let table_gone: bool = {
+        let db = fixture.state.db.lock().unwrap();
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'book_bookmarks')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert!(!table_gone, "the legacy bookmark table must be dropped");
+    assert_eq!(
+        crate::books::progress::bookmarks(&fixture.state, &book, "admin").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn book_progress_backfills_sidecars_from_the_index_on_build() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = book_grid_fixture("progress-backfill");
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(0, "Author One/Book One.epub")
+        .cloned()
+        .expect("backfill book");
+    // An upgrade left an index row without its sidecar.
+    {
+        let db = fixture.state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO watch_progress
+                (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue,
+                 updated_at, chapter, char_offset, offset_ratio, percent)
+             VALUES ('admin', ?1, 0, NULL, 0, 0, 4242, 3, 77, 0.5, 0.6)",
+            [book.key.as_str()],
+        )
+        .unwrap();
+    }
+    // The next build backfills the durable sidecar from the index row
+    // (@rules.harbinger.media_progress_portable).
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(0, "Author One/Book One.epub")
+        .cloned()
+        .expect("backfill book");
+    let dir = crate::books::metadata::sidecar_dir(&fixture.state, &book);
+    let progress: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.join("progress.json")).expect("progress.json backfill missing"),
+    )
+    .unwrap();
+    assert_eq!(progress["admin"]["chapter"], 3);
+    assert_eq!(progress["admin"]["char_offset"], 77);
+    assert_eq!(progress["admin"]["updated_at"], 4242);
+    // The backfill never clobbers the index: the row is still authoritative
+    // until a newer save lands.
+    let saved = crate::books::progress::get_progress(&fixture.state, "admin", &book.key)
+        .expect("index row survived the backfill");
+    assert_eq!(saved.chapter, 3);
+}
+
+#[tokio::test]
+async fn book_progress_seeds_the_index_from_copied_sidecars() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = book_grid_fixture("progress-seeding");
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(0, "Author One/Book One.epub")
+        .cloned()
+        .expect("seeding book");
+    // A fresh host: empty index, but the copied directory carries the
+    // progress.json sidecar.
+    {
+        let db = fixture.state.db.lock().unwrap();
+        db.execute("DELETE FROM watch_progress", []).unwrap();
+    }
+    let dir = crate::books::metadata::sidecar_dir(&fixture.state, &book);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("progress.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "admin": {
+                "position_ms": 0,
+                "watched": false,
+                "hidden_from_continue": false,
+                "updated_at": 777,
+                "chapter": 5,
+                "char_offset": 90,
+                "offset_ratio": 0.4,
+                "percent": 0.55
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // The next build seeds the index from the sidecar, so the shelf and the
+    // reader restore the position without any fetch.
+    crate::books::catalog::clear_cache();
+    let _catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let row = crate::books::progress::get_progress(&fixture.state, "admin", &book.key)
+        .expect("index row not seeded from the sidecar");
+    assert_eq!(row.chapter, 5);
+    assert_eq!(row.char_offset, 90);
+    assert!((row.offset - 0.4).abs() < 0.0001);
 }
 
 #[tokio::test]
@@ -17171,7 +17487,12 @@ async fn web_library_grid_orders_series_filter_by_series_position() {
         "Alpha Loop 09.epub",
         "Alpha Loop 11.epub",
     ] {
-        std::fs::write(author_dir.join(name), b"0123456789abcdef").unwrap();
+        // Distinct real epubs per volume: distinct content, distinct identity.
+        // Byte-identical stubs would be one content under the content-derived
+        // identity and share a single extraction record
+        // (@rules.bookorbit.book_metadata_extraction).
+        let title = name.strip_suffix(".epub").unwrap_or(name);
+        write_test_epub_named(&author_dir.join(name), title, "Author One");
     }
     crate::books::catalog::clear_cache();
     // The SPA re-applies the library's remembered sort (per-library sort

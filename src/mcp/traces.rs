@@ -42,6 +42,11 @@ pub(crate) struct InflightTrace {
     pub(crate) surface: &'static str,
     pub(crate) method: String,
     pub(crate) path: String,
+    /// Request context captured at `start` so a stall report is self-contained
+    /// without re-deriving it from the (already rolled) text log ring.
+    pub(crate) query: Option<String>,
+    pub(crate) remote_ip: String,
+    pub(crate) user_agent: Option<String>,
     pub(crate) elapsed_ms: u128,
 }
 
@@ -71,6 +76,9 @@ struct Inflight {
     surface: &'static str,
     method: String,
     path: String,
+    query: Option<String>,
+    remote_ip: String,
+    user_agent: Option<String>,
 }
 
 fn inflight() -> &'static Mutex<HashMap<u64, Inflight>> {
@@ -78,8 +86,19 @@ fn inflight() -> &'static Mutex<HashMap<u64, Inflight>> {
     INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Remember a request that has started. Called before the handler runs.
-pub(crate) fn start(id: u64, surface: &'static str, method: &str, path: &str) {
+/// Remember a request that has started. Called before the handler runs. The
+/// request context (query, remote, agent) is captured here so the stall
+/// watchdog can report a wedged request in full without depending on the text
+/// log ring still holding the original `http_request` line.
+pub(crate) fn start(
+    id: u64,
+    surface: &'static str,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    remote_ip: &str,
+    user_agent: Option<&str>,
+) {
     let Ok(mut inflight) = inflight().lock() else {
         return;
     };
@@ -91,6 +110,9 @@ pub(crate) fn start(id: u64, surface: &'static str, method: &str, path: &str) {
             surface,
             method: method.to_owned(),
             path: path.to_owned(),
+            query: query.map(str::to_owned),
+            remote_ip: remote_ip.to_owned(),
+            user_agent: user_agent.map(str::to_owned),
         },
     );
 }
@@ -117,10 +139,23 @@ pub(crate) fn in_flight() -> Vec<InflightTrace> {
             surface: request.surface,
             method: request.method.clone(),
             path: request.path.clone(),
+            query: request.query.clone(),
+            remote_ip: request.remote_ip.clone(),
+            user_agent: request.user_agent.clone(),
             elapsed_ms: request.started.elapsed().as_millis(),
         })
         .collect::<Vec<_>>();
     traces.sort_by(|left, right| right.elapsed_ms.cmp(&left.elapsed_ms));
+    traces
+}
+
+/// In-flight requests that have been pending at least `min_elapsed_ms`,
+/// slowest first. The stall watchdog uses this to find wedged requests;
+/// keeping the threshold filter here makes the detection unit-testable without
+/// waiting out real time.
+pub(crate) fn stalled(min_elapsed_ms: u128) -> Vec<InflightTrace> {
+    let mut traces = in_flight();
+    traces.retain(|trace| trace.elapsed_ms >= min_elapsed_ms);
     traces
 }
 
