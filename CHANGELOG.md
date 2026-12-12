@@ -2,6 +2,38 @@
 
 Notable changes are summarized by release. Versions match the repository tags.
 
+## 0.9.0 - 2026-12-12
+
+### Features
+- Added a Model Context Protocol surface on the web listener so AI clients can inspect and operate the running server: status with uptime, recent scan history, and datastore facts; logs and request traces including in-flight requests and the slowest retained; media search; item and library diagnosis; scan triggering; operator-confirmed item updates; and subtitle generation. Integrations is now a top-level sidebar entry with named scoped tokens, a one-time readable token reveal, revoke/reinstate/delete, a host allowlist, and in-place scope changes. A request still in flight past 15 seconds is logged once with its full context.
+- Subtitle translation now produces bilingual or single-language output: the web player lists single-language tracks as "Translated: <language>", and in media mode they are ordinary external subtitles Plex clients can select. Embedded tracks win as sources, a generated translation is never reused as one, and the language pair defaults to Settings.
+- Library metadata refresh and provider re-match now work for audiobook and book libraries, refreshes report visible progress, and scans that need operator approval say so instead of silently doing nothing.
+- Background work is visible everywhere: progress bars, work ordering, cover status, and toasts signal scans, matches, and extraction instead of leaving covers to appear with nothing behind them.
+- The books grid publishes immediately from filenames while a background sweep extracts metadata and covers, so a cold library no longer shows "Preparing" for the whole first build.
+- The photo view page carries an ID chip.
+
+### Fixes
+- Cold book and audiobook catalog builds never block a request: pages answer while the build continues in the background, so a books grid opens in well under a second after a restart instead of hanging for the full scan.
+- Audiobook matching searches scene-style folder names as readable words, so dot- and underscore-named rips (e.g. "Brent.Weeks-Lightbringer.Bk.1-The.Black.Prism.(NMR") match on Audible and gain their real title, author, and cover instead of staying coverless.
+- The web UI no longer freezes on a wedged request: view fetches are bounded with a short auto-retry and a visible banner.
+- Movies no longer open parked about ten minutes into the film from the poster-capture fallback seek.
+- TV show and season pages always request their cover instead of rendering "No cover available".
+- Artwork is addressed by item id and served from /api; covers arrive on the first scan instead of after a visit, and grids serve small AVIF thumbnails rather than multi-megabyte originals.
+- Wiped metadata is recovered on visit, and a real poster beats a cached frame grab.
+- Subtitle translations are keyed by item id and renamed when storage is copied.
+- Sort no longer leaks into id-addressed item URLs; folder picker rows stay left-justified; http_response log lines identify their request.
+- Marker sync never holds the database lock across filesystem work.
+
+### Performance
+- Media carries its file mtime instead of stat-ing per request, and Plex hub requests stat each file once rather than once per comparison.
+
+### Docs
+- Refreshed the README and documented the Windows release archive.
+
+### Tooling
+- Release builds now include Windows binaries, and release notes are sourced from the curated CHANGELOG instead of auto-generated commit lists; every release also opens an announcements discussion.
+- macOS arm64 release builds use the supported runner label, and the Docker workflows moved off the deprecated Node.js 20 action runtime.
+
 ## 0.8.0 - 2026-12-08
 
 ### Features
