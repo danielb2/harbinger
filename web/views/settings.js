@@ -182,17 +182,24 @@ function kindLabel(json, kind) {
   return json.options.libraryKinds.find((k) => k.value === kind)?.label || kind;
 }
 
+/** Case-insensitive text match for a rail filter, shared by the library
+ *  rail and the user rail (@rules.harbinger.dry). */
+function railTextMatches(query, parts) {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  return parts.join(" ").toLowerCase().includes(q);
+}
+
 function filteredLibraries(json) {
-  const query = settingsState.search.trim().toLowerCase();
   return json.libraries.filter((library) => {
     if (settingsState.kindFilter !== "all" && library.kind !== settingsState.kindFilter) {
       return false;
     }
-    if (!query) return true;
-    const haystack = [library.name, kindLabel(json, library.kind), ...library.folders]
-      .join(" ")
-      .toLowerCase();
-    return haystack.includes(query);
+    return railTextMatches(settingsState.search, [
+      library.name,
+      kindLabel(json, library.kind),
+      ...library.folders,
+    ]);
   });
 }
 
@@ -297,20 +304,23 @@ function closeModal(modal) {
 }
 
 // Escape closes the topmost open modal (the folder browser sits above the rest).
+// Document-scoped so a modal from any settings tab works — the Users
+// add-user dialog lives outside settingsState.root.
 let escapeBound = false;
 function bindModalEscape() {
   if (escapeBound) return;
   escapeBound = true;
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !settingsState.root) return;
+    if (event.key !== "Escape") return;
     for (const id of [
       "folder-picker",
       "add-library-dialog",
       "library-settings-modal",
       "rematch-dialog",
       "mcp-token-dialog",
+      "add-user-dialog",
     ]) {
-      const modal = settingsState.root.querySelector(`#${id}`);
+      const modal = document.getElementById(id);
       if (modal?.classList.contains("is-open")) {
         closeModal(modal);
         return;
@@ -1613,64 +1623,221 @@ function startDashboardFeed(scope) {
 // Users tab
 // ---------------------------------------------------------------------------
 
+// Users tab state: which user the inspector shows. Module-scoped so an
+// in-place settings save (refreshTab) keeps the same user open, mirroring
+// settingsState.selectedLibrary on the General tab.
+const usersState = {
+  selectedUser: null,
+  search: "",
+  json: null,
+  root: null,
+};
+
 function usersTab(json) {
-  const section = document.createElement("section");
-  section.className = "settings-card users-panel";
-  section.id = "users-panel";
-  section.setAttribute("aria-labelledby", "users-heading");
+  usersState.json = json;
+  if (!json.users.some((user) => user.id === usersState.selectedUser)) {
+    usersState.selectedUser = json.users.length ? json.users[0].id : null;
+  }
   const count = json.users.length;
-  const userCards = json.users
-    .map((user) => {
-      const initial = (user.username || "?").charAt(0).toUpperCase();
-      const role = user.role === "admin" ? "Administrator" : "Guest";
-      const state = user.active ? "Active" : "Disabled";
-      return `
-        <details class="user-card" id="user-card-${esc(user.id)}" data-user-id="${esc(user.id)}">
-          <summary class="user-summary"><span class="user-avatar" aria-hidden="true">${esc(initial)}</span><span class="user-identity"><span class="user-name-line"><strong>${esc(user.username)}</strong><span class="type-pill user-role-${user.role}">${role}</span>${user.active ? "" : '<span class="type-pill user-state-disabled">Disabled</span>'}</span><span class="user-meta">${state.toLowerCase()} user</span></span><span class="user-summary-action">Manage</span></summary>
-          <div class="user-editor">
-            <form method="post" action="/settings/users/${esc(user.id)}/update" class="settings-form" id="user-update-form-${esc(user.id)}" data-spa-native>
-              <h3>Profile and access</h3>
-              <div class="form-grid"><label class="field"><span>Username</span><input name="username" type="text" value="${esc(user.username)}" maxlength="64" required autocomplete="username"></label><label class="field"><span>Role</span><select name="user_type"><option value="admin" ${user.role === "admin" ? "selected" : ""}>Administrator</option><option value="guest" ${user.role !== "admin" ? "selected" : ""}>Guest</option></select></label></div>
-              <label class="settings-toggle"><input type="checkbox" name="is_active" value="true" ${user.active ? "checked" : ""}> Account is active</label>
-              <div class="action-row"><button type="submit">Save changes</button></div>
-            </form>
-            <form method="post" action="/settings/users/${esc(user.id)}/password" class="settings-form" id="user-password-form-${esc(user.id)}" data-spa-native>
-              <h3>Change password</h3>
-              <div class="form-grid"><label class="field"><span>New password</span><input name="password" type="password" minlength="8" required autocomplete="new-password"></label><label class="field"><span>Confirm new password</span><input name="confirm_password" type="password" minlength="8" required autocomplete="new-password"></label></div>
-              <small class="note">Use at least 8 characters. Changing the administrator password also updates the web sign-in password.</small>
-              <div class="action-row"><button type="submit" class="button-secondary">Update password</button></div>
-            </form>
-          </div>
-        </details>`;
-    })
-    .join("");
+  const countLabel = `${count} ${count === 1 ? "user" : "users"}`;
+  const section = document.createElement("div");
+  // buildTab wraps the tab in the #settings-stack grid. The section card
+  // reuses the Media Libraries chrome (settings-libraries-section): a
+  // header toolbar with the count badge and the Add user action, then the
+  // rail/inspector master-detail split.
+  section.className = "users-panel";
+  section.id = "users-panel";
   section.innerHTML = `
-    <div class="section-heading"><div><h2 id="users-heading">Users</h2><p class="section-description">People who can sign in to Harbinger and compatible apps. Change names, roles, access, and passwords below.</p></div><span class="user-count" id="users-count" aria-label="${count} ${count === 1 ? "user" : "users"}">${count}</span></div>
-    ${count ? `<div class="user-list">${userCards}</div>` : `<p class="empty-note" id="users-empty">No users yet. Add the first account below.</p>`}
-    <details class="add-library user-create" id="user-create"><summary>Add user</summary>
-      <form method="post" action="/settings/users" class="settings-form" id="user-create-form" data-spa-native>
-        <div class="form-grid"><label class="field"><span>Username</span><input name="username" type="text" maxlength="64" required autocomplete="off"></label><label class="field"><span>Password</span><input name="password" type="password" minlength="8" required autocomplete="new-password"></label></div>
-        <label class="field"><span>Role</span><select name="user_type"><option value="guest">Guest</option><option value="admin">Administrator</option></select></label>
-        <small class="note">Guests can use the account in compatible apps. Administrators can also manage Harbinger's settings.</small>
-        <div class="action-row"><button type="submit">Create user</button></div>
-      </form>
-    </details>`;
-  section.querySelectorAll("[data-spa-native]").forEach((form) => {
+    <details class="hb-accordion settings-libraries-section" id="users-section" data-section="users" open aria-labelledby="users-heading">
+      <summary class="hb-accordion-summary settings-section-header" id="users-section-header">
+        <div class="settings-section-heading" id="users-section-heading">
+          <div class="settings-section-title-row" id="users-section-title-row">
+            <h2 id="users-heading">Users</h2>
+            <span class="settings-count-badge" id="users-count" aria-label="${countLabel}">${countLabel}</span>
+          </div>
+          <p class="settings-section-description" id="users-section-description">Select a user to inspect and edit their profile, role, access, and password.</p>
+        </div>
+        <div class="settings-library-actions" id="users-section-actions">
+          <button type="button" class="settings-primary-button" id="open-add-user">${ICONS.plus}<span>Add user</span></button>
+        </div>
+        <span class="hb-chevron" id="users-section-chevron" aria-hidden="true">${ICONS.chevron}</span>
+      </summary>
+      <div class="library-master-detail" id="users-master-detail">
+        <div class="library-rail" id="users-rail">
+          <div class="library-rail-filter" id="users-rail-filter">
+            <input id="users-rail-search" type="search" placeholder="Find user or role…" aria-label="Find user or role">
+          </div>
+          <div id="users-list-container" class="library-rail-list" role="listbox" aria-label="Users"></div>
+        </div>
+        <div id="users-detail-pane" class="library-detail-pane" aria-live="polite"></div>
+      </div>
+    </details>
+    ${addUserDialog()}`;
+  usersState.root = section;
+  renderUsersRail(section, json);
+  renderUsersDetail(section, json);
+  wireUsers(section);
+  return section;
+}
+
+/** Left rail: the selectable user list, styled and filtered like the
+ *  library rail (shared search filter and rail-item chrome). */
+function renderUsersRail(root, json) {
+  const container = root.querySelector("#users-list-container");
+  if (!container) return;
+  const filtered = json.users.filter((user) =>
+    railTextMatches(usersState.search, [
+      user.username,
+      user.role === "admin" ? "Administrator" : "Guest",
+    ]),
+  );
+  container.innerHTML = filtered.length
+    ? filtered
+        .map((user) => {
+          const selected = user.id === usersState.selectedUser;
+          const role = user.role === "admin" ? "Administrator" : "Guest";
+          return `<button type="button" class="library-rail-item${selected ? " is-selected" : ""}" data-user-id="${esc(user.id)}" aria-selected="${selected}" title="${user.active ? "Active" : "Disabled"}">
+            <span class="library-rail-status ${user.active ? "is-enabled" : "is-disabled"}" id="users-rail-status-${esc(user.id)}"></span>
+            <span class="library-rail-name" id="users-rail-name-${esc(user.id)}">${esc(user.username)}</span>
+            <span class="type-pill library-rail-kind ${user.role === "admin" ? "user-role-admin" : "user-role-guest"}" id="users-rail-role-${esc(user.id)}">${role}</span>
+          </button>`;
+        })
+        .join("")
+    : `<div class="library-empty-state" id="users-rail-empty"><p>${json.users.length ? "No matching users." : "No users yet."}</p>${json.users.length ? "" : "<p>Add the first account with the “Add user” button.</p>"}</div>`;
+  container.querySelectorAll(".library-rail-item").forEach((item) => {
+    item.addEventListener("click", () => selectUser(item.dataset.userId));
+  });
+}
+
+function selectUser(id) {
+  usersState.selectedUser = id;
+  renderUsersRail(usersState.root, usersState.json);
+  renderUsersDetail(usersState.root, usersState.json);
+}
+
+/** Right inspector pane: the focused detail for the selected user only. */
+function renderUsersDetail(root, json) {
+  const pane = root.querySelector("#users-detail-pane");
+  if (!pane) return;
+  const user = json.users.find((item) => item.id === usersState.selectedUser) || json.users[0];
+  if (!user) {
+    pane.innerHTML = `<div class="library-empty-state" id="users-detail-empty"><p>No user selected.</p><p>Add the first account with the “Add user” button.</p></div>`;
+    return;
+  }
+  pane.innerHTML = userDetail(user);
+  wireUsersDetail(pane);
+}
+
+/** The selected user's inspector: identity header, profile/access and
+ *  password forms, and a compact status footer — the same shape as the
+ *  library detail pane. All per-user ids are template-generated. */
+function userDetail(user) {
+  const id = user.id;
+  const role = user.role === "admin" ? "Administrator" : "Guest";
+  const state = user.active ? "Active" : "Disabled";
+  return `
+    <div class="library-detail" id="user-detail-${esc(id)}" data-user-id="${esc(id)}">
+      <header class="library-detail-header" id="user-detail-header-${esc(id)}">
+        <div class="library-detail-identity" id="user-detail-identity-${esc(id)}">
+          <div class="library-detail-title-row" id="user-detail-title-row-${esc(id)}">
+            <span class="library-status-dot ${user.active ? "is-enabled" : "is-disabled"}" id="user-detail-status-${esc(id)}" title="${state}"></span>
+            <h3 class="library-detail-name" id="user-detail-name-${esc(id)}">${esc(user.username)}</h3>
+            <span class="type-pill ${user.role === "admin" ? "user-role-admin" : "user-role-guest"}" id="user-detail-role-${esc(id)}">${role}</span>
+            ${user.active ? "" : `<span class="library-disabled-pill" id="user-detail-disabled-${esc(id)}">Disabled</span>`}
+          </div>
+          <p class="library-detail-meta" id="user-detail-meta-${esc(id)}">ID #${esc(id)} · ${state.toLowerCase()} user</p>
+        </div>
+      </header>
+      <section class="user-detail-body settings-compact" id="user-detail-body-${esc(id)}" aria-label="User settings">
+        <form method="post" action="/settings/users/${esc(id)}/update" class="user-detail-row" id="user-update-form-${esc(id)}" aria-label="Profile and access" data-spa-native>
+          <label class="field user-detail-field" id="user-username-field-${esc(id)}"><span id="user-username-label-${esc(id)}">Username</span><input id="user-username-${esc(id)}" name="username" type="text" value="${esc(user.username)}" maxlength="64" required autocomplete="username"></label>
+          <label class="field user-detail-field" id="user-role-field-${esc(id)}"><span id="user-role-label-${esc(id)}">Role</span><select id="user-role-${esc(id)}" name="user_type"><option value="admin" ${user.role === "admin" ? "selected" : ""}>Administrator</option><option value="guest" ${user.role !== "admin" ? "selected" : ""}>Guest</option></select></label>
+          <label class="hb-checkbox" id="user-active-field-${esc(id)}"><input id="user-active-${esc(id)}" type="checkbox" name="is_active" value="true" ${user.active ? "checked" : ""}><span id="user-active-label-${esc(id)}">Account is active</span></label>
+          <button type="submit" class="settings-primary-button" id="user-update-save-${esc(id)}">Save changes</button>
+        </form>
+        <form method="post" action="/settings/users/${esc(id)}/password" class="user-detail-row" id="user-password-form-${esc(id)}" aria-label="Change password" data-spa-native>
+          <label class="field user-detail-field" id="user-new-password-field-${esc(id)}"><span id="user-new-password-label-${esc(id)}">New password</span><input id="user-new-password-${esc(id)}" name="password" type="password" minlength="8" required autocomplete="new-password"></label>
+          <label class="field user-detail-field" id="user-confirm-password-field-${esc(id)}"><span id="user-confirm-password-label-${esc(id)}">Confirm</span><input id="user-confirm-password-${esc(id)}" name="confirm_password" type="password" minlength="8" required autocomplete="new-password"></label>
+          <button type="submit" class="button-secondary" id="user-password-save-${esc(id)}">Update password</button>
+        </form>
+        <small class="note" id="user-password-note-${esc(id)}">Use at least 8 characters. Changing the administrator password also updates the web sign-in password.</small>
+      </section>
+      <footer class="library-detail-footer" id="user-detail-footer-${esc(id)}">
+        <span class="library-footer-shelves">Role: <strong id="user-footer-role-${esc(id)}">${role}</strong></span>
+        <span class="library-footer-status">Status: <strong class="${user.active ? "is-active" : "is-inactive"}" id="user-footer-status-${esc(id)}">${state}</strong></span>
+      </footer>
+    </div>`;
+}
+
+/** Wires the inspector's forms: each POSTs and refreshes the tab in place,
+ *  keeping the same user selected (usersState survives the rebuild). */
+function wireUsersDetail(pane) {
+  const refresh = () => run(refreshTab().then(() => ({ ok: true })));
+  pane.querySelectorAll("form[data-spa-native]").forEach((form) => {
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const params = {};
       for (const [key, value] of new FormData(form).entries()) params[key] = value;
-      run(postAsync(form.action, params).then((result) => {
-        if (result.ok) {
-          form.reset();
-          return refreshTab();
-        }
-        actionStatus(result.message, true);
-        return { ok: false, message: result.message };
-      }));
+      run(postAsync(form.action, params).then(() => refresh()));
     });
   });
-  return section;
+}
+
+/** Add-user modal: the same overlay card as the Add Library dialog, opened
+ *  from the section header's Add user button. */
+function addUserDialog() {
+  return `
+    <div class="hb-modal" id="add-user-dialog" role="dialog" aria-modal="true" aria-labelledby="add-user-title" aria-describedby="add-user-subtitle">
+      <div class="hb-modal-card" id="add-user-card">
+        <header class="hb-modal-header" id="add-user-header">
+          <div class="hb-modal-heading">
+            <h3 id="add-user-title">Add User</h3>
+            <p class="hb-modal-subtitle" id="add-user-subtitle">Create a sign-in account for Harbinger and compatible apps.</p>
+          </div>
+          <button type="button" class="hb-modal-close" id="add-user-close" data-close-add-user aria-label="Close Add User" title="Close Add User">×</button>
+        </header>
+        <form method="post" action="/settings/users" class="hb-modal-form" id="add-user-form" data-spa-native>
+          <label class="field" id="add-user-name-field"><span id="add-user-name-label">Username</span><input id="add-user-name" name="username" type="text" maxlength="64" required autocomplete="off"></label>
+          <label class="field" id="add-user-password-field"><span id="add-user-password-label">Password</span><input id="add-user-password" name="password" type="password" minlength="8" required autocomplete="new-password"></label>
+          <label class="field" id="add-user-role-field"><span id="add-user-role-label">Role</span><select id="add-user-role" name="user_type"><option value="guest">Guest</option><option value="admin">Administrator</option></select></label>
+          <small class="note" id="add-user-note">Guests can use the account in compatible apps. Administrators can also manage Harbinger's settings.</small>
+        </form>
+        <footer class="hb-modal-footer" id="add-user-footer">
+          <button type="button" class="button-secondary" id="add-user-cancel" data-close-add-user>Cancel</button>
+          <button type="submit" form="add-user-form" class="settings-primary-button" id="add-user-submit">Create user</button>
+        </footer>
+      </div>
+    </div>`;
+}
+
+function wireUsers(section) {
+  // Rail search: filters the list in place, keeping the selection stable —
+  // the same behavior as the library rail filter.
+  const railSearch = section.querySelector("#users-rail-search");
+  railSearch?.addEventListener("input", () => {
+    usersState.search = railSearch.value;
+    renderUsersRail(section, usersState.json);
+  });
+  const dialog = section.querySelector("#add-user-dialog");
+  const openDialog = () => {
+    openModal(dialog);
+    section.querySelector("#add-user-name")?.focus();
+  };
+  section.querySelector("#open-add-user")?.addEventListener("click", openDialog);
+  section.querySelectorAll("[data-close-add-user]").forEach((button) =>
+    button.addEventListener("click", () => closeModal(dialog)),
+  );
+  section.querySelector("#add-user-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.target;
+    const params = {};
+    for (const [key, value] of new FormData(form).entries()) params[key] = value;
+    run(postAsync(form.action, params).then(() => {
+      closeModal(dialog);
+      return refreshTab().then(() => ({ ok: true }));
+    }));
+  });
+  bindModalEscape();
 }
 
 // ---------------------------------------------------------------------------
@@ -1678,31 +1845,55 @@ function usersTab(json) {
 // ---------------------------------------------------------------------------
 
 function logsTab(json) {
-  const section = document.createElement("section");
-  section.className = "settings-card";
+  const section = document.createElement("div");
+  // buildTab wraps the tab in the #settings-stack grid. The live view is a
+  // Media Libraries-style section card: a header toolbar (title + live line
+  // count + the pause/copy/download/clear actions) over the filters and the
+  // streamed output.
+  section.className = "logs-panel";
   section.id = "logs-section";
-  section.setAttribute("aria-labelledby", "logs-heading");
   const levelOptions = json.options.logLevels
     .map((level) => `<option value="${level.value}" ${level.value === json.logLevel ? "selected" : ""}>${esc(level.label)}</option>`)
     .join("");
   section.innerHTML = `
-    <div class="section-heading"><div><h2 id="logs-heading">Logs</h2><p class="section-description">Recent server and request events. The live view keeps up to 1000 entries; downloads include up to 20000.</p></div><span id="settings-logs-live" role="status">Connecting…</span></div>
-    <div class="log-filters">
-      <label class="log-search-field" for="settings-logs-search">Search log entries <input id="settings-logs-search" type="search" placeholder="Search log entries…" autocomplete="off"></label>
-      <label class="log-reverse" title="Reverse filter (show non-matching)"><input id="settings-logs-reverse" type="checkbox"> Reverse</label>
-      <div class="log-level-field"><label>Log level <select id="settings-logs-level">${levelOptions}</select></label></div>
-      <span id="settings-logs-count" role="status" aria-live="polite"></span>
-      <div class="log-actions">
-        <button class="button-secondary log-icon-button" id="settings-logs-pause" type="button" aria-label="Pause log updates" title="Pause log updates" aria-pressed="false"><svg class="log-pause-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 5v14"/><path d="M15 5v14"/></svg><svg class="log-play-icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></button>
-        <button class="button-secondary log-icon-button" id="settings-logs-copy" type="button" aria-label="Copy visible log entries" title="Copy visible log entries"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button>
-        <a class="button-link button-secondary log-icon-button" id="settings-logs-download" href="/settings/logs/download" download aria-label="Download log history" title="Download log history"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg></a>
-        <button class="button-secondary log-icon-button" id="settings-logs-clear" type="button" aria-label="Clear log" title="Clear log"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 14h10l1-14"/></svg></button>
-        <button class="button-secondary log-follow" id="settings-logs-follow" type="button" aria-label="Scroll to latest log entries" title="Scroll to latest log entries" hidden>↓ Latest</button>
+    <header class="settings-page-header" id="logs-page-header">
+      <div class="settings-page-heading" id="logs-page-heading">
+        <h1 class="settings-page-title" id="logs-heading">Logs</h1>
+        <p class="settings-page-subtitle" id="logs-subtitle">Recent server and request events, streamed live from this server.</p>
       </div>
-      <span id="settings-logs-copy-status" role="status" aria-live="polite"></span>
-    </div>
-    <p id="settings-logs-empty" class="note">No log entries yet.</p>
-    <pre class="settings-logs" id="settings-logs-output"></pre>`;
+      <span id="settings-logs-live" role="status">Connecting…</span>
+    </header>
+    <details class="hb-accordion settings-libraries-section" id="logs-view-section" data-section="logs" open aria-labelledby="logs-view-heading">
+      <summary class="hb-accordion-summary settings-section-header" id="logs-view-header">
+        <div class="settings-section-heading" id="logs-view-heading-copy">
+          <div class="settings-section-title-row" id="logs-view-title-row">
+            <h2 id="logs-view-heading">Live view</h2>
+            <span class="settings-count-badge" id="settings-logs-count" role="status" aria-live="polite"></span>
+          </div>
+          <p class="settings-section-description" id="logs-view-description">Search, filter by level, or export. The live view keeps up to 1000 entries; downloads include up to 20000.</p>
+        </div>
+        <div class="settings-library-actions" id="logs-view-actions">
+          <div class="log-actions">
+            <button class="button-secondary log-icon-button" id="settings-logs-pause" type="button" aria-label="Pause log updates" title="Pause log updates" aria-pressed="false"><svg class="log-pause-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 5v14"/><path d="M15 5v14"/></svg><svg class="log-play-icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></button>
+            <button class="button-secondary log-icon-button" id="settings-logs-copy" type="button" aria-label="Copy visible log entries" title="Copy visible log entries"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button>
+            <a class="button-link button-secondary log-icon-button" id="settings-logs-download" href="/settings/logs/download" download aria-label="Download log history" title="Download log history"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg></a>
+            <button class="button-secondary log-icon-button" id="settings-logs-clear" type="button" aria-label="Clear log" title="Clear log"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 14h10l1-14"/></svg></button>
+            <button class="button-secondary log-follow" id="settings-logs-follow" type="button" aria-label="Scroll to latest log entries" title="Scroll to latest log entries" hidden>↓ Latest</button>
+          </div>
+        </div>
+        <span class="hb-chevron" id="logs-view-chevron" aria-hidden="true">${ICONS.chevron}</span>
+      </summary>
+      <div class="logs-view-body" id="logs-view-body">
+        <div class="log-filters">
+          <label class="log-search-field" for="settings-logs-search">Search log entries <input id="settings-logs-search" type="search" placeholder="Search log entries…" autocomplete="off"></label>
+          <label class="log-reverse" title="Reverse filter (show non-matching)"><input id="settings-logs-reverse" type="checkbox"> Reverse</label>
+          <div class="log-level-field"><label>Log level <select id="settings-logs-level">${levelOptions}</select></label></div>
+          <span id="settings-logs-copy-status" role="status" aria-live="polite"></span>
+        </div>
+        <p id="settings-logs-empty" class="note">No log entries yet.</p>
+        <pre class="settings-logs" id="settings-logs-output"></pre>
+      </div>
+    </details>`;
   wireLogs(section);
   return section;
 }
