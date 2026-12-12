@@ -1879,24 +1879,7 @@ async function wireIntegrationsTab(section) {
 
   const endpoint = `${location.origin}/mcp`;
   const tokens = json.tokens || [];
-  const rows = tokens.length
-    ? tokens
-        .map((token) => {
-          const state = token.revoked ? "Revoked" : "Active";
-          const actions = token.revoked
-            ? `<button type="button" data-token-action="reinstate" data-token-id="${esc(token.id)}" id="mcp-token-reinstate-${esc(token.id)}" aria-label="Reinstate ${esc(token.name)}" title="Reinstate">Reinstate</button>
-               <button type="button" class="button-secondary" data-token-action="delete" data-token-id="${esc(token.id)}" id="mcp-token-delete-${esc(token.id)}" aria-label="Delete ${esc(token.name)}" title="Delete">Delete</button>`
-            : `<button type="button" class="button-secondary" data-token-action="revoke" data-token-id="${esc(token.id)}" id="mcp-token-revoke-${esc(token.id)}" aria-label="Revoke ${esc(token.name)}" title="Revoke">Revoke</button>`;
-          return `<tr id="mcp-token-row-${esc(token.id)}">
-            <td>${esc(token.name)}</td>
-            <td><span class="type-pill">${esc(token.scope)}</span></td>
-            <td>${state}</td>
-            <td>${token.last_used_at ? esc(new Date(token.last_used_at * 1000).toLocaleString()) : "never"}</td>
-            <td>${actions}</td>
-          </tr>`;
-        })
-        .join("")
-    : `<tr id="mcp-tokens-empty"><td colspan="5">No tokens yet. Create one for the client that needs access.</td></tr>`;
+  const rows = mcpTokenRows(tokens);
 
   section.innerHTML = `
     <div class="section-heading"><div><h2 id="integrations-heading">Integrations</h2><p class="section-description">Model Context Protocol access for AI clients. Tokens are named, scoped, and revocable; every tool call is audited.</p></div></div>
@@ -1973,6 +1956,17 @@ async function wireIntegrationsTab(section) {
     if (result.ok) refreshMcpTokenRows(section);
   });
 
+  // Changing a token's scope edits it in place; the table refreshes either
+  // way so a rejected change snaps the selector back to the stored scope.
+  section.querySelector("#mcp-tokens-body")?.addEventListener("change", async (event) => {
+    const select = event.target.closest("[data-token-scope]");
+    if (!select) return;
+    const id = encodeURIComponent(select.dataset.tokenScope);
+    const result = await postJson(`/api/web/mcp/tokens/${id}/scope`, { scope: select.value });
+    actionStatus(result.ok ? `Token scope set to ${select.value}.` : result.message, !result.ok);
+    refreshMcpTokenRows(section);
+  });
+
   const audit = await (await fetch("/api/web/mcp/audit?limit=20", {
     cache: "no-store",
     credentials: "same-origin",
@@ -2021,9 +2015,19 @@ function mcpTokenRows(tokens) {
         ? `<button type="button" data-token-action="reinstate" data-token-id="${esc(token.id)}" id="mcp-token-reinstate-${esc(token.id)}" aria-label="Reinstate ${esc(token.name)}" title="Reinstate">Reinstate</button>
            <button type="button" class="button-secondary" data-token-action="delete" data-token-id="${esc(token.id)}" id="mcp-token-delete-${esc(token.id)}" aria-label="Delete ${esc(token.name)}" title="Delete">Delete</button>`
         : `<button type="button" class="button-secondary" data-token-action="revoke" data-token-id="${esc(token.id)}" id="mcp-token-revoke-${esc(token.id)}" aria-label="Revoke ${esc(token.name)}" title="Revoke">Revoke</button>`;
+      // An active token's scope is editable in place: the same token keeps
+      // working and the new privilege applies from its next call. A revoked
+      // token keeps a static pill — revocation is final.
+      const scope = token.revoked
+        ? `<span class="type-pill">${esc(token.scope)}</span>`
+        : `<select data-token-scope="${esc(token.id)}" id="mcp-token-scope-${esc(token.id)}" aria-label="Scope for ${esc(token.name)}" title="Change scope">
+             <option value="read"${token.scope === "read" ? " selected" : ""}>read</option>
+             <option value="manage"${token.scope === "manage" ? " selected" : ""}>manage</option>
+             <option value="admin"${token.scope === "admin" ? " selected" : ""}>admin</option>
+           </select>`;
       return `<tr id="mcp-token-row-${esc(token.id)}">
         <td>${esc(token.name)}</td>
-        <td><span class="type-pill">${esc(token.scope)}</span></td>
+        <td>${scope}</td>
         <td>${state}</td>
         <td>${token.last_used_at ? esc(new Date(token.last_used_at * 1000).toLocaleString()) : "never"}</td>
         <td>${actions}</td>

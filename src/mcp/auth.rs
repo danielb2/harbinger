@@ -167,6 +167,25 @@ pub(crate) fn revoke_token(state: &AppState, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Change an active token's scope in place. The token keeps its identity,
+/// plaintext, and audit history, so an operator grants or restricts a
+/// privilege without re-issuing credentials: the gate resolves the scope per
+/// request, so the change applies from the token's next call. A revoked
+/// token is never rescopeable; revocation is final.
+pub(crate) fn set_token_scope(state: &AppState, id: &str, scope: McpScope) -> Result<(), String> {
+    let db = state.db.lock().map_err(|_| "Server is busy; try again.".to_owned())?;
+    let changed = db
+        .execute(
+            "UPDATE mcp_tokens SET scope = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+            rusqlite::params![id, scope.as_str()],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed == 0 {
+        return Err("That token is already revoked or does not exist.".to_owned());
+    }
+    Ok(())
+}
+
 fn resolve(db: &Connection, token: &str) -> Option<McpCredentials> {
     let token_hash = hash_session_token(token);
     db.query_row(

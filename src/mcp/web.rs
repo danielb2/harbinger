@@ -21,6 +21,11 @@ pub(crate) struct CreateTokenForm {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct ScopeForm {
+    pub(crate) scope: String,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct EnabledForm {
     pub(crate) enabled: bool,
 }
@@ -35,6 +40,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/web/mcp", get(status))
         .route("/api/web/mcp/tokens", post(create_token))
         .route("/api/web/mcp/tokens/:id/revoke", post(revoke_token))
+        .route("/api/web/mcp/tokens/:id/scope", post(set_scope))
         .route("/api/web/mcp/tokens/:id/reinstate", post(reinstate_token))
         .route("/api/web/mcp/tokens/:id/delete", post(delete_token))
         .route("/api/web/mcp/enabled", post(set_enabled))
@@ -123,6 +129,20 @@ async fn delete_token(State(state): State<AppState>, Path(id): Path<String>) -> 
 async fn revoke_token(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match auth::revoke_token(&state, &id) {
         Ok(()) => Json(json!({ "revoked": true })).into_response(),
+        Err(error) => error_response(&error),
+    }
+}
+
+async fn set_scope(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(form): Json<ScopeForm>,
+) -> Response {
+    let Some(scope) = McpScope::parse(&form.scope) else {
+        return error_response("Scope must be read, manage, or admin.");
+    };
+    match auth::set_token_scope(&state, &id, scope) {
+        Ok(()) => Json(json!({ "scope": scope.as_str() })).into_response(),
         Err(error) => error_response(&error),
     }
 }
