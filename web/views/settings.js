@@ -25,6 +25,10 @@ const ICONS = {
   key: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"/></svg>',
   shield: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"/></svg>',
   book: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"/></svg>',
+  cpu: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 002.25-2.25V6.75a2.25 2.25 0 00-2.25-2.25H6.75A2.25 2.25 0 004.5 6.75v10.5a2.25 2.25 0 002.25 2.25zm.75-12h9v9h-9v-9z"/></svg>',
+  chart: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z"/></svg>',
+  activity: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 12h4l2.5-7 5 14 2.5-7H21"/></svg>',
+  disk: '<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path stroke-linecap="round" stroke-linejoin="round" d="M3 13.5h18"/><circle cx="17" cy="16.75" r=".6" fill="currentColor" stroke="none"/></svg>',
 };
 
 // ---------------------------------------------------------------------------
@@ -1279,19 +1283,115 @@ function dashboardTab() {
   section.className = "dashboard-stack";
   section.id = "dashboard-stack";
   section.innerHTML = `
-    <section class="settings-card" aria-labelledby="dashboard-heading"><div class="section-heading"><div><h2 id="dashboard-heading">Server dashboard</h2><p class="section-description">Live resource use and background work on this server. Samples are collected once a second and retained for two minutes.</p></div></div><p id="dashboard-status" class="status-line" role="status" aria-live="polite"><span class="status-dot"></span><span id="dashboard-status-text">Connecting to the metrics feed…</span></p></section>
-    <div class="chart-grid">
-      <section class="settings-card" aria-labelledby="cpu-heading"><div class="section-heading"><div><h2 id="cpu-heading">Processor</h2><p class="section-description">Whole host versus the Harbinger process.</p></div><span id="dashboard-cpu-summary" class="metric-value">—</span></div><canvas id="dashboard-cpu-chart" role="img" aria-label="CPU usage over time"></canvas><div class="legend"><span style="--legend-color:#60a5fa">Host CPU</span><span style="--legend-color:#f472b6">Harbinger CPU</span></div></section>
-      <section class="settings-card" aria-labelledby="memory-heading"><div class="section-heading"><div><h2 id="memory-heading">Memory</h2><p class="section-description">Host utilization and resident process memory.</p></div><span id="dashboard-memory-summary" class="metric-value">—</span></div><canvas id="dashboard-memory-chart" role="img" aria-label="Memory usage over time"></canvas><div class="legend"><span style="--legend-color:#60a5fa">Host memory</span><span style="--legend-color:#f472b6">Harbinger memory</span></div></section>
-      <section class="settings-card" aria-labelledby="network-heading"><div class="section-heading"><div><h2 id="network-heading">Network traffic</h2><p class="section-description">Aggregate non-loopback receive and transmit rates.</p></div><span id="dashboard-network-summary" class="metric-value">—</span></div><canvas id="dashboard-network-chart" role="img" aria-label="Network traffic over time"></canvas><div class="legend"><span style="--legend-color:#4ade80">Received</span><span style="--legend-color:#fbbf24">Transmitted</span></div></section>
-      <section class="settings-card" aria-labelledby="disk-heading"><div class="section-heading"><div><h2 id="disk-heading">Disk activity</h2><p class="section-description">Filesystem reads and writes, plus Harbinger's own disk I/O.</p></div><span id="dashboard-disk-summary" class="metric-value">—</span></div><canvas id="dashboard-disk-chart" role="img" aria-label="Disk activity over time"></canvas><div class="legend"><span style="--legend-color:#4ade80">Read</span><span style="--legend-color:#fbbf24">Write</span><span style="--legend-color:#f472b6">Harbinger read</span></div></section>
+    <header class="settings-page-header" id="dashboard-page-header">
+      <div class="settings-page-heading" id="dashboard-page-heading">
+        <h1 class="settings-page-title" id="dashboard-heading">Dashboard</h1>
+        <p class="settings-page-subtitle" id="dashboard-subtitle">Live resource use and background work on this server. Samples are collected once a second and retained for two minutes.</p>
+      </div>
+      <nav class="settings-jump-pills" id="dashboard-jump-pills" aria-label="Dashboard sections">
+        <a href="#dashboard-resources-group" class="settings-jump-pill is-active" id="dashboard-jump-resources" data-jump="dashboard-resources-group" aria-current="true">Resources</a>
+        <a href="#dashboard-work-group" class="settings-jump-pill" id="dashboard-jump-work" data-jump="dashboard-work-group">Scans &amp; Work</a>
+        <a href="#dashboard-library-group" class="settings-jump-pill" id="dashboard-jump-library" data-jump="dashboard-library-group">Library &amp; Disks</a>
+      </nav>
+    </header>
+    <p id="dashboard-status" class="status-line" role="status" aria-live="polite"><span class="status-dot" id="dashboard-status-dot"></span><span id="dashboard-status-text">Connecting to the metrics feed…</span></p>
+    <div id="dashboard-resources-group" class="dashboard-group" data-section="resources">
+      <div class="settings-group-label" id="dashboard-resources-label">Resources</div>
+      <details id="dashboard-cpu-accordion" class="hb-accordion">
+        <summary class="hb-accordion-summary" id="dashboard-cpu-summary-bar">
+          <span class="hb-accordion-icon hb-accordion-icon-amber" id="dashboard-cpu-summary-icon" aria-hidden="true">${ICONS.cpu}</span>
+          <span class="hb-accordion-copy" id="dashboard-cpu-summary-copy"><span class="hb-accordion-title-row" id="dashboard-cpu-title-row"><span class="hb-accordion-title" id="cpu-heading">Processor</span><span class="hb-mono hb-accordion-summary-value" id="dashboard-cpu-summary">—</span></span><small class="hb-accordion-subtitle" id="dashboard-cpu-subtitle">Whole host versus the Harbinger process.</small></span>
+          <span class="hb-chevron" id="dashboard-cpu-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="dashboard-cpu-body">
+          <canvas id="dashboard-cpu-chart" role="img" aria-label="CPU usage over time"></canvas>
+          <div class="legend" id="dashboard-cpu-legend"><span style="--legend-color:#60a5fa">Host CPU</span><span style="--legend-color:#f472b6">Harbinger CPU</span></div>
+        </div>
+      </details>
+      <details id="dashboard-memory-accordion" class="hb-accordion">
+        <summary class="hb-accordion-summary" id="dashboard-memory-summary-bar">
+          <span class="hb-accordion-icon hb-accordion-icon-sky" id="dashboard-memory-summary-icon" aria-hidden="true">${ICONS.database}</span>
+          <span class="hb-accordion-copy" id="dashboard-memory-summary-copy"><span class="hb-accordion-title-row" id="dashboard-memory-title-row"><span class="hb-accordion-title" id="memory-heading">Memory</span><span class="hb-mono hb-accordion-summary-value" id="dashboard-memory-summary">—</span></span><small class="hb-accordion-subtitle" id="dashboard-memory-subtitle">Host utilization and resident process memory.</small></span>
+          <span class="hb-chevron" id="dashboard-memory-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="dashboard-memory-body">
+          <canvas id="dashboard-memory-chart" role="img" aria-label="Memory usage over time"></canvas>
+          <div class="legend" id="dashboard-memory-legend"><span style="--legend-color:#60a5fa">Host memory</span><span style="--legend-color:#f472b6">Harbinger memory</span></div>
+        </div>
+      </details>
+      <details id="dashboard-network-accordion" class="hb-accordion">
+        <summary class="hb-accordion-summary" id="dashboard-network-summary-bar">
+          <span class="hb-accordion-icon hb-accordion-icon-indigo" id="dashboard-network-summary-icon" aria-hidden="true">${ICONS.chart}</span>
+          <span class="hb-accordion-copy" id="dashboard-network-summary-copy"><span class="hb-accordion-title-row" id="dashboard-network-title-row"><span class="hb-accordion-title" id="network-heading">Network traffic</span><span class="hb-mono hb-accordion-summary-value" id="dashboard-network-summary">—</span></span><small class="hb-accordion-subtitle" id="dashboard-network-subtitle">Aggregate non-loopback receive and transmit rates.</small></span>
+          <span class="hb-chevron" id="dashboard-network-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="dashboard-network-body">
+          <canvas id="dashboard-network-chart" role="img" aria-label="Network traffic over time"></canvas>
+          <div class="legend" id="dashboard-network-legend"><span style="--legend-color:#4ade80">Received</span><span style="--legend-color:#fbbf24">Transmitted</span></div>
+        </div>
+      </details>
+      <details id="dashboard-disk-accordion" class="hb-accordion">
+        <summary class="hb-accordion-summary" id="dashboard-disk-summary-bar">
+          <span class="hb-accordion-icon hb-accordion-icon-emerald" id="dashboard-disk-summary-icon" aria-hidden="true">${ICONS.bolt}</span>
+          <span class="hb-accordion-copy" id="dashboard-disk-summary-copy"><span class="hb-accordion-title-row" id="dashboard-disk-title-row"><span class="hb-accordion-title" id="disk-heading">Disk activity</span><span class="hb-mono hb-accordion-summary-value" id="dashboard-disk-summary">—</span></span><small class="hb-accordion-subtitle" id="dashboard-disk-subtitle">Filesystem reads and writes, plus Harbinger's own disk I/O.</small></span>
+          <span class="hb-chevron" id="dashboard-disk-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="dashboard-disk-body">
+          <canvas id="dashboard-disk-chart" role="img" aria-label="Disk activity over time"></canvas>
+          <div class="legend" id="dashboard-disk-legend"><span style="--legend-color:#4ade80">Read</span><span style="--legend-color:#fbbf24">Write</span><span style="--legend-color:#f472b6">Harbinger read</span></div>
+        </div>
+      </details>
     </div>
-    <section class="settings-card" aria-labelledby="scan-progress-heading"><div class="section-heading"><div><h2 id="scan-progress-heading">Scan progress</h2><p class="section-description">Processed items for each library currently scanning.</p></div></div><div id="dashboard-scan-progress" class="scan-progress-list"></div><p id="dashboard-scan-empty" class="empty-note">No library scan is currently running.</p></section>
-    <div class="dashboard-grid">
-      <section class="settings-card" aria-labelledby="activity-heading"><div class="section-heading"><div><h2 id="activity-heading">Active work</h2><p class="section-description">Library scans and intro/credit detection currently running.</p></div></div><table id="dashboard-activities-table"><thead><tr><th>Type</th><th>Item</th><th>Location</th><th>Elapsed</th></tr></thead><tbody id="dashboard-activities-body"></tbody></table><p id="dashboard-activities-empty" class="empty-note">No active scans or detection tasks.</p></section>
-      <section class="settings-card" aria-labelledby="library-heading"><div class="section-heading"><div><h2 id="library-heading">Library</h2><p class="section-description">Configured content and stored skip markers.</p></div></div><dl class="stat-list"><div class="stat-row"><dt>Libraries</dt><dd id="dashboard-library-count">—</dd></div><div class="stat-row"><dt>Audiobooks</dt><dd id="dashboard-audiobook-count">—</dd></div><div class="stat-row"><dt>Movies</dt><dd id="dashboard-movie-count">—</dd></div><div class="stat-row"><dt>TV series</dt><dd id="dashboard-series-count">—</dd></div><div class="stat-row"><dt>Media items</dt><dd id="dashboard-media-count">—</dd></div><div class="stat-row"><dt>Stored markers</dt><dd id="dashboard-marker-count">—</dd></div><div class="stat-row"><dt>Markers added in 24h</dt><dd id="dashboard-marker-recent">—</dd></div><div class="stat-row"><dt>Last sample</dt><dd id="dashboard-updated">—</dd></div></dl></section>
+    <div id="dashboard-work-group" class="dashboard-group" data-section="work">
+      <div class="settings-group-label" id="dashboard-work-label">Scans &amp; Background Work</div>
+      <details id="dashboard-scans-accordion" class="hb-accordion">
+        <summary class="hb-accordion-summary" id="dashboard-scans-summary-bar">
+          <span class="hb-accordion-icon hb-accordion-icon-sky" id="dashboard-scans-summary-icon" aria-hidden="true">${ICONS.scan}</span>
+          <span class="hb-accordion-copy" id="dashboard-scans-summary-copy"><span class="hb-accordion-title-row" id="dashboard-scans-title-row"><span class="hb-accordion-title" id="scan-progress-heading">Scan progress</span><span class="hb-mono hb-accordion-summary-value" id="dashboard-scans-summary">Idle</span></span><small class="hb-accordion-subtitle" id="dashboard-scans-subtitle">Processed items for each library currently scanning.</small></span>
+          <span class="hb-chevron" id="dashboard-scans-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="dashboard-scans-body">
+          <div id="dashboard-scan-progress" class="scan-progress-list"></div>
+          <p id="dashboard-scan-empty" class="empty-note">No library scan is currently running.</p>
+        </div>
+      </details>
+      <details id="dashboard-activities-accordion" class="hb-accordion">
+        <summary class="hb-accordion-summary" id="dashboard-activities-summary-bar">
+          <span class="hb-accordion-icon hb-accordion-icon-indigo" id="dashboard-activities-summary-icon" aria-hidden="true">${ICONS.activity}</span>
+          <span class="hb-accordion-copy" id="dashboard-activities-summary-copy"><span class="hb-accordion-title-row" id="dashboard-activities-title-row"><span class="hb-accordion-title" id="activity-heading">Active work</span><span class="hb-mono hb-accordion-summary-value" id="dashboard-activities-summary">Idle</span></span><small class="hb-accordion-subtitle" id="dashboard-activities-subtitle">Library scans and intro/credit detection currently running.</small></span>
+          <span class="hb-chevron" id="dashboard-activities-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="dashboard-activities-body-panel">
+          <table id="dashboard-activities-table"><thead><tr><th>Type</th><th>Item</th><th>Location</th><th>Elapsed</th></tr></thead><tbody id="dashboard-activities-body"></tbody></table>
+          <p id="dashboard-activities-empty" class="empty-note">No active scans or detection tasks.</p>
+        </div>
+      </details>
     </div>
-    <section class="settings-card" aria-labelledby="disks-heading"><div class="section-heading"><div><h2 id="disks-heading">Filesystems</h2><p class="section-description">Capacity of mounted disks visible to Harbinger.</p></div></div><table id="dashboard-disks-table"><thead><tr><th>Disk</th><th>Mount</th><th>Used</th><th>Capacity</th></tr></thead><tbody id="dashboard-disks-body"></tbody></table><p id="dashboard-disks-empty" class="empty-note">No filesystem information is available.</p></section>`;
+    <div id="dashboard-library-group" class="dashboard-group" data-section="library">
+      <div class="settings-group-label" id="dashboard-library-label">Library &amp; Filesystems</div>
+      <details id="dashboard-library-accordion" class="hb-accordion">
+        <summary class="hb-accordion-summary" id="dashboard-library-summary-bar">
+          <span class="hb-accordion-icon hb-accordion-icon-emerald" id="dashboard-library-summary-icon" aria-hidden="true">${ICONS.folder}</span>
+          <span class="hb-accordion-copy" id="dashboard-library-summary-copy"><span class="hb-accordion-title-row" id="dashboard-library-title-row"><span class="hb-accordion-title" id="library-heading">Library</span><span class="hb-mono hb-accordion-summary-value" id="dashboard-library-summary">—</span></span><small class="hb-accordion-subtitle" id="dashboard-library-subtitle">Configured content and stored skip markers.</small></span>
+          <span class="hb-chevron" id="dashboard-library-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="dashboard-library-body">
+          <dl class="stat-list" id="dashboard-library-stats"><div class="stat-row"><dt>Libraries</dt><dd id="dashboard-library-count">—</dd></div><div class="stat-row"><dt>Audiobooks</dt><dd id="dashboard-audiobook-count">—</dd></div><div class="stat-row"><dt>Movies</dt><dd id="dashboard-movie-count">—</dd></div><div class="stat-row"><dt>TV series</dt><dd id="dashboard-series-count">—</dd></div><div class="stat-row"><dt>Media items</dt><dd id="dashboard-media-count">—</dd></div><div class="stat-row"><dt>Stored markers</dt><dd id="dashboard-marker-count">—</dd></div><div class="stat-row"><dt>Markers added in 24h</dt><dd id="dashboard-marker-recent">—</dd></div><div class="stat-row"><dt>Last sample</dt><dd id="dashboard-updated">—</dd></div></dl>
+        </div>
+      </details>
+      <details id="dashboard-disks-accordion" class="hb-accordion">
+        <summary class="hb-accordion-summary" id="dashboard-disks-summary-bar">
+          <span class="hb-accordion-icon hb-accordion-icon-sky" id="dashboard-disks-summary-icon" aria-hidden="true">${ICONS.disk}</span>
+          <span class="hb-accordion-copy" id="dashboard-disks-summary-copy"><span class="hb-accordion-title-row" id="dashboard-disks-title-row"><span class="hb-accordion-title" id="disks-heading">Filesystems</span><span class="hb-mono hb-accordion-summary-value" id="dashboard-disks-summary">—</span></span><small class="hb-accordion-subtitle" id="dashboard-disks-subtitle">Capacity of mounted disks visible to Harbinger.</small></span>
+          <span class="hb-chevron" id="dashboard-disks-chevron" aria-hidden="true">${ICONS.chevron}</span>
+        </summary>
+        <div class="hb-accordion-body" id="dashboard-disks-body-panel">
+          <table id="dashboard-disks-table"><thead><tr><th>Disk</th><th>Mount</th><th>Used</th><th>Capacity</th></tr></thead><tbody id="dashboard-disks-body"></tbody></table>
+          <p id="dashboard-disks-empty" class="empty-note">No filesystem information is available.</p>
+        </div>
+      </details>
+    </div>`;
+  wireJumpPills(section);
   startDashboardFeed(section);
   return section;
 }
@@ -1439,6 +1539,8 @@ function startDashboardFeed(scope) {
     }
     if (scans.length > 1) makeRow("All libraries", processed, total, true);
     empty.hidden = scans.length > 0;
+    const summary = scope.querySelector("#dashboard-scans-summary");
+    if (summary) summary.textContent = scans.length ? `${scans.length} scanning` : "Idle";
   }
   function render() {
     if (!latest) return;
@@ -1460,14 +1562,19 @@ function startDashboardFeed(scope) {
     setText("#dashboard-marker-count", String(library.markers_total ?? 0));
     setText("#dashboard-marker-recent", String(library.markers_last_24h ?? 0));
     setText("#dashboard-updated", latest.generated_at ? new Date(latest.generated_at * 1000).toLocaleTimeString() : "—");
-    fillRows(scope.querySelector("#dashboard-activities-body"), scope.querySelector("#dashboard-activities-empty"), (latest.activities || []).map((activity) => [activity.kind, activity.title, activity.detail, `${activity.elapsed_seconds}s`]));
+    const activities = (latest.activities || []).map((activity) => [activity.kind, activity.title, activity.detail, `${activity.elapsed_seconds}s`]);
+    setText("#dashboard-activities-summary", activities.length ? `${activities.length} running` : "Idle");
+    fillRows(scope.querySelector("#dashboard-activities-body"), scope.querySelector("#dashboard-activities-empty"), activities);
+    setText("#dashboard-library-summary", `${library.media_items ?? 0} items`);
     renderScans();
-    fillRows(scope.querySelector("#dashboard-disks-body"), scope.querySelector("#dashboard-disks-empty"), (latest.disks || []).map((disk) => [
+    const disks = (latest.disks || []).map((disk) => [
       disk.name || "Disk",
       disk.mount_point || "—",
       `${formatPercent(disk.used_percent)} used · ${formatBytes(disk.available_bytes)} free`,
       formatBytes(disk.total_bytes),
-    ]));
+    ]);
+    setText("#dashboard-disks-summary", disks.length ? `${disks.length} mounted` : "None");
+    fillRows(scope.querySelector("#dashboard-disks-body"), scope.querySelector("#dashboard-disks-empty"), disks);
     drawCharts();
   }
   async function refresh() {
@@ -1491,6 +1598,13 @@ function startDashboardFeed(scope) {
     window.__harbingerDashboardCleanup?.();
   };
   window.addEventListener("resize", drawCharts);
+  // Charts live inside collapsed accordions: a closed body gives the canvas
+  // zero width, so redraw each chart the moment its section opens.
+  scope.querySelectorAll("details.hb-accordion").forEach((details) => {
+    details.addEventListener("toggle", () => {
+      if (details.open) drawCharts();
+    });
+  });
   refresh();
   timer = setInterval(refresh, 2000);
 }
