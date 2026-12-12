@@ -257,11 +257,15 @@ input[type="range"].volume-slider::-webkit-slider-thumb { -webkit-appearance: no
 
 /* Photo detail view (images library): large image, EXIF facts, location map. */
 .photo-view { display: flex; flex-direction: column; gap: 18px; width: 100%; max-width: 1100px; margin: 0 auto; grid-column: 1 / -1; }
-.photo-view-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.photo-view-header-main { min-width: 0; }
-.photo-view-back { display: inline-block; margin-bottom: 8px; color: var(--hb-text-secondary); font-size: 13px; font-weight: 600; text-decoration: none; }
-.photo-view-back:hover { color: var(--hb-text); }
+/* The header carries only the title and the chips row — no back link, no
+   action row: the page shell's sidebar and the browser's own back button
+   handle navigation, and the photo starts as high on the page as possible. */
+.photo-view-header { min-width: 0; }
 .photo-view-heading h1 { margin: 0; color: var(--hb-text); font-size: 20px; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; }
+/* The file-information control lives in the chips row as a bare icon, sized
+   to the chips beside it. */
+.photo-info-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 21px; height: 21px; padding: 0; border: 1px solid var(--hb-border); border-radius: 5px; color: var(--hb-text-secondary); background: var(--hb-bg-elevated); cursor: pointer; }
+.photo-info-icon-btn:hover { border-color: var(--hb-border-strong); color: var(--hb-text); background: var(--hb-bg-hover); }
 .photo-view-stage { display: grid; place-items: center; width: 100%; margin: 0; padding: 12px; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: radial-gradient(ellipse at 50% 0%, rgba(37, 99, 235, .1), transparent 60%), #0a0d14; }
 .photo-view-stage img { display: block; max-width: 100%; max-height: 72vh; object-fit: contain; border-radius: 4px; box-shadow: 0 18px 44px rgba(0, 0, 0, .5); }
 /* `f` toggles true fullscreen on the stage: a black edge-to-edge surface with
@@ -5414,18 +5418,6 @@ async fn web_client(
             default_skip_mode().as_str().to_owned(),
             default_skip_mode().as_str().to_owned(),
         ));
-    // The grid the user came from (library + folder), captured before `?id=`
-    // resolution rewrites `query.library`/`query.path` to the item's own
-    // location. The photo view's back link restores *this* grid — not the
-    // item's folder — so a photo opened from the root grid returns to the root
-    // grid at the user's scroll position, not to a subfolder. From Home (no
-    // `library` in the URL) this is empty and back goes to `/`.
-    let return_library = query.library;
-    let return_path = query
-        .path
-        .clone()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default();
     let mut missing_media_id = false;
     // True when the item selection came from an `?id=` rewrite. Photos are
     // addressed by item id only; a URL `play`/`episode` path that selects an
@@ -6034,7 +6026,10 @@ async fn web_client(
     files.sort_by_key(|(name, _, _)| name.to_ascii_lowercase());
 
     let mut items = String::new();
-    let breadcrumb_markup = if audiobook_detail_item.is_none() {
+    // The photo view gets no folder breadcrumb: the page shell's sidebar and
+    // the browser's own back button navigate, and a path-based `?library=&path=`
+    // link above every photo is clutter the photo page never needs.
+    let breadcrumb_markup = if audiobook_detail_item.is_none() && image_photo_item.is_none() {
         if library_kind.as_deref() == Some("movie") {
             // Movies have no breadcrumb chain: the page's own title and
             // info strip already carry the context.
@@ -6102,15 +6097,15 @@ async fn web_client(
     }
     if let Some(media) = image_photo_item.as_ref() {
         if selected_relative.is_some() {
-            items.push_str(&photo_view_page(
-                &s,
-                query.library,
-                media,
-                return_library,
-                &return_path,
-                crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref()),
-            )
-            .await);
+            items.push_str(
+                &photo_view_page(
+                    &s,
+                    query.library,
+                    media,
+                    crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref()),
+                )
+                .await,
+            );
             has_content = true;
         }
     }
@@ -9316,6 +9311,17 @@ fn slugify_label(label: &str) -> String {
         .join("-")
 }
 
+/// Decimal degrees to a readable position: "13.7276° N, 100.5323° E".
+fn photo_exif_coordinates(latitude: f64, longitude: f64) -> String {
+    let latitude_hemisphere = if latitude < 0.0 { "S" } else { "N" };
+    let longitude_hemisphere = if longitude < 0.0 { "W" } else { "E" };
+    format!(
+        "{:.4}° {latitude_hemisphere}, {:.4}° {longitude_hemisphere}",
+        latitude.abs(),
+        longitude.abs()
+    )
+}
+
 /// The single ordering implementation for an images library's items: the
 /// same comparator the top-level grid sorts with, over the whole library
 /// (path-deduped). Returns the sorted items and the batched EXIF index.
@@ -9452,24 +9458,15 @@ fn image_timeline_points(
 /// Photo detail page for `?id=` on `images` libraries: the full-size image,
 /// an EXIF summary, prev/next navigation following the library's current
 /// sort order, and — when the photo carries GPS EXIF — an embedded
-/// Google map of where it was taken.
+/// Google map of where it was taken. Navigation chrome (sidebar, browser
+/// back) belongs to the page shell: the view carries no back link of its
+/// own.
 async fn photo_view_page(
     state: &AppState,
     library_index: Option<usize>,
     media: &Media,
-    return_library: Option<usize>,
-    return_path: &std::path::Path,
     sort_mode: crate::harbinger::library_sort::LibrarySort,
 ) -> String {
-    let library_name = library_index
-        .and_then(|index| {
-            state
-                .config
-                .lock()
-                .ok()
-                .and_then(|config| config.libraries.get(index).map(|library| library.name.clone()))
-        })
-        .unwrap_or_else(|| "Photos".to_owned());
     let info = state
         .db
         .lock()
@@ -9512,6 +9509,16 @@ async fn photo_view_page(
     }
     if let Some(value) = exif_num("focalLengthMm") {
         rows.push(("Focal length", photo_exif_label(value, "mm", false)));
+    }
+    // The indexer stores the GPS position and altitude; the panel shows the
+    // position on the embedded map but carried no numeric facts for it.
+    if let (Some(latitude), Some(longitude)) = (exif_num("latitude"), exif_num("longitude")) {
+        if latitude.abs() <= 90.0 && longitude.abs() <= 180.0 {
+            rows.push(("Position", photo_exif_coordinates(latitude, longitude)));
+            if let Some(altitude) = exif_num("altitudeMeters") {
+                rows.push(("Altitude", format!("{} m", altitude.round() as i64)));
+            }
+        }
     }
     if let Some(info) = info.as_ref() {
         if info.width > 0 && info.height > 0 {
@@ -9595,35 +9602,13 @@ async fn photo_view_page(
         }
         None => (None, None),
     };
-    // Back restores the grid the photo was *opened from* (library + folder +
-    // sort), not the photo's own folder. A photo opened from Home (no grid
-    // library in the URL) goes home instead of silently defaulting to a
-    // library.
-    let back_href = match return_library {
-        Some(index) => {
-            let mut href = format!("/?library={index}");
-            let grid = return_path.to_string_lossy().replace('\\', "/");
-            if !grid.is_empty() {
-                href.push_str(&format!("&path={}", url_encode(&grid)));
-            }
-            if !sort_mode.value().eq_ignore_ascii_case("title") {
-                href.push_str(&format!("&sort={}", sort_mode.value()));
-            }
-            href
-        }
-        None => "/".to_owned(),
-    };
     format!(
         r#"<section class="photo-view" id="photo-view" data-media-id="{media_id}">
   <header class="photo-view-header" id="photo-view-header">
-    <div class="photo-view-header-main">
-      <a class="photo-view-back" id="photo-view-back" data-spa-link href="{back_href}">‹ {library_name}</a>
-      <div class="photo-view-heading">
-        <h1 id="photo-view-title">{title}</h1>
-        <div class="meta-badges-row">{chips}</div>
-      </div>
+    <div class="photo-view-heading">
+      <h1 id="photo-view-title">{title}</h1>
+      <div class="meta-badges-row">{chips}<button type="button" id="photo-view-info" class="photo-info-icon-btn" data-media-info data-info-url="{info_url}" aria-label="File information" title="File information">{info_icon}</button></div>
     </div>
-    <button type="button" id="photo-view-info" class="action-chip-btn" data-media-info data-info-url="{info_url}" aria-label="File information" title="File information"><span>File information</span></button>
   </header>
   <div class="photo-view-stage-row" id="photo-view-stage-row">
     {prev_button}
@@ -9639,11 +9624,10 @@ async fn photo_view_page(
   <script>{photo_view_script}</script>
 </section>"#,
         media_id = html(&media.id),
-        back_href = html(&back_href),
-        library_name = html(&library_name),
         title = html(&title),
         chips = chips,
         info_url = html(&info_url),
+        info_icon = crate::harbinger::info_button_icon(14),
         photo_url = html(&photo_url),
         exif_rows = exif_rows,
         map_markup = map_markup,
@@ -9655,7 +9639,11 @@ async fn photo_view_page(
 
 /// One flanking navigation arrow for the photo view stage. Absent (not just
 /// disabled) at the ends of the sorted list, so the stage never leaves a
-/// dead gap.
+/// dead gap. The arrow is an ordinary id-only SPA link, never a bespoke
+/// navigation path: the shared link handler keeps the library context on the
+/// URL when the item is opened from a library grid
+/// (@rules.harbinger.library_context_nav), so the sidebar never jumps to
+/// Home while stepping through photos.
 fn photo_nav_button(direction: &str, href: Option<&str>) -> String {
     const PREV: (&str, &str, char) = ("photo-view-prev", "Previous in this library", '‹');
     const NEXT: (&str, &str, char) = ("photo-view-next", "Next in this library", '›');
@@ -9666,7 +9654,7 @@ fn photo_nav_button(direction: &str, href: Option<&str>) -> String {
     let keys = if direction == "prev" { "← / &lt;" } else { "→ / &gt;" };
     href.map_or_else(String::new, |href| {
         format!(
-            r#"<button type="button" class="photo-view-arrow" id="{id}" data-photo-nav="{href}" aria-label="{aria}" title="{aria} ({keys})">{glyph}</button>"#
+            r#"<a class="photo-view-arrow" id="{id}" data-spa-link href="{href}" aria-label="{aria}" title="{aria} ({keys})">{glyph}</a>"#
         )
     })
 }
@@ -9685,16 +9673,13 @@ const PHOTO_VIEW_SCRIPT: &str = r#"
     return;
   }
   const stage = document.getElementById("photo-view-stage");
-  const prevButton = document.getElementById("photo-view-prev");
-  const nextButton = document.getElementById("photo-view-next");
-  const goto = (button) => {
-    const href = button?.getAttribute("data-photo-nav");
-    if (!href) return;
-    if (window.__mplexNavigate) window.__mplexNavigate(href);
-    else window.location.assign(href);
-  };
-  prevButton?.addEventListener("click", () => goto(prevButton));
-  nextButton?.addEventListener("click", () => goto(nextButton));
+  const prevLink = document.getElementById("photo-view-prev");
+  const nextLink = document.getElementById("photo-view-next");
+  // The arrows are ordinary id-only SPA links: their navigation runs through
+  // the shared link handler, which keeps the library context on the URL
+  // (@rules.harbinger.library_context_nav) so the nav chrome never jumps.
+  // The arrow keys reuse the links' own click behavior — one implementation.
+  const goto = (link) => link?.click();
   const toggleFullscreen = () => {
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
     else stage?.requestFullscreen?.().catch(() => {});
@@ -9703,8 +9688,8 @@ const PHOTO_VIEW_SCRIPT: &str = r#"
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     const target = event.target;
     if (target instanceof Element && target.closest("input, textarea, select, [contenteditable='true']")) return;
-    if (event.key === "ArrowLeft" || event.key === "<") goto(prevButton);
-    else if (event.key === "ArrowRight" || event.key === ">") goto(nextButton);
+    if (event.key === "ArrowLeft" || event.key === "<") goto(prevLink);
+    else if (event.key === "ArrowRight" || event.key === ">") goto(nextLink);
     else if (event.key.toLowerCase() === "f") {
       event.preventDefault();
       toggleFullscreen();

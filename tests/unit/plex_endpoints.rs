@@ -17845,8 +17845,16 @@ async fn photo_view_prev_next_follows_the_grid_sort_order() {
     .await;
     let body = body_string(response).await;
     assert!(body.contains(r#"id="photo-view""#));
-    let prev_href = format!(r#"data-photo-nav="/?id={}"#, crate::media_store::short_id("1-1"));
-    let next_href = format!(r#"data-photo-nav="/?id={}"#, crate::media_store::short_id("1-3"));
+    // The arrows are id-only SPA links: the shared link navigation keeps the
+    // library context on the URL (@rules.harbinger.library_context_nav).
+    let prev_href = format!(
+        r#"<a class="photo-view-arrow" id="photo-view-prev" data-spa-link href="/?id={}""#,
+        crate::media_store::short_id("1-1")
+    );
+    let next_href = format!(
+        r#"<a class="photo-view-arrow" id="photo-view-next" data-spa-link href="/?id={}""#,
+        crate::media_store::short_id("1-3")
+    );
     assert!(body.contains(&prev_href), "prev is not the title-order neighbor: {body}");
     assert!(body.contains(&next_href), "next is not the title-order neighbor: {body}");
     assert!(body.contains("requestFullscreen"), "f-key fullscreen binding missing");
@@ -17864,8 +17872,14 @@ async fn photo_view_prev_next_follows_the_grid_sort_order() {
     )
     .await;
     let body = body_string(response).await;
-    let prev_href = format!(r#"data-photo-nav="/?id={}"#, crate::media_store::short_id("1-3"));
-    let next_href = format!(r#"data-photo-nav="/?id={}"#, crate::media_store::short_id("1-1"));
+    let prev_href = format!(
+        r#"<a class="photo-view-arrow" id="photo-view-prev" data-spa-link href="/?id={}""#,
+        crate::media_store::short_id("1-3")
+    );
+    let next_href = format!(
+        r#"<a class="photo-view-arrow" id="photo-view-next" data-spa-link href="/?id={}""#,
+        crate::media_store::short_id("1-1")
+    );
     assert!(body.contains(&prev_href), "date-sort prev neighbor missing: {body}");
     assert!(body.contains(&next_href), "date-sort next neighbor missing: {body}");
 
@@ -18682,6 +18696,133 @@ async fn photo_view_page_omits_map_without_gps() {
     assert!(body.contains(r#"id="photo-view""#));
     assert!(body.contains("Nikon Z6"));
     assert!(!body.contains("google.com/maps"), "no map without GPS EXIF");
+}
+
+#[tokio::test]
+async fn photo_view_page_omits_the_folder_breadcrumb() {
+    // A photo inside a subfolder: the page must not render a folder
+    // breadcrumb (a path-based `?library=&path=` link) above the photo, and
+    // no back link either — the page shell's sidebar and the browser's own
+    // back button handle navigation.
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].name = "Photos".to_owned();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let folder = fixture.root.join("media").join("10");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("beach.jpg");
+    let bytes = b"fake-jpeg-bytes".to_vec();
+    std::fs::write(&path, &bytes).unwrap();
+    let media = Media {
+        id: "1-1".to_owned(),
+        title: "beach.jpg".to_owned(),
+        path: path.clone(),
+        size: bytes.len() as u64,
+        container: "jpg".to_owned(),
+        mime: "image/jpeg".to_owned(),
+        metadata_revision: 0,
+        modified_at: 0,
+    };
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+    let modified = std::fs::metadata(&path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    fixture.db.lock().unwrap().execute(
+        "INSERT OR REPLACE INTO image_info (media_key, width, height, taken_at, checksum, indexed_at, file_size, modified, exif)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        (
+            media.id.as_str(),
+            4000_i64,
+            3000_i64,
+            1_718_000_000_i64,
+            "test-checksum",
+            1_700_000_000_i64,
+            media.size as i64,
+            modified,
+            "{}",
+        ),
+    )
+    .unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}&library=0", crate::media_store::short_id(&media.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains(r#"id="photo-view""#), "photo view section missing");
+    assert!(
+        !body.contains(r#"class="breadcrumb""#),
+        "the photo view must not render a folder breadcrumb above the photo"
+    );
+    assert!(
+        !body.contains(r#"id="photo-view-back""#),
+        "the photo view must not render a back link: the sidebar and browser back navigate"
+    );
+}
+
+#[tokio::test]
+async fn photo_view_info_button_uses_the_shared_info_icon() {
+    // Every "file information" button on every surface carries the shared
+    // info glyph (info_button_icon); the photo view must match.
+    let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id(&media.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    let start = body
+        .find(r#"id="photo-view-info""#)
+        .expect("photo view info button");
+    let button = &body[start..];
+    let end = button.find("</button>").expect("info button close");
+    let button = &button[..end];
+    assert!(
+        button.contains("<svg"),
+        "the file information button must carry the shared info icon: {button}"
+    );
+    assert!(button.contains("File information"));
+}
+
+#[tokio::test]
+async fn photo_view_page_shows_gps_position_and_altitude() {
+    // The indexer stores the GPS position and altitude; the EXIF panel shows
+    // them as facts (the map alone carried no numeric position or altitude).
+    let (fixture, media) = photo_fixture_with_exif(
+        serde_json::json!({
+            "camera": "Google Pixel 7 Pro",
+            "latitude": 13.727586,
+            "longitude": 100.532303,
+            "altitudeMeters": -22.5,
+        }),
+        1_718_000_000,
+    );
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={}", crate::media_store::short_id(&media.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains(r#"id="photo-exif-position""#));
+    assert!(body.contains("13.7276° N, 100.5323° E"));
+    assert!(body.contains(r#"id="photo-exif-altitude""#));
+    assert!(body.contains(">-23 m</dd>"));
 }
 
 #[tokio::test]
