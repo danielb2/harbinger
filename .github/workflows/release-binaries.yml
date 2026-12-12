@@ -13,6 +13,10 @@ on:
 
 permissions:
   contents: write
+  # Linking an Announcements discussion to a release at creation time
+  # (gh release create --discussion-category) needs discussions: write;
+  # any scope not listed in a permissions block is set to none.
+  discussions: write
 
 env:
   CARGO_TERM_COLOR: always
