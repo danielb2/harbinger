@@ -2067,6 +2067,95 @@ async fn stats_fall_back_to_saved_progress_when_no_sessions_exist() {
     assert_eq!(stats["numBooksListened"], 1);
 }
 
+#[tokio::test]
+async fn include_expands_only_on_exact_tokens() {
+    let fixture = fixture();
+    Catalog::clear_cache();
+    let token = login(&fixture).await;
+    let library_id = catalog_library_id(&fixture, &token).await;
+
+    // The fixture's default book carries series "Stormbound #2".
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/libraries/{library_id}/series"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let series: Value = serde_json::from_slice(&body).unwrap();
+    let stormbound = series["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|series| series["name"] == "Stormbound")
+        .unwrap();
+    let series_id = stormbound["id"].as_str().unwrap().to_owned();
+
+    // The exact token `progress` expands the series detail.
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/libraries/{library_id}/series/{series_id}?include=progress"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        detail["progress"]["libraryItemIds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A value that merely contains "progress" is not a request for it, on
+    // the series detail and on the item detail alike.
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/libraries/{library_id}/series/{series_id}?include=noprogress"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_slice(&body).unwrap();
+    assert!(detail.get("progress").is_none());
+
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/items/{}?include=progress", fixture.item_id),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_slice(&body).unwrap();
+    assert!(detail.get("userMediaProgress").is_some());
+
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/items/{}?include=noprogress", fixture.item_id),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_slice(&body).unwrap();
+    assert!(detail.get("userMediaProgress").is_none());
+}
+
 fn add_test_book(library: &std::path::Path, relative: &str, metadata: Value) {
     let directory = library.join(relative);
     std::fs::create_dir_all(&directory).unwrap();

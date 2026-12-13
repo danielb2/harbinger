@@ -543,7 +543,7 @@ async fn library(
     match catalog.resolve_library(&id) {
         Some(library) => {
             let include = query_value(&uri, "include").unwrap_or_default();
-            if include.split(',').any(|part| part.trim() == "filterdata") {
+            if include_has(&include, "filterdata") {
                 Json(library_detail_json(library)).into_response()
             } else {
                 Json(crate::audiobookshelf::dto::library_json(library)).into_response()
@@ -815,7 +815,7 @@ async fn item(
     let include = query_value(&uri, "include").unwrap_or_default();
     let expanded = query_value(&uri, "expanded")
         .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "True"));
-    if expanded || include.contains("progress") {
+    if expanded || include_has(&include, "progress") {
         // @rules.audiobookshelf.abs_check_references — the field is
         // `userMediaProgress` (ABS v2.38.0 LibraryItemController.findOne:
         // `item.userMediaProgress = req.user.getOldMediaProgress(...)`).
@@ -2523,7 +2523,7 @@ async fn author_detail(
     let mut author =
         crate::audiobookshelf::dto::author_json(&group.name, &library.id, group.items.len());
     let include = query_value(&uri, "include").unwrap_or_default();
-    let includes = |name: &str| include.split(',').any(|part| part.trim() == name);
+    let includes = |name: &str| include_has(&include, name);
     if includes("items") {
         author["libraryItems"] = json!(group
             .items
@@ -2627,7 +2627,7 @@ async fn series_detail(
     };
     let mut response = series_group_json(&group, &library.id);
     let include = query_value(&uri, "include").unwrap_or_default();
-    if include.split(',').any(|part| part.trim() == "progress") {
+    if include_has(&include, "progress") {
         let item_ids = group
             .books
             .iter()
@@ -2918,7 +2918,9 @@ async fn library_series_detail(
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut response = series_group_json(&group, &library.id);
-    if query_value(&uri, "include").is_some_and(|include| include.contains("progress")) {
+    if query_value(&uri, "include")
+        .is_some_and(|include| include_has(&include, "progress"))
+    {
         let item_ids = group
             .books
             .iter()
@@ -4682,6 +4684,16 @@ fn query_value(uri: &Uri, key: &str) -> Option<String> {
             .find(|(candidate, _)| candidate == key)
             .map(|(_, value)| value.into_owned())
     })
+}
+
+/// True when an `include` query parameter lists `name` as one of its
+/// comma-separated tokens. One parser for every include-driven expansion
+/// (`@rules.audiobookshelf.abs_check_references` — the parameter is this
+/// server's convention, and the exact-token reading is the one the majority
+/// of surfaces already used): `include=progress` asks for progress,
+/// `include=noprogress` does not.
+fn include_has(include: &str, name: &str) -> bool {
+    include.split(',').any(|part| part.trim() == name)
 }
 
 fn random_token() -> String {
