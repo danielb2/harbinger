@@ -45,7 +45,8 @@ pub(crate) use crate::plex::api::{
     plex_remux_resource, plex_remux_start, plex_request_token, plex_resource_connection_summary,
     plex_resources_contain, plex_resources_contain_local_connection,
     plex_resources_contain_local_https, plex_root, plex_scrobble, plex_section_metadata,
-    plex_server_registration_url, plex_server_registration_xml, plex_startup_registration,
+    plex_server_identity_headers, plex_server_registration_url, plex_server_registration_xml,
+    plex_startup_registration,
     plex_timeline, plex_track_label, plex_track_label_with_fallback, plex_track_language,
     plex_translated_single_subtitle_id, plex_translated_subtitle_id, plex_tv_season_groups,
     plex_tv_season_key, plex_tv_show_groups,
@@ -5164,30 +5165,19 @@ async fn publish_plex_connections(
 ) -> Result<(), String> {
     let registration = plex_server_registration_xml(state, configured_server_name)?;
     info!(server_name = %configured_server_name, "Registering Harbinger with Plex");
-    let registration_response = client
+    let registration_request = client
         .post(plex_server_registration_url())
         .query(&[("auth_token", server_token)])
         .header("User-Agent", format!("PlexMediaServer/{}", crate::plex::PMS_VERSION))
         .header("Accept", "*/*")
         .header("Accept-Encoding", "gzip")
-        .header("Content-Type", "application/xml")
-        .header("X-Plex-Product", "Plex Media Server")
-        .header("X-Plex-Version", crate::plex::PMS_VERSION)
-        .header("X-Plex-Platform", "MacOSX")
-        .header("X-Plex-Platform-Version", std::env::consts::ARCH)
-        .header("X-Plex-Device-Name", configured_server_name)
-        .header("X-Plex-Device", "MacOSX")
-        .header("X-Plex-Model", std::env::consts::ARCH)
-        .header(
-            "X-Plex-Client-Identifier",
-            state.machine_identifier.as_ref(),
-        )
-        .header("X-Plex-Provides", "server")
-        .header("X-Plex-Device-Vendor", "Apple")
-        .body(registration)
-        .send()
-        .await
-        .map_err(|error| format!("could not register harbinger libraries with Plex: {error}"))?;
+        .header("Content-Type", "application/xml");
+    let registration_response =
+        plex_server_identity_headers(registration_request, state, configured_server_name)
+            .body(registration)
+            .send()
+            .await
+            .map_err(|error| format!("could not register harbinger libraries with Plex: {error}"))?;
     // Plex Media Server's measured servers.xml registration can answer 422
     // after creating/updating the server record. Continue with the device
     // announce, which is the request that publishes client connection URIs.
@@ -5289,27 +5279,15 @@ pub(crate) async fn run_plex_presence(
     };
 
     loop {
-        let stream = client
+        let stream_request = client
             .get(plex_presence_url(&account_id, &state.machine_identifier))
             .query(&[("X-Plex-Token", server_token)])
             .header(
                 "User-Agent",
                 format!("PlexMediaServer-EventSourceClient/{}", crate::plex::PMS_VERSION),
             )
-            .header("Accept", "*/*")
-            .header(
-                "X-Plex-Client-Identifier",
-                state.machine_identifier.as_ref(),
-            )
-            .header("X-Plex-Version", crate::plex::PMS_VERSION)
-            .header("X-Plex-Provides", "server")
-            .header("X-Plex-Platform", "MacOSX")
-            .header("X-Plex-Product", "Plex Media Server")
-            .header("X-Plex-Platform-Version", std::env::consts::ARCH)
-            .header("X-Plex-Device-Name", server_name(state))
-            .header("X-Plex-Device", "MacOSX")
-            .header("X-Plex-Model", std::env::consts::ARCH)
-            .header("X-Plex-Device-Vendor", "Apple")
+            .header("Accept", "*/*");
+        let stream = plex_server_identity_headers(stream_request, state, &server_name(state))
             .send()
             .await;
 
@@ -5360,26 +5338,14 @@ async fn publish_plex_device(
     let https_enabled = state.plex_tls.hash().is_some();
     let query = plex_device_announce_query(&urls, https_enabled, server_token);
     let version = crate::plex::PMS_VERSION;
-    client
+    let request = client
         .put(plex_device_announce_url(&state.machine_identifier))
         .query(&query)
         .header("User-Agent", format!("PlexMediaServer/{version}"))
         .header("Accept", "*/*")
         .header("Accept-Encoding", "gzip")
-        .header("Content-Length", "0")
-        .header("X-Plex-Product", "Plex Media Server")
-        .header("X-Plex-Version", version)
-        .header("X-Plex-Platform", "MacOSX")
-        .header("X-Plex-Platform-Version", std::env::consts::ARCH)
-        .header("X-Plex-Device-Name", server_name(state))
-        .header("X-Plex-Device", "MacOSX")
-        .header("X-Plex-Model", std::env::consts::ARCH)
-        .header("X-Plex-Device-Vendor", "Apple")
-        .header("X-Plex-Provides", "server")
-        .header(
-            "X-Plex-Client-Identifier",
-            state.machine_identifier.as_ref(),
-        )
+        .header("Content-Length", "0");
+    plex_server_identity_headers(request, state, &server_name(state))
         .body(Vec::new())
         .send()
         .await

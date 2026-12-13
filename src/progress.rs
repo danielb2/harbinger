@@ -68,6 +68,25 @@ pub(crate) fn write_sidecar(
     std::fs::rename(temp, dir.join(PROGRESS_FILE))
 }
 
+/// Map the ten `watch_progress` progress columns of one row into an
+/// `ItemProgress`, starting at `column` so callers can place a leading
+/// key column (user id or media key) before them. The column order is the
+/// order every index query selects them in.
+fn progress_from_row(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<ItemProgress> {
+    Ok(ItemProgress {
+        position_ms: row.get(column)?,
+        duration_ms: row.get(column + 1)?,
+        watched: row.get(column + 2)?,
+        hidden_from_continue: row.get(column + 3)?,
+        finished_at: row.get(column + 4)?,
+        updated_at: row.get(column + 5)?,
+        chapter: row.get(column + 6)?,
+        char_offset: row.get(column + 7)?,
+        offset_ratio: row.get(column + 8)?,
+        percent: row.get(column + 9)?,
+    })
+}
+
 /// The shared index row for one user and item.
 pub(crate) fn index_get(
     db: &rusqlite::Connection,
@@ -79,20 +98,7 @@ pub(crate) fn index_get(
                 chapter, char_offset, offset_ratio, percent
            FROM watch_progress WHERE user_id = ?1 AND media_key = ?2",
         (user_id, media_key),
-        |row| {
-            Ok(ItemProgress {
-                position_ms: row.get(0)?,
-                duration_ms: row.get(1)?,
-                watched: row.get(2)?,
-                hidden_from_continue: row.get(3)?,
-                finished_at: row.get(4)?,
-                updated_at: row.get(5)?,
-                chapter: row.get(6)?,
-                char_offset: row.get(7)?,
-                offset_ratio: row.get(8)?,
-                percent: row.get(9)?,
-            })
-        },
+        |row| progress_from_row(row, 0),
     )
     .ok()
 }
@@ -111,21 +117,7 @@ pub(crate) fn index_map(
         return HashMap::new();
     };
     let Ok(rows) = statement.query_map([user_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            ItemProgress {
-                position_ms: row.get(1)?,
-                duration_ms: row.get(2)?,
-                watched: row.get(3)?,
-                hidden_from_continue: row.get(4)?,
-                finished_at: row.get(5)?,
-                updated_at: row.get(6)?,
-                chapter: row.get(7)?,
-                char_offset: row.get(8)?,
-                offset_ratio: row.get(9)?,
-                percent: row.get(10)?,
-            },
-        ))
+        Ok((row.get::<_, String>(0)?, progress_from_row(row, 1)?))
     }) else {
         return HashMap::new();
     };
@@ -186,21 +178,7 @@ pub(crate) fn index_rows_for_key(
         return HashMap::new();
     };
     let Ok(rows) = statement.query_map([media_key], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            ItemProgress {
-                position_ms: row.get(1)?,
-                duration_ms: row.get(2)?,
-                watched: row.get(3)?,
-                hidden_from_continue: row.get(4)?,
-                finished_at: row.get(5)?,
-                updated_at: row.get(6)?,
-                chapter: row.get(7)?,
-                char_offset: row.get(8)?,
-                offset_ratio: row.get(9)?,
-                percent: row.get(10)?,
-            },
-        ))
+        Ok((row.get::<_, String>(0)?, progress_from_row(row, 1)?))
     }) else {
         return HashMap::new();
     };

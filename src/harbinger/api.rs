@@ -4957,20 +4957,32 @@ async fn audiobook_search_cards(state: &AppState, query: &str) -> String {
     cards
 }
 
-fn web_search_results_markup(
-    state: &AppState,
-    query: &str,
-    libraries: &[ConfigLibrary],
-    metadata_by_library: &[HashMap<String, serde_json::Value>],
-    media_index: &[Media],
-    book_cards: &str,
-) -> String {
-    if query.is_empty() {
-        return String::new();
-    }
-    let needle = query.to_lowercase();
-    let mut cards = String::new();
-    let mut seen_paths = std::collections::HashSet::new();
+/// One video media hit of a library search: the item, its owning library
+/// index and configuration, the library folder root that contains it, and
+/// its section metadata.
+struct SearchMatch<'a> {
+    media: &'a Media,
+    library_index: usize,
+    library: &'a ConfigLibrary,
+    root: &'a PathBuf,
+    metadata: Option<&'a serde_json::Value>,
+}
+
+/// The one video search path for both search surfaces: media from every
+/// enabled library sorted by title, deduplicated by canonical path, matched
+/// on title or original title, and TV episodes collapsed so a double episode
+/// never shows twice (@rules.harbinger.search_media,
+/// @rules.harbinger.no_doubles). `seen_paths` belongs to the caller so the
+/// JSON surface keeps deduplicating its audiobook results against the same
+/// canonical paths.
+fn search_media_matches<'a>(
+    libraries: &'a [ConfigLibrary],
+    metadata_by_library: &'a [HashMap<String, serde_json::Value>],
+    media_index: &'a [Media],
+    needle: &str,
+    seen_paths: &mut std::collections::HashSet<std::path::PathBuf>,
+) -> Vec<SearchMatch<'a>> {
+    let mut matches = Vec::new();
     let mut seen_episodes = std::collections::HashSet::new();
     let mut searchable_media = media_index.iter().collect::<Vec<_>>();
     searchable_media.sort_by_key(|media| web_title_sort_key(&media.title));
@@ -5004,8 +5016,8 @@ fn web_search_results_markup(
         let original_title_matches = metadata
             .and_then(|item| item.get("originalTitle"))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|title| title.to_lowercase().contains(&needle));
-        if !title.to_lowercase().contains(&needle) && !original_title_matches {
+            .is_some_and(|title| title.to_lowercase().contains(needle));
+        if !title.to_lowercase().contains(needle) && !original_title_matches {
             continue;
         }
         if library.kind == "tv" {
@@ -5022,19 +5034,51 @@ fn web_search_results_markup(
                 }
             }
         }
-        let Some(relative_media) = media.path.strip_prefix(root).ok() else {
+        matches.push(SearchMatch {
+            media,
+            library_index,
+            library,
+            root,
+            metadata,
+        });
+    }
+    matches
+}
+
+fn web_search_results_markup(
+    state: &AppState,
+    query: &str,
+    libraries: &[ConfigLibrary],
+    metadata_by_library: &[HashMap<String, serde_json::Value>],
+    media_index: &[Media],
+    book_cards: &str,
+) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    let needle = query.to_lowercase();
+    let mut cards = String::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    for hit in search_media_matches(
+        libraries,
+        metadata_by_library,
+        media_index,
+        &needle,
+        &mut seen_paths,
+    ) {
+        let Some(relative_media) = hit.media.path.strip_prefix(hit.root).ok() else {
             continue;
         };
         let relative_folder = relative_media.parent().unwrap_or(std::path::Path::new(""));
         cards.push_str(&media_card_with_state(
             state,
-            media,
-            library,
-            metadata,
-            root,
+            hit.media,
+            hit.library,
+            hit.metadata,
+            hit.root,
             relative_folder,
             relative_media,
-            library_index,
+            hit.library_index,
             false,
         ));
     }
@@ -6239,28 +6283,7 @@ async fn web_client(
             let mut seen_paths = std::collections::HashSet::new();
             media.retain(|item| seen_paths.insert(item.path.clone()));
             crate::harbinger::library_sort::sort_items(&mut media, sort_mode, |item| {
-                let metadata = section_metadata.get(&item.id);
-                let title = metadata
-                    .and_then(|metadata| metadata.get("title").or_else(|| metadata.get("name")))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(&item.title);
-                let published = metadata.and_then(|metadata| {
-                    metadata
-                        .get("year")
-                        .and_then(serde_json::Value::as_str)
-                        .or_else(|| {
-                            metadata
-                                .get("release_date")
-                                .and_then(serde_json::Value::as_str)
-                        })
-                });
-                crate::harbinger::library_sort::LibrarySortKey::new(
-                    title,
-                    None,
-                    item.metadata_revision as i64,
-                    published,
-                    metadata.map(media_card_progress).unwrap_or_default() >= 0.999,
-                )
+                media_library_sort_key(item, &section_metadata)
             });
             if is_audiobook_library(&library.kind) {
                 // Same non-blocking read as the SPA JSON grid
@@ -6386,34 +6409,7 @@ async fn web_client(
                 let mut shows =
                     plex_tv_show_groups(library_index + 1, &library.folders, media.iter().copied());
                 crate::harbinger::library_sort::sort_items(&mut shows, sort_mode, |show| {
-                    let representative = show.episodes.first();
-                    let published = representative
-                        .and_then(|episode| section_metadata.get(&episode.id))
-                        .and_then(|metadata| {
-                            metadata
-                                .get("year")
-                                .and_then(serde_json::Value::as_str)
-                                .or_else(|| {
-                                    metadata
-                                        .get("release_date")
-                                        .and_then(serde_json::Value::as_str)
-                                })
-                        });
-                    crate::harbinger::library_sort::LibrarySortKey::new(
-                        &show.title,
-                        None,
-                        show.episodes
-                            .iter()
-                            .map(|episode| episode.metadata_revision as i64)
-                            .max()
-                            .unwrap_or_default(),
-                        published,
-                        unwatched_episode_count(
-                            &show.episodes,
-                            &library.folders,
-                            &section_metadata,
-                        ) == 0,
-                    )
+                    show_library_sort_key(show, &library.folders, &section_metadata)
                 });
                 let (range, more) = library_page_bounds(shows.len(), library_offset);
                 library_has_more = more;
@@ -6477,20 +6473,8 @@ async fn web_client(
                         .then(|| format!("folder={folder_index}&"))
                         .unwrap_or_default();
                     let href = tv_show_href(&folder_query, library_index + 1, source_root, representative);
-                    let show_year = section_metadata
-                        .get(&representative.id)
-                        .and_then(|metadata| {
-                            metadata
-                                .get("year")
-                                .and_then(serde_json::Value::as_str)
-                                .or_else(|| {
-                                    metadata
-                                        .get("release_date")
-                                        .and_then(serde_json::Value::as_str)
-                                })
-                        })
-                        .and_then(release_year)
-                        .or_else(|| title_year(&show.title));
+                    let show_year =
+                        identity_year(&section_metadata, &representative.id, &show.title);
                     let related = crate::harbinger::cross_reference::card_links(
                         &crate::harbinger::cross_reference::links_for(
                             &s,
@@ -6840,19 +6824,7 @@ async fn web_client(
                     .and_then(|metadata| metadata.get("title"))
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(&media_item.title);
-                let year = metadata
-                    .and_then(|metadata| {
-                        metadata
-                            .get("year")
-                            .and_then(serde_json::Value::as_str)
-                            .or_else(|| {
-                                metadata
-                                    .get("release_date")
-                                    .and_then(serde_json::Value::as_str)
-                            })
-                    })
-                    .and_then(release_year)
-                    .or_else(|| title_year(title))
+                let year = identity_year(&section_metadata, &media_item.id, title)
                     .or_else(|| title_year(&media_item.title));
                 items.push_str(&crate::harbinger::cross_reference::detail_section(
                     &crate::harbinger::cross_reference::links_for(
@@ -12881,6 +12853,77 @@ pub(crate) fn unwatched_episode_count(
     groups.values().filter(|watched| !**watched).count()
 }
 
+/// The raw published-year string of a Plex section metadata record: `year`,
+/// falling back to `release_date`. One ladder for every sort key and identity
+/// year so the server-rendered grid, the SPA JSON grid, and card years can
+/// never disagree (@rules.bookorbit.library_ordering).
+pub(crate) fn metadata_published(metadata: &serde_json::Value) -> Option<&str> {
+    metadata
+        .get("year")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| metadata.get("release_date").and_then(serde_json::Value::as_str))
+}
+
+/// Sort key for one video media item in a library grid: the title falls back
+/// from the section metadata `title`/`name`, the published year comes from
+/// the metadata ladder, and finished status is the card progress at 100%.
+/// Shared by the server-rendered grid and the SPA JSON grid.
+pub(crate) fn media_library_sort_key(
+    item: &Media,
+    section_metadata: &HashMap<String, serde_json::Value>,
+) -> crate::harbinger::library_sort::LibrarySortKey {
+    let metadata = section_metadata.get(&item.id);
+    let title = metadata
+        .and_then(|metadata| metadata.get("title").or_else(|| metadata.get("name")))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&item.title);
+    crate::harbinger::library_sort::LibrarySortKey::new(
+        title,
+        None,
+        item.metadata_revision as i64,
+        metadata.and_then(metadata_published),
+        metadata.map(media_card_progress).unwrap_or_default() >= 0.999,
+    )
+}
+
+/// Sort key for one TV show group: the newest episode revision, the
+/// representative episode's published year, and watched status when no
+/// episode is unwatched.
+pub(crate) fn show_library_sort_key(
+    show: &PlexTvShowGroup<'_>,
+    roots: &[PathBuf],
+    section_metadata: &HashMap<String, serde_json::Value>,
+) -> crate::harbinger::library_sort::LibrarySortKey {
+    crate::harbinger::library_sort::LibrarySortKey::new(
+        &show.title,
+        None,
+        show.episodes
+            .iter()
+            .map(|episode| episode.metadata_revision as i64)
+            .max()
+            .unwrap_or_default(),
+        show.episodes
+            .first()
+            .and_then(|episode| section_metadata.get(&episode.id))
+            .and_then(metadata_published),
+        unwatched_episode_count(&show.episodes, roots, section_metadata) == 0,
+    )
+}
+
+/// The identity year of a work for cross-referencing: its metadata year,
+/// then release date, then a year parsed from the title.
+pub(crate) fn identity_year(
+    section_metadata: &HashMap<String, serde_json::Value>,
+    media_id: &str,
+    title: &str,
+) -> Option<u32> {
+    section_metadata
+        .get(media_id)
+        .and_then(metadata_published)
+        .and_then(release_year)
+        .or_else(|| title_year(title))
+}
+
 pub(crate) fn folder_card_with_badge(
     name: &str,
     relative: &std::path::Path,
@@ -14739,20 +14782,7 @@ fn show_card_json(
         if season_count == 1 { "" } else { "s" }
     );
     let show_path_lossy = show_path_buf.to_string_lossy();
-    let show_year = section_metadata
-        .get(&representative.id)
-        .and_then(|metadata| {
-            metadata
-                .get("year")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| {
-                    metadata
-                        .get("release_date")
-                        .and_then(serde_json::Value::as_str)
-                })
-        })
-        .and_then(release_year)
-        .or_else(|| title_year(&show.title));
+    let show_year = identity_year(section_metadata, &representative.id, &show.title);
     let related = crate::harbinger::cross_reference::links_for(
         state,
         &crate::harbinger::cross_reference::tv_identity(
@@ -14920,67 +14950,21 @@ async fn web_api_search_results(
     let needle = query.to_lowercase();
     let mut results = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
-    let mut seen_episodes = std::collections::HashSet::new();
-    let mut searchable_media = media_index.iter().collect::<Vec<_>>();
-    searchable_media.sort_by_key(|media| web_title_sort_key(&media.title));
-    for media in searchable_media {
-        let Some((library_index, library, root)) =
-            config.libraries.iter().enumerate().find_map(|(index, library)| {
-                if !library.enabled {
-                    return None;
-                }
-                let root = library
-                    .folders
-                    .iter()
-                    .find(|root| media.path.starts_with(*root))?;
-                media_in_library(media, library).then_some((index, library, root))
-            })
-        else {
-            continue;
-        };
-        let canonical_path =
-            std::fs::canonicalize(&media.path).unwrap_or_else(|_| media.path.clone());
-        if !seen_paths.insert(canonical_path) {
-            continue;
-        }
-        let metadata = metadata_by_library
-            .get(library_index)
-            .and_then(|items| items.get(&media.id));
-        let title = metadata
-            .and_then(|item| item.get("title").or_else(|| item.get("name")))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&media.title);
-        let original_title_matches = metadata
-            .and_then(|item| item.get("originalTitle"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|title| title.to_lowercase().contains(&needle));
-        if !title.to_lowercase().contains(&needle) && !original_title_matches {
-            continue;
-        }
-        if library.kind == "tv" {
-            if let Some(episode) = tv_episode_info(root, &media.path) {
-                let show = media
-                    .path
-                    .strip_prefix(root)
-                    .ok()
-                    .and_then(|path| path.components().next())
-                    .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                if !seen_episodes
-                    .insert((library_index, show, episode.season, episode.episode))
-                {
-                    continue;
-                }
-            }
-        }
+    for hit in search_media_matches(
+        &config.libraries,
+        metadata_by_library,
+        media_index,
+        &needle,
+        &mut seen_paths,
+    ) {
         results.push(media_card_json(
             state,
-            media,
-            library,
-            metadata,
+            hit.media,
+            hit.library,
+            hit.metadata,
             None,
-            root,
-            library_index,
+            hit.root,
+            hit.library_index,
             false,
         ));
     }
@@ -15266,29 +15250,7 @@ pub(crate) async fn api_web_library(
     let mut timeline: Option<serde_json::Value> = None;
 
     let media_sort_key = |item: &Media| {
-        let metadata = section_metadata.get(&item.id);
-        let title = metadata
-            .and_then(|metadata| metadata.get("title").or_else(|| metadata.get("name")))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&item.title);
-        let published = metadata.and_then(|metadata| {
-            metadata
-                .get("year")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| {
-                    metadata
-                        .get("release_date")
-                        .and_then(serde_json::Value::as_str)
-                })
-        });
-        crate::harbinger::library_sort::LibrarySortKey::new(
-            title,
-            None,
-            item.metadata_revision as i64,
-            published,
-            metadata.map(media_card_progress).unwrap_or_default() >= 0.999,
-        )
-        .with_size(item.size)
+        media_library_sort_key(item, &section_metadata).with_size(item.size)
     };
 
     if tv {
@@ -15307,35 +15269,8 @@ pub(crate) async fn api_web_library(
             media.iter().copied(),
         );
         crate::harbinger::library_sort::sort_items(&mut shows, sort_mode, |show| {
-            let representative = show.episodes.first();
-            let published = representative
-                .and_then(|episode| section_metadata.get(&episode.id))
-                .and_then(|metadata| {
-                    metadata
-                        .get("year")
-                        .and_then(serde_json::Value::as_str)
-                        .or_else(|| {
-                            metadata
-                                .get("release_date")
-                                .and_then(serde_json::Value::as_str)
-                        })
-                });
-            crate::harbinger::library_sort::LibrarySortKey::new(
-                &show.title,
-                None,
-                show.episodes
-                    .iter()
-                    .map(|episode| episode.metadata_revision as i64)
-                    .max()
-                    .unwrap_or_default(),
-                published,
-                unwatched_episode_count(
-                    &show.episodes,
-                    &library.folders,
-                    &section_metadata,
-                ) == 0,
-            )
-            .with_size(show.episodes.iter().map(|episode| episode.size).sum())
+            show_library_sort_key(show, &library.folders, &section_metadata)
+                .with_size(show.episodes.iter().map(|episode| episode.size).sum())
         });
         let (range, more) = library_page_bounds(shows.len(), offset);
         has_more = more;

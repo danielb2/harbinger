@@ -290,7 +290,12 @@ fn sanitize_chapter(content: &str, asset_base: &str) -> String {
     builder.clean(&body).to_string()
 }
 
-fn rewrite_src_attributes(html: &str, asset_base: &str) -> String {
+/// Walk an HTML fragment rewriting every `src="…"` / `src='…'` attribute
+/// value through `resolve`, leaving everything else byte-for-byte intact.
+/// One scanner for both the EPUB asset rewrite and the MOBI image-key
+/// normalization so the two surfaces cannot drift on quoting or on
+/// unterminated attributes.
+fn map_src_attributes(html: &str, resolve: impl Fn(&str) -> String) -> String {
     let mut output = String::with_capacity(html.len());
     let mut index = 0;
     while index < html.len() {
@@ -311,8 +316,16 @@ fn rewrite_src_attributes(html: &str, asset_base: &str) -> String {
             output.push_str(after);
             break;
         };
-        let value = &after[..end];
-        let value = if value.is_empty()
+        output.push_str(&resolve(&after[..end]));
+        output.push(quote);
+        index += prefix_len + end + 1;
+    }
+    output
+}
+
+fn rewrite_src_attributes(html: &str, asset_base: &str) -> String {
+    map_src_attributes(html, |value| {
+        if value.is_empty()
             || value.starts_with("data:")
             || value.starts_with("http:")
             || value.starts_with("https:")
@@ -322,12 +335,8 @@ fn rewrite_src_attributes(html: &str, asset_base: &str) -> String {
             value.to_owned()
         } else {
             format!("{asset_base}/{}", value.trim_start_matches('/'))
-        };
-        output.push_str(&value);
-        output.push(quote);
-        index += prefix_len + end + 1;
-    }
-    output
+        }
+    })
 }
 
 fn normalize_mobi_image_sources(document: &EbookBook, content: &str) -> String {
@@ -340,33 +349,9 @@ fn normalize_mobi_image_sources(document: &EbookBook, content: &str) -> String {
         .keys()
         .cloned()
         .collect::<Vec<_>>();
-    let mut output = String::with_capacity(content.len());
-    let mut index = 0;
-    while index < content.len() {
-        let rest = &content[index..];
-        let (prefix_len, quote) = if rest.starts_with("src=\"") {
-            (5, '"')
-        } else if rest.starts_with("src='") {
-            (5, '\'')
-        } else {
-            let character = rest.chars().next().unwrap_or(' ');
-            output.push(character);
-            index += character.len_utf8();
-            continue;
-        };
-        output.push_str(&rest[..prefix_len]);
-        let after = &rest[prefix_len..];
-        let Some(end) = after.find(quote) else {
-            output.push_str(after);
-            break;
-        };
-        let value = &after[..end];
-        let resolved = mobi_image_key(&keys, value).unwrap_or_else(|| value.to_owned());
-        output.push_str(&resolved);
-        output.push(quote);
-        index += prefix_len + end + 1;
-    }
-    output
+    map_src_attributes(content, |value| {
+        mobi_image_key(&keys, value).unwrap_or_else(|| value.to_owned())
+    })
 }
 
 fn mobi_image_key(keys: &[String], value: &str) -> Option<String> {

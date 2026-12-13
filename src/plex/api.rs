@@ -660,30 +660,41 @@ pub(crate) fn plex_account_resource_inventory(resources: &serde_json::Value) -> 
     )
 }
 
+/// The outgoing Plex Media Server identity headers: the configured server
+/// name is Harbinger's user-visible identity (@rules.plex.server_identity),
+/// so every plex.tv call carries this one set built from one place instead
+/// of repeating the header list per surface. Callers add their own method
+/// URL, query, User-Agent, Accept, content headers, and token.
+pub(crate) fn plex_server_identity_headers(
+    request: reqwest::RequestBuilder,
+    state: &AppState,
+    device_name: &str,
+) -> reqwest::RequestBuilder {
+    request
+        .header("X-Plex-Product", "Plex Media Server")
+        .header("X-Plex-Version", crate::plex::PMS_VERSION)
+        .header("X-Plex-Platform", "MacOSX")
+        .header("X-Plex-Platform-Version", std::env::consts::ARCH)
+        .header("X-Plex-Device-Name", device_name)
+        .header("X-Plex-Device", "MacOSX")
+        .header("X-Plex-Model", std::env::consts::ARCH)
+        .header("X-Plex-Device-Vendor", "Apple")
+        .header("X-Plex-Provides", "server")
+        .header("X-Plex-Client-Identifier", state.machine_identifier.as_ref())
+}
+
 pub(crate) async fn plex_account_id(
     client: &reqwest::Client,
     state: &AppState,
     server_token: &str,
 ) -> Result<String, String> {
-    let response = client
+    let request = client
         .get(crate::net::endpoint("https://servers.plex.tv/api/v2/user").as_str())
         .query(&[("includeSubscriptions", "1"), ("includeProviders", "1")])
         .header("User-Agent", format!("PlexMediaServer/{}", crate::plex::PMS_VERSION))
         .header("Accept", "*/*")
-        .header("Accept-Encoding", "gzip")
-        .header(
-            "X-Plex-Client-Identifier",
-            state.machine_identifier.as_ref(),
-        )
-        .header("X-Plex-Version", crate::plex::PMS_VERSION)
-        .header("X-Plex-Provides", "server")
-        .header("X-Plex-Platform", "MacOSX")
-        .header("X-Plex-Product", "Plex Media Server")
-        .header("X-Plex-Platform-Version", std::env::consts::ARCH)
-        .header("X-Plex-Device-Name", server_name(state))
-        .header("X-Plex-Device", "MacOSX")
-        .header("X-Plex-Model", std::env::consts::ARCH)
-        .header("X-Plex-Device-Vendor", "Apple")
+        .header("Accept-Encoding", "gzip");
+    let response = plex_server_identity_headers(request, state, &server_name(state))
         .header("X-Plex-Token", server_token)
         .send()
         .await
@@ -706,7 +717,7 @@ pub(crate) async fn plex_connectivity_check(
     server_token: &str,
 ) -> Result<(), String> {
     let async_identifier = plex_async_identifier();
-    let response = client
+    let request = client
         .put(plex_connectivity_url(&state.machine_identifier))
         .query(&[
             ("X-Plex-Token", server_token),
@@ -714,20 +725,8 @@ pub(crate) async fn plex_connectivity_check(
         ])
         .header("User-Agent", format!("PlexMediaServer/{}", crate::plex::PMS_VERSION))
         .header("Accept", "*/*")
-        .header("Accept-Encoding", "gzip")
-        .header(
-            "X-Plex-Client-Identifier",
-            state.machine_identifier.as_ref(),
-        )
-        .header("X-Plex-Version", crate::plex::PMS_VERSION)
-        .header("X-Plex-Provides", "server")
-        .header("X-Plex-Platform", "MacOSX")
-        .header("X-Plex-Product", "Plex Media Server")
-        .header("X-Plex-Platform-Version", std::env::consts::ARCH)
-        .header("X-Plex-Device-Name", server_name(state))
-        .header("X-Plex-Device", "MacOSX")
-        .header("X-Plex-Model", std::env::consts::ARCH)
-        .header("X-Plex-Device-Vendor", "Apple")
+        .header("Accept-Encoding", "gzip");
+    let response = plex_server_identity_headers(request, state, &server_name(state))
         .body(Vec::new())
         .send()
         .await
@@ -2526,54 +2525,9 @@ pub(crate) async fn plex_root(state: &AppState) -> Response {
         .map(|name| serde_json::json!({"count": 1, "key": name, "title": name}))
         .collect::<Vec<_>>();
     let updated_at = crate::clock::now_seconds() as u64;
-    let mut body = serde_json::json!({
-        "MediaContainer": {
-            "size": ROOT_DIRECTORIES.len(),
-            "allowCameraUpload": false,
-            "allowChannelAccess": false,
-            "allowMediaDeletion": false,
-            "allowSharing": false,
-            "allowSync": false,
-            "allowTuners": false,
-            "apiVersion": "1.2.3",
-            "backgroundProcessing": false,
-            "certificate": state.plex_tls.hash().is_some(),
-            "companionProxy": false,
-            "countryCode": "usa",
-            "diagnostics": "",
-            "eventStream": false,
-            "friendlyName": server_name(state),
-            "hubSearch": true,
-            "itemClusters": false,
-            "livetv": 0,
-            "machineIdentifier": state.machine_identifier.as_ref(),
-            "mediaProviders": true,
-            "multiuser": false,
-            "musicAnalysis": 0,
-            "myPlex": true,
-            "myPlexMappingState": "mapped",
-            "offlineTranscode": 0,
-            "platform": "MacOSX",
-            "platformVersion": std::env::consts::ARCH,
-            "pluginHost": false,
-            "pushNotifications": false,
-            "readOnlyLibraries": false,
-            "streamingBrainABRVersion": 3,
-            "streamingBrainVersion": 2,
-            "sync": false,
-            "transcoderActiveVideoSessions": 0,
-            "transcoderAudio": false,
-            "transcoderLyrics": false,
-            "transcoderPhoto": false,
-            "transcoderSubtitles": false,
-            "transcoderVideo": true,
-            "updatedAt": updated_at,
-            "updater": false,
-            "version": crate::plex::PMS_VERSION,
-            "voiceSearch": false,
-            "Directory": root_directories_json
-        }
-    });
+    let mut body = plex_server_descriptor(state, updated_at);
+    body["MediaContainer"]["size"] = serde_json::json!(ROOT_DIRECTORIES.len());
+    body["MediaContainer"]["Directory"] = serde_json::json!(root_directories_json);
     merge_plex_claim_scalars(&mut body, state);
     plex_json(body)
 }
@@ -2654,6 +2608,60 @@ pub(crate) fn plex_claim_scalars(state: &AppState) -> serde_json::Map<String, se
         }
     }
     scalars
+}
+
+/// The server-descriptor scalars every Plex MediaContainer that describes
+/// this server carries: identity, capabilities, and transcoder support.
+/// Routes add their own `size` and list fields (Directory, MediaProvider)
+/// on top, so the shared field set is one decision instead of one copy per
+/// route.
+fn plex_server_descriptor(state: &AppState, updated_at: u64) -> serde_json::Value {
+    serde_json::json!({
+        "MediaContainer": {
+            "allowCameraUpload": false,
+            "allowChannelAccess": false,
+            "allowMediaDeletion": false,
+            "allowSharing": false,
+            "allowSync": false,
+            "allowTuners": false,
+            "apiVersion": "1.2.3",
+            "backgroundProcessing": false,
+            "certificate": state.plex_tls.hash().is_some(),
+            "companionProxy": false,
+            "countryCode": "usa",
+            "diagnostics": "",
+            "eventStream": false,
+            "friendlyName": server_name(state),
+            "hubSearch": true,
+            "itemClusters": false,
+            "livetv": 0,
+            "machineIdentifier": state.machine_identifier.as_ref(),
+            "mediaProviders": true,
+            "multiuser": false,
+            "musicAnalysis": 0,
+            "myPlex": true,
+            "myPlexMappingState": "mapped",
+            "offlineTranscode": 0,
+            "platform": "MacOSX",
+            "platformVersion": std::env::consts::ARCH,
+            "pluginHost": false,
+            "pushNotifications": false,
+            "readOnlyLibraries": false,
+            "streamingBrainABRVersion": 3,
+            "streamingBrainVersion": 2,
+            "sync": false,
+            "transcoderActiveVideoSessions": 0,
+            "transcoderAudio": false,
+            "transcoderLyrics": false,
+            "transcoderPhoto": false,
+            "transcoderSubtitles": false,
+            "transcoderVideo": true,
+            "updatedAt": updated_at,
+            "updater": false,
+            "version": crate::plex::PMS_VERSION,
+            "voiceSearch": false
+        }
+    })
 }
 
 fn merge_plex_claim_scalars(body: &mut serde_json::Value, state: &AppState) {
@@ -2803,6 +2811,40 @@ pub(crate) async fn plex_create_section_official(
     plex_create_section(State(state), RawQuery(Some(query)), headers).await
 }
 
+/// Merge one `prefs=<json object>` query/form value into the section
+/// preferences map, stringifying non-string values. Shared by section
+/// creation and section prefs update so both entry points parse prefs
+/// identically; returns false on malformed input so the caller answers 400.
+fn merge_plex_prefs_json(
+    preferences: &mut BTreeMap<String, String>,
+    value: &str,
+) -> bool {
+    let Ok(object) = serde_json::from_str::<serde_json::Value>(value) else {
+        return false;
+    };
+    let Some(object) = object.as_object() else {
+        return false;
+    };
+    for (key, value) in object {
+        preferences.insert(
+            key.clone(),
+            value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string()),
+        );
+    }
+    true
+}
+
+/// The preference name a `prefs[name]` query/form key contributes, when the
+/// key is a non-empty bracketed prefs pair.
+fn plex_prefs_bracket_key(key: &str) -> Option<&str> {
+    key.strip_prefix("prefs[")
+        .and_then(|key| key.strip_suffix(']'))
+        .filter(|key| !key.is_empty())
+}
+
 pub(crate) async fn plex_create_section(
     State(state): State<AppState>,
     RawQuery(raw_query): RawQuery,
@@ -2831,28 +2873,12 @@ pub(crate) async fn plex_create_section(
             }
             "location" | "location[]" | "locations" => locations.push(value.into_owned()),
             "prefs" => {
-                let Ok(object) = serde_json::from_str::<serde_json::Value>(&value) else {
+                if !merge_plex_prefs_json(&mut preferences, &value) {
                     return StatusCode::BAD_REQUEST.into_response();
-                };
-                let Some(object) = object.as_object() else {
-                    return StatusCode::BAD_REQUEST.into_response();
-                };
-                for (key, value) in object {
-                    preferences.insert(
-                        key.clone(),
-                        value
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| value.to_string()),
-                    );
                 }
             }
             key => {
-                if let Some(key) = key
-                    .strip_prefix("prefs[")
-                    .and_then(|key| key.strip_suffix(']'))
-                    .filter(|key| !key.is_empty())
-                {
+                if let Some(key) = plex_prefs_bracket_key(key) {
                     preferences.insert(key.to_owned(), value.into_owned());
                 }
             }
@@ -3677,59 +3703,15 @@ pub(crate) async fn plex_media_providers(State(state): State<AppState>) -> Respo
         })
         .unwrap_or_default();
     directories.insert(0, serde_json::json!({"title": "Home", "hubKey": "/hubs"}));
-    let mut body = serde_json::json!({
-        "MediaContainer": {
-            "size": 1,
-            "allowCameraUpload": false,
-            "allowChannelAccess": false,
-            "allowMediaDeletion": false,
-            "allowSharing": false,
-            "allowSync": false,
-            "allowTuners": false,
-            "apiVersion": "1.2.3",
-            "backgroundProcessing": false,
-            "certificate": state.plex_tls.hash().is_some(),
-            "companionProxy": false,
-            "countryCode": "usa",
-            "diagnostics": "",
-            "eventStream": false,
-            "friendlyName": server_name(&state),
-            "hubSearch": true,
-            "itemClusters": false,
-            "livetv": 0,
-            "machineIdentifier": state.machine_identifier.as_ref(),
-            "mediaProviders": true,
-            "multiuser": false,
-            "musicAnalysis": 0,
-            "myPlex": true,
-            "myPlexMappingState": "mapped",
-            "offlineTranscode": 0,
-            "platform": "MacOSX",
-            "platformVersion": std::env::consts::ARCH,
-            "pluginHost": false,
-            "pushNotifications": false,
-            "readOnlyLibraries": false,
-            "streamingBrainABRVersion": 3,
-            "streamingBrainVersion": 2,
-            "sync": false,
-            "transcoderActiveVideoSessions": 0,
-            "transcoderAudio": false,
-            "transcoderLyrics": false,
-            "transcoderSubtitles": false,
-            "transcoderVideo": true,
-            "updatedAt": updated_at,
-            "updater": false,
-            "version": crate::plex::PMS_VERSION,
-            "voiceSearch": false,
-            "MediaProvider": [{
-                "identifier": "com.plexapp.plugins.library",
-                "title": "Library",
-                "types": "video",
-                "protocols": "stream,download",
-                "Feature": plex_library_provider_features(directories)
-            }]
-        }
-    });
+    let mut body = plex_server_descriptor(&state, updated_at);
+    body["MediaContainer"]["size"] = serde_json::json!(1);
+    body["MediaContainer"]["MediaProvider"] = serde_json::json!([{
+        "identifier": "com.plexapp.plugins.library",
+        "title": "Library",
+        "types": "video",
+        "protocols": "stream,download",
+        "Feature": plex_library_provider_features(directories)
+    }]);
     merge_plex_claim_scalars(&mut body, &state);
     plex_json(body)
 }
@@ -5531,11 +5513,7 @@ pub(crate) async fn plex_update_section(
             }
             "locations" | "location" | "location[]" => locations.push(value),
             key => {
-                if let Some(key) = key
-                    .strip_prefix("prefs[")
-                    .and_then(|key| key.strip_suffix(']'))
-                    .filter(|key| !key.is_empty())
-                {
+                if let Some(key) = plex_prefs_bracket_key(key) {
                     preferences.insert(key.to_owned(), value);
                 }
             }
@@ -6120,26 +6098,10 @@ pub(crate) async fn plex_update_section_prefs(
         let key = key.as_ref();
         let value = value.into_owned();
         if key == "prefs" {
-            let Ok(object) = serde_json::from_str::<serde_json::Value>(&value) else {
+            if !merge_plex_prefs_json(&mut preferences, &value) {
                 return StatusCode::BAD_REQUEST.into_response();
-            };
-            let Some(object) = object.as_object() else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
-            for (key, value) in object {
-                preferences.insert(
-                    key.clone(),
-                    value
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| value.to_string()),
-                );
             }
-        } else if let Some(key) = key
-            .strip_prefix("prefs[")
-            .and_then(|key| key.strip_suffix(']'))
-            .filter(|key| !key.is_empty())
-        {
+        } else if let Some(key) = plex_prefs_bracket_key(key) {
             preferences.insert(key.to_owned(), value);
         } else if !key.starts_with("X-Plex-") && key != "token" {
             preferences.insert(key.to_owned(), value);
@@ -7704,20 +7666,32 @@ pub(crate) async fn plex_create_collection(
     response
 }
 
-pub(crate) async fn plex_collection_items(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
+/// A Plex list surface (collection or playlist) that stores its items in a
+/// parallel table: how to confirm the list exists, the ordered item rows,
+/// and the per-item id field Plex clients expect on each metadata item.
+struct PlexListItemsSurface {
+    exists: fn(&Connection, i64) -> bool,
+    rows_sql: &'static str,
+    item_id_field: &'static str,
+}
+
+/// The items of one collection or playlist as a Plex Metadata container:
+/// rows in position order, each item's metadata carrying the surface's item
+/// id field. Collections and playlists are parallel tables with the same
+/// shape, so one builder serves both.
+async fn plex_list_items_response(
+    state: &AppState,
+    id: i64,
+    surface: PlexListItemsSurface,
 ) -> Response {
     let entries = {
         let Ok(connection) = state.db.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        if plex_collection_record(&connection, id).is_err() {
+        if !(surface.exists)(&connection, id) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let mut statement = match connection.prepare(
-            "SELECT id, media_key FROM collection_items WHERE collection_id = ?1 ORDER BY position, id",
-        ) {
+        let mut statement = match connection.prepare(surface.rows_sql) {
             Ok(statement) => statement,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
@@ -7734,8 +7708,8 @@ pub(crate) async fn plex_collection_items(
     };
     let mut metadata = Vec::new();
     for (item_id, media_key) in entries {
-        if let Some(mut item) = plex_metadata_item_json(&state, &media_key).await {
-            item["collectionItemID"] = serde_json::json!(item_id);
+        if let Some(mut item) = plex_metadata_item_json(state, &media_key).await {
+            item[surface.item_id_field] = serde_json::json!(item_id);
             metadata.push(item);
         }
     }
@@ -7748,6 +7722,22 @@ pub(crate) async fn plex_collection_items(
             "Metadata": metadata
         }
     }))
+}
+
+pub(crate) async fn plex_collection_items(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    plex_list_items_response(
+        &state,
+        id,
+        PlexListItemsSurface {
+            exists: |connection, id| plex_collection_record(connection, id).is_ok(),
+            rows_sql: "SELECT id, media_key FROM collection_items WHERE collection_id = ?1 ORDER BY position, id",
+            item_id_field: "collectionItemID",
+        },
+    )
+    .await
 }
 
 pub(crate) async fn plex_add_collection_item(
@@ -8125,46 +8115,16 @@ pub(crate) async fn plex_playlist_items(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
-    let entries = {
-        let Ok(connection) = state.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
-        if plex_playlist_record(&connection, id).is_err() {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        let mut statement = match connection.prepare(
-            "SELECT id, media_key FROM playlist_items WHERE playlist_id = ?1 ORDER BY position, id",
-        ) {
-            Ok(statement) => statement,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        let rows = match statement.query_map([id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        }) {
-            Ok(rows) => rows,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        match rows.collect::<rusqlite::Result<Vec<_>>>() {
-            Ok(entries) => entries,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
-    };
-    let mut metadata = Vec::new();
-    for (item_id, rating_key) in entries {
-        if let Some(mut item) = plex_metadata_item_json(&state, &rating_key).await {
-            item["playlistItemID"] = serde_json::json!(item_id);
-            metadata.push(item);
-        }
-    }
-    plex_json(serde_json::json!({
-        "MediaContainer": {
-            "size": metadata.len(),
-            "totalSize": metadata.len(),
-            "offset": 0,
-            "identifier": "com.plexapp.plugins.library",
-            "Metadata": metadata
-        }
-    }))
+    plex_list_items_response(
+        &state,
+        id,
+        PlexListItemsSurface {
+            exists: |connection, id| plex_playlist_record(connection, id).is_ok(),
+            rows_sql: "SELECT id, media_key FROM playlist_items WHERE playlist_id = ?1 ORDER BY position, id",
+            item_id_field: "playlistItemID",
+        },
+    )
+    .await
 }
 
 pub(crate) async fn plex_add_playlist_item(
