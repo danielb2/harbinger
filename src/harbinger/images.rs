@@ -251,13 +251,239 @@ fn exif_gps_dms(value: &exif::Value) -> Option<f64> {
     Some(to_degrees(0)? + to_degrees(1)? / 60.0 + to_degrees(2)? / 3600.0)
 }
 
-/// Read one photo's EXIF in a single pass: taken date, camera, lens,
-/// exposure, and GPS position. The taken date falls back to
-/// `fallback_taken_at` (usually the file modification time) so photos without
-/// readable EXIF still get a timeline date. The returned JSON carries display
-/// data for the web photo view (`camera`, `lens`, `aperture`,
-/// `shutterSeconds`, `iso`, `focalLengthMm`, `latitude`/`longitude`/
-/// `altitudeMeters`); an empty object means no EXIF was readable.
+/// The first integer of an EXIF numeric value, whichever width a camera
+/// used for an enum tag (SHORT, LONG, BYTE, or UNDEFINED, signed or not).
+fn exif_u32_first(value: &exif::Value) -> Option<u32> {
+    match value {
+        exif::Value::Short(entries) if !entries.is_empty() => Some(u32::from(entries[0])),
+        exif::Value::Long(entries) if !entries.is_empty() => Some(entries[0]),
+        exif::Value::Byte(entries) if !entries.is_empty() => Some(u32::from(entries[0])),
+        exif::Value::Undefined(entries, _) if !entries.is_empty() => Some(u32::from(entries[0])),
+        exif::Value::SByte(entries) if !entries.is_empty() => u32::try_from(entries[0]).ok(),
+        exif::Value::SShort(entries) if !entries.is_empty() => u32::try_from(entries[0]).ok(),
+        exif::Value::SLong(entries) if !entries.is_empty() => u32::try_from(entries[0]).ok(),
+        _ => None,
+    }
+}
+
+/// The first rational of an EXIF value, signed or unsigned (exposure
+/// compensation and the like are stored signed by most cameras).
+fn exif_rational_first_signed(value: &exif::Value) -> Option<f64> {
+    match value {
+        exif::Value::Rational(_) => exif_rational_first(value),
+        exif::Value::SRational(entries) if !entries.is_empty() => {
+            let first = &entries[0];
+            (first.denom != 0)
+                .then(|| first.num as f64 / first.denom as f64)
+        }
+        _ => None,
+    }
+}
+
+/// Look one value up in an EXIF enum table.
+fn exif_enum_label(table: &[(u32, &'static str)], value: u32) -> Option<&'static str> {
+    table
+        .iter()
+        .find(|(candidate, _)| *candidate == value)
+        .map(|(_, label)| *label)
+}
+
+/// Insert an EXIF enum's display string when the raw value maps to a known
+/// label; unknown values are left out rather than shown as bare numbers.
+fn insert_exif_enum(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    table: &[(u32, &'static str)],
+    value: Option<u32>,
+) {
+    if let Some(label) = value.and_then(|value| exif_enum_label(table, value)) {
+        map.insert(key.to_owned(), serde_json::json!(label));
+    }
+}
+
+// Enum tables follow the EXIF spec and ExifTool's print conversions, so the
+// media info reads with the same words as the reference tool.
+
+const EXIF_ORIENTATION: &[(u32, &str)] = &[
+    (1, "Horizontal (normal)"),
+    (2, "Mirror horizontal"),
+    (3, "Rotate 180"),
+    (4, "Mirror vertical"),
+    (5, "Mirror horizontal and rotate 270 CW"),
+    (6, "Rotate 90 CW"),
+    (7, "Mirror horizontal and rotate 90 CW"),
+    (8, "Rotate 270 CW"),
+];
+
+const EXIF_EXPOSURE_PROGRAM: &[(u32, &str)] = &[
+    (0, "Not Defined"),
+    (1, "Manual"),
+    (2, "Program AE"),
+    (3, "Aperture-priority AE"),
+    (4, "Shutter speed priority AE"),
+    (5, "Creative (Slow speed)"),
+    (6, "Action (High speed)"),
+    (7, "Portrait"),
+    (8, "Landscape"),
+    (9, "Bulb"),
+];
+
+const EXIF_EXPOSURE_MODE: &[(u32, &str)] = &[(0, "Auto"), (1, "Manual"), (2, "Auto bracket")];
+
+const EXIF_METERING_MODE: &[(u32, &str)] = &[
+    (0, "Unknown"),
+    (1, "Average"),
+    (2, "Center-weighted average"),
+    (3, "Spot"),
+    (4, "Multi-spot"),
+    (5, "Multi-segment"),
+    (6, "Partial"),
+    (255, "Other"),
+];
+
+const EXIF_WHITE_BALANCE: &[(u32, &str)] = &[(0, "Auto"), (1, "Manual")];
+
+const EXIF_FLASH: &[(u32, &str)] = &[
+    (0x00, "No Flash"),
+    (0x01, "Fired"),
+    (0x05, "Fired, Return not detected"),
+    (0x07, "Fired, Return detected"),
+    (0x08, "On, Did not fire"),
+    (0x09, "On, Fired"),
+    (0x0D, "On, Return not detected"),
+    (0x0F, "On, Return detected"),
+    (0x10, "Off, Did not fire"),
+    (0x14, "Off, Did not fire, Return not detected"),
+    (0x18, "Auto, Did not fire"),
+    (0x19, "Auto, Fired"),
+    (0x1D, "Auto, Fired, Return not detected"),
+    (0x1F, "Auto, Fired, Return detected"),
+    (0x20, "No flash function"),
+    (0x30, "Off, No flash function"),
+    (0x41, "Fired, Red-eye reduction"),
+    (0x45, "Fired, Red-eye reduction, Return not detected"),
+    (0x47, "Fired, Red-eye reduction, Return detected"),
+    (0x49, "On, Red-eye reduction"),
+    (0x4D, "On, Red-eye reduction, Return not detected"),
+    (0x4F, "On, Red-eye reduction, Return detected"),
+    (0x50, "Off, Red-eye reduction"),
+    (0x58, "Auto, Did not fire, Red-eye reduction"),
+    (0x59, "Auto, Fired, Red-eye reduction"),
+    (0x5D, "Auto, Fired, Red-eye reduction, Return not detected"),
+    (0x5F, "Auto, Fired, Red-eye reduction, Return detected"),
+];
+
+const EXIF_SCENE_TYPE: &[(u32, &str)] = &[(1, "Directly photographed")];
+
+const EXIF_SENSING_METHOD: &[(u32, &str)] = &[
+    (1, "Not defined"),
+    (2, "One-chip color area"),
+    (3, "Two-chip color area"),
+    (4, "Three-chip color area"),
+    (5, "Color sequential area"),
+    (7, "Trilinear"),
+    (8, "Color sequential linear"),
+];
+
+const EXIF_CUSTOM_RENDERED: &[(u32, &str)] = &[
+    (0, "Normal"),
+    (1, "Custom"),
+    (2, "HDR (no original saved)"),
+    (3, "HDR (original saved)"),
+    (4, "Original (for HDR)"),
+    (6, "Panorama"),
+    (7, "Portrait HDR"),
+    (8, "Portrait"),
+];
+
+/// The Normal/Soft/Hard parameter table shared by contrast, saturation, and
+/// sharpness.
+const EXIF_PARAMETER: &[(u32, &str)] = &[(0, "Normal"), (1, "Soft"), (2, "Hard")];
+
+const EXIF_SUBJECT_DISTANCE_RANGE: &[(u32, &str)] = &[
+    (0, "Unknown"),
+    (1, "Macro"),
+    (2, "Close"),
+    (3, "Distant"),
+];
+
+const EXIF_COLOR_SPACE: &[(u32, &str)] = &[
+    (1, "sRGB"),
+    (2, "Adobe RGB"),
+    (65533, "Wide Gamut RGB"),
+    (65534, "ICC Profile"),
+    (65535, "Uncalibrated"),
+];
+
+/// The 35mm conversion factor ExifTool reports as "Scale Factor To 35 mm
+/// Equivalent": the 35mm-equivalent focal length over the real focal length.
+pub(crate) fn photo_scale_factor_35efl(focal_mm: f64, focal35_mm: f64) -> Option<f64> {
+    (focal_mm > 0.0 && focal35_mm > 0.0).then(|| focal35_mm / focal_mm)
+}
+
+/// The circle of confusion ExifTool derives for the photo facts: the
+/// full-frame diagonal (√(24² + 36²) mm) over 1440, scaled by the 35mm
+/// factor — ExifTool's D/1440 rule on this sensor's equivalent format.
+pub(crate) fn photo_circle_of_confusion_mm(scale_factor: f64) -> f64 {
+    (24.0_f64 * 24.0 + 36.0 * 36.0).sqrt() / (scale_factor * 1440.0)
+}
+
+/// The hyperfocal distance in metres: f² / (N·c), with focal length and
+/// circle of confusion in mm and the aperture an f-number.
+pub(crate) fn photo_hyperfocal_metres(focal_mm: f64, aperture: f64, coc_mm: f64) -> f64 {
+    focal_mm * focal_mm / (aperture * coc_mm * 1000.0)
+}
+
+/// The depth-of-field near/far limits in metres for a subject `distance_m`
+/// metres away: t = N·c·(d·1000 − f)/f², near = d/(1 + t), far = d/(1 − t).
+/// A far limit at or beyond infinity comes back as `f64::INFINITY`.
+pub(crate) fn photo_depth_of_field_metres(
+    focal_mm: f64,
+    aperture: f64,
+    coc_mm: f64,
+    distance_m: f64,
+) -> Option<(f64, f64)> {
+    if focal_mm <= 0.0 || aperture <= 0.0 || coc_mm <= 0.0 || distance_m <= 0.0 {
+        return None;
+    }
+    let t = aperture * coc_mm * (distance_m * 1000.0 - focal_mm) / (focal_mm * focal_mm);
+    let near = distance_m / (1.0 + t);
+    let far_denominator = 1.0 - t;
+    if far_denominator <= 0.0 {
+        return Some((near, f64::INFINITY));
+    }
+    Some((near, distance_m / far_denominator))
+}
+
+/// The field of view across the 36 mm full-frame width in degrees for a
+/// 35mm-equivalent focal length: 2·atan(36 / (2·f35)) — ExifTool's
+/// rectilinear FOV (its focus-distance correction needs a tag photos rarely
+/// carry, so it stays at the plain formula).
+pub(crate) fn photo_field_of_view_degrees(focal35_mm: f64) -> Option<f64> {
+    (focal35_mm > 0.0).then(|| (36.0 / (2.0 * focal35_mm)).atan().to_degrees() * 2.0)
+}
+
+/// The light value normalised to ISO 100: 2·log₂(N) − log₂(t) − log₂(ISO/100)
+/// — ExifTool's CalculateLV.
+pub(crate) fn photo_light_value(aperture: f64, shutter_s: f64, iso: f64) -> Option<f64> {
+    if aperture <= 0.0 || shutter_s <= 0.0 || iso <= 0.0 {
+        return None;
+    }
+    Some(
+        2.0 * aperture.log2() - shutter_s.log2() - (iso / 100.0).log2(),
+    )
+}
+
+/// Read one photo's EXIF in a single pass: taken date, camera and lens
+/// identity, the full photographic exposure set, and GPS position/direction.
+/// The taken date falls back to `fallback_taken_at` (usually the file
+/// modification time) so photos without readable EXIF still get a timeline
+/// date. The returned JSON carries the display data for the web photo view
+/// and the media-info modal (`camera`, `lens`, `aperture`, `shutterSeconds`,
+/// `iso`, `focalLengthMm`, `focalLength35mmMm`, the exposure/scene enums,
+/// `latitude`/`longitude`/`altitudeMeters`, `gpsImgDirection`); an empty
+/// object means no EXIF was readable. Enum values are stored as their
+/// ExifTool-compatible display strings.
 fn image_exif_read(path: &Path, fallback_taken_at: i64) -> (i64, serde_json::Value) {
     let Ok(file) = std::fs::File::open(path) else {
         return (fallback_taken_at, serde_json::json!({}));
@@ -269,14 +495,36 @@ fn image_exif_read(path: &Path, fallback_taken_at: i64) -> (i64, serde_json::Val
     let mut taken_at: Option<i64> = None;
     let mut make = String::new();
     let mut model = String::new();
-    let mut lens = String::new();
+    let mut lens_make = String::new();
+    let mut lens_model = String::new();
+    let mut software = String::new();
     let mut aperture: Option<f64> = None;
     let mut shutter: Option<f64> = None;
     let mut iso: Option<u32> = None;
     let mut focal_length: Option<f64> = None;
+    let mut focal_length_35: Option<f64> = None;
+    let mut exposure_bias: Option<f64> = None;
+    let mut subject_distance: Option<f64> = None;
+    let mut digital_zoom_ratio: Option<f64> = None;
+    let mut orientation: Option<u32> = None;
+    let mut exposure_program: Option<u32> = None;
+    let mut exposure_mode: Option<u32> = None;
+    let mut metering_mode: Option<u32> = None;
+    let mut white_balance: Option<u32> = None;
+    let mut flash: Option<u32> = None;
+    let mut scene_type: Option<u32> = None;
+    let mut sensing_method: Option<u32> = None;
+    let mut custom_rendered: Option<u32> = None;
+    let mut contrast: Option<u32> = None;
+    let mut saturation: Option<u32> = None;
+    let mut sharpness: Option<u32> = None;
+    let mut subject_distance_range: Option<u32> = None;
+    let mut color_space: Option<u32> = None;
     let mut gps_latitude: Option<f64> = None;
     let mut gps_longitude: Option<f64> = None;
     let mut gps_altitude: Option<f64> = None;
+    let mut gps_direction: Option<f64> = None;
+    let mut gps_direction_ref = String::new();
     for field in exif.fields() {
         match field.tag {
             exif::Tag::DateTimeOriginal => {
@@ -291,11 +539,17 @@ fn image_exif_read(path: &Path, fallback_taken_at: i64) -> (i64, serde_json::Val
             }
             exif::Tag::Make => make = exif_ascii(&field.value).unwrap_or_default(),
             exif::Tag::Model => model = exif_ascii(&field.value).unwrap_or_default(),
-            exif::Tag::LensMake if lens.is_empty() => {
-                lens = exif_ascii(&field.value).unwrap_or_default();
+            exif::Tag::Software if software.is_empty() => {
+                software = exif_ascii(&field.value).unwrap_or_default();
             }
-            exif::Tag::LensModel if lens.is_empty() => {
-                lens = exif_ascii(&field.value).unwrap_or_default();
+            exif::Tag::LensMake if lens_make.is_empty() => {
+                lens_make = exif_ascii(&field.value).unwrap_or_default();
+            }
+            exif::Tag::LensModel if lens_model.is_empty() => {
+                lens_model = exif_ascii(&field.value).unwrap_or_default();
+            }
+            exif::Tag::Orientation => {
+                orientation = orientation.or_else(|| exif_u32_first(&field.value));
             }
             exif::Tag::FNumber => {
                 if aperture.is_none() {
@@ -307,20 +561,70 @@ fn image_exif_read(path: &Path, fallback_taken_at: i64) -> (i64, serde_json::Val
                     shutter = exif_rational_first(&field.value);
                 }
             }
-            exif::Tag::ISOSpeed => {
+            // The ISO tag cameras write is 0x8827 (ExifTool's "ISO", the
+            // crate's PhotographicSensitivity); ISOSpeed (0x8833) is kept as
+            // a fallback for the odd file that uses it.
+            exif::Tag::PhotographicSensitivity | exif::Tag::ISOSpeed => {
                 if iso.is_none() {
-                    iso = match &field.value {
-                        exif::Value::Short(entries) if !entries.is_empty() => {
-                            Some(u32::from(entries[0]))
-                        }
-                        _ => None,
-                    };
+                    iso = exif_u32_first(&field.value);
                 }
             }
             exif::Tag::FocalLength => {
                 if focal_length.is_none() {
                     focal_length = exif_rational_first(&field.value);
                 }
+            }
+            exif::Tag::FocalLengthIn35mmFilm => {
+                if focal_length_35.is_none() {
+                    focal_length_35 = exif_rational_first(&field.value).or_else(|| {
+                        exif_u32_first(&field.value).map(|value| value as f64)
+                    });
+                }
+            }
+            exif::Tag::ExposureBiasValue => {
+                if exposure_bias.is_none() {
+                    exposure_bias = exif_rational_first_signed(&field.value);
+                }
+            }
+            exif::Tag::SubjectDistance => {
+                if subject_distance.is_none() {
+                    subject_distance = exif_rational_first(&field.value);
+                }
+            }
+            exif::Tag::DigitalZoomRatio => {
+                if digital_zoom_ratio.is_none() {
+                    digital_zoom_ratio = exif_rational_first(&field.value);
+                }
+            }
+            exif::Tag::ExposureProgram => {
+                exposure_program = exposure_program.or_else(|| exif_u32_first(&field.value));
+            }
+            exif::Tag::ExposureMode => {
+                exposure_mode = exposure_mode.or_else(|| exif_u32_first(&field.value));
+            }
+            exif::Tag::MeteringMode => {
+                metering_mode = metering_mode.or_else(|| exif_u32_first(&field.value));
+            }
+            exif::Tag::WhiteBalance => {
+                white_balance = white_balance.or_else(|| exif_u32_first(&field.value));
+            }
+            exif::Tag::Flash => flash = flash.or_else(|| exif_u32_first(&field.value)),
+            exif::Tag::SceneType => scene_type = scene_type.or_else(|| exif_u32_first(&field.value)),
+            exif::Tag::SensingMethod => {
+                sensing_method = sensing_method.or_else(|| exif_u32_first(&field.value));
+            }
+            exif::Tag::CustomRendered => {
+                custom_rendered = custom_rendered.or_else(|| exif_u32_first(&field.value));
+            }
+            exif::Tag::Contrast => contrast = contrast.or_else(|| exif_u32_first(&field.value)),
+            exif::Tag::Saturation => saturation = saturation.or_else(|| exif_u32_first(&field.value)),
+            exif::Tag::Sharpness => sharpness = sharpness.or_else(|| exif_u32_first(&field.value)),
+            exif::Tag::SubjectDistanceRange => {
+                subject_distance_range =
+                    subject_distance_range.or_else(|| exif_u32_first(&field.value));
+            }
+            exif::Tag::ColorSpace => {
+                color_space = color_space.or_else(|| exif_u32_first(&field.value));
             }
             exif::Tag::GPSLatitude => gps_latitude = exif_gps_dms(&field.value),
             exif::Tag::GPSLatitudeRef => {
@@ -346,6 +650,16 @@ fn image_exif_read(path: &Path, fallback_taken_at: i64) -> (i64, serde_json::Val
                     }
                 }
             }
+            exif::Tag::GPSImgDirection => {
+                if gps_direction.is_none() {
+                    gps_direction = exif_rational_first(&field.value);
+                }
+            }
+            exif::Tag::GPSImgDirectionRef => {
+                if gps_direction_ref.is_empty() {
+                    gps_direction_ref = exif_ascii(&field.value).unwrap_or_default();
+                }
+            }
             _ => {}
         }
     }
@@ -358,32 +672,87 @@ fn image_exif_read(path: &Path, fallback_taken_at: i64) -> (i64, serde_json::Val
         .collect::<Vec<_>>()
         .join(" ");
     if !camera.is_empty() {
-        exif_json.insert("camera".into(), serde_json::json!(camera));
+        exif_json.insert("camera".to_owned(), serde_json::json!(camera));
     }
-    if !lens.trim().is_empty() {
-        exif_json.insert("lens".into(), serde_json::json!(lens.trim()));
+    // The lens identity joins make and model like the camera does — the
+    // model alone ("Pixel 7 Pro back camera 6.81mm f/1.85") is the fact a
+    // reader wants, and the make keeps an unambiguous full name.
+    let lens = [lens_make.trim(), lens_model.trim()]
+        .iter()
+        .filter(|part| !part.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !lens.is_empty() {
+        exif_json.insert("lens".to_owned(), serde_json::json!(lens));
+    }
+    if !software.is_empty() {
+        exif_json.insert("software".to_owned(), serde_json::json!(software.trim()));
     }
     if let Some(value) = aperture {
-        exif_json.insert("aperture".into(), serde_json::json!(value));
+        exif_json.insert("aperture".to_owned(), serde_json::json!(value));
     }
     if let Some(value) = shutter {
-        exif_json.insert("shutterSeconds".into(), serde_json::json!(value));
+        exif_json.insert("shutterSeconds".to_owned(), serde_json::json!(value));
     }
     if let Some(value) = iso {
-        exif_json.insert("iso".into(), serde_json::json!(value));
+        exif_json.insert("iso".to_owned(), serde_json::json!(value));
     }
     if let Some(value) = focal_length {
-        exif_json.insert("focalLengthMm".into(), serde_json::json!(value));
+        exif_json.insert("focalLengthMm".to_owned(), serde_json::json!(value));
     }
-    exif_json.insert("takenAt".into(), serde_json::json!(taken_at));
+    if let Some(value) = focal_length_35 {
+        exif_json.insert("focalLength35mmMm".to_owned(), serde_json::json!(value));
+    }
+    if let Some(value) = exposure_bias {
+        exif_json.insert("exposureBiasEv".to_owned(), serde_json::json!(value));
+    }
+    if let Some(value) = subject_distance {
+        exif_json.insert("subjectDistanceMeters".to_owned(), serde_json::json!(value));
+    }
+    if let Some(value) = digital_zoom_ratio {
+        exif_json.insert("digitalZoomRatio".to_owned(), serde_json::json!(value));
+    }
+    insert_exif_enum(&mut exif_json, "orientation", EXIF_ORIENTATION, orientation);
+    insert_exif_enum(&mut exif_json, "exposureProgram", EXIF_EXPOSURE_PROGRAM, exposure_program);
+    insert_exif_enum(&mut exif_json, "exposureMode", EXIF_EXPOSURE_MODE, exposure_mode);
+    insert_exif_enum(&mut exif_json, "meteringMode", EXIF_METERING_MODE, metering_mode);
+    insert_exif_enum(&mut exif_json, "whiteBalance", EXIF_WHITE_BALANCE, white_balance);
+    insert_exif_enum(&mut exif_json, "flash", EXIF_FLASH, flash);
+    insert_exif_enum(&mut exif_json, "sceneType", EXIF_SCENE_TYPE, scene_type);
+    insert_exif_enum(&mut exif_json, "sensingMethod", EXIF_SENSING_METHOD, sensing_method);
+    insert_exif_enum(&mut exif_json, "customRendered", EXIF_CUSTOM_RENDERED, custom_rendered);
+    insert_exif_enum(&mut exif_json, "contrast", EXIF_PARAMETER, contrast);
+    insert_exif_enum(&mut exif_json, "saturation", EXIF_PARAMETER, saturation);
+    insert_exif_enum(&mut exif_json, "sharpness", EXIF_PARAMETER, sharpness);
+    insert_exif_enum(
+        &mut exif_json,
+        "subjectDistanceRange",
+        EXIF_SUBJECT_DISTANCE_RANGE,
+        subject_distance_range,
+    );
+    insert_exif_enum(&mut exif_json, "colorSpace", EXIF_COLOR_SPACE, color_space);
+    exif_json.insert("takenAt".to_owned(), serde_json::json!(taken_at));
     if let Some(latitude) = gps_latitude {
-        exif_json.insert("latitude".into(), serde_json::json!(latitude));
+        exif_json.insert("latitude".to_owned(), serde_json::json!(latitude));
     }
     if let Some(longitude) = gps_longitude {
-        exif_json.insert("longitude".into(), serde_json::json!(longitude));
+        exif_json.insert("longitude".to_owned(), serde_json::json!(longitude));
     }
     if let Some(altitude) = gps_altitude {
-        exif_json.insert("altitudeMeters".into(), serde_json::json!(altitude));
+        exif_json.insert("altitudeMeters".to_owned(), serde_json::json!(altitude));
+    }
+    if let Some(direction) = gps_direction {
+        exif_json.insert("gpsImgDirection".to_owned(), serde_json::json!(direction));
+    }
+    let direction_ref = gps_direction_ref.trim().to_ascii_lowercase();
+    let direction_ref = match direction_ref.as_str() {
+        "m" => Some("magnetic north"),
+        "t" => Some("true north"),
+        _ => None,
+    };
+    if let Some(direction_ref) = direction_ref {
+        exif_json.insert("gpsImgDirectionRef".to_owned(), serde_json::json!(direction_ref));
     }
     (taken_at, exif_json.into())
 }
@@ -1124,5 +1493,60 @@ mod tests {
         assert_ne!(first, immich_asset_id("3-8"));
         assert!(!first.is_nil());
         assert_eq!(immich_user_id().to_string().len(), 36);
+    }
+
+    #[test]
+    fn photo_facts_derive_to_exiftool_values() {
+        // Golden values from exiftool 13.55 on a Pixel 7 Pro AVIF
+        // (focal 6.81 mm, f/1.85, 1/100 s, ISO 239, 35mm equiv 24 mm,
+        // subject distance 0.244 m): ScaleFactor 3.5, CoC 0.009 mm,
+        // Hyperfocal 2.94 m, DoF 0.04 m (0.23 - 0.27 m), FOV 73.7 deg,
+        // LightValue 7.2.
+        let scale = photo_scale_factor_35efl(6.81, 24.0).expect("35mm factor");
+        assert!((scale - 3.5242).abs() < 0.0005, "{scale}");
+        assert_eq!(format!("{:.3}", photo_circle_of_confusion_mm(scale)), "0.009");
+        let coc = photo_circle_of_confusion_mm(scale);
+        assert_eq!(
+            format!("{:.2}", photo_hyperfocal_metres(6.81, 1.85, coc)),
+            "2.94"
+        );
+        let (near, far) =
+            photo_depth_of_field_metres(6.81, 1.85, coc, 0.244).expect("depth of field");
+        assert!((near - 0.2258).abs() < 0.0005, "{near}");
+        assert!((far - 0.2654).abs() < 0.0005, "{far}");
+        assert_eq!(
+            format!("{:.1}", photo_field_of_view_degrees(24.0).expect("field of view")),
+            "73.7"
+        );
+        assert_eq!(
+            format!("{:.1}", photo_light_value(1.85, 0.01, 239.0).expect("light value")),
+            "7.2"
+        );
+        // Degenerate inputs stay out rather than inventing numbers.
+        assert!(photo_scale_factor_35efl(0.0, 24.0).is_none());
+        assert!(photo_field_of_view_degrees(0.0).is_none());
+        assert!(photo_light_value(1.85, 0.0, 239.0).is_none());
+        assert!(photo_depth_of_field_metres(6.81, 1.85, coc, 0.0).is_none());
+    }
+
+    #[test]
+    fn exif_enums_use_the_exiftool_words() {
+        assert_eq!(
+            exif_enum_label(EXIF_ORIENTATION, 1),
+            Some("Horizontal (normal)")
+        );
+        assert_eq!(exif_enum_label(EXIF_FLASH, 0x10), Some("Off, Did not fire"));
+        assert_eq!(
+            exif_enum_label(EXIF_METERING_MODE, 2),
+            Some("Center-weighted average")
+        );
+        assert_eq!(exif_enum_label(EXIF_EXPOSURE_PROGRAM, 2), Some("Program AE"));
+        assert_eq!(exif_enum_label(EXIF_COLOR_SPACE, 65535), Some("Uncalibrated"));
+        assert_eq!(
+            exif_enum_label(EXIF_SCENE_TYPE, 1),
+            Some("Directly photographed")
+        );
+        // Unknown values are left out, not shown as bare numbers.
+        assert_eq!(exif_enum_label(EXIF_FLASH, 0x77), None);
     }
 }

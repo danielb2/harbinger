@@ -18952,10 +18952,88 @@ async fn web_info_for_photo_reports_exif_and_location() {
     assert_eq!(photo["Aperture"], "f/1.8");
     assert_eq!(photo["Shutter"], "1/60 s");
     assert_eq!(photo["ISO"].as_f64(), Some(200.0));
-    assert_eq!(payload["Location"]["Latitude"], 45.4642);
-    assert_eq!(payload["Location"]["Longitude"], 12.3558);
+    // The position reads like the photo panel's, not as raw floats.
+    assert_eq!(payload["Location"]["Position"], "45.4642° N, 12.3558° E");
+    assert!(payload["Location"].get("Altitude").is_none());
     assert_eq!(payload["Files"][0]["Format"], "jpg");
     let _ = media;
+}
+
+#[tokio::test]
+async fn web_info_for_photo_reports_the_complete_photo_record() {
+    // The full fact set of a Pixel photo, with every derived value the
+    // media info computes. The golden strings are exiftool 13.55's own
+    // output for this photo: ScaleFactor 3.5, CoC 0.009 mm, Hyperfocal
+    // 2.94 m, DoF 0.04 m (0.23 - 0.27 m), FOV 73.7 deg, LightValue 7.2.
+    let (fixture, media) = photo_fixture_with_exif(
+        serde_json::json!({
+            "camera": "Google Pixel 7 Pro",
+            "lens": "Google Pixel 7 Pro back camera 6.81mm f/1.85",
+            "software": "HDR+ 1.0.773153310zd",
+            "orientation": "Horizontal (normal)",
+            "aperture": 1.85,
+            "shutterSeconds": 0.01,
+            "iso": 239,
+            "focalLengthMm": 6.81,
+            "focalLength35mmMm": 24.0,
+            "exposureBiasEv": 0.0,
+            "subjectDistanceMeters": 0.244,
+            "subjectDistanceRange": "Macro",
+            "digitalZoomRatio": 0.0,
+            "exposureProgram": "Program AE",
+            "exposureMode": "Auto",
+            "meteringMode": "Center-weighted average",
+            "whiteBalance": "Auto",
+            "flash": "Off, Did not fire",
+            "sceneType": "Directly photographed",
+            "sensingMethod": "One-chip color area",
+            "customRendered": "Custom",
+            "contrast": "Normal",
+            "saturation": "Normal",
+            "sharpness": "Normal",
+            "colorSpace": "Uncalibrated",
+            "latitude": 10.797888888888888,
+            "longitude": 106.68906111111112,
+            "altitudeMeters": 2.59,
+            "gpsImgDirection": 302.0,
+            "gpsImgDirectionRef": "magnetic north",
+        }),
+        1_718_000_000,
+    );
+    let (status, payload) =
+        web_json_response(&fixture.app, &format!("/web/info?id={}", media.id)).await;
+    assert_eq!(status, StatusCode::OK);
+    let photo = &payload["Photo"];
+    assert_eq!(photo["Camera"], "Google Pixel 7 Pro");
+    assert_eq!(photo["Lens"], "Google Pixel 7 Pro back camera 6.81mm f/1.85");
+    assert_eq!(photo["ISO"].as_f64(), Some(239.0));
+    assert_eq!(photo["Software"], "HDR+ 1.0.773153310zd");
+    assert_eq!(photo["Orientation"], "Horizontal (normal)");
+    assert_eq!(photo["Exposure program"], "Program AE");
+    assert_eq!(photo["Exposure mode"], "Auto");
+    assert_eq!(photo["Metering"], "Center-weighted average");
+    assert_eq!(photo["White balance"], "Auto");
+    assert_eq!(photo["Flash"], "Off, Did not fire");
+    assert_eq!(photo["Scene type"], "Directly photographed");
+    assert_eq!(photo["Sensing method"], "One-chip color area");
+    assert_eq!(photo["Custom rendered"], "Custom");
+    assert_eq!(photo["Contrast"], "Normal");
+    assert_eq!(photo["Saturation"], "Normal");
+    assert_eq!(photo["Sharpness"], "Normal");
+    assert_eq!(photo["Subject distance range"], "Macro");
+    assert_eq!(photo["Color space"], "Uncalibrated");
+    assert_eq!(photo["Subject distance"], "0.244 m");
+    assert_eq!(photo["Digital zoom"], "0");
+    assert_eq!(photo["Exposure compensation"], "0 EV");
+    assert_eq!(photo["35mm equivalent"], "24 mm");
+    assert_eq!(photo["Field of view"], "73.7°");
+    assert_eq!(photo["Circle of confusion"], "0.009 mm");
+    assert_eq!(photo["Hyperfocal distance"], "2.94 m");
+    assert_eq!(photo["Depth of field"], "0.04 m (0.23 - 0.27 m)");
+    assert_eq!(photo["Light value"], "7.2");
+    assert_eq!(photo["GPS direction"], "302° (magnetic north)");
+    assert_eq!(payload["Location"]["Position"], "10.7979° N, 106.6891° E");
+    assert_eq!(payload["Location"]["Altitude"], "3 m");
 }
 
 #[tokio::test]

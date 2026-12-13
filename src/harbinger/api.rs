@@ -9322,6 +9322,27 @@ fn photo_exif_coordinates(latitude: f64, longitude: f64) -> String {
     )
 }
 
+/// The altitude in whole metres — shared by the photo panel and the
+/// media-info modal so both surfaces report it the same way.
+fn photo_altitude_label(meters: f64) -> String {
+    format!("{} m", meters.round() as i64)
+}
+
+/// ExifTool's depth-of-field formatting: "0.04 m (0.23 - 0.27 m)", with the
+/// width deciding the precision (three decimals below 2 cm) and a far limit
+/// at or past infinity printing "inf".
+fn photo_depth_of_field_label(near: f64, far: f64) -> String {
+    if far.is_infinite() {
+        return format!("inf ({near:.2} m - inf)");
+    }
+    let width = far - near;
+    if width > 0.0 && width < 0.02 {
+        format!("{width:.3} m ({near:.3} - {far:.3} m)")
+    } else {
+        format!("{width:.2} m ({near:.2} - {far:.2} m)")
+    }
+}
+
 /// The single ordering implementation for an images library's items: the
 /// same comparator the top-level grid sorts with, over the whole library
 /// (path-deduped). Returns the sorted items and the batched EXIF index.
@@ -9516,7 +9537,7 @@ async fn photo_view_page(
         if latitude.abs() <= 90.0 && longitude.abs() <= 180.0 {
             rows.push(("Position", photo_exif_coordinates(latitude, longitude)));
             if let Some(altitude) = exif_num("altitudeMeters") {
-                rows.push(("Altitude", format!("{} m", altitude.round() as i64)));
+                rows.push(("Altitude", photo_altitude_label(altitude)));
             }
         }
     }
@@ -9961,6 +9982,121 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
                         serde_json::json!(photo_exif_label(value, "mm", false)),
                     );
                 }
+                // The complete photo record: every fact the indexer captures
+                // is reported here, with the same words ExifTool uses.
+                let insert_photo_str = |photo: &mut serde_json::Map<String, serde_json::Value>,
+                                        label: &str,
+                                        key: &str| {
+                    if let Some(value) = exif_str(key) {
+                        photo.insert(label.to_owned(), serde_json::json!(value));
+                    }
+                };
+                insert_photo_str(&mut photo, "Software", "software");
+                insert_photo_str(&mut photo, "Orientation", "orientation");
+                insert_photo_str(&mut photo, "Exposure program", "exposureProgram");
+                insert_photo_str(&mut photo, "Exposure mode", "exposureMode");
+                insert_photo_str(&mut photo, "Metering", "meteringMode");
+                insert_photo_str(&mut photo, "White balance", "whiteBalance");
+                insert_photo_str(&mut photo, "Flash", "flash");
+                insert_photo_str(&mut photo, "Scene type", "sceneType");
+                insert_photo_str(&mut photo, "Sensing method", "sensingMethod");
+                insert_photo_str(&mut photo, "Custom rendered", "customRendered");
+                insert_photo_str(&mut photo, "Contrast", "contrast");
+                insert_photo_str(&mut photo, "Saturation", "saturation");
+                insert_photo_str(&mut photo, "Sharpness", "sharpness");
+                insert_photo_str(&mut photo, "Subject distance range", "subjectDistanceRange");
+                insert_photo_str(&mut photo, "Color space", "colorSpace");
+                if let Some(value) = exif_num("subjectDistanceMeters") {
+                    photo.insert(
+                        "Subject distance".to_owned(),
+                        serde_json::json!(format!("{value} m")),
+                    );
+                }
+                if let Some(value) = exif_num("digitalZoomRatio") {
+                    photo.insert(
+                        "Digital zoom".to_owned(),
+                        serde_json::json!(format!("{value}")),
+                    );
+                }
+                if let Some(value) = exif_num("exposureBiasEv") {
+                    photo.insert(
+                        "Exposure compensation".to_owned(),
+                        serde_json::json!(format!("{value} EV")),
+                    );
+                }
+                if let Some(value) = exif_num("focalLength35mmMm") {
+                    photo.insert(
+                        "35mm equivalent".to_owned(),
+                        serde_json::json!(photo_exif_label(value, "mm", false)),
+                    );
+                    if let Some(fov) =
+                        crate::harbinger::images::photo_field_of_view_degrees(value)
+                    {
+                        photo.insert(
+                            "Field of view".to_owned(),
+                            serde_json::json!(format!("{fov:.1}°")),
+                        );
+                    }
+                }
+                // The derived photo facts ExifTool computes, with the same
+                // formulas (verified against its output on a Pixel photo):
+                // the circle of confusion and hyperfocal distance from the
+                // 35mm factor, the depth-of-field limits from the subject
+                // distance, and the ISO-100 light value.
+                let derived = exif_num("focalLengthMm")
+                    .zip(exif_num("focalLength35mmMm"))
+                    .and_then(|(focal, focal35)| {
+                        crate::harbinger::images::photo_scale_factor_35efl(focal, focal35)
+                            .map(|scale| (focal, scale))
+                    });
+                if let Some((focal, scale)) = derived {
+                    let coc = crate::harbinger::images::photo_circle_of_confusion_mm(scale);
+                    photo.insert(
+                        "Circle of confusion".to_owned(),
+                        serde_json::json!(format!("{coc:.3} mm")),
+                    );
+                    if let Some(aperture) = exif_num("aperture") {
+                        let hyperfocal =
+                            crate::harbinger::images::photo_hyperfocal_metres(focal, aperture, coc);
+                        photo.insert(
+                            "Hyperfocal distance".to_owned(),
+                            serde_json::json!(format!("{hyperfocal:.2} m")),
+                        );
+                        if let Some(distance) = exif_num("subjectDistanceMeters") {
+                            if let Some((near, far)) = crate::harbinger::images::
+                                photo_depth_of_field_metres(focal, aperture, coc, distance)
+                            {
+                                photo.insert(
+                                    "Depth of field".to_owned(),
+                                    serde_json::json!(photo_depth_of_field_label(near, far)),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let (Some(aperture), Some(shutter), Some(iso)) = (
+                    exif_num("aperture"),
+                    exif_num("shutterSeconds"),
+                    exif_num("iso"),
+                ) {
+                    if let Some(light_value) =
+                        crate::harbinger::images::photo_light_value(aperture, shutter, iso)
+                    {
+                        photo.insert(
+                            "Light value".to_owned(),
+                            serde_json::json!(format!("{light_value:.1}")),
+                        );
+                    }
+                }
+                if let Some(direction) = exif_num("gpsImgDirection") {
+                    let reference = exif_str("gpsImgDirectionRef")
+                        .map(|reference| format!(" ({reference})"))
+                        .unwrap_or_default();
+                    photo.insert(
+                        "GPS direction".to_owned(),
+                        serde_json::json!(format!("{direction}°{reference}")),
+                    );
+                }
                 if !photo.is_empty() {
                     info["Photo"] = serde_json::Value::Object(photo);
                 }
@@ -9973,10 +10109,20 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
                     _ => None,
                 };
                 if let Some((latitude, longitude)) = location {
-                    info["Location"] = serde_json::json!({
-                        "Latitude": latitude,
-                        "Longitude": longitude,
-                    });
+                    // The position reads like the photo panel's, not as raw
+                    // floats; the stored altitude joins it.
+                    let mut place = serde_json::Map::new();
+                    place.insert(
+                        "Position".to_owned(),
+                        serde_json::json!(photo_exif_coordinates(latitude, longitude)),
+                    );
+                    if let Some(altitude) = exif_num("altitudeMeters") {
+                        place.insert(
+                            "Altitude".to_owned(),
+                            serde_json::json!(photo_altitude_label(altitude)),
+                        );
+                    }
+                    info["Location"] = serde_json::Value::Object(place);
                 }
             }
         }
