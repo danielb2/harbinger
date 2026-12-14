@@ -259,6 +259,7 @@ fn fixture() -> Fixture {
         plex_scrobbled_sessions: Arc::new(Mutex::new(HashSet::new())),
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: metrics::Metrics::new(),
+        updates: crate::harbinger::update::UpdateManager::new(),
         plex_tls: PlexTls::load(config_dir.join("certs")).unwrap(),
     };
     let catalog = Catalog::load(&state);

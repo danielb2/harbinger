@@ -14374,7 +14374,18 @@ pub(crate) async fn web_auth_gate(
     if path == "/web/ping" {
         return next.run(request).await;
     }
-    if users_exist(&state) && !web_session_valid(&state, request.headers()) {
+    // First run: no account exists yet, so nothing can be signed in. Show the
+    // setup page instead of the app shell, whose static chrome ("Sign out",
+    // account menu) would otherwise imply an account that does not exist. A
+    // stale cookie from another instance on the same host (cookies are scoped
+    // by host, not port) must not make a fresh database look signed in.
+    if !users_exist(&state) {
+        if path == "/api" || path.starts_with("/api/") {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        return Redirect::to("/auth").into_response();
+    }
+    if !web_session_valid(&state, request.headers()) {
         // Fetch-based callers (the SPA polls the API) get a plain 401:
         // a 303 to /auth would be silently followed by fetch().
         if path == "/api" || path.starts_with("/api/") {

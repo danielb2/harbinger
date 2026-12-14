@@ -145,6 +145,25 @@ pub(crate) async fn update_item(
     )
 }
 
+/// Start an approved upgrade. Returns as soon as the download is scheduled; the
+/// server restarts itself when verification and replacement finish.
+pub(crate) fn install_update(state: &AppState) -> Value {
+    match crate::harbinger::update::start_install(state) {
+        Ok(value) => section(
+            json!({
+                "accepted": true,
+                "restarting": true,
+                "response": value,
+            }),
+            vec![omitted(
+                "completion",
+                "the server restarts in place; check_for_updates reports the new version once it answers",
+            )],
+        ),
+        Err(error) => json!({ "error": error }),
+    }
+}
+
 pub(crate) async fn set_log_level(state: &AppState, level: &str) -> Value {
     let form = crate::harbinger::api::LogLevelForm {
         level: level.to_owned(),

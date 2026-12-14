@@ -1239,6 +1239,243 @@ const startBackgroundWorkIndicator = () => {
   setInterval(refresh, 15000);
 };
 
+// Self-upgrade suggestion. The server checks GitHub on its own schedule and
+// reports the cached result here; this pill only suggests the update. Nothing
+// downloads until the operator presses Update & restart (the MCP tool uses the
+// same approval gate through Settings → Integrations).
+const startUpdateIndicator = () => {
+  const pill = document.getElementById("topbar-update");
+  const pillText = document.getElementById("topbar-update-text");
+  if (!pill || !pillText) return;
+  const panel = document.createElement("div");
+  panel.className = "update-panel";
+  panel.id = "update-panel";
+  panel.hidden = true;
+  panel.setAttribute("role", "dialog");
+  panel.setAttribute("aria-labelledby", "update-panel-title");
+  panel.innerHTML = `
+    <button type="button" class="update-panel-close" id="update-panel-close" aria-label="Close update panel" title="Close">×</button>
+    <h2 class="update-panel-title" id="update-panel-title">Harbinger update</h2>
+    <p class="update-panel-meta" id="update-panel-meta"></p>
+    <pre class="update-panel-notes" id="update-panel-notes" hidden></pre>
+    <div class="update-panel-actions" id="update-panel-actions">
+      <button type="button" class="btn-pill update-panel-primary" id="update-install" hidden>Update &amp; restart</button>
+      <a class="btn-pill" id="update-release-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Release notes</a>
+      <button type="button" class="btn-pill" id="update-check">Check now</button>
+    </div>
+    <p class="update-panel-status" id="update-panel-status" role="status" aria-live="polite"></p>`;
+  document.body.append(panel);
+  const title = panel.querySelector("#update-panel-title");
+  const meta = panel.querySelector("#update-panel-meta");
+  const notes = panel.querySelector("#update-panel-notes");
+  const installButton = panel.querySelector("#update-install");
+  const releaseLink = panel.querySelector("#update-release-link");
+  const checkButton = panel.querySelector("#update-check");
+  const statusLine = panel.querySelector("#update-panel-status");
+  const closeButton = panel.querySelector("#update-panel-close");
+  let current = null;
+  let refreshTimer = null;
+  let installing = false;
+  let restartFrom = null;
+
+  const inProgress = () =>
+    !!current && ["downloading", "installing", "restarting"].includes(current.install?.state);
+  const setStatus = (text, isError = false) => {
+    statusLine.textContent = text || "";
+    statusLine.classList.toggle("is-error", Boolean(isError));
+  };
+  const setPill = () => {
+    if (!current) {
+      pill.hidden = true;
+      return;
+    }
+    const install = current.install || {};
+    let label = "";
+    if (install.state === "downloading") {
+      const total = Number(install.totalBytes) || 0;
+      const percent = total
+        ? Math.min(100, Math.floor(((Number(install.downloadedBytes) || 0) / total) * 100))
+        : null;
+      label = percent === null ? "Downloading update…" : `Downloading update ${percent}%`;
+    } else if (install.state === "installing") {
+      label = "Installing update…";
+    } else if (install.state === "restarting") {
+      label = "Restarting…";
+    } else if (current.available) {
+      label = `Update v${current.latestVersion}`;
+    } else if (install.state === "failed") {
+      label = "Update failed";
+    }
+    pill.hidden = !label;
+    pill.classList.toggle("is-failed", install.state === "failed");
+    if (!label) return;
+    pillText.textContent = label;
+    pill.title = current.available
+      ? `Harbinger v${current.latestVersion} is available — open update details`
+      : label;
+  };
+  const render = () => {
+    if (!current) return;
+    const install = current.install || {};
+    const supported = current.canSelfUpgrade !== false;
+    if (current.available) {
+      title.textContent = `Harbinger v${current.latestVersion} is available`;
+      meta.textContent = supported
+        ? `You are running v${current.currentVersion}. The server restarts in place; playback and open transfers pause briefly.`
+        : `You are running v${current.currentVersion}. ${current.selfUpgradeReason || "This server cannot update itself."}`;
+      const text = (current.notes || "").trim();
+      notes.textContent = text;
+      notes.hidden = !text;
+    } else if (inProgress()) {
+      title.textContent = `Updating Harbinger to v${current.latestVersion}`;
+      meta.textContent = `Running v${current.currentVersion}.`;
+      notes.hidden = true;
+    } else if (current.error) {
+      title.textContent = "Could not check for updates";
+      meta.textContent = current.error;
+      notes.hidden = true;
+    } else {
+      title.textContent = "Harbinger is up to date";
+      meta.textContent = `Running v${current.currentVersion}.`;
+      notes.hidden = true;
+    }
+    installButton.hidden = !(current.available && supported) || inProgress();
+    installButton.disabled = inProgress();
+    releaseLink.hidden = !current.releaseUrl;
+    if (current.releaseUrl) releaseLink.href = current.releaseUrl;
+    checkButton.disabled = inProgress();
+    setStatus(install.error || current.error || "", Boolean(install.error));
+  };
+  const openPanel = () => {
+    render();
+    panel.hidden = false;
+    pill.setAttribute("aria-expanded", "true");
+    closeButton.focus();
+  };
+  const closePanel = (restoreFocus = true) => {
+    panel.hidden = true;
+    pill.setAttribute("aria-expanded", "false");
+    if (restoreFocus) pill.focus();
+  };
+  const refresh = async () => {
+    try {
+      const response = await fetch("/api/web/update", {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (!response.ok) return;
+      current = await response.json();
+      if (restartFrom && current.currentVersion && current.currentVersion !== restartFrom) {
+        // The server came back running the new binary. Re-render the current
+        // view in place (@rules.harbinger.spa forbids a full-page reload); the
+        // already-loaded client modules stay until the browser loads the page
+        // again, so the panel says so when it is open.
+        const wasOpen = !panel.hidden;
+        restartFrom = null;
+        installing = false;
+        setPill();
+        window.__mplexShellRefresh?.();
+        navigate(location.href).catch(() => {});
+        if (wasOpen) {
+          render();
+          setStatus(
+            `Harbinger v${current.currentVersion} is running. Reload the browser page when convenient to pick up new interface files.`
+          );
+        }
+        return;
+      }
+      if (current.install?.state === "failed") installing = false;
+      setPill();
+      if (!panel.hidden) render();
+    } catch (_) {
+      // Keep the last state; the next tick retries (the server may be
+      // restarting into the upgraded binary).
+    }
+  };
+  const schedule = (delay) => {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(async () => {
+      await refresh();
+      schedule(inProgress() ? 1000 : 60000);
+    }, delay);
+  };
+  const install = async () => {
+    if (!current || installing) return;
+    const version = current.latestVersion || "the new version";
+    if (
+      !window.confirm(
+        `Update Harbinger to v${version} and restart now? Playback and open transfers will be interrupted.`
+      )
+    ) {
+      return;
+    }
+    installing = true;
+    installButton.disabled = true;
+    setStatus("Starting update…");
+    let payload = null;
+    try {
+      const response = await fetch("/api/web/update/install", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        setStatus(payload?.error || `Update failed (${response.status}).`, true);
+        installing = false;
+        installButton.disabled = false;
+        return;
+      }
+    } catch (_) {
+      setStatus("Could not reach the server to start the update.", true);
+      installing = false;
+      installButton.disabled = false;
+      return;
+    }
+    restartFrom = current.currentVersion;
+    setStatus(`Downloading v${version}…`);
+    schedule(500);
+  };
+  const checkNow = async () => {
+    checkButton.disabled = true;
+    setStatus("Checking GitHub…");
+    try {
+      const response = await fetch("/api/web/update/check", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      if (response.ok) {
+        current = await response.json();
+        setPill();
+        render();
+      } else {
+        setStatus(`Could not check for updates (${response.status}).`, true);
+      }
+    } catch (_) {
+      setStatus("Could not reach the server.", true);
+    }
+    checkButton.disabled = false;
+  };
+
+  pill.addEventListener("click", () => {
+    if (panel.hidden) openPanel();
+    else closePanel();
+  });
+  closeButton.addEventListener("click", () => closePanel());
+  installButton.addEventListener("click", install);
+  checkButton.addEventListener("click", checkNow);
+  document.addEventListener("click", (event) => {
+    if (panel.hidden) return;
+    if (panel.contains(event.target) || pill.contains(event.target)) return;
+    closePanel(false);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !panel.hidden) closePanel();
+  });
+
+  refresh();
+  schedule(60000);
+};
+
 const boot = async () => {
   try {
     await buildShellChrome();
@@ -1257,6 +1494,7 @@ const boot = async () => {
   ]);
   navigate(location.href);
   startBackgroundWorkIndicator();
+  startUpdateIndicator();
 };
 
 if (document.readyState === "loading") {

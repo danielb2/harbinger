@@ -108,6 +108,13 @@ pub(crate) async fn server_status(state: &AppState) -> Value {
     )
 }
 
+/// Release status for the running build: the cached check, refreshed when it is
+/// older than the throttle. Nothing here downloads or restarts.
+pub(crate) async fn check_for_updates(state: &AppState) -> Value {
+    crate::harbinger::update::check_throttled(state).await;
+    crate::harbinger::update::status_value(state)
+}
+
 /// SQLite facts that matter when the server stalls: how large the file is and
 /// what journal mode it uses. Size is read from the filesystem, mode from the
 /// shared connection, both briefly.

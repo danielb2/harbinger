@@ -1,10 +1,12 @@
-use crate::harbinger::{media_in_library, media_snapshot, plex_section_metadata, AppState};
+use crate::harbinger::{
+    media_in_library, media_snapshot, plex_section_metadata, update, AppState,
+};
 use std::sync::Arc;
 use axum::{
     extract::{Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -17,6 +19,9 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/libraries", get(libraries))
         .route("/api/web/shell", get(web_shell))
+        .route("/api/web/update", get(update_status))
+        .route("/api/web/update/check", post(update_check))
+        .route("/api/web/update/install", post(update_install))
         .route("/api/search", get(search))
         .route("/api/related", get(related))
         .route("/web/related", get(related))
@@ -63,6 +68,30 @@ async fn web_shell(State(state): State<AppState>, headers: HeaderMap) -> Respons
         "libraries": libraries
     }))
     .into_response()
+}
+
+/// The cached release state the topbar suggestion and MCP status tool read.
+pub(crate) async fn update_status(State(state): State<AppState>) -> Response {
+    Json(update::status_value(&state)).into_response()
+}
+
+/// An explicit "check now" from the suggestion panel. Throttled server-side,
+/// so repeated clicks and retrying agents do not hammer GitHub.
+pub(crate) async fn update_check(State(state): State<AppState>) -> Response {
+    update::check_throttled(&state).await;
+    Json(update::status_value(&state)).into_response()
+}
+
+/// The operator approving the suggestion: download, verify, replace, restart.
+pub(crate) async fn update_install(State(state): State<AppState>) -> Response {
+    match update::start_install(&state) {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
+    }
 }
 
 pub(crate) async fn libraries(State(state): State<AppState>) -> Response {

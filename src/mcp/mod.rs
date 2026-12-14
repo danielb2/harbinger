@@ -219,6 +219,13 @@ struct LogLevelParams {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct InstallUpdateParams {
+    /// An approved confirmation token. Omit to ask the operator for approval.
+    #[serde(default)]
+    confirm_token: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct SubtitleParams {
     /// The item MID (7-character media id).
     id: String,
@@ -496,6 +503,78 @@ impl HarbingerMcp {
             "Subtitle translation progress:",
             value,
         )
+    }
+
+    #[tool(description = "Check GitHub for a newer Harbinger release and report update/install state. Throttled; safe to call again.")]
+    async fn check_for_updates(&self, ctx: RequestContext<rmcp::RoleServer>) -> CallToolResult {
+        if let Err(denied) = tools::require(&ctx, auth::McpScope::Read) {
+            return denied;
+        }
+        let value = tools::observe::check_for_updates(&self.state).await;
+        self.finish(&ctx, "check_for_updates", &json!({}), "Update status:", value)
+    }
+
+    #[tool(description = "Download and install the newest Harbinger release, then restart the server in place. Needs an operator-approved confirmation token; omit it to request approval.")]
+    async fn install_update(
+        &self,
+        ctx: RequestContext<rmcp::RoleServer>,
+        rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<InstallUpdateParams>,
+    ) -> CallToolResult {
+        let arguments = json!({});
+        let credentials = match tools::require(&ctx, auth::McpScope::Admin) {
+            Ok(credentials) => credentials,
+            Err(denied) => return denied,
+        };
+        match params.confirm_token.as_deref() {
+            Some(token) => match auth::consume_confirmation(&self.state, token) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return tools::failed(
+                        "That confirmation is not approved or has expired. Ask the operator to approve it in Settings → Integrations.",
+                    );
+                }
+                Err(error) => return tools::failed(&error),
+            },
+            None => {
+                // The summary must name a real version, so a stale cache gets
+                // one throttled refresh before asking the operator. Platform
+                // support is reported by check_for_updates and enforced by
+                // the installer when the approved token is presented.
+                crate::harbinger::update::check_throttled(&self.state).await;
+                let status = crate::harbinger::update::status_value(&self.state);
+                if status["available"] != json!(true) {
+                    return tools::failed("No newer Harbinger release is available.");
+                }
+                let version = status["latestVersion"]
+                    .as_str()
+                    .unwrap_or("the latest release");
+                let summary = format!(
+                    "Download Harbinger {version}, verify its checksum, replace the installed binary, and restart the server. Active playback is interrupted."
+                );
+                match auth::request_confirmation(
+                    &self.state,
+                    credentials.as_ref(),
+                    "install_update",
+                    &arguments,
+                    &summary,
+                ) {
+                    Ok(confirmation) => {
+                        return tools::failed(&format!(
+                            "Confirmation required. Ask the operator to approve it in Settings → Integrations, then call install_update again with confirmToken.\n{}",
+                            serde_json::to_string_pretty(&json!({
+                                "confirmToken": confirmation.id,
+                                "summary": confirmation.summary,
+                                "expiresAt": confirmation.expires_at,
+                            }))
+                            .unwrap_or_default()
+                        ));
+                    }
+                    Err(error) => return tools::failed(&error),
+                }
+            }
+        }
+        let value = tools::manage::install_update(&self.state);
+        self.finish(&ctx, "install_update", &arguments, "Update:", value)
     }
 
     #[tool(description = "Change the server log level, for example to capture a debug trace.")]

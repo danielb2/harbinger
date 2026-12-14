@@ -102,6 +102,9 @@ jobs:
           set -euo pipefail
           tag="${{ github.event.inputs.tag || github.ref_name }}"
           archive="harbinger-${tag}-${{ matrix.name }}.tar.gz"
+          # The raw binary is what the in-app self-updater downloads and
+          # verifies; the archive stays for people installing by hand.
+          raw="harbinger-${tag}-${{ matrix.name }}"
           mkdir -p dist
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             # Windows ships harbinger.exe and hashes with certutil; the
@@ -112,19 +115,23 @@ jobs:
             tar -C dist -czf "$archive" harbinger.exe readme.md
             hash="$(certutil -hashfile "$archive" SHA256 | sed -n 2p | tr 'A-F' 'a-f')"
             printf '%s  %s\n' "$hash" "$archive" > "$archive.sha256"
+            cp dist/harbinger.exe "dist/$raw.exe"
+            hash="$(certutil -hashfile "dist/$raw.exe" SHA256 | sed -n 2p | tr 'A-F' 'a-f')"
+            printf '%s  %s\n' "$hash" "$raw.exe" > "dist/$raw.exe.sha256"
           else
             cp "target/${{ matrix.target }}/release/harbinger" dist/harbinger
             cp readme.md dist/readme.md
             tar -C dist -czf "$archive" harbinger readme.md
             shasum -a 256 "$archive" > "$archive.sha256"
+            cp dist/harbinger "dist/$raw"
+            shasum -a 256 "dist/$raw" > "dist/$raw.sha256"
           fi
 
       - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.name }}
           path: |
-            harbinger-*.tar.gz
-            harbinger-*.tar.gz.sha256
+            harbinger-*
           if-no-files-found: error
 
   release:

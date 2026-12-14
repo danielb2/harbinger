@@ -14,6 +14,7 @@ pub(crate) mod markers;
 pub(crate) mod metadata_records;
 pub(crate) mod metrics;
 mod subtitles;
+pub(crate) mod update;
 
 pub(crate) use api::{
     admin_password_valid, app_shell_script, app_shell_style, audiobook_item_cover,
@@ -206,10 +207,21 @@ fn end_marker_detection_group(key: &str) {
 
 #[derive(Parser, Debug, Clone)]
 struct Args {
+    /// Config directory, or a path to config.toml (default: ./config).
     #[arg(long, value_name = "DIRECTORY")]
     config: Option<PathBuf>,
+    /// Bind address for the Plex API listener (default: 0.0.0.0:32400).
+    /// Its IP is also used for the other listeners.
     #[arg(long)]
     bind: Option<SocketAddr>,
+    /// Port for the Harbinger web UI (default 4826). This is not the Plex
+    /// API port.
+    #[arg(long, value_name = "PORT")]
+    port: Option<u16>,
+    /// Skip the Plex, Audiobookshelf, and Immich API listeners and Plex GDM
+    /// discovery. Only the Harbinger web UI is served.
+    #[arg(long)]
+    no_api: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -449,6 +461,7 @@ pub(crate) struct AppState {
     pub(crate) plex_scrobbled_sessions: Arc<Mutex<HashSet<String>>>,
     pub(crate) plex_webhook_delivery_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) metrics: metrics::Metrics,
+    pub(crate) updates: Arc<update::UpdateManager>,
 
     pub(crate) plex_tls: PlexTls,
 }
@@ -1233,6 +1246,13 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let _ = LOG_FILTER.set(handle);
     install_panic_hook();
+    // The Windows upgrade path starts the replacement while this process still
+    // owns the listeners. Wait for the old process to exit before binding.
+    #[cfg(not(unix))]
+    if std::env::var_os("HARBINGER_RESTARTING").is_some() {
+        std::env::remove_var("HARBINGER_RESTARTING");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
     if let Ok(build_date) = std::env::var("IMAGE_BUILD_DATE") {
         if build_date != "unknown" {
             info!(image_build_date = %build_date, "image build date");
@@ -1279,6 +1299,11 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     if let Some(bind) = args.bind {
         config.bind = bind.to_string();
     }
+    // `--port` is Harbinger's own web UI port, not the Plex API port, and
+    // `--no-api` turns the compatibility listeners off entirely. Both are
+    // process-local overrides: they are never written back to config.toml.
+    let web_port = args.port.unwrap_or(WEB_UI_PORT);
+    let no_api = args.no_api;
     let (db, machine_identifier) = open_database(&config_path)?;
     apply_stored_settings(&db, &mut config);
     if let Some(level) = explicit_setting_from_db(&db, "log_level") {
@@ -1346,9 +1371,16 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         plex_scrobbled_sessions: Arc::new(Mutex::new(HashSet::new())),
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: metrics::Metrics::new(),
+        updates: update::UpdateManager::new(),
 
         plex_tls,
     };
+    // Sweep a half-written download from an upgrade that was interrupted
+    // before `exec`, then start the release checker. The check is a suggestion
+    // only; nothing downloads until an operator approves it.
+    update::cleanup_stale_staging();
+    let update_state = state.clone();
+    let update_check_task = tokio::spawn(update::run_checker(update_state));
     let scan_state = state.clone();
     let inventory_scan_task = tokio::spawn(library_scan_scheduler(scan_state));
     // Prewarm the book and audiobook catalogs in the background so the first
@@ -1384,7 +1416,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let server_tls = state.plex_tls.clone();
     let publication_state = state.clone();
     let startup_server_name = server_name.clone();
-    let publication_task = tokio::spawn(async move {
+    let publication_task = (!no_api).then(|| tokio::spawn(async move {
         let saved_registration = publication_state
             .db
             .lock()
@@ -1435,7 +1467,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
                 }
             }
         }
-    });
+    }));
     let has_audiobooks = state.config.lock().is_ok_and(|config| {
         config
             .libraries
@@ -1464,62 +1496,109 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let web_app = build_web_listener_app(state.clone());
     let abs_app = crate::audiobookshelf::router(state.clone());
     let immich_app = crate::immich::router(state.clone());
-    let listener = tokio::net::TcpListener::bind(config.bind.parse::<SocketAddr>()?).await?;
-    let address = listener.local_addr()?;
-    let web_address = SocketAddr::new(address.ip(), WEB_UI_PORT);
+    let bind_address = config.bind.parse::<SocketAddr>()?;
+    // `--no-api` serves only the Harbinger web UI: no Plex, Audiobookshelf,
+    // or Immich listener, so none of their ports are occupied.
+    let plex_listener = if no_api {
+        None
+    } else {
+        Some(tokio::net::TcpListener::bind(bind_address).await?)
+    };
+    let plex_address = match &plex_listener {
+        Some(listener) => Some(listener.local_addr()?),
+        None => None,
+    };
+    let bind_ip = plex_address.map_or(bind_address.ip(), |address| address.ip());
+    let web_address = SocketAddr::new(bind_ip, web_port);
     let web_listener = tokio::net::TcpListener::bind(web_address).await?;
-    let abs_address = SocketAddr::new(address.ip(), ABS_PORT);
-    let abs_listener = match tokio::net::TcpListener::bind(abs_address).await {
-        Ok(listener) => Some(listener),
-        Err(error) => {
-            warn!(%error, address = %abs_address, "could not bind Audiobookshelf compatibility listener");
-            None
+    let web_address = web_listener.local_addr()?;
+    let abs_address = SocketAddr::new(bind_ip, ABS_PORT);
+    let abs_listener = if no_api {
+        None
+    } else {
+        match tokio::net::TcpListener::bind(abs_address).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                warn!(%error, address = %abs_address, "could not bind Audiobookshelf compatibility listener");
+                None
+            }
         }
     };
-    let immich_address = SocketAddr::new(address.ip(), IMMICH_PORT);
-    let immich_listener = match tokio::net::TcpListener::bind(immich_address).await {
-        Ok(listener) => Some(listener),
-        Err(error) => {
-            warn!(%error, address = %immich_address, "could not bind Immich compatibility listener");
-            None
+    let immich_address = SocketAddr::new(bind_ip, IMMICH_PORT);
+    let immich_listener = if no_api {
+        None
+    } else {
+        match tokio::net::TcpListener::bind(immich_address).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                warn!(%error, address = %immich_address, "could not bind Immich compatibility listener");
+                None
+            }
         }
     };
     info!(
         elapsed_ms = startup_started.elapsed().as_millis(),
         "startup listeners are ready"
     );
-    let gdm_task = tokio::spawn(run_gdm_responder(
-        gdm_machine_identifier,
-        address.port(),
-        state.server_name.clone(),
-    ));
-    let host = if address.ip().is_unspecified() {
+    let gdm_task = plex_address.map(|address| {
+        tokio::spawn(run_gdm_responder(
+            gdm_machine_identifier,
+            address.port(),
+            state.server_name.clone(),
+        ))
+    });
+    let host = if web_address.ip().is_unspecified() {
         "127.0.0.1".to_owned()
     } else {
-        format!("{}", address.ip())
+        format!("{}", web_address.ip())
     };
+    let mut banner = String::new();
+    if let Some(address) = plex_address {
+        banner.push_str(&format!(
+            "harbinger Plex API: http://{host}:{}/\n",
+            address.port()
+        ));
+    }
+    banner.push_str(&format!(
+        "Harbinger web UI: http://{host}:{}/\n",
+        web_address.port()
+    ));
+    if no_api {
+        banner.push_str("(Plex, Audiobookshelf, and Immich APIs are disabled by --no-api)\n");
+    } else {
+        banner.push_str(&format!(
+            "Harbinger Audiobookshelf API: http://{host}:{}/\n",
+            abs_address.port()
+        ));
+        banner.push_str(&format!(
+            "Harbinger Immich API: http://{host}:{}/\n",
+            immich_address.port()
+        ));
+    }
     print!("\n");
     print_startup_banner();
-    println!(
-        "harbinger Plex API: http://{}:{}/\nHarbinger web UI: http://{}:{}/\nHarbinger Audiobookshelf API: http://{}:{}/\nHarbinger Immich API: http://{}:{}/\n",
-        host,
-        address.port(),
-        host,
-        web_address.port(),
-        host,
-        abs_address.port(),
-        host,
-        immich_address.port()
-    );
+    println!("{banner}");
     #[cfg(unix)]
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let (web_shutdown_tx, web_shutdown_rx) = tokio::sync::oneshot::channel();
     let (abs_shutdown_tx, abs_shutdown_rx) = tokio::sync::oneshot::channel();
     let (immich_shutdown_tx, immich_shutdown_rx) = tokio::sync::oneshot::channel();
-    let plex_server = server_tls.serve_until(listener, plex_app, async move {
-        let _ = shutdown_rx.await;
-    });
+    let plex_server = async move {
+        match plex_listener {
+            Some(listener) => {
+                server_tls
+                    .serve_until(listener, plex_app, async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+            }
+            None => {
+                let _ = shutdown_rx.await;
+                Ok(())
+            }
+        }
+    };
     let web_server = async move {
         axum::serve(
             web_listener,
@@ -1542,7 +1621,12 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
                 })
                 .await
             }
-            None => Ok(()),
+            // A disabled surface must not look like a finished server: it
+            // waits for shutdown so `select!` keeps serving the web UI.
+            None => {
+                let _ = abs_shutdown_rx.await;
+                Ok(())
+            }
         }
     };
     let immich_server = async move {
@@ -1557,29 +1641,43 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
                 })
                 .await
             }
-            None => Ok(()),
+            None => {
+                let _ = immich_shutdown_rx.await;
+                Ok(())
+            }
         }
     };
     tokio::pin!(plex_server);
     tokio::pin!(web_server);
     tokio::pin!(abs_server);
     tokio::pin!(immich_server);
+    // `select!` drops the loser futures without completing them, but the
+    // winner is finished. Remember which one so the drain below never polls a
+    // completed future (`async fn resumed after completion`).
+    let mut plex_finished = false;
+    let mut web_finished = false;
+    let mut abs_finished = false;
+    let mut immich_finished = false;
     #[cfg(unix)]
     let outcome = tokio::select! {
         result = &mut plex_server => {
             result?;
+            plex_finished = true;
             RunOutcome::Shutdown
         }
         result = &mut web_server => {
             result?;
+            web_finished = true;
             RunOutcome::Shutdown
         }
         result = &mut abs_server => {
             result?;
+            abs_finished = true;
             RunOutcome::Shutdown
         }
         result = &mut immich_server => {
             result?;
+            immich_finished = true;
             RunOutcome::Shutdown
         }
         _ = hangup.recv() => {
@@ -1595,18 +1693,22 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let outcome = tokio::select! {
         result = &mut plex_server => {
             result?;
+            plex_finished = true;
             RunOutcome::Shutdown
         }
         result = &mut web_server => {
             result?;
+            web_finished = true;
             RunOutcome::Shutdown
         }
         result = &mut abs_server => {
             result?;
+            abs_finished = true;
             RunOutcome::Shutdown
         }
         result = &mut immich_server => {
             result?;
+            immich_finished = true;
             RunOutcome::Shutdown
         }
         _ = tokio::signal::ctrl_c() => {
@@ -1618,28 +1720,56 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let _ = web_shutdown_tx.send(());
     let _ = abs_shutdown_tx.send(());
     let _ = immich_shutdown_tx.send(());
-    let plex_drain = tokio::time::timeout(Duration::from_secs(5), &mut plex_server);
-    let web_drain = tokio::time::timeout(Duration::from_secs(5), &mut web_server);
-    let abs_drain = tokio::time::timeout(Duration::from_secs(5), &mut abs_server);
-    let immich_drain = tokio::time::timeout(Duration::from_secs(5), &mut immich_server);
-    let (plex_result, web_result, abs_result, immich_result) =
-        tokio::join!(plex_drain, web_drain, abs_drain, immich_drain);
+    let (plex_result, web_result, abs_result, immich_result) = tokio::join!(
+        drain_server(plex_finished, &mut plex_server),
+        drain_server(web_finished, &mut web_server),
+        drain_server(abs_finished, &mut abs_server),
+        drain_server(immich_finished, &mut immich_server),
+    );
     if plex_result.is_err() || web_result.is_err() || abs_result.is_err() || immich_result.is_err()
     {
         warn!("timed out waiting for active connections to close during shutdown");
     }
-    gdm_task.abort();
-    publication_task.abort();
+    if let Some(task) = gdm_task {
+        task.abort();
+    }
+    if let Some(task) = publication_task {
+        task.abort();
+    }
     inventory_scan_task.abort();
     catalog_prewarm_task.abort();
     metrics_task.abort();
     stall_watchdog_task.abort();
     remux_cleanup_task.abort();
+    update_check_task.abort();
     Ok(outcome)
 }
 
+/// Wait up to five seconds for a listener to finish its graceful shutdown.
+/// A future that `select!` already completed is not polled again; resuming a
+/// completed `async fn` panics.
+async fn drain_server<S>(finished: bool, server: S) -> std::io::Result<()>
+where
+    S: std::future::Future<Output = std::io::Result<()>>,
+{
+    if finished {
+        return Ok(());
+    }
+    match tokio::time::timeout(Duration::from_secs(5), server).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+    }
+}
+
+/// Replace the running process with the executable at the current path.
+///
+/// Unix uses `execve`: the PID, environment, and controlling terminal are
+/// preserved, and there is no supervisor or child process. Windows cannot
+/// replace a running image, so the updated binary is started as a child and
+/// this process exits; the child waits briefly (`HARBINGER_RESTARTING`) for
+/// the old process to release the listener sockets before it binds.
 #[cfg(unix)]
-fn restart_process() -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn restart_process() -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::process::CommandExt;
 
     let executable = std::env::current_exe()?;
@@ -1650,8 +1780,13 @@ fn restart_process() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(not(unix))]
-fn restart_process() -> Result<(), Box<dyn std::error::Error>> {
-    Err("SIGHUP process reload is only available on Unix".into())
+pub(crate) fn restart_process() -> Result<(), Box<dyn std::error::Error>> {
+    let executable = std::env::current_exe()?;
+    Command::new(executable)
+        .args(std::env::args_os().skip(1))
+        .env("HARBINGER_RESTARTING", "1")
+        .spawn()?;
+    std::process::exit(0);
 }
 
 #[cfg(test)]

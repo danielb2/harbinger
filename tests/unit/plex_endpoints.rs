@@ -208,6 +208,7 @@ fn fixture() -> Fixture {
         plex_scrobbled_sessions: Arc::new(Mutex::new(HashSet::new())),
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: super::metrics::Metrics::new(),
+        updates: crate::harbinger::update::UpdateManager::new(),
 
         plex_tls: PlexTls::load(root.join("config/certs")).unwrap(),
     };
@@ -642,6 +643,7 @@ fn tv_fixture() -> Fixture {
         plex_scrobbled_sessions: Arc::new(Mutex::new(HashSet::new())),
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: super::metrics::Metrics::new(),
+        updates: crate::harbinger::update::UpdateManager::new(),
 
         plex_tls: PlexTls::load(root.join("config/certs")).unwrap(),
     };
@@ -668,6 +670,13 @@ fn authorize_test_fixture(db: &rusqlite::Connection) {
     db.execute(
         "INSERT INTO web_sessions (token_hash, expires_at) VALUES (?1, 4102444800)",
         [&token_hash],
+    )
+    .unwrap();
+    // The first-run gate requires an account to exist before the web surface
+    // is served at all; without this row every web test would land on setup.
+    db.execute(
+        "INSERT INTO users (id, name, username, password_hash, user_type) VALUES ('admin', 'Administrator', 'admin', 'test-hash', 'admin')",
+        [],
     )
     .unwrap();
 }
@@ -947,12 +956,12 @@ async fn web_pages_reference_the_favicon() {
 async fn first_run_creates_admin_and_starts_an_authenticated_session() {
     let fixture = fixture();
     let app = build_app(fixture.state.clone());
-    fixture
-        .db
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM web_admin", [])
-        .unwrap();
+    {
+        let db = fixture.db.lock().unwrap();
+        db.execute("DELETE FROM web_sessions", []).unwrap();
+        db.execute("DELETE FROM users", []).unwrap();
+        db.execute("DELETE FROM web_admin", []).unwrap();
+    }
     let setup = send(&app, Method::GET, "/auth", Body::empty()).await;
     assert_eq!(setup.status(), StatusCode::OK);
     let created = send_form(
@@ -13462,14 +13471,6 @@ async fn settings_users_edits_accounts_and_resets_passwords() {
 #[tokio::test]
 async fn settings_users_keeps_at_least_one_active_administrator() {
     let fixture = fixture();
-    {
-        let db = fixture.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO users (id, name, username, password_hash, user_type) VALUES ('admin', 'Administrator', 'admin', 'test-hash', 'admin')",
-            [],
-        )
-        .unwrap();
-    }
     let response = send_form(
         &fixture.app,
         Method::POST,
@@ -13497,14 +13498,6 @@ async fn settings_users_keeps_at_least_one_active_administrator() {
 #[tokio::test]
 async fn settings_user_password_change_syncs_the_web_sign_in() {
     let fixture = fixture();
-    {
-        let db = fixture.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO users (id, name, username, password_hash, user_type) VALUES ('admin', 'Administrator', 'admin', 'test-hash', 'admin')",
-            [],
-        )
-        .unwrap();
-    }
     let response = send_form(
         &fixture.app,
         Method::POST,
@@ -22571,4 +22564,78 @@ fn the_folder_card_json_offers_the_preview_cover() {
         json["previewCover"],
         serde_json::json!(format!("/api/artwork/media/{mid}/cover"))
     );
+}
+
+#[tokio::test]
+async fn web_update_status_reports_the_running_build() {
+    let fixture = fixture();
+    let response = send(&fixture.app, Method::GET, "/api/web/update", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["currentVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json["available"], serde_json::json!(false));
+    // Unit tests run debug builds, which never self-upgrade.
+    assert_eq!(json["canSelfUpgrade"], serde_json::json!(false));
+    assert!(json["selfUpgradeReason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("Development builds")));
+}
+
+#[tokio::test]
+async fn web_update_install_refuses_without_an_available_release() {
+    let fixture = fixture();
+    let response = send(
+        &fixture.app,
+        Method::POST,
+        "/api/web/update/install",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(json["error"].as_str().is_some(), "{json}");
+}
+
+#[test]
+fn cli_flags_set_the_web_port_and_disable_the_compatibility_apis() {
+    use clap::Parser as _;
+    let args = super::Args::try_parse_from(["harbinger", "--no-api", "--port", "1234"])
+        .expect("the flags parse");
+    assert!(args.no_api);
+    assert_eq!(args.port, Some(1234));
+    let defaults = super::Args::try_parse_from(["harbinger"]).expect("no flags parse");
+    assert!(!defaults.no_api);
+    assert_eq!(defaults.port, None);
+}
+
+#[tokio::test]
+async fn a_fresh_database_requires_setup_instead_of_looking_signed_in() {
+    let fixture = fixture();
+    {
+        let db = fixture.db.lock().unwrap();
+        db.execute("DELETE FROM web_sessions", []).unwrap();
+        db.execute("DELETE FROM users", []).unwrap();
+        db.execute("DELETE FROM web_admin", []).unwrap();
+    }
+    // Bypass the fixture's injected cookie so this is a stale session token
+    // from another instance on the same host (cookies are not port-scoped).
+    let app = build_app(fixture.state.clone());
+    let request = |uri: &str| {
+        Request::builder()
+            .uri(uri)
+            .header(header::COOKIE, "harbinger_session=stale-from-another-instance")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = app.clone().oneshot(request("/")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/auth");
+    let response = app.clone().oneshot(request("/api/web/shell")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = app.oneshot(request("/auth")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(body.contains("Create administrator login"), "{body}");
 }

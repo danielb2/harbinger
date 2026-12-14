@@ -102,6 +102,7 @@ fn fixture() -> Fixture {
         plex_scrobbled_sessions: Arc::new(Mutex::new(HashSet::new())),
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: metrics::Metrics::new(),
+        updates: crate::harbinger::update::UpdateManager::new(),
         plex_tls: PlexTls::load(root.join("config/certs")).unwrap(),
     };
     Fixture { state, root }
@@ -364,13 +365,59 @@ async fn mcp_handshake_lists_tools_and_audits_the_call() {
         .iter()
         .filter_map(|tool| tool.get("name").and_then(Value::as_str))
         .collect();
-    assert_eq!(names.len(), 10, "{names:?}");
+    assert_eq!(names.len(), 12, "{names:?}");
     assert!(names.contains(&"server_status"), "{names:?}");
     assert!(names.contains(&"server_logs"), "{names:?}");
     assert!(names.contains(&"scan_library"), "{names:?}");
     assert!(names.contains(&"update_item"), "{names:?}");
     assert!(names.contains(&"generate_bilingual_subtitle"), "{names:?}");
     assert!(names.contains(&"bilingual_subtitle_status"), "{names:?}");
+    assert!(names.contains(&"check_for_updates"), "{names:?}");
+    assert!(names.contains(&"install_update"), "{names:?}");
+}
+
+#[tokio::test]
+async fn installing_an_update_needs_operator_approval() {
+    let fixture = fixture();
+    // Pretend a check found a newer release; nothing here contacts GitHub.
+    fixture
+        .state
+        .updates
+        .seed_for_test("999.0.0", "http://127.0.0.1:1/harbinger");
+    let (token, _) =
+        auth::create_token(&fixture.state, "updater", McpScope::Admin, "admin").unwrap();
+    let app = crate::mcp::router(fixture.state.clone());
+
+    // A read token never reaches the approval step.
+    let (read_token, _) =
+        auth::create_token(&fixture.state, "viewer", McpScope::Read, "admin").unwrap();
+    let text = call_tool(app.clone(), &read_token, "install_update", json!({})).await;
+    assert!(text.contains("scope"), "{text}");
+
+    let text = call_tool(app.clone(), &token, "check_for_updates", json!({})).await;
+    assert!(text.contains("999.0.0"), "{text}");
+
+    // Without a token the tool only asks the operator for approval.
+    let text = call_tool(app.clone(), &token, "install_update", json!({})).await;
+    assert!(text.contains("Confirmation required"), "{text}");
+    let pending = auth::list_confirmations(&fixture.state).unwrap();
+    let confirmation = pending
+        .iter()
+        .find(|confirmation| confirmation.tool == "install_update")
+        .expect("the tool should have recorded a confirmation request");
+    auth::decide_confirmation(&fixture.state, &confirmation.id, true).unwrap();
+
+    // The approved token gets past the gate. This is a debug build, so the
+    // installer refuses before touching the binary: the confirmation was
+    // consumed and the dev-build guard is what rejected the call.
+    let text = call_tool(
+        app,
+        &token,
+        "install_update",
+        json!({ "confirm_token": confirmation.id }),
+    )
+    .await;
+    assert!(text.contains("Development builds do not self-upgrade"), "{text}");
 }
 
 #[tokio::test]
