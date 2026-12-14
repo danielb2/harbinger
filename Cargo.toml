@@ -55,7 +55,7 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 unpdf = { version = "0.51", default-features = false, features = ["fast-parse", "refine"] }
 quick-xml = "0.42"
 ebook-rs = { version = "=0.20.0", default-features = false, features = ["pdf"] }
-kindling-mobi = "=0.45.6"
+kindling-mobi = "=0.46.3"
 mobi = "0.8.0"
 imagesize = "0.15"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
