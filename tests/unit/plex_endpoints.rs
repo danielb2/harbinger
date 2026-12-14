@@ -17262,6 +17262,10 @@ async fn web_styles_css_is_served_as_css() {
     .unwrap();
     assert!(body.contains(".media-card"), "styles.css lost the card styles");
     assert!(body.contains(".global-topbar"), "styles.css lost the topbar styles");
+    // Photo detail styles moved out of the server-only universal CSS (which
+    // the SPA collector now skips); the swapped photo view still needs them.
+    assert!(body.contains(".photo-exif"), "styles.css lost the photo EXIF styles");
+    assert!(body.contains(".photo-map"), "styles.css lost the photo map styles");
 }
 
 #[tokio::test]

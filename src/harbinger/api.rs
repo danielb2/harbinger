@@ -259,40 +259,6 @@ input[type="range"].volume-slider::-webkit-slider-thumb { -webkit-appearance: no
 .up-next-title { display: -webkit-box; overflow: hidden; color: var(--hb-text); font-size: 12.5px; font-weight: 600; line-height: 1.3; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .up-next-sub { color: var(--hb-text-secondary); font-size: 11px; }
 
-/* Photo detail view (images library): large image, EXIF facts, location map. */
-.photo-view { display: flex; flex-direction: column; gap: 18px; width: 100%; max-width: 1100px; margin: 0 auto; grid-column: 1 / -1; }
-/* The header carries only the title and the chips row — no back link, no
-   action row: the page shell's sidebar and the browser's own back button
-   handle navigation, and the photo starts as high on the page as possible. */
-.photo-view-header { min-width: 0; }
-.photo-view-heading h1 { margin: 0; color: var(--hb-text); font-size: 20px; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; }
-/* The file-information control lives in the chips row as a bare icon, sized
-   to the chips beside it. */
-.photo-info-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 21px; height: 21px; padding: 0; border: 1px solid var(--hb-border); border-radius: 5px; color: var(--hb-text-secondary); background: var(--hb-bg-elevated); cursor: pointer; }
-.photo-info-icon-btn:hover { border-color: var(--hb-border-strong); color: var(--hb-text); background: var(--hb-bg-hover); }
-.photo-view-stage { display: grid; place-items: center; width: 100%; margin: 0; padding: 12px; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: radial-gradient(ellipse at 50% 0%, rgba(37, 99, 235, .1), transparent 60%), #0a0d14; }
-.photo-view-stage img { display: block; max-width: 100%; max-height: 72vh; object-fit: contain; border-radius: 4px; box-shadow: 0 18px 44px rgba(0, 0, 0, .5); }
-/* `f` toggles true fullscreen on the stage: a black edge-to-edge surface with
-   the image as large as the viewport allows. */
-.photo-view-stage:fullscreen { border: 0; border-radius: 0; padding: 0; background: #000; }
-.photo-view-stage:fullscreen img { max-height: 100vh; border-radius: 0; box-shadow: none; }
-.photo-view-details { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
-.photo-exif { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 0; padding: 14px 16px; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: var(--hb-bg-surface); }
-.photo-exif-row { display: grid; gap: 2px; min-width: 0; }
-.photo-exif-row dt { color: var(--hb-text-muted); font-size: 10.5px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
-.photo-exif-row dd { margin: 0; color: var(--hb-text); font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
-.photo-map { position: relative; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); overflow: hidden; background: var(--hb-bg-elevated); }
-.photo-map-title { position: absolute; top: 8px; left: 8px; z-index: 1; padding: 3px 9px; border-radius: 999px; color: var(--hb-text); background: rgba(8, 11, 18, .78); font-size: 11px; font-weight: 600; }
-.photo-map iframe { display: block; width: 100%; height: 100%; min-height: 240px; border: 0; filter: grayscale(.15) contrast(1.02); }
-@media (max-width: 820px) {
-  .photo-view-details { grid-template-columns: minmax(0, 1fr); }
-  .photo-exif { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .photo-view-stage img { max-height: 52vh; }
-}
-@media (max-width: 560px) {
-  .photo-exif { grid-template-columns: 1fr; }
-}
-
 .dialog-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--hb-border); }
 .dialog-title { margin: 0; font-size: 14px; font-weight: 700; }
 .dialog-body { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; color: #cbd5e1; font-size: 12.5px; }
