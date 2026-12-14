@@ -3888,8 +3888,21 @@ async fn web_library_book_folder_renders_audiobook_player() {
     assert!(body.contains(".sidebar-collapsed .sidebar-brand { font-size: 1.25rem; }"));
     assert!(body.contains(".sidebar-nav { display: flex; flex-wrap: wrap;"));
     assert!(body.contains(
-        ".sidebar-chevron { margin-left: auto; color: #7f8ea3; transform: rotate(-90deg);"
+        ".sidebar-chevron { margin-left: auto; color: #7f8ea3; transition: transform .15s ease; }"
     ));
+    assert!(body.contains(
+        ".sidebar-settings-group[open] > summary .sidebar-chevron { transform: rotate(90deg); }"
+    ));
+    // The server-rendered sidebar uses the same right-pointing chevron as the
+    // SPA shell, so a collapsed settings group points right, never up. The
+    // icon needs an explicit size or an unsized inline SVG collapses to 0x0.
+    assert!(body.contains("M9 6l6 6-6 6"));
+    assert!(body.contains(r#"id="sidebar-settings-chevron" aria-hidden="true"><svg class="hb-icon""#));
+    assert!(body.contains(".sidebar-chevron .hb-icon { width: .9rem; height: .9rem; }"));
+    assert!(!body.contains("rotate(-90deg)"));
+    // The shell rules are marked so the SPA's stylesheet owns them and a
+    // legacy view swap cannot re-inject a second copy that overrides it.
+    assert_eq!(body.matches("<style data-shell-style>").count(), 2);
     assert!(body.contains(".sidebar-subnav { display: grid; gap: .15rem;"));
     assert!(body.contains("translateX(102%)"));
     assert!(body.contains("sidebar-mobile-toggle"));
@@ -16877,6 +16890,24 @@ async fn web_app_router_clears_reader_body_lock_on_navigation() {
     assert!(
         body.contains(r#"document.body.classList.remove("reader-mode", "reader-body");"#),
         "the not-found render must clear the reader body state"
+    );
+}
+
+#[tokio::test]
+async fn web_app_router_skips_reinjecting_the_legacy_shell_stylesheet() {
+    // Regression: item pages still arrive through the in-page HTML swap. That
+    // document carries a second copy of the shell CSS (sidebar, topbar,
+    // universal UI). Re-injecting it let the legacy copy win the cascade; the
+    // pre-fix copy rotated the right-pointing settings chevron -90deg, so the
+    // collapsed sidebar chevron pointed up. web/styles.css owns the shell, so
+    // the collector must skip data-shell-style blocks.
+    let fixture = fixture();
+    let response = send(&fixture.app, Method::GET, "/web/app.js", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(
+        body.contains(r#"if (node.hasAttribute("data-shell-style")) continue;"#),
+        "the view-style collector must skip the legacy shell CSS copy"
     );
 }
 

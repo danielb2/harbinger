@@ -171,6 +171,12 @@ const collectStyles = (parsed) => {
     ...parsed.body.querySelectorAll("style"),
   ];
   for (const node of nodes) {
+    // The legacy page carries the shell's own CSS copy (sidebar, topbar,
+    // universal UI). styles.css already owns those rules for the SPA shell;
+    // re-injecting the copy lets a stale server build override the live shell
+    // (for example rotating the right-pointing settings chevron -90deg so it
+    // points up while collapsed).
+    if (node.hasAttribute("data-shell-style")) continue;
     const key = node.tagName === "LINK" ? node.getAttribute("href") : node.textContent;
     if (!key || seen.has(key)) continue;
     seen.add(key);

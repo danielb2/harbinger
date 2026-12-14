@@ -25,8 +25,8 @@ const SIDEBAR_MOBILE_CSS: &str = r#"
 .sidebar-icon svg { display: block; width: 1rem; height: 1rem; }
 .sidebar-settings-group > summary::before { content: none; }
 .harbinger-build-info { display: none !important; }
-.sidebar-chevron { margin-left: auto; color: #7f8ea3; transform: rotate(-90deg); transition: transform .15s ease; }
-.sidebar-settings-group[open] > summary .sidebar-chevron { transform: rotate(0deg); }
+.sidebar-chevron { margin-left: auto; color: #7f8ea3; transition: transform .15s ease; }
+.sidebar-settings-group[open] > summary .sidebar-chevron { transform: rotate(90deg); }
 .sidebar-subnav { display: grid; gap: .15rem; margin: .2rem 0 .35rem 1.15rem; padding-left: .65rem; border-left: 1px solid #263244; }
 .sidebar-sublink { display: flex; align-items: center; min-height: 2rem; padding: .4rem .55rem; border-radius: .4rem; color: #94a3b8; text-decoration: none; font-size: .86rem; }
 .sidebar-sublink:hover, .sidebar-sublink.active { color: #fff; background: #17243a; }
@@ -52,6 +52,9 @@ const SIDEBAR_SIGNOUT_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0
 /// the CC0 simple-icons Discord mark (fill-based, unlike the stroke sidebar
 /// icons).
 const SIDEBAR_DISCORD_URL: &str = "https://discord.gg/mHaPetPB5";
+// One chevron convention for every shell: a right-pointing glyph that rotates
+// a quarter turn when its group opens, matching web/styles.css.
+const SIDEBAR_CHEVRON_ICON: &str = r#"<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 6l6 6-6 6"/></svg>"#;
 const SIDEBAR_DISCORD_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></svg>"#;
 const UNIVERSAL_UI_CSS: &str = r#"
 :root {
@@ -143,8 +146,9 @@ body { margin: 0; min-height: 100vh; background: var(--hb-bg-canvas); color: var
 .sidebar-settings-group { margin-top: 4px; }
 .sidebar-settings-group > summary { list-style: none; cursor: pointer; }
 .sidebar-settings-group > summary::before, .sidebar-settings-group > summary::-webkit-details-marker { content: none; display: none; }
-.sidebar-settings-group[open] > summary .sidebar-chevron { transform: rotate(0deg); }
-.sidebar-chevron { margin-left: auto; color: #7f8ea3; transform: rotate(-90deg); transition: transform .15s ease; }
+.sidebar-settings-group[open] > summary .sidebar-chevron { transform: rotate(90deg); }
+.sidebar-chevron { margin-left: auto; color: #7f8ea3; transition: transform .15s ease; }
+.sidebar-chevron .hb-icon { width: .9rem; height: .9rem; }
 .sidebar-subnav { display: grid; gap: 2px; margin: .2rem 0 .35rem 1.15rem; padding-left: .65rem; border-left: 1px solid #263244; }
 .sidebar-sublink { display: flex; align-items: center; min-height: 2rem; padding: 6px 10px; border-radius: var(--hb-radius-sm); color: var(--hb-text-secondary); font-size: 12.5px; font-weight: 500; text-decoration: none; }
 .sidebar-sublink:hover { color: var(--hb-text); background: var(--hb-bg-hover); }
@@ -321,7 +325,10 @@ dialog, #book-cover-dialog, #tv-fix-match-dialog { z-index: 200; }
 "#;
 
 pub(crate) fn universal_ui_style() -> String {
-    format!("<style>{UNIVERSAL_UI_CSS}</style>")
+    // data-shell-style: the SPA already owns these rules in web/styles.css.
+    // The SPA imports a legacy view's <main> and styles, so this duplicate
+    // shell copy must not be re-injected and override the live shell.
+    format!("<style data-shell-style>{UNIVERSAL_UI_CSS}</style>")
 }
 
 const SPA_UI_CSS: &str = r#"
@@ -7461,8 +7468,8 @@ async fn web_client(
       input, select, textarea {{ font-size: 16px; }}
       article {{ grid-column: 1 / -1; }}
     }}
-{SIDEBAR_MOBILE_CSS}
   </style>
+  <style data-shell-style>{SIDEBAR_MOBILE_CSS}</style>
   {universal_style}
 </head>
 <body>
@@ -11143,7 +11150,7 @@ fn sidebar_nav_markup(
     let commit = env!("HARBINGER_GIT_COMMIT");
     let settings_group = format!(
         r#"<details class="sidebar-settings-group"{}>
-  <summary class="sidebar-link sidebar-settings {}" id="sidebar-settings-summary" aria-label="Settings" title="Settings"><span class="sidebar-icon" id="sidebar-settings-icon">{SIDEBAR_SETTINGS_ICON}</span><span class="sidebar-settings-label" id="sidebar-settings-label">Settings</span><span class="sidebar-chevron" id="sidebar-settings-chevron" aria-hidden="true">⌄</span></summary>
+  <summary class="sidebar-link sidebar-settings {}" id="sidebar-settings-summary" aria-label="Settings" title="Settings"><span class="sidebar-icon" id="sidebar-settings-icon">{SIDEBAR_SETTINGS_ICON}</span><span class="sidebar-settings-label" id="sidebar-settings-label">Settings</span><span class="sidebar-chevron" id="sidebar-settings-chevron" aria-hidden="true">{SIDEBAR_CHEVRON_ICON}</span></summary>
   <div class="sidebar-subnav">
     <a class="sidebar-sublink{}" href="/settings">General</a>
     <a class="sidebar-sublink{}" href="/settings?tab=dashboard">Dashboard</a>
