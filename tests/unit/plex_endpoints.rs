@@ -19483,6 +19483,97 @@ async fn show_artwork_is_stored_in_the_show_object_directory() {
         );
     }
 
+    // The show page and show cards request the show-level artwork, not a
+    // representative episode's still.
+    let show_id = super::metadata_records::show_id_for(1, std::path::Path::new("Example Show"));
+    let show = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/show?id={show_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(show.status(), StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(
+        &to_bytes(show.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    let cover = payload["show"]["cover"].as_str().expect("show cover");
+    assert!(cover.contains("group=1"), "{cover}");
+    assert!(cover.contains("full=1"), "{cover}");
+    let hero = send(&fixture.app, Method::GET, cover, Body::empty()).await;
+    assert_eq!(hero.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(hero.into_body(), usize::MAX).await.unwrap().as_ref(),
+        b"poster"
+    );
+
+    // An episode's own cover stays its still even though the show poster
+    // exists; only the group-level request skips the still.
+    let episode = fixture.state.media.read().unwrap()[0].clone();
+    let episode_dir = super::config_object_dir(
+        &fixture.state,
+        &super::database_media_key(1, &episode.id),
+    );
+    std::fs::create_dir_all(&episode_dir).unwrap();
+    std::fs::write(episode_dir.join("episode.jpg"), b"episode still").unwrap();
+    let episode_mid = crate::media_store::short_id(&episode.id);
+    let still = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{episode_mid}/cover"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(still.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(still.into_body(), usize::MAX).await.unwrap().as_ref(),
+        b"episode still"
+    );
+    let grouped = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{episode_mid}/cover?group=1&full=1"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(grouped.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(grouped.into_body(), usize::MAX).await.unwrap().as_ref(),
+        b"poster"
+    );
+
+    // Plex asks for the show's own rating key (and a season key), neither of
+    // which is a file rating key; both must resolve the show artwork.
+    let library = fixture.config.lock().unwrap().libraries[0].clone();
+    let snapshot = fixture.state.media.read().unwrap().clone();
+    let show_key = crate::plex::api::plex_tv_show_groups(1, &library.folders, snapshot.iter())
+        .first()
+        .expect("a show group")
+        .rating_key
+        .clone();
+    let season_key = crate::plex::api::plex_tv_season_key(&show_key, 1);
+    for key in [&show_key, &season_key] {
+        for (kind, bytes) in [
+            ("thumb", b"poster".as_slice()),
+            ("art", b"backdrop".as_slice()),
+        ] {
+            let response = send(
+                &fixture.app,
+                Method::GET,
+                &format!("/library/metadata/{key}/{kind}"),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{key} {kind}");
+            assert_eq!(
+                to_bytes(response.into_body(), usize::MAX).await.unwrap().as_ref(),
+                bytes,
+                "{key} {kind}"
+            );
+        }
+    }
+
     // A user-selected show cover also lands in the show object directory;
     // uploading it from any episode must not create an episode cover.
     let uploaded = b"\xFF\xD8\xFF\xE0uploaded show cover";
@@ -19716,7 +19807,7 @@ async fn web_show_endpoint_emits_cover_url_even_when_no_cover_exists() {
     assert_eq!(
         payload["show"]["cover"],
         format!(
-            "/api/artwork/media/{}/cover?full=1",
+            "/api/artwork/media/{}/cover?group=1&full=1",
             crate::media_store::short_id("tv-0")
         )
     );
@@ -22769,7 +22860,7 @@ fn the_folder_preview_card_uses_the_server_cover_as_its_poster() {
     let mid = crate::media_store::short_id("1-1");
     assert!(card.contains("folder-preview-video"));
     assert!(card.contains(&format!(
-        r#"poster="/api/artwork/media/{mid}/cover""#
+        r#"poster="/api/artwork/media/{mid}/cover?group=1""#
     )));
     assert!(card.contains(&format!(r#"src="/web/stream?id={mid}""#)));
 }

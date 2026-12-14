@@ -7337,7 +7337,7 @@ fn media_has_season_directory(root: &std::path::Path, media: &std::path::Path) -
         .any(|name| parse_tv_season_directory(name).is_some())
 }
 
-fn tv_season_number(root: &PathBuf, media_path: &std::path::Path) -> Option<u32> {
+pub(crate) fn tv_season_number(root: &PathBuf, media_path: &std::path::Path) -> Option<u32> {
     tv_episode_info(root, media_path)
         .map(|episode| episode.season)
         .or_else(|| {
@@ -7351,7 +7351,7 @@ fn tv_season_number(root: &PathBuf, media_path: &std::path::Path) -> Option<u32>
         .or(Some(1))
 }
 
-fn tv_season_directory(
+pub(crate) fn tv_season_directory(
     show_directory: &std::path::Path,
     season: u32,
     episode_path: &std::path::Path,

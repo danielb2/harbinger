@@ -5215,7 +5215,11 @@ pub(crate) async fn library_artwork(
         };
         // The item id resolves the same group sidecar through
         // /api/artwork/media/<mid>/<kind> (@rules.harbinger.media_artwork_ids).
-        covers.push(media_cover_url(&media.id));
+        covers.push(if library.kind == "tv" {
+            group_artwork_url(&media.id, "cover")
+        } else {
+            media_cover_url(&media.id)
+        });
         let _ = cover_path;
     }
     Some(covers)
@@ -5908,7 +5912,7 @@ async fn web_client(
             // background generate) instead of silently suppressing the
             // request, so a reload lands on the artwork once it exists.
             representative_media_id(&media_index, &show_metadata_directory)
-                .map(|id| item_cover_full_url(&id))
+                .map(|id| group_cover_full_url(&id))
         } else if tv_season_view {
             let season = query
                 .season
@@ -9504,6 +9508,10 @@ pub(crate) struct ArtworkQuery {
     /// instead of the small grid AVIF
     /// (@rules.harbinger.grid_artwork_small_avif).
     full: Option<String>,
+    /// Present on folder-level artwork: a TV show's poster/backdrop comes
+    /// from the show's own object directory, never from a representative
+    /// episode's still or season poster.
+    group: Option<String>,
 }
 
 /// Old artwork URL → canonical `/api/artwork/...` URL, preserving the query
@@ -9548,6 +9556,7 @@ pub(crate) async fn web_media_artwork(
 ) -> Response {
     let versioned = query.version.is_some();
     let full = query.full.is_some();
+    let group = query.group.is_some();
     // The photo kind serves the image itself (original or a large generated
     // JPEG), not stored artwork, so it resolves before the filename switch.
     if kind == "photo" {
@@ -9579,6 +9588,7 @@ pub(crate) async fn web_media_artwork(
             // (@rules.harbinger.grid_artwork_small_avif). An opened item's
             // own cover asks for the full size (`?full=1`).
             filename == "cover.jpg" && !full,
+            group,
         )
         .await;
     }
@@ -10597,6 +10607,24 @@ pub(crate) fn item_cover_full_url(id: &str) -> String {
 
 pub(crate) fn item_cover_full_url_with_version(id: &str, version: Option<i64>) -> String {
     with_full_query(&item_artwork_url_with_version(id, "cover", version))
+}
+
+/// Folder-level artwork for a TV show, still addressed by a media id in the
+/// group so the item-id URL contract holds. `group=1` makes the artwork
+/// resolver skip the representative episode's still and season poster and
+/// read the show's own object directory instead.
+pub(crate) fn group_artwork_url(id: &str, kind: &str) -> String {
+    let url = item_artwork_url(id, kind);
+    if url.contains('?') {
+        format!("{url}&group=1")
+    } else {
+        format!("{url}?group=1")
+    }
+}
+
+/// The opened show's hero poster: full-size, from the show object directory.
+pub(crate) fn group_cover_full_url(id: &str) -> String {
+    with_full_query(&group_artwork_url(id, "cover"))
 }
 
 /// Add `full=1` to an artwork URL, keeping any existing query string.
@@ -13365,7 +13393,7 @@ pub(crate) fn folder_card_with_badge(
         format!(
             r#"<video class="folder-preview-video" muted playsinline preload="auto" src="{}" poster="{}" aria-label="Preview of {}"></video>"#,
             html(&web_stream_url(id)),
-            html(&item_artwork_url(id, "cover")),
+            html(&group_artwork_url(id, "cover")),
             html(name)
         )
     })
@@ -13376,7 +13404,7 @@ pub(crate) fn folder_card_with_badge(
         .map(|id| {
             format!(
                 r#"<img class="folder-cover" src="{}" alt="Cover for {}">"#,
-                item_artwork_url(id, "cover"),
+                group_artwork_url(id, "cover"),
                 html(name)
             )
         })
@@ -13390,7 +13418,7 @@ pub(crate) fn folder_card_with_badge(
         .map(|id| {
             format!(
                 r#" style="background-image: linear-gradient(90deg, rgba(17,24,39,.45), rgba(17,24,39,.8)), url('{}')""#,
-                item_artwork_url(id, "banner")
+                group_artwork_url(id, "banner")
             )
         })
         .unwrap_or_default();
@@ -15218,7 +15246,9 @@ fn show_card_json(
         "title": show.title,
         "subtitle": season_label,
         "details": null,
-        "cover": media_cover_url(&representative.id),
+        // A TV show's card is the show's poster, not the representative
+        // episode's still.
+        "cover": group_artwork_url(&representative.id, "cover"),
         "progress": progress,
         "watched": unwatched == 0 && !show.episodes.is_empty(),
         "unwatched": unwatched,
@@ -15273,8 +15303,8 @@ pub(crate) fn folder_card_json(
         "previewCover": preview_id.map(|id| item_artwork_url(id, "cover")),
         // Folder artwork is addressed by a media id in the folder
         // (@rules.harbinger.media_artwork_ids).
-        "cover": cover_id.map(|id| item_artwork_url(id, "cover")),
-        "banner": banner_id.map(|id| item_artwork_url(id, "banner")),
+        "cover": cover_id.map(|id| group_artwork_url(id, "cover")),
+        "banner": banner_id.map(|id| group_artwork_url(id, "banner")),
     })
 }
 
@@ -16227,10 +16257,11 @@ pub(crate) async fn api_web_show(
     // reload lands on the artwork once it exists. The client falls back to
     // the placeholder when the URL answers 404.
     let show_cover = representative_media_id(&media_index, &show_directory)
-        // The opened show's hero poster is full-size; grid show cards keep
-        // the small thumbnail
+        // The opened show's hero poster is full-size and comes from the
+        // show's own object directory, never from the representative
+        // episode's still; grid show cards keep the small thumbnail
         // (@rules.harbinger.grid_artwork_small_avif).
-        .map(|id| item_cover_full_url(&id));
+        .map(|id| group_cover_full_url(&id));
 
     // Intro/credits marker coverage for the whole series in one bounded query
     // (the "Series files" dialog), never one query per episode.

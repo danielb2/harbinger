@@ -6871,6 +6871,10 @@ pub(crate) fn plex_tv_show_json(
         .unwrap_or(&show.title);
     item["ratingKey"] = serde_json::json!(show.rating_key);
     item["key"] = serde_json::json!(format!("/library/metadata/{}/children", show.rating_key));
+    // The show's poster and backdrop are the show's own artwork, resolved
+    // from the show object directory, never the representative episode's.
+    item["thumb"] = serde_json::json!(format!("/library/metadata/{}/thumb", show.rating_key));
+    item["art"] = serde_json::json!(format!("/library/metadata/{}/art", show.rating_key));
     item["type"] = serde_json::json!("show");
     item["title"] = serde_json::json!(title);
     item["titleSort"] = serde_json::json!(title.to_lowercase());
@@ -7029,6 +7033,8 @@ pub(crate) fn plex_tv_season_json(
     };
     item["ratingKey"] = serde_json::json!(season_key);
     item["key"] = serde_json::json!(format!("/library/metadata/{season_key}/children"));
+    item["thumb"] = serde_json::json!(format!("/library/metadata/{season_key}/thumb"));
+    item["art"] = serde_json::json!(format!("/library/metadata/{season_key}/art"));
     item["guid"] = serde_json::json!(plex_metadata_guid("season", &season_key));
     item["parentGuid"] = serde_json::json!(plex_tv_show_guid(show, metadata));
     item["type"] = serde_json::json!("season");
@@ -7078,13 +7084,12 @@ pub(crate) fn plex_tv_episode_parents(
     item["parentType"] = serde_json::json!("season");
     item["parentIndex"] = serde_json::json!(season);
     item["index"] = serde_json::json!(episode);
-    if let Some(representative) = show.episodes.first() {
-        let representative_key = plex_rating_key(representative);
-        item["grandparentThumb"] =
-            serde_json::json!(format!("/library/metadata/{representative_key}/thumb"));
-        item["grandparentArt"] =
-            serde_json::json!(format!("/library/metadata/{representative_key}/art"));
-    }
+    // The grandparent is the show: its thumb and art are the show's own
+    // artwork, not the first episode's still.
+    item["grandparentThumb"] =
+        serde_json::json!(format!("/library/metadata/{}/thumb", show.rating_key));
+    item["grandparentArt"] =
+        serde_json::json!(format!("/library/metadata/{}/art", show.rating_key));
 }
 
 pub(crate) fn plex_library_media_container(
@@ -9427,7 +9432,96 @@ pub(crate) fn schedule_artwork_metadata_scan(state: &AppState, library_id: usize
 }
 
 pub(crate) async fn plex_artwork(state: &AppState, id: &str, filename: &str) -> Response {
-    plex_artwork_with_cache(state, id, filename, 300, false).await
+    plex_artwork_with_cache(state, id, filename, 300, false, false).await
+}
+
+/// Resolve a Plex TV show or season rating key to its stored artwork.
+///
+/// Plex clients request `/library/metadata/<show key>/thumb` and
+/// `/library/metadata/<season key>/thumb` directly; those keys are not file
+/// rating keys, so `find_media` cannot resolve them. A show's poster and
+/// backdrop live in the show's own object directory (or its `.hbgr` beside
+/// the show record), and a media-mode season poster lives beside the season
+/// directory. Without this resolution Plex Web showed a placeholder for a
+/// show whose `cover.jpg` existed on disk.
+async fn plex_tv_group_artwork(
+    state: &AppState,
+    id: &str,
+    filename: &str,
+    cache_seconds: u32,
+    prefer_thumbnail: bool,
+) -> Option<Response> {
+    if !matches!(filename, "cover.jpg" | "banner.jpg") {
+        return None;
+    }
+    let (show_key, season) = match id.split_once("-season-") {
+        Some((show_key, season)) => (show_key, Some(season.parse::<u32>().ok()?)),
+        None => (id, None),
+    };
+    let section = show_key.split_once("-show-")?.0.parse::<usize>().ok()?;
+    let library = state
+        .config
+        .lock()
+        .ok()?
+        .libraries
+        .get(section.checked_sub(1)?)?
+        .clone();
+    if library.kind != "tv" {
+        return None;
+    }
+    let media_index = media_snapshot(state);
+    let library_media = media_index
+        .iter()
+        .filter(|media| media_in_library(media, &library))
+        .collect::<Vec<_>>();
+    let show = plex_tv_show_groups(section, &library.folders, library_media.iter().copied())
+        .into_iter()
+        .find(|show| show.rating_key == show_key)?;
+    let representative = season
+        .and_then(|season| {
+            show.episodes.iter().copied().find(|media| {
+                library
+                    .folders
+                    .iter()
+                    .find(|root| media.path.starts_with(root))
+                    .and_then(|root| tv_season_number(root, &media.path))
+                    == Some(season)
+            })
+        })
+        .or_else(|| show.episodes.first().copied())?;
+    let root = library
+        .folders
+        .iter()
+        .find(|root| representative.path.starts_with(root))?;
+    let group_path = metadata_group_path(root, &representative.path, "tv");
+    let show_directory = if group_path.is_file() {
+        group_path.parent().unwrap_or(root).to_path_buf()
+    } else {
+        group_path
+    };
+    // Media-mode season poster; config mode stores no season image and falls
+    // back to the show poster.
+    if let (Some(season), false) = (
+        season,
+        crate::harbinger::metadata_records::config_mode(state),
+    ) {
+        let season_directory = tv_season_directory(&show_directory, season, &representative.path);
+        let path = season_directory.join(".hbgr").join(filename);
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            return Some(image_response("image/jpeg", bytes, cache_seconds));
+        }
+    }
+    Some(
+        Box::pin(plex_artwork_with_cache(
+            state,
+            &representative.id,
+            filename,
+            cache_seconds,
+            prefer_thumbnail,
+            true,
+        ))
+        .await,
+    )
 }
 
 /// Artwork with an explicit cache lifetime. The web surface asks for
@@ -9446,7 +9540,13 @@ pub(crate) async fn plex_artwork_with_cache(
     filename: &str,
     cache_seconds: u32,
     prefer_thumbnail: bool,
+    group_artwork: bool,
 ) -> Response {
+    if let Some(response) =
+        plex_tv_group_artwork(state, id, filename, cache_seconds, prefer_thumbnail).await
+    {
+        return response;
+    }
     let Some(media) = find_media(state, id) else {
         info!(
             media_id = id,
@@ -9488,8 +9588,9 @@ pub(crate) async fn plex_artwork_with_cache(
     // A TV episode's own TMDB still outranks the season/show poster: Plex
     // clients draw one card per episode and expect a different image for each
     // (rules/subtitles style shared resolution: the web surface reads the same
-    // file through tv_episode_artwork_path).
-    if filename == "cover.jpg" && library.kind == "tv" {
+    // file through tv_episode_artwork_path). A folder-level request
+    // (`group_artwork`) asks for the show's own poster instead.
+    if !group_artwork && filename == "cover.jpg" && library.kind == "tv" {
         if let Some(still) = crate::harbinger::tv_episode_artwork_path(
             state,
             library_id,
@@ -9534,7 +9635,11 @@ pub(crate) async fn plex_artwork_with_cache(
         group_path.as_path()
     };
     let season_directory = media.path.parent().unwrap_or(root);
-    let media_artwork = if library.kind == "tv" && filename == "cover.jpg" {
+    let media_artwork = if group_artwork && library.kind == "tv" {
+        // Folder-level show art: only the show directory's own poster and
+        // backdrop, not the representative episode's season poster.
+        vec![group_directory.join(".hbgr").join(filename)]
+    } else if library.kind == "tv" && filename == "cover.jpg" {
         vec![
             season_directory.join(".hbgr").join(filename),
             group_directory.join(".hbgr").join(filename),

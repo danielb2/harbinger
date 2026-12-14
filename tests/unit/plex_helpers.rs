@@ -1189,10 +1189,22 @@ fn plex_tv_library_groups_episode_files_under_show_and_season_items() {
         format!("com.plexapp.plugins.library://show/{}", show.rating_key)
     );
     assert!(show_item.get("Media").is_none());
+    assert_eq!(
+        show_item["thumb"],
+        format!("/library/metadata/{}/thumb", show.rating_key)
+    );
+    assert_eq!(
+        show_item["art"],
+        format!("/library/metadata/{}/art", show.rating_key)
+    );
 
     let season_item = plex_tv_season_json(&show, 1, 3, &library, &metadata, 2);
     assert_eq!(season_item["type"], "season");
     assert_eq!(season_item["parentRatingKey"], show.rating_key);
+    assert_eq!(
+        season_item["thumb"],
+        format!("/library/metadata/{}-season-1/thumb", show.rating_key)
+    );
     assert_eq!(season_item["childCount"], 2);
     assert_eq!(
         season_item["guid"],
@@ -1239,7 +1251,11 @@ fn plex_tv_library_groups_episode_files_under_show_and_season_items() {
     );
     assert_eq!(
         episode_item["grandparentThumb"],
-        format!("/library/metadata/{}/thumb", plex_rating_key(&media[0]))
+        format!("/library/metadata/{}/thumb", show.rating_key)
+    );
+    assert_eq!(
+        episode_item["grandparentArt"],
+        format!("/library/metadata/{}/art", show.rating_key)
     );
     assert_eq!(episode_item["title"], "Episode 1 · Pilot");
 }
