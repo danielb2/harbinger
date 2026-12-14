@@ -14,6 +14,7 @@ pub(crate) mod markers;
 pub(crate) mod metadata_records;
 pub(crate) mod metrics;
 mod subtitles;
+pub(crate) mod subtitle_provider;
 pub(crate) mod update;
 
 pub(crate) use api::{
@@ -252,6 +253,18 @@ pub(crate) struct Config {
     pub(crate) subtitle_language_secondary: String,
     #[serde(default = "default_true")]
     pub(crate) bilingual_subtitles_enabled: bool,
+    /// User OpenSubtitles REST API key. Overrides the bundled key for the
+    /// OpenSubtitles fallback provider; the Plex provider needs no key.
+    #[serde(default)]
+    pub(crate) subtitle_provider_api_key: Option<String>,
+    /// Opt-in background subtitle downloading after library scans
+    /// (@rules.subtitles.automatic_download). Off by default.
+    #[serde(default)]
+    pub(crate) subtitle_automatic_download: bool,
+    /// Minimum 0-100 score an automatic search result must reach to be
+    /// downloaded (@rules.subtitles.automatic_download).
+    #[serde(default = "default_subtitle_minimum_score")]
+    pub(crate) subtitle_minimum_score: u32,
     #[serde(default = "default_skip_mode")]
     pub(crate) skip_intro_mode: SkipMode,
     #[serde(default = "default_skip_mode")]
@@ -307,6 +320,10 @@ fn default_subtitle_language_primary() -> String {
 }
 fn default_subtitle_language_secondary() -> String {
     "vi".to_owned()
+}
+
+fn default_subtitle_minimum_score() -> u32 {
+    60
 }
 
 fn normalize_preferred_language(language: &str) -> Option<String> {
@@ -2990,6 +3007,16 @@ pub(crate) async fn scan_library_inventory(
                 warn!(tag = "mark", %error, mode, "marker detection failed");
             }
         });
+        // Automatic subtitle downloading runs beside marker detection, off
+        // the scan's own path (@rules.subtitles.automatic_download).
+        let subtitle_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                subtitle_provider::subtitle_automatic_pass(&subtitle_state, library_id + 1).await
+            {
+                warn!(tag = "subtitle", %error, "automatic subtitle download failed");
+            }
+        });
     }
     state
         .metrics
@@ -3065,6 +3092,9 @@ fn load_config(path: &std::path::Path) -> Result<Config, Box<dyn std::error::Err
             subtitle_language_primary: default_subtitle_language_primary(),
             subtitle_language_secondary: default_subtitle_language_secondary(),
             bilingual_subtitles_enabled: default_true(),
+            subtitle_provider_api_key: None,
+            subtitle_automatic_download: false,
+            subtitle_minimum_score: default_subtitle_minimum_score(),
             skip_intro_mode: default_skip_mode(),
             skip_credits_mode: default_skip_mode(),
             marker_detection_enabled: default_true(),
@@ -3160,6 +3190,25 @@ pub(crate) fn store_config_settings(state: &AppState, config: &Config) {
             "false"
         },
     );
+    store_explicit_setting(
+        state,
+        "subtitle_provider_api_key",
+        config.subtitle_provider_api_key.as_deref().unwrap_or_default(),
+    );
+    store_explicit_setting(
+        state,
+        "subtitle_automatic_download",
+        if config.subtitle_automatic_download {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    store_explicit_setting(
+        state,
+        "subtitle_minimum_score",
+        &config.subtitle_minimum_score.to_string(),
+    );
     if let Ok(preferences) = serde_json::to_string(&config.plex_account_preferences) {
         store_explicit_setting(state, "plex_account_preferences", &preferences);
     }
@@ -3180,6 +3229,15 @@ pub(crate) fn apply_stored_settings(db: &Connection, config: &mut Config) {
     }
     if let Some(value) = explicit_setting_from_db(db, "bilingual_subtitles_enabled") {
         config.bilingual_subtitles_enabled = value == "true";
+    }
+    if let Some(value) = explicit_setting_from_db(db, "subtitle_provider_api_key") {
+        config.subtitle_provider_api_key = (!value.is_empty()).then_some(value);
+    }
+    if let Some(value) = explicit_setting_from_db(db, "subtitle_automatic_download") {
+        config.subtitle_automatic_download = value == "true";
+    }
+    if let Some(value) = explicit_setting_from_db(db, "subtitle_minimum_score") {
+        config.subtitle_minimum_score = value.parse().unwrap_or(default_subtitle_minimum_score());
     }
     if let Some(value) = explicit_setting_from_db(db, "plex_account_preferences") {
         if let Ok(preferences) = serde_json::from_str(&value) {
@@ -3504,6 +3562,33 @@ pub(crate) fn open_database(
              audio_stream_id INTEGER,
              subtitle_stream_id INTEGER,
              updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS downloaded_subtitles (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             media_id TEXT NOT NULL,
+             provider TEXT NOT NULL,
+             provider_id TEXT NOT NULL,
+             language TEXT NOT NULL,
+             format TEXT NOT NULL,
+             release TEXT NOT NULL DEFAULT '',
+             score REAL NOT NULL DEFAULT 0,
+             hearing_impaired INTEGER NOT NULL DEFAULT 0,
+             forced INTEGER NOT NULL DEFAULT 0,
+             hash_matched INTEGER NOT NULL DEFAULT 0,
+             content_sha256 TEXT NOT NULL,
+             stream_id INTEGER NOT NULL UNIQUE,
+             timing_scale REAL NOT NULL DEFAULT 1,
+             timing_offset_ms INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL,
+             UNIQUE(media_id, provider, provider_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_downloaded_subtitles_media
+             ON downloaded_subtitles(media_id);
+         CREATE TABLE IF NOT EXISTS subtitle_search_state (
+             media_id TEXT PRIMARY KEY,
+             modified INTEGER NOT NULL,
+             searched_at INTEGER NOT NULL,
+             found INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS playback_preferences (
              key TEXT PRIMARY KEY,
@@ -5586,6 +5671,16 @@ pub(crate) struct SkipSettingsForm {
     pub(crate) skip_credits_mode: String,
     #[serde(default)]
     pub(crate) marker_detection_disabled: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SubtitleSettingsForm {
+    #[serde(default)]
+    pub(crate) subtitle_provider_api_key: Option<String>,
+    #[serde(default)]
+    pub(crate) subtitle_automatic_download: bool,
+    #[serde(default)]
+    pub(crate) subtitle_minimum_score: Option<String>,
 }
 
 fn copy_metadata_storage(
@@ -8069,6 +8164,12 @@ pub(crate) async fn add_plex_technical_metadata(
                     && selected_checkpoint,
             });
     let selection = stored_plex_stream_selection(state, media);
+    let downloaded_subtitles = state
+        .db
+        .lock()
+        .ok()
+        .map(|db| subtitle_provider::downloaded_subtitles_for_media(&db, &media.id))
+        .unwrap_or_default();
     apply_plex_technical_metadata(
         item,
         media,
@@ -8081,6 +8182,7 @@ pub(crate) async fn add_plex_technical_metadata(
         &language_secondary,
         &subtitle_default_language,
         translation_stream,
+        &downloaded_subtitles,
     );
 }
 
@@ -8132,6 +8234,7 @@ fn apply_plex_technical_metadata(
     language_secondary: &str,
     subtitle_default_language: &str,
     translation_stream: Option<PlexBilingualStream>,
+    downloaded_subtitles: &[subtitle_provider::DownloadedSubtitle],
 ) {
     let tracks = technical_tracks(info);
     let duration = technical_duration_ms(&info)
@@ -8342,6 +8445,44 @@ fn apply_plex_technical_metadata(
             "selected": false,
             "forced": false,
             "bilingual": bilingual
+        }));
+    }
+    // Provider-downloaded subtitles join the part's stream list beside
+    // embedded, external, and translated sources (@rules.subtitles.downloaded_storage).
+    for downloaded in downloaded_subtitles {
+        let language = plex_language(&downloaded.language);
+        let provider_title = if downloaded.provider == "plex" {
+            "Plex"
+        } else {
+            "OpenSubtitles"
+        };
+        let extra_info = format!(
+            "{} External • {provider_title}",
+            downloaded.format.to_ascii_uppercase()
+        );
+        plex_streams.push(serde_json::json!({
+            "id": downloaded.stream_id,
+            "streamType": 3,
+            "type": 3,
+            "index": -1,
+            "codec": downloaded.format,
+            "language": language.1,
+            "languageCode": plex_language_code_3(&downloaded.language),
+            "languageTag": downloaded.language,
+            "displayTitle": language.1,
+            "extendedDisplayTitle": extra_info,
+            "title": extra_info,
+            "external": true,
+            "downloaded": true,
+            "providerTitle": provider_title,
+            "perfectMatch": downloaded.hash_matched,
+            "hearingImpaired": downloaded.hearing_impaired,
+            // Plex clients such as Plezy append the requested subtitle codec
+            // extension to Stream.key when fetching the sidecar.
+            "key": format!("/library/streams/{}", downloaded.stream_id),
+            "default": false,
+            "selected": false,
+            "forced": downloaded.forced
         }));
     }
     if let Some(translation) = translation_stream {
@@ -9318,6 +9459,7 @@ pub(crate) enum SubtitleSource {
     Embedded,
     External,
     Generated,
+    Downloaded,
 }
 
 #[derive(Clone)]
@@ -9513,6 +9655,36 @@ async fn embedded_subtitle_source(
     .map_err(|_| "Embedded subtitle extraction failed".to_owned())??;
     let language = plex_track_language(track).0.to_owned();
     Ok((srt, language))
+}
+
+/// The first readable embedded text subtitle of the item, as SRT text. The
+/// subtitle timing meter measures downloaded candidates against it
+/// (@rules.subtitles.sync_correction).
+pub(crate) async fn first_embedded_subtitle_text(
+    state: &AppState,
+    media: &Media,
+) -> Option<String> {
+    if !supports_embedded_subtitle_extraction(media) {
+        return None;
+    }
+    let info = media_info_for(state, media).await?;
+    for track in technical_tracks(&info) {
+        if technical_text(track, "@type") != Some("Text") {
+            continue;
+        }
+        let codec = technical_text(track, "Format")
+            .or_else(|| technical_text(track, "CodecID"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !is_translatable_text_codec(&codec) {
+            continue;
+        }
+        let stream_id = technical_track_id(track).saturating_add(1);
+        if let Ok((srt, _language)) = embedded_subtitle_source(state, media, stream_id).await {
+            return Some(srt);
+        }
+    }
+    None
 }
 
 async fn read_subtitle_source(
@@ -10375,6 +10547,30 @@ pub(crate) async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<Subt
             pending_bilingual: false,
             generating: false,
         });
+    }
+    // Provider-downloaded subtitles are addressed by their stable stream id
+    // like every other source (@rules.subtitles.downloaded_storage).
+    if let Ok(db) = state.db.lock() {
+        for downloaded in subtitle_provider::downloaded_subtitles_for_media(&db, &media.id) {
+            let provider_title = if downloaded.provider == "plex" {
+                "Plex"
+            } else {
+                "OpenSubtitles"
+            };
+            tracks.push(SubtitleTrack {
+                label: format!(
+                    "Downloaded: {} ({provider_title})",
+                    plex_language(&downloaded.language).1
+                ),
+                url: web_subtitle_stream_url(media, downloaded.stream_id),
+                stream_id: downloaded.stream_id,
+                language: Some(downloaded.language.clone()),
+                source: SubtitleSource::Downloaded,
+                bilingual: false,
+                pending_bilingual: false,
+                generating: false,
+            });
+        }
     }
     let info = media_info_for(state, media).await;
     if supports_embedded_subtitle_extraction(media) {

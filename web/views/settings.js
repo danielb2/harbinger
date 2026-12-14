@@ -489,6 +489,30 @@ function languageSection(json) {
     </details>`;
 }
 
+function subtitleSearchSection(json) {
+  const search = json.subtitleSearch;
+  const summary = `${search.available ? "Search ready" : "Not configured"} · Auto-download: ${search.automaticDownload ? "On" : "Off"} · Min score: ${search.minimumScore}`;
+  return `
+    <details class="hb-accordion" id="subtitle-search" data-section="playback">
+      <summary class="hb-accordion-summary" id="subtitle-search-summary">
+        <span class="hb-accordion-icon hb-accordion-icon-indigo" id="subtitle-search-summary-icon" aria-hidden="true">${ICONS.language}</span>
+        <span class="hb-accordion-copy" id="subtitle-search-summary-copy"><span class="hb-accordion-title-row" id="subtitle-search-title-row"><span class="hb-accordion-title" id="subtitle-search-title">Subtitle search &amp; download</span><span class="hb-mono hb-accordion-summary-value" id="summary-subtitle-search">${esc(summary)}</span></span><small class="hb-accordion-subtitle" id="subtitle-search-subtitle">Search OpenSubtitles for missing subtitles from the player and Plex clients.</small></span>
+        <span class="hb-chevron" id="subtitle-search-chevron" aria-hidden="true">${ICONS.chevron}</span>
+      </summary>
+      <div class="hb-accordion-body" id="subtitle-search-body">
+        <p class="settings-note" id="subtitle-search-description">${search.available ? "Plex's own subtitle provider answers when this server is claimed; the OpenSubtitles fallback uses the bundled key unless you save your own. Downloaded subtitles are stored by Harbinger, never beside your media files." : "Subtitle search needs a claimed Plex server or an OpenSubtitles API key saved below. The bundled fallback key works without configuration."}</p>
+        <form method="post" action="/settings/subtitles" class="hb-accordion-form" id="subtitle-search-form" data-spa-native>
+          <div class="form-grid form-grid-2" id="subtitle-search-grid">
+            <label class="field" id="subtitle-api-key-field"><span id="subtitle-api-key-label">OpenSubtitles API key</span><input id="subtitle-api-key-input" type="text" name="subtitle_provider_api_key" autocomplete="off" placeholder="${search.keySaved ? "Saved — enter a new key to replace" : "Bundled key in use"}"></label>
+            <label class="field" id="subtitle-min-score-field"><span id="subtitle-min-score-label">Minimum automatic score (0–100)</span><input id="subtitle-min-score-input" type="number" name="subtitle_minimum_score" min="0" max="100" value="${search.minimumScore}"></label>
+          </div>
+          <div class="hb-accordion-footer" id="subtitle-search-footer"><label class="hb-checkbox" id="subtitle-automatic-field"><input id="subtitle-automatic-input" type="checkbox" name="subtitle_automatic_download" value="true" ${search.automaticDownload ? "checked" : ""}><span id="subtitle-automatic-label">Download missing subtitles automatically after library scans</span></label><button class="settings-primary-button" id="subtitle-search-save" type="submit">Save subtitle settings</button></div>
+        </form>
+        <p class="settings-note" id="subtitle-search-note">Automatic downloads keep only results at or above the minimum score and skip items that already have subtitles. Manual search in the player and Plex clients always stays available.</p>
+      </div>
+    </details>`;
+}
+
 function skipSection(json) {
   const modeOptions = (selected) =>
     json.options.skipModes
@@ -1011,6 +1035,7 @@ function generalTab(json, { url }) {
     <div id="playback-section" data-section="playback">
       <div class="settings-group-label" id="playback-section-label">Playback &amp; Automation</div>
       ${languageSection(json)}
+      ${subtitleSearchSection(json)}
       ${skipSection(json)}
     </div>
     <div id="library-settings-modal-slot"></div>
@@ -1113,6 +1138,19 @@ function wireGeneral(stack, json) {
     if (secondary && secondary !== "none") params.audio_language_secondary = secondary;
     if (form.elements.bilingual_enabled.checked) params.bilingual_enabled = "true";
     run(postAsync("/settings", params).then(() => refresh()));
+  });
+
+  // Subtitle search & download
+  stack.querySelector("#subtitle-search-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.target;
+    const params = {
+      subtitle_minimum_score: form.elements.subtitle_minimum_score.value,
+    };
+    const apiKey = form.elements.subtitle_provider_api_key.value.trim();
+    if (apiKey) params.subtitle_provider_api_key = apiKey;
+    if (form.elements.subtitle_automatic_download.checked) params.subtitle_automatic_download = "true";
+    run(postAsync("/settings/subtitles", params).then(() => refresh()));
   });
 
   // Skipping

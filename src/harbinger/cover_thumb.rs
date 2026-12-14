@@ -32,7 +32,7 @@ pub(crate) fn set_test_ffmpeg(path: &str) {
         .replace(path.to_owned());
 }
 
-fn ffmpeg_binary() -> String {
+pub(crate) fn ffmpeg_binary() -> String {
     #[cfg(test)]
     if let Some(path) = TEST_FFMPEG
         .get()

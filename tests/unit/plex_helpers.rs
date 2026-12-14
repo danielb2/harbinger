@@ -187,6 +187,7 @@ fn plex_media_advertises_playable_part_audio_video_and_external_subtitle() {
         "vi",
         "en",
         None,
+        &[],
     );
 
     assert_eq!(item["duration"], 120_500);
@@ -265,6 +266,7 @@ fn plex_media_advertises_playable_part_audio_video_and_external_subtitle() {
         "vi",
         "en",
         None,
+        &[],
     );
     let streams = item["Media"][0]["Part"][0]["Stream"].as_array().unwrap();
     assert_eq!(streams[1]["selected"], true);
@@ -339,6 +341,7 @@ fn plex_metadata_can_advertise_one_generated_bilingual_track() {
             pending: false,
             generating: false,
         }),
+        &[],
     );
     let streams = item["Media"][0]["Part"][0]["Stream"].as_array().unwrap();
     let generated = streams
@@ -409,6 +412,7 @@ fn plex_metadata_advertises_translation_for_embedded_text_subtitles() {
             pending: false,
             generating: false,
         }),
+        &[],
     );
     let streams = item["Media"][0]["Part"][0]["Stream"].as_array().unwrap();
     let generated = streams
@@ -474,6 +478,7 @@ fn plex_media_infers_average_bitrate_when_media_info_omits_it() {
         "vi",
         "en",
         None,
+        &[],
     );
 
     assert_eq!(item["Media"][0]["bitrate"], 598);
@@ -1725,6 +1730,7 @@ fn configured_voice_languages_choose_the_default_plex_audio_track() {
         "vi",
         "en",
         None,
+        &[],
     );
     let streams = item["Media"][0]["Part"][0]["Stream"].as_array().unwrap();
     let selected = streams
@@ -1749,6 +1755,7 @@ fn configured_voice_languages_choose_the_default_plex_audio_track() {
         "vi",
         "en",
         None,
+        &[],
     );
     let streams = item["Media"][0]["Part"][0]["Stream"].as_array().unwrap();
     let selected = streams

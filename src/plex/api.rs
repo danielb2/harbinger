@@ -1,4 +1,5 @@
 use crate::harbinger::markers;
+use crate::harbinger::subtitle_provider;
 use crate::harbinger::*;
 use crate::plex::plex_remux;
 use axum::{
@@ -149,11 +150,22 @@ pub(crate) fn plex_routes() -> Router<AppState> {
             put(plex_edit_marker).delete(plex_delete_marker),
         )
         .route("/library/metadata/:id/related", get(plex_related_hubs))
+        // On-demand subtitle search: the official PMS API reference does not
+        // document these routes; the client-visible contract follows Plex's
+        // "On-Demand Subtitle Search" support article plus plexapi's route
+        // shapes (@rules.subtitles.search_sources).
+        .route(
+            "/library/metadata/:id/subtitles",
+            get(plex_subtitle_search).put(plex_subtitle_download),
+        )
         .route("/library/metadata/:id/extras", get(plex_extras))
         .route("/library/metadata/:id/media/:part", get(plex_part))
         .route("/library/parts/:id", put(plex_set_streams))
         .route("/library/parts/:id/*path", get(plex_part_file))
-        .route("/library/streams/:stream", get(plex_stream))
+        .route(
+            "/library/streams/:stream",
+            get(plex_stream).delete(plex_delete_stream),
+        )
         .route("/playQueues", post(plex_create_play_queue))
         .route("/playQueues/:id", get(plex_get_play_queue))
         .route("/playlists", get(plex_playlists).post(plex_create_playlist))
@@ -8980,6 +8992,9 @@ pub(crate) async fn plex_set_streams(
                         &config.subtitle_language_secondary,
                     )
             }))
+            || state.db.lock().ok().is_some_and(|db| {
+                subtitle_provider::downloaded_subtitle_for_stream(&db, selected).is_some()
+            })
     });
     if !audio_valid || !subtitle_valid {
         return StatusCode::BAD_REQUEST.into_response();
@@ -8994,6 +9009,9 @@ pub(crate) async fn plex_set_streams(
     };
     save_plex_stream_selection(&state, &media, persisted);
     if let Some(stream_id) = persisted.subtitle_stream_id {
+        // Selecting another existing subtitle or off deletes the item's
+        // downloaded searched subtitles (@rules.subtitles.delete_on_switch).
+        subtitle_provider::apply_delete_on_switch(&state, &media, Some(stream_id));
         let _ = web_subtitle_selection_broadcast().send((plex_part_id(&media), stream_id));
     }
     plex_json(serde_json::json!({"MediaContainer": {"size": 0}}))
@@ -9048,6 +9066,45 @@ pub(crate) async fn plex_stream(
                 .await;
         }
     }
+    // Provider-downloaded subtitles are served from the object store with
+    // their timing correction applied at delivery; the stored bytes are never
+    // rewritten (@rules.subtitles.sync_correction).
+    let downloaded = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| subtitle_provider::downloaded_subtitle_for_stream(&db, stream_id));
+    if let Some(stored) = downloaded {
+        if media_index.iter().any(|media| media.id == stored.media_id) {
+            let config_dir = state
+                .config_path
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .to_path_buf();
+            let object_path =
+                subtitle_provider::subtitle_object_path(&config_dir, &stored.content_sha256);
+            let Ok(bytes) = tokio::fs::read(&object_path).await else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let text = if stored.timing.is_identity() {
+                text
+            } else {
+                subtitle_provider::retime_subtitle(&text, &stored.format, &stored.timing)
+                    .unwrap_or(text)
+            };
+            let requested_format = query
+                .get("format")
+                .map(|format| format.to_ascii_lowercase())
+                .unwrap_or_else(|| extension.unwrap_or(stored.format.as_str()).to_owned());
+            let Some((content_type, contents)) =
+                external_subtitle_content(&text, &stored.format, &requested_format)
+            else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            return ([(header::CONTENT_TYPE, content_type)], contents).into_response();
+        }
+    }
     for media in media_index.iter() {
         for subtitle_path in external_subtitle_files(&media.path).await {
             if !bilingual_enabled && external_subtitle_pair(&media.path, &subtitle_path).is_some() {
@@ -9096,6 +9153,190 @@ pub(crate) fn plex_stream_id_and_format(stream: &str) -> Option<(u64, Option<&st
         requested_format = Some(extension);
     }
     Some((stream_id, Some(requested_format?)))
+}
+
+// -- on-demand subtitle search ----------------------------------------------------
+
+/// On-demand subtitle search for one item. The response shape follows
+/// plexapi's SubtitleStream: `perfectMatch` carries Plex's hash-match star,
+/// `providerTitle` the source (OpenSubtitles.com per Plex's support article),
+/// `score` the 0-100 match score.
+pub(crate) async fn plex_subtitle_search(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let Some(media) = find_media(&state, &id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(mut request) = subtitle_provider::subtitle_search_context(&state, &media).await
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let settings = subtitle_provider::subtitle_provider_settings(&state);
+    if !settings.available() {
+        // No provider can answer: an empty result, never an error
+        // (@rules.subtitles.provider_status).
+        return plex_json(serde_json::json!({"MediaContainer": {"size": 0}}));
+    }
+    let language = query
+        .get("language")
+        .map(|language| language.trim().to_ascii_lowercase())
+        .filter(|language| !language.is_empty())
+        .or_else(|| {
+            state
+                .config
+                .lock()
+                .ok()
+                .map(|config| config.subtitle_language_primary.clone())
+        })
+        .unwrap_or_else(|| "en".to_owned());
+    request.languages = vec![language];
+    let preference = |name: &str| {
+        query
+            .get(name)
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    let hearing_impaired = preference("hearingImpaired");
+    let forced = preference("forced");
+    let client = reqwest::Client::new();
+    let outcome =
+        subtitle_provider::search_subtitle_candidates(&client, &settings, &request).await;
+    let mut candidates = outcome.candidates;
+    // Hearing-impaired and forced preferences filter or reorder the results
+    // (Plex's account settings semantics: 0 prefer non, 1 prefer, 2 only,
+    // 3 exclude).
+    match hearing_impaired {
+        2 => candidates.retain(|candidate| candidate.hearing_impaired),
+        3 => candidates.retain(|candidate| !candidate.hearing_impaired),
+        1 => candidates.sort_by_key(|candidate| !candidate.hearing_impaired),
+        _ => {}
+    }
+    match forced {
+        2 => candidates.retain(|candidate| candidate.forced),
+        3 => candidates.retain(|candidate| !candidate.forced),
+        1 => candidates.sort_by_key(|candidate| !candidate.forced),
+        _ => {}
+    }
+    let streams = subtitle_provider::cache_search_candidates(candidates)
+        .iter()
+        .map(|(token, candidate)| {
+            serde_json::json!({
+                // The id the stream carries once downloaded, so clients see
+                // the same id before and after the download lands.
+                "id": subtitle_provider::subtitle_stream_id(&media.id, &candidate.provider, &candidate.id),
+                "key": format!("/library/streams/search/{token}"),
+                "streamType": 3,
+                "type": 3,
+                "index": -1,
+                "codec": candidate.format,
+                "format": candidate.format,
+                "container": candidate.format,
+                "language": plex_language(&candidate.language).1,
+                "languageCode": plex_language_code_3(&candidate.language),
+                "languageTag": candidate.language,
+                "displayTitle": plex_language(&candidate.language).1,
+                "extendedDisplayTitle": candidate.release,
+                "title": candidate.release,
+                // Plex's support article: search results use OpenSubtitles.com
+                // as their source, whatever backend answered.
+                "providerTitle": "OpenSubtitles",
+                "score": candidate.score.round() as i64,
+                "perfectMatch": candidate.hash_matched,
+                "hearingImpaired": candidate.hearing_impaired,
+                "forced": candidate.forced,
+                "selected": false,
+                "default": false,
+            })
+        })
+        .collect::<Vec<_>>();
+    plex_json(serde_json::json!({"MediaContainer": {"size": streams.len(), "Stream": streams}}))
+}
+
+/// Download a searched subtitle (plexapi's PUT carrying the result's key).
+/// The download runs in the background as Plex's does; when it lands the
+/// subtitle appears in the item's stream list and becomes the selected one
+/// until the user intentionally chooses a different subtitle or off
+/// (@rules.subtitles.download_selection).
+pub(crate) async fn plex_subtitle_download(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let Some(media) = find_media(&state, &id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(key) = query.get("key") else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(token) = key.strip_prefix("/library/streams/search/") else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(candidate) = subtitle_provider::resolve_cached_candidate(token) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let settings = subtitle_provider::subtitle_provider_settings(&state);
+    if !settings.available() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    tokio::spawn(async move {
+        match subtitle_provider::download_and_store_subtitle(
+            &state, &settings, &candidate, &media, true,
+        )
+        .await
+        {
+            Ok(stored) => {
+                let selection = stored_plex_stream_selection(&state, &media).unwrap_or_default();
+                save_plex_stream_selection(
+                    &state,
+                    &media,
+                    PlexStreamSelection {
+                        subtitle_stream_id: Some(stored.stream_id),
+                        ..selection
+                    },
+                );
+                subtitle_provider::apply_delete_on_switch(&state, &media, Some(stored.stream_id));
+                let _ = web_subtitle_selection_broadcast()
+                    .send((plex_part_id(&media), stored.stream_id));
+                info!(
+                    media_id = %media.id,
+                    provider = %stored.provider,
+                    "subtitle downloaded from search"
+                );
+            }
+            Err(error) => {
+                warn!(media_id = %media.id, %error, "subtitle download from search failed");
+            }
+        }
+    });
+    plex_json(serde_json::json!({"MediaContainer": {"size": 0}}))
+}
+
+/// Remove a downloaded subtitle (plexapi's removeSubtitles). Embedded and
+/// external tracks are not deletable this way.
+pub(crate) async fn plex_delete_stream(
+    State(state): State<AppState>,
+    Path(stream): Path<String>,
+) -> Response {
+    let Some((stream_id, _)) = plex_stream_id_and_format(&stream) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let config_dir = state
+        .config_path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    let deleted = state.db.lock().ok().and_then(|db| {
+        let stored = subtitle_provider::downloaded_subtitle_for_stream(&db, stream_id)?;
+        subtitle_provider::delete_downloaded_subtitle(&db, &config_dir, &stored).ok()?;
+        Some(())
+    });
+    if deleted.is_some() {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
 }
 
 pub(crate) async fn plex_thumb(State(state): State<AppState>, Path(id): Path<String>) -> Response {

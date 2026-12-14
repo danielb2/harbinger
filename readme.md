@@ -36,6 +36,7 @@ Open <http://localhost:4826> and add a library folder under **Settings**. To run
 - Photo grid with EXIF details and maps for geotagged photos.
 - Manual or scheduled scans, per-user accounts, and links between copies of the same work.
 - Optional bilingual subtitles.
+- Subtitle search and download from Plex's provider and OpenSubtitles, with automatic timing correction. Downloaded subtitles live in `config`, so media folders can stay read-only.
 
 ## Docker
 

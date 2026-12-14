@@ -159,6 +159,9 @@ fn fixture() -> Fixture {
         subtitle_language_primary: "en".to_owned(),
         subtitle_language_secondary: "vi".to_owned(),
         bilingual_subtitles_enabled: true,
+        subtitle_provider_api_key: None,
+        subtitle_automatic_download: false,
+        subtitle_minimum_score: 60,
         skip_intro_mode: SkipMode::Manual,
         skip_credits_mode: SkipMode::Manual,
         marker_detection_enabled: true,
@@ -607,6 +610,9 @@ fn tv_fixture() -> Fixture {
         subtitle_language_primary: "en".to_owned(),
         subtitle_language_secondary: "vi".to_owned(),
         bilingual_subtitles_enabled: true,
+        subtitle_provider_api_key: None,
+        subtitle_automatic_download: false,
+        subtitle_minimum_score: 60,
         skip_intro_mode: SkipMode::Manual,
         skip_credits_mode: SkipMode::Manual,
         marker_detection_enabled: true,
@@ -10999,6 +11005,11 @@ async fn plex_language_preferences_select_default_audio_and_subtitle_streams() {
 #[tokio::test]
 async fn every_registered_plex_route_has_success_and_failure_cases() {
     let fixture = fixture();
+    let _guard = provider_mock_context().await;
+    // Subtitle search routes must never reach the network: point the
+    // provider endpoints at a closed loopback port so calls refuse at once.
+    crate::net::set_test_url_override("https://api.opensubtitles.com", "http://127.0.0.1:9");
+    crate::net::set_test_url_override("https://metadata.provider.plex.tv", "http://127.0.0.1:9");
     let queue = send(
         &fixture.app,
         Method::POST,
@@ -11119,6 +11130,7 @@ async fn every_registered_plex_route_has_success_and_failure_cases() {
         (Method::GET, "/:/scrobble?ratingKey=1-1"),
         (Method::GET, "/:/unscrobble?ratingKey=1-1"),
         (Method::GET, "/:/prefs"),
+        (Method::GET, "/library/metadata/1-1/subtitles?language=en"),
     ];
 
     for (method, uri) in cases {
@@ -11148,6 +11160,10 @@ async fn every_registered_plex_route_has_success_and_failure_cases() {
             // The real PMS (server.py, per rex) checks no verb on this route,
             // so DELETE dispatches to the same handler as GET/PUT.
             (uri, StatusCode::OK)
+        } else if uri.starts_with("/library/streams/") {
+            // DELETE /library/streams removes a downloaded subtitle
+            // (plexapi's removeSubtitles); an unknown stream is not found.
+            (uri, StatusCode::NOT_FOUND)
         } else {
             (uri, StatusCode::METHOD_NOT_ALLOWED)
         };
@@ -12094,6 +12110,12 @@ async fn every_official_pms_openapi_operation_has_a_real_router_test() {
     assert_eq!(inventory.operation_count, 261);
 
     let fixture = fixture();
+    let _guard = provider_mock_context().await;
+    // The implemented on-demand subtitle search must stay hermetic: point
+    // the provider endpoints at a closed loopback port so calls refuse at
+    // once instead of reaching the network.
+    crate::net::set_test_url_override("https://api.opensubtitles.com", "http://127.0.0.1:9");
+    crate::net::set_test_url_override("https://metadata.provider.plex.tv", "http://127.0.0.1:9");
     let delete_probe = format!(
         "/library/sections?name=Delete%20Probe&type=movie&agent=tv.plex.agents.none&location={}",
         fixture.root.join("media").display()
@@ -22638,4 +22660,588 @@ async fn a_fresh_database_requires_setup_instead_of_looking_signed_in() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
     assert!(body.contains("Create administrator login"), "{body}");
+}
+
+// -- subtitle search & download (@rules.subtitles.subtitle search rules) ----------
+
+/// Poll `check` until it holds or the deadline passes; the download flow runs
+/// in a background task like Plex's, so tests wait for the record to land.
+async fn wait_for_subtitle_condition(
+    mut check: impl FnMut() -> bool,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if check() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return check();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Poll the item metadata until the downloaded stream appears in the part's
+/// stream list.
+async fn wait_for_metadata_stream(
+    fixture: &Fixture,
+    stream_id: u64,
+) -> Option<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let response = send(
+            &fixture.app,
+            Method::GET,
+            "/library/metadata/1-1",
+            Body::empty(),
+        )
+        .await;
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        if let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(stream) = metadata["MediaContainer"]["Metadata"][0]["Media"][0]["Part"]
+                [0]["Stream"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|stream| stream["id"].as_u64() == Some(stream_id))
+                .cloned()
+            {
+                return Some(stream);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Poll the web download status until the record lands.
+async fn wait_for_web_download_status(
+    fixture: &Fixture,
+    stream_id: u64,
+) -> Option<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let response = send(
+            &fixture.app,
+            Method::GET,
+            &format!(
+                "/web/subtitle-download-status?id={}&stream={stream_id}",
+                demo_nav()
+            ),
+            Body::empty(),
+        )
+        .await;
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        if let Ok(status) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if status["done"] == true {
+                return Some(status);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+fn opensubtitles_search_response() -> serde_json::Value {
+    serde_json::json!({
+        "data": [
+            {
+                "id": "1",
+                "type": "movie",
+                "attributes": {
+                    "language": "en",
+                    "download_count": 100,
+                    "hearing_impaired": false,
+                    "release": "Demo.2024.1080p.WEB-DL",
+                    "moviehash_match": true,
+                    "files": [{"file_id": 11, "file_name": "Demo.2024.en.srt"}]
+                }
+            },
+            {
+                "id": "2",
+                "type": "movie",
+                "attributes": {
+                    "language": "en",
+                    "download_count": 5,
+                    "hearing_impaired": true,
+                    "release": "Other.Movie.2020.720p",
+                    "moviehash_match": false,
+                    "files": [{"file_id": 22, "file_name": "Other.en.srt"}]
+                }
+            }
+        ]
+    })
+}
+
+async fn mount_opensubtitles_mocks(server: &wiremock::MockServer) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/v1/subtitles"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(opensubtitles_search_response()),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/api/v1/download"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "link": format!("{}/file.srt", server.uri()),
+            "file_name": "Demo.en.srt",
+            "requests": 1,
+            "remaining": 4
+        })))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/file.srt"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_raw(
+                    b"1\n00:00:01,000 --> 00:00:02,000\nDownloaded hello\n".to_vec(),
+                    "text/srt",
+                ),
+        )
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn subtitle_search_returns_provider_candidates_with_hash_star() {
+    let fixture = fixture();
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    crate::net::set_test_url_override("https://api.opensubtitles.com", &server.uri());
+    mount_opensubtitles_mocks(&server).await;
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/library/metadata/1-1/subtitles?language=en",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let streams = body["MediaContainer"]["Stream"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(streams.len(), 2);
+    // Best-scored first: the hash-matched candidate carries Plex's star.
+    assert_eq!(streams[0]["perfectMatch"], true);
+    assert_eq!(streams[0]["hearingImpaired"], false);
+    assert_eq!(streams[0]["providerTitle"], "OpenSubtitles");
+    assert_eq!(streams[0]["languageTag"], "en");
+    let key = streams[0]["key"].as_str().unwrap();
+    assert!(
+        key.starts_with("/library/streams/search/"),
+        "unexpected search key {key}"
+    );
+    assert!(key.len() > "/library/streams/search/".len());
+    // The pre-download id is the one the stream will carry once stored.
+    let id = streams[0]["id"].as_u64().unwrap();
+    assert!(id > 0);
+    assert_eq!(
+        id,
+        crate::harbinger::subtitle_provider::subtitle_stream_id("1-1", "opensubtitles", "11")
+    );
+}
+
+#[tokio::test]
+async fn subtitle_search_answers_empty_without_a_provider_and_never_errors() {
+    let fixture = fixture();
+    let _guard = provider_mock_context().await;
+    // Point the providers at a closed loopback port: the search still runs
+    // and answers with an empty container, never an error.
+    crate::net::set_test_url_override("https://api.opensubtitles.com", "http://127.0.0.1:9");
+    crate::net::set_test_url_override("https://metadata.provider.plex.tv", "http://127.0.0.1:9");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/library/metadata/1-1/subtitles?language=en",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // Non-video and unknown items answer 404 before any provider call.
+    let missing = send(
+        &fixture.app,
+        Method::GET,
+        "/library/metadata/9-9/subtitles?language=en",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn subtitle_download_stores_selects_and_serves_with_timing() {
+    let fixture = fixture();
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    crate::net::set_test_url_override("https://api.opensubtitles.com", &server.uri());
+    mount_opensubtitles_mocks(&server).await;
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/library/metadata/1-1/subtitles?language=en",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let streams = body["MediaContainer"]["Stream"].as_array().unwrap().clone();
+    let stream_id = streams[0]["id"].as_u64().unwrap();
+    let key = streams[0]["key"].as_str().unwrap().to_owned();
+
+    let put = send(
+        &fixture.app,
+        Method::PUT,
+        &format!("/library/metadata/1-1/subtitles?key={key}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::OK);
+
+    // The background download lands: the record exists and the bytes are
+    // stored in the config object store, never beside the media.
+    let stored = wait_for_subtitle_condition(|| {
+        fixture
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT COUNT(*) FROM downloaded_subtitles WHERE stream_id = ?1")
+            .ok()
+            .and_then(|mut statement| {
+                statement
+                    .query_row([stream_id as i64], |row| row.get::<_, i64>(0))
+                    .ok()
+            })
+            .is_some_and(|count| count > 0)
+    })
+    .await;
+    assert!(stored, "downloaded subtitle record never landed");
+    assert!(
+        !fixture.root.join("media").join("Demo.en.download.srt").exists(),
+        "downloaded subtitles must not become sidecars in the media folder"
+    );
+
+    // The stream appears in the item's metadata and is the selected one.
+    let downloaded = wait_for_metadata_stream(&fixture, stream_id)
+        .await
+        .expect("downloaded subtitle missing from the part's stream list");
+    assert_eq!(downloaded["streamType"], 3);
+    assert_eq!(downloaded["selected"], true);
+    assert_eq!(downloaded["external"], true);
+    assert_eq!(downloaded["key"], format!("/library/streams/{stream_id}"));
+
+    // Serving applies format conversion; the stored bytes stay untouched.
+    let served = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/library/streams/{stream_id}.srt"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(served.status(), StatusCode::OK);
+    let contents = body_string(served).await;
+    assert!(contents.contains("Downloaded hello"), "{contents}");
+
+    // A stored timing correction is applied at delivery, not in the bytes.
+    {
+        let db = fixture.db.lock().unwrap();
+        db.execute(
+            "UPDATE downloaded_subtitles SET timing_offset_ms = -500 WHERE stream_id = ?1",
+            [stream_id as i64],
+        )
+        .unwrap();
+    }
+    let retimed = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/library/streams/{stream_id}.srt"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(retimed.status(), StatusCode::OK);
+    let contents = body_string(retimed).await;
+    assert!(contents.contains("00:00:00,500 --> 00:00:01,500"), "{contents}");
+}
+
+#[tokio::test]
+async fn subtitle_delete_on_switch_and_delete_route() {
+    let fixture = fixture();
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    crate::net::set_test_url_override("https://api.opensubtitles.com", &server.uri());
+    mount_opensubtitles_mocks(&server).await;
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/library/metadata/1-1/subtitles?language=en",
+        Body::empty(),
+    )
+    .await;
+    let body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let stream_id = body["MediaContainer"]["Stream"][0]["id"].as_u64().unwrap();
+    let key = body["MediaContainer"]["Stream"][0]["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let put = send(
+        &fixture.app,
+        Method::PUT,
+        &format!("/library/metadata/1-1/subtitles?key={key}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::OK);
+    let stored = wait_for_subtitle_condition(|| {
+        fixture
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT COUNT(*) FROM downloaded_subtitles WHERE stream_id = ?1")
+            .ok()
+            .and_then(|mut statement| {
+                statement
+                    .query_row([stream_id as i64], |row| row.get::<_, i64>(0))
+                    .ok()
+            })
+            .is_some_and(|count| count > 0)
+    })
+    .await;
+    assert!(stored);
+
+    // Selecting off deletes the downloaded searched subtitle
+    // (@rules.subtitles.delete_on_switch) but never touches sidecars.
+    let off = send(
+        &fixture.app,
+        Method::PUT,
+        &format!("/library/parts/{}?subtitleStreamID=0", fixture.part_id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(off.status(), StatusCode::OK);
+    let gone = wait_for_subtitle_condition(|| {
+        fixture
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT COUNT(*) FROM downloaded_subtitles WHERE stream_id = ?1")
+            .ok()
+            .and_then(|mut statement| {
+                statement
+                    .query_row([stream_id as i64], |row| row.get::<_, i64>(0))
+                    .ok()
+            })
+            .is_some_and(|count| count == 0)
+    })
+    .await;
+    assert!(gone, "downloaded subtitle survived the selection switch");
+    let served = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/library/streams/{stream_id}.srt"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(served.status(), StatusCode::NOT_FOUND);
+    assert!(fixture.root.join("media").join("Demo.en.srt").exists());
+
+    // The delete route removes a downloaded subtitle and 404s afterwards.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/library/metadata/1-1/subtitles?language=en",
+        Body::empty(),
+    )
+    .await;
+    let body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let stream_id = body["MediaContainer"]["Stream"][0]["id"].as_u64().unwrap();
+    let key = body["MediaContainer"]["Stream"][0]["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let put = send(
+        &fixture.app,
+        Method::PUT,
+        &format!("/library/metadata/1-1/subtitles?key={key}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::OK);
+    let stored = wait_for_subtitle_condition(|| {
+        fixture
+            .db
+            .lock()
+            .unwrap()
+            .prepare("SELECT COUNT(*) FROM downloaded_subtitles WHERE stream_id = ?1")
+            .ok()
+            .and_then(|mut statement| {
+                statement
+                    .query_row([stream_id as i64], |row| row.get::<_, i64>(0))
+                    .ok()
+            })
+            .is_some_and(|count| count > 0)
+    })
+    .await;
+    assert!(stored);
+    let deleted = send(
+        &fixture.app,
+        Method::DELETE,
+        &format!("/library/streams/{stream_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let again = send(
+        &fixture.app,
+        Method::DELETE,
+        &format!("/library/streams/{stream_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(again.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn web_subtitle_search_download_and_status_flow() {
+    let fixture = fixture();
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    crate::net::set_test_url_override("https://api.opensubtitles.com", &server.uri());
+    mount_opensubtitles_mocks(&server).await;
+
+    let search = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/subtitle-search?id={}&language=en", demo_nav()),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(search.status(), StatusCode::OK);
+    let search: serde_json::Value = serde_json::from_slice(
+        &to_bytes(search.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(search["available"], true);
+    let results = search["results"].as_array().unwrap().clone();
+    assert!(!results.is_empty());
+    let token = results[0]["token"].as_str().unwrap().to_owned();
+    let stream_id = results[0]["streamId"].as_u64().unwrap();
+
+    let download = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/web/subtitle-download")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "id": demo_nav(), "token": token }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(download.status(), StatusCode::OK);
+
+    let status = wait_for_web_download_status(&fixture, stream_id)
+        .await
+        .expect("web download never completed");
+    let url = status["track"]["url"].as_str().unwrap().to_owned();
+    let served = send(&fixture.app, Method::GET, &url, Body::empty()).await;
+    assert_eq!(served.status(), StatusCode::OK);
+    let contents = body_string(served).await;
+    assert!(contents.contains("Downloaded hello"), "{contents}");
+    assert!(contents.contains("WEBVTT"), "{contents}");
+}
+
+#[tokio::test]
+async fn subtitle_settings_save_and_persist() {
+    let fixture = fixture();
+    let saved = send_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/subtitles",
+        "subtitle_provider_api_key=test-key&subtitle_automatic_download=true\
+         &subtitle_minimum_score=75",
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::SEE_OTHER);
+    {
+        let config = fixture.config.lock().unwrap();
+        assert_eq!(config.subtitle_provider_api_key.as_deref(), Some("test-key"));
+        assert!(config.subtitle_automatic_download);
+        assert_eq!(config.subtitle_minimum_score, 75);
+    }
+    // The settings persist in the database and restore on startup
+    // (@rules.subtitles.search_settings_persistence).
+    let db = fixture.db.lock().unwrap();
+    let mut restored = fixture.config.lock().unwrap().clone();
+    restored.subtitle_provider_api_key = None;
+    restored.subtitle_automatic_download = false;
+    restored.subtitle_minimum_score = 0;
+    super::apply_stored_settings(&db, &mut restored);
+    assert_eq!(restored.subtitle_provider_api_key.as_deref(), Some("test-key"));
+    assert!(restored.subtitle_automatic_download);
+    assert_eq!(restored.subtitle_minimum_score, 75);
+}
+
+#[tokio::test]
+async fn built_in_player_offers_subtitle_search_and_settings_section() {
+    let fixture = fixture();
+    let page = body_string(
+        send(
+            &fixture.app,
+            Method::GET,
+            "/?library=0&play=Demo.mkv",
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    assert!(page.contains("subtitle-search-button"));
+    assert!(page.contains("subtitle-search-dialog"));
+    assert!(page.contains("Search subtitles online"));
+    let view_js = body_string(
+        send(&fixture.app, Method::GET, "/web/views/settings.js", Body::empty())
+            .await,
+    )
+    .await;
+    assert!(view_js.contains("Subtitle search &amp; download"));
+    assert!(view_js.contains("subtitle-search-form"));
+    let settings = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/settings",
+        Body::empty(),
+    )
+    .await;
+    let settings: serde_json::Value = serde_json::from_slice(
+        &to_bytes(settings.into_body(), 1_000_000).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["subtitleSearch"]["available"], true);
+    assert_eq!(settings["subtitleSearch"]["automaticDownload"], false);
+    assert_eq!(settings["subtitleSearch"]["minimumScore"], 60);
 }

@@ -495,6 +495,12 @@ pub(crate) fn web_routes() -> Router<AppState> {
             get(web_subtitle_selection_socket),
         )
         .route("/web/subtitle", get(web_subtitle))
+        .route("/web/subtitle-search", get(web_subtitle_search))
+        .route("/web/subtitle-download", post(web_subtitle_download))
+        .route(
+            "/web/subtitle-download-status",
+            get(web_subtitle_download_status),
+        )
         .route("/web/translated-subtitle", post(web_translated_subtitle))
         .route("/web/translation-progress", post(web_translation_progress))
         // Artwork bytes are API responses, not pages: they live under /api and
@@ -526,6 +532,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
             get(translation_settings_page).post(save_translation_settings),
         )
         .route("/settings/skipping", post(save_skip_settings))
+        .route("/settings/subtitles", post(save_subtitle_settings))
         .route("/settings/logs/socket", get(settings_logs_socket))
         .route("/settings/logs/download", get(download_logs))
         .route("/settings/logs/level", post(update_log_level))
@@ -2292,7 +2299,14 @@ pub(crate) async fn update_web_subtitle_selection(
             technical_text(track, "@type") == Some("Text")
                 && technical_track_id(track).saturating_add(1) == update.stream_id
         });
-        if !is_external && !is_embedded && !is_translated {
+        let is_downloaded = state.db.lock().ok().is_some_and(|db| {
+            crate::harbinger::subtitle_provider::downloaded_subtitle_for_stream(
+                &db,
+                update.stream_id,
+            )
+            .is_some_and(|stored| stored.media_id == media.id)
+        });
+        if !is_external && !is_embedded && !is_translated && !is_downloaded {
             return StatusCode::BAD_REQUEST.into_response();
         }
     }
@@ -2304,6 +2318,13 @@ pub(crate) async fn update_web_subtitle_selection(
             subtitle_stream_id: Some(update.stream_id),
             ..selection
         },
+    );
+    // Selecting another subtitle or off deletes the item's downloaded searched
+    // subtitles (@rules.subtitles.delete_on_switch).
+    crate::harbinger::subtitle_provider::apply_delete_on_switch(
+        &state,
+        &media,
+        Some(update.stream_id),
     );
     let _ = web_subtitle_selection_broadcast().send((plex_part_id(&media), update.stream_id));
     StatusCode::NO_CONTENT.into_response()
@@ -2662,6 +2683,33 @@ pub(crate) async fn save_skip_settings(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     settings_action_response(&headers, "/settings#skip-settings")
+}
+
+/// Subtitle search & download settings (@rules.subtitles.search_settings_persistence).
+pub(crate) async fn save_subtitle_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<SubtitleSettingsForm>,
+) -> Response {
+    let Ok(mut config) = state.config.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    // Blank keeps the saved key, like the TMDB token field.
+    if let Some(key) = form.subtitle_provider_api_key {
+        let key = key.trim().to_owned();
+        config.subtitle_provider_api_key = (!key.is_empty()).then_some(key);
+    }
+    config.subtitle_automatic_download = form.subtitle_automatic_download;
+    if let Some(score) = form.subtitle_minimum_score.as_deref() {
+        config.subtitle_minimum_score =
+            score.trim().parse().unwrap_or(config.subtitle_minimum_score);
+    }
+    config.subtitle_minimum_score = config.subtitle_minimum_score.clamp(0, 100);
+    if save_config(&state.config_path, &config).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    store_config_settings(&state, &config);
+    settings_action_response(&headers, "/settings#subtitle-search")
 }
 
 pub(crate) async fn settings_page() -> Response {
@@ -7154,6 +7202,17 @@ async fn web_client(
     .subtitle-translation {{ display: flex; flex-wrap: wrap; align-items: end; gap: .45rem; margin-top: .55rem; }}
     .subtitle-translation label {{ display: grid; gap: .2rem; color: #cbd5e1; font-size: .75rem; }}
     .subtitle-translation select, .subtitle-translation button {{ padding: .4rem .55rem; border: 1px solid #4b5563; border-radius: .35rem; color: #fff; background: #111827; }}
+    .subtitle-search-dialog {{ position: fixed; max-width: 34rem; width: calc(100% - 3rem); padding: 1.4rem; border: 1px solid #374151; border-radius: .6rem; color: #fff; background: #111827; }}
+    .subtitle-search-dialog::backdrop {{ background: rgba(0, 0, 0, .6); }}
+    .subtitle-search-dialog-close {{ position: absolute; top: .65rem; right: .65rem; min-width: 2.4rem; padding: .3rem .55rem; }}
+    .subtitle-search-row {{ display: flex; flex-wrap: wrap; gap: .5rem; align-items: end; margin: .9rem 0; }}
+    .subtitle-search-row select {{ padding: .4rem .55rem; border: 1px solid #4b5563; border-radius: .35rem; color: #fff; background: #0b1220; }}
+    .subtitle-search-status {{ min-height: 1.2rem; color: #cbd5e1; font-size: .8rem; }}
+    .subtitle-search-results {{ display: grid; gap: .5rem; max-height: 40vh; overflow-y: auto; }}
+    .subtitle-search-result {{ display: flex; align-items: center; justify-content: space-between; gap: .9rem; padding: .6rem .75rem; border: 1px solid #374151; border-radius: .5rem; background: #1f2937; }}
+    .subtitle-search-result-copy {{ display: grid; gap: .15rem; min-width: 0; }}
+    .subtitle-search-result-copy strong {{ overflow-wrap: anywhere; }}
+    .subtitle-search-result-copy span {{ color: #9ca3af; font-size: .75rem; }}
     .translation-status {{ flex-basis: 100%; min-height: 1.2rem; color: #9ca3af; font-size: .8rem; }}
     .translation-status[role="alert"] {{ color: #fca5a5; font-weight: 600; }}
     .translation-source-label {{ flex-basis: 100%; color: #9ca3af; font-size: .75rem; }}
@@ -7606,6 +7665,124 @@ async fn web_client(
         }};
         video.addEventListener("loadedmetadata", addBrowserEmbeddedTracks, {{ once: true }});
         setTimeout(addBrowserEmbeddedTracks, 0);
+      }}
+      // Subtitle search: the same shared provider service the Plex routes
+      // use (@rules.subtitles.search_sources, @rules.harbinger.dry).
+      const subtitleSearchDialog = video.closest("article")?.querySelector(".subtitle-search-dialog");
+      const subtitleSearchButton = video.closest("article")?.querySelector(".subtitle-search-button");
+      if (subtitleSearchDialog && subtitleSearchButton) {{
+        const searchLanguageSelect = subtitleSearchDialog.querySelector(".subtitle-search-language-select");
+        const searchGoButton = subtitleSearchDialog.querySelector(".subtitle-search-go");
+        const searchStatus = subtitleSearchDialog.querySelector(".subtitle-search-status");
+        const searchResults = subtitleSearchDialog.querySelector(".subtitle-search-results");
+        subtitleSearchDialog.querySelector(".subtitle-search-dialog-close")?.addEventListener("click", () => subtitleSearchDialog.close());
+        subtitleSearchButton.addEventListener("click", () => {{
+          subtitleSearchDialog.showModal();
+          searchLanguageSelect?.focus();
+        }});
+        const addDownloadedTrack = (trackInfo) => {{
+          if (!subtitleSelect || subtitleSelect.querySelector(`option[data-stream-id="${{trackInfo.streamId}}"]`)) return;
+          const track = document.createElement("track");
+          track.kind = "subtitles";
+          track.label = trackInfo.label;
+          track.src = trackInfo.url;
+          video.append(track);
+          const option = document.createElement("option");
+          option.value = String(Math.max(0, video.textTracks.length - 1));
+          option.dataset.streamId = String(trackInfo.streamId);
+          option.textContent = trackInfo.label;
+          subtitleSelect.append(option);
+          subtitleSelect.value = option.value;
+          subtitleSelect.dataset.selectedStreamId = String(trackInfo.streamId);
+          lastSubtitleValue = option.value;
+          fetch("/web/subtitle-selection", {{
+            method: "POST", headers: {{ "content-type": "application/json" }},
+            body: JSON.stringify({{ id: itemId, stream_id: trackInfo.streamId }})
+          }}).catch(() => {{}});
+        }};
+        const runSubtitleSearch = async () => {{
+          if (!searchGoButton || !searchLanguageSelect || !searchStatus || !searchResults) return;
+          searchStatus.textContent = "Searching…";
+          searchResults.innerHTML = "";
+          searchGoButton.disabled = true;
+          try {{
+            const params = new URLSearchParams({{ id: itemId, language: searchLanguageSelect.value }});
+            const response = await fetch(`/web/subtitle-search?${{params}}`, {{ cache: "no-store" }});
+            const data = await response.json();
+            if (!response.ok || !data.available) {{
+              searchStatus.textContent = data.message || `Search failed (${{response.status}}).`;
+              return;
+            }}
+            searchStatus.textContent = data.results.length ? "" : "No subtitles found for this item.";
+            if (Array.isArray(data.warnings) && data.warnings.length) {{
+              searchStatus.textContent = `${{searchStatus.textContent}} ${{data.warnings.join(" ")}}`;
+            }}
+            for (const result of data.results) {{
+              const row = document.createElement("div");
+              row.className = "subtitle-search-result";
+              const copy = document.createElement("div");
+              copy.className = "subtitle-search-result-copy";
+              const title = document.createElement("strong");
+              title.textContent = result.release || result.label;
+              const meta = document.createElement("span");
+              const badges = [];
+              if (result.perfectMatch) badges.push("hash match");
+              if (result.hearingImpaired) badges.push("HI");
+              if (typeof result.score === "number") badges.push(`${{result.score}}%`);
+              meta.textContent = badges.join(" · ");
+              copy.append(title, meta);
+              const button = document.createElement("button");
+              button.type = "button";
+              button.className = "ctrl-btn subtitle-search-download";
+              button.textContent = "Download";
+              button.addEventListener("click", () => {{
+                searchStatus.textContent = "Downloading…";
+                fetch("/web/subtitle-download", {{
+                  method: "POST", headers: {{ "content-type": "application/json" }},
+                  body: JSON.stringify({{ id: itemId, token: result.token }})
+                }}).then(async (response) => {{
+                  if (!response.ok) throw new Error("download failed");
+                  const started = await response.json();
+                  let attempts = 0;
+                  const poll = async () => {{
+                    attempts += 1;
+                    if (attempts > 80) {{
+                      searchStatus.textContent = "Download is taking longer than expected.";
+                      return;
+                    }}
+                    try {{
+                      const statusParams = new URLSearchParams({{ id: itemId, stream: started.streamId }});
+                      const statusResponse = await fetch(`/web/subtitle-download-status?${{statusParams}}`, {{ cache: "no-store" }});
+                      const statusData = await statusResponse.json();
+                      if (statusData.done && statusData.track) {{
+                        addDownloadedTrack(statusData.track);
+                        searchStatus.textContent = "Subtitle added.";
+                        return;
+                      }}
+                    }} catch (_) {{}}
+                    window.setTimeout(poll, 1500);
+                  }};
+                  poll();
+                }}).catch(() => {{
+                  searchStatus.textContent = "Download failed.";
+                }});
+              }});
+              row.append(copy, button);
+              searchResults.append(row);
+            }}
+          }} catch (_) {{
+            searchStatus.textContent = "Search failed.";
+          }} finally {{
+            searchGoButton.disabled = false;
+          }}
+        }};
+        searchGoButton?.addEventListener("click", runSubtitleSearch);
+        searchLanguageSelect?.addEventListener("keydown", (event) => {{
+          if (event.key === "Enter") {{
+            event.preventDefault();
+            runSubtitleSearch();
+          }}
+        }});
       }}
       const translationControls = video.closest("article")?.querySelector(".subtitle-translation");
       if (translationControls) {{
@@ -8617,6 +8794,49 @@ pub(crate) async fn web_subtitle(
     let Some(stream_id) = query.stream.map(|stream| stream as u64) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    // Provider-downloaded subtitles are addressed by their stable stream id
+    // like every other source, with their timing correction applied at
+    // delivery (@rules.subtitles.sync_correction).
+    let downloaded = s
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| {
+            crate::harbinger::subtitle_provider::downloaded_subtitle_for_stream(&db, stream_id)
+        })
+        .filter(|stored| stored.media_id == media.id);
+    if let Some(stored) = downloaded {
+        let config_dir = s
+            .config_path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        let object_path = crate::harbinger::subtitle_provider::subtitle_object_path(
+            &config_dir,
+            &stored.content_sha256,
+        );
+        let Ok(bytes) = tokio::fs::read(&object_path).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = if stored.timing.is_identity() {
+            text
+        } else {
+            crate::harbinger::subtitle_provider::retime_subtitle(
+                &text,
+                &stored.format,
+                &stored.timing,
+            )
+            .unwrap_or(text)
+        };
+        let vtt = match stored.format.as_str() {
+            "vtt" => text,
+            "srt" => srt_to_vtt(&text),
+            "ass" | "ssa" => ass_to_vtt(&text),
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        return ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], vtt).into_response();
+    }
     // External subtitle files are addressed by their stable subtitle stream
     // id, not by a file path (@rules.harbinger.media_artwork_ids).
     for path in external_subtitle_files(&media.path).await {
@@ -8649,14 +8869,215 @@ pub(crate) async fn web_subtitle(
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct WebSubtitleDownloadRequest {
+    pub(crate) id: String,
+    pub(crate) token: String,
+}
+
+/// Subtitle search for the web player. The same shared provider service the
+/// Plex routes use (@rules.subtitles.search_sources, @rules.harbinger.dry).
+pub(crate) async fn web_subtitle_search(
+    State(state): State<AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let Some(id) = query
+        .get("id")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(media) = media_for_nav_id(&state, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let settings = crate::harbinger::subtitle_provider::subtitle_provider_settings(&state);
+    if !settings.available() {
+        // The UI distinguishes "this server cannot search" from "no matches"
+        // (@rules.subtitles.provider_status).
+        return Json(serde_json::json!({
+            "available": false,
+            "message": "Subtitle search needs a claimed Plex server or an OpenSubtitles API key saved in Settings."
+        }))
+        .into_response();
+    }
+    let Some(mut request) =
+        crate::harbinger::subtitle_provider::subtitle_search_context(&state, &media).await
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let language = query
+        .get("language")
+        .map(|language| language.trim().to_ascii_lowercase())
+        .filter(|language| !language.is_empty())
+        .or_else(|| {
+            state
+                .config
+                .lock()
+                .ok()
+                .map(|config| config.subtitle_language_primary.clone())
+        })
+        .unwrap_or_else(|| "en".to_owned());
+    request.languages = vec![language];
+    let client = reqwest::Client::new();
+    let outcome =
+        crate::harbinger::subtitle_provider::search_subtitle_candidates(&client, &settings, &request)
+            .await;
+    let results = crate::harbinger::subtitle_provider::cache_search_candidates(outcome.candidates)
+        .iter()
+        .map(|(token, candidate)| {
+            let provider_title = if candidate.provider == "plex" {
+                "Plex"
+            } else {
+                "OpenSubtitles"
+            };
+            serde_json::json!({
+                "token": token,
+                "streamId": crate::harbinger::subtitle_provider::subtitle_stream_id(
+                    &media.id, &candidate.provider, &candidate.id
+                ),
+                "label": format!(
+                    "Downloaded: {} ({provider_title})",
+                    plex_language(&candidate.language).1
+                ),
+                "language": candidate.language,
+                "release": candidate.release,
+                "score": candidate.score.round() as i64,
+                "perfectMatch": candidate.hash_matched,
+                "hearingImpaired": candidate.hearing_impaired,
+                "format": candidate.format,
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(serde_json::json!({
+        "available": true,
+        "warnings": outcome.warnings,
+        "results": results,
+    }))
+    .into_response()
+}
+
+/// Start a subtitle download chosen in the web player. The download runs in
+/// the background as it does for Plex clients; the dialog polls the status
+/// route until the record lands (@rules.subtitles.download_selection).
+pub(crate) async fn web_subtitle_download(
+    State(state): State<AppState>,
+    Json(request): Json<WebSubtitleDownloadRequest>,
+) -> Response {
+    let Some(media) = media_for_nav_id(&state, &request.id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(candidate) =
+        crate::harbinger::subtitle_provider::resolve_cached_candidate(&request.token)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let settings = crate::harbinger::subtitle_provider::subtitle_provider_settings(&state);
+    if !settings.available() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let stream_id = crate::harbinger::subtitle_provider::subtitle_stream_id(
+        &media.id,
+        &candidate.provider,
+        &candidate.id,
+    );
+    let state = state.clone();
+    let media = media.clone();
+    tokio::spawn(async move {
+        match crate::harbinger::subtitle_provider::download_and_store_subtitle(
+            &state, &settings, &candidate, &media, true,
+        )
+        .await
+        {
+            Ok(stored) => {
+                let selection = stored_plex_stream_selection(&state, &media).unwrap_or_default();
+                save_plex_stream_selection(
+                    &state,
+                    &media,
+                    PlexStreamSelection {
+                        subtitle_stream_id: Some(stored.stream_id),
+                        ..selection
+                    },
+                );
+                crate::harbinger::subtitle_provider::apply_delete_on_switch(
+                    &state,
+                    &media,
+                    Some(stored.stream_id),
+                );
+                let _ = web_subtitle_selection_broadcast()
+                    .send((plex_part_id(&media), stored.stream_id));
+            }
+            Err(error) => {
+                warn!(media_id = %media.id, %error, "web subtitle download failed");
+            }
+        }
+    });
+    Json(serde_json::json!({ "started": true, "streamId": stream_id })).into_response()
+}
+
+/// The download dialog's polling endpoint: whether the downloaded subtitle
+/// record has landed, and the track it becomes.
+pub(crate) async fn web_subtitle_download_status(
+    State(state): State<AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let Some(id) = query
+        .get("id")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(stream_id) = query
+        .get("stream")
+        .and_then(|stream| stream.parse::<u64>().ok())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(media) = media_for_nav_id(&state, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let stored = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| {
+            crate::harbinger::subtitle_provider::downloaded_subtitle_for_stream(&db, stream_id)
+        })
+        .filter(|stored| stored.media_id == media.id);
+    match stored {
+        Some(stored) => {
+            let provider_title = if stored.provider == "plex" {
+                "Plex"
+            } else {
+                "OpenSubtitles"
+            };
+            Json(serde_json::json!({
+                "done": true,
+                "track": {
+                    "streamId": stored.stream_id,
+                    "label": format!(
+                        "Downloaded: {} ({provider_title})",
+                        plex_language(&stored.language).1
+                    ),
+                    "url": web_subtitle_stream_url(&media, stored.stream_id),
+                }
+            }))
+            .into_response()
+        }
+        None => Json(serde_json::json!({ "done": false })).into_response(),
+    }
+}
+
 pub(crate) async fn media_info_panel(
     directory: &std::path::Path,
     stored_metadata: Option<&serde_json::Value>,
     prefer_config_metadata: bool,
     hide_episode_fields: bool,
     cover_artwork: Option<&str>,
-) -> String {
-    if prefer_config_metadata {
+) -> String {    if prefer_config_metadata {
         if let Some(metadata) = stored_metadata {
             return metadata_panel_with_cover(
                 render_metadata_info_panel(metadata, None),
@@ -10360,7 +10781,16 @@ pub(crate) fn web_client_item(
             subtitle_options
         )
     };
-    let track_selectors = format!("{}{}", audio_selector, subtitle_picker);
+    let subtitle_search_button =
+        r#"<button type="button" class="ctrl-btn subtitle-search-button" id="subtitle-search-button" aria-label="Search subtitles online" title="Search subtitles online">Search</button>"#;
+    let track_selectors = format!(
+        "{}{}{}",
+        audio_selector, subtitle_picker, subtitle_search_button
+    );
+    let subtitle_search_dialog = format!(
+        r#"<dialog class="subtitle-search-dialog" id="subtitle-search-dialog" aria-labelledby="subtitle-search-dialog-heading"><button class="subtitle-search-dialog-close" type="button" aria-label="Close subtitle search" title="Close">×</button><h2 id="subtitle-search-dialog-heading">Search subtitles</h2><div class="subtitle-search-row"><label>Language <select class="subtitle-search-language-select" aria-label="Subtitle search language">{}</select></label><button type="button" class="ctrl-btn subtitle-search-go">Search</button></div><p class="subtitle-search-status" role="status" aria-live="polite"></p><div class="subtitle-search-results"></div></dialog>"#,
+        translation_language_options(language_primary)
+    );
     let translation_controls = if bilingual_enabled {
         format!(
             r#"<div class="subtitle-translation"><label>From <select class="translation-first">{}</select></label><label>To <select id="translate-lang-select" class="translation-second">{}</select></label><button type="button" class="translate-prepare ctrl-btn" aria-label="Generate bilingual subtitle" title="Generate bilingual subtitle">Translate</button><span class="translation-source-label sr-only" role="status" aria-live="polite"></span><div class="translation-strip" role="status" aria-live="polite"><span>Translating…</span><div class="progress-mini-track"><div class="progress-mini-fill" data-translation-fill></div></div><span class="translation-progress-label">0%</span></div><progress class="translation-progress sr-only" max="100" value="0" hidden aria-label="Bilingual subtitle generation progress"></progress><span class="translation-status" role="status" aria-live="polite"></span></div>"#,
@@ -10400,6 +10830,7 @@ pub(crate) fn web_client_item(
         </div>
       </div>
       {}
+      {}
     </div>
   </section>
   <a class="sr-only" href="{}">Open stream</a>
@@ -10415,6 +10846,7 @@ pub(crate) fn web_client_item(
         html(&stream_url),
         track_selectors,
         translation_controls,
+        subtitle_search_dialog,
         html(&stream_url)
     )
 }
@@ -16385,6 +16817,17 @@ pub(crate) async fn api_web_settings(State(state): State<AppState>) -> Response 
             "audioSecondary": audio_secondary,
             "subtitlePrimary": subtitle_primary,
             "subtitleSecondary": subtitle_secondary,
+        },
+        "subtitleSearch": {
+            // Whether any provider can answer right now (@rules.subtitles.provider_status).
+            "available": crate::harbinger::subtitle_provider::subtitle_provider_settings(&state)
+                .available(),
+            "keySaved": config
+                .subtitle_provider_api_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty()),
+            "automaticDownload": config.subtitle_automatic_download,
+            "minimumScore": config.subtitle_minimum_score,
         },
         "skipping": {
             "intro": config.skip_intro_mode.as_str(),

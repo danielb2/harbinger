@@ -8,6 +8,7 @@ plex-log-*
 PLAN-*.md
 .DS_Store
 tmp/
+plans/
 *.html
 !web/index.html
 *.mhtml
