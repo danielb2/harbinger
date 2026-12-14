@@ -9081,9 +9081,8 @@ pub(crate) async fn plex_stream(
                 .parent()
                 .unwrap_or(std::path::Path::new("."))
                 .to_path_buf();
-            let object_path =
-                subtitle_provider::subtitle_object_path(&config_dir, &stored.content_sha256);
-            let Ok(bytes) = tokio::fs::read(&object_path).await else {
+            let path = subtitle_provider::downloaded_subtitle_path(&config_dir, &stored);
+            let Ok(bytes) = tokio::fs::read(&path).await else {
                 return StatusCode::NOT_FOUND.into_response();
             };
             let text = String::from_utf8_lossy(&bytes).into_owned();

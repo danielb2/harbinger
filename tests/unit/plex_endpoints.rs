@@ -22918,6 +22918,7 @@ async fn subtitle_search_answers_empty_without_a_provider_and_never_errors() {
 #[tokio::test]
 async fn subtitle_download_stores_selects_and_serves_with_timing() {
     let fixture = fixture();
+    fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
     let _guard = provider_mock_context().await;
     let server = wiremock::MockServer::start().await;
     crate::net::set_test_url_override("https://api.opensubtitles.com", &server.uri());
@@ -22970,6 +22971,8 @@ async fn subtitle_download_stores_selects_and_serves_with_timing() {
         !fixture.root.join("media").join("Demo.en.download.srt").exists(),
         "downloaded subtitles must not become sidecars in the media folder"
     );
+    // Config storage never adds a subtitle file beside the media.
+    assert!(!fixture.root.join("media").join("Demo.en.2.srt").exists());
 
     // The stream appears in the item's metadata and is the selected one.
     let downloaded = wait_for_metadata_stream(&fixture, stream_id)
@@ -23011,6 +23014,132 @@ async fn subtitle_download_stores_selects_and_serves_with_timing() {
     assert_eq!(retimed.status(), StatusCode::OK);
     let contents = body_string(retimed).await;
     assert!(contents.contains("00:00:00,500 --> 00:00:01,500"), "{contents}");
+}
+
+#[tokio::test]
+async fn subtitle_media_storage_writes_a_sidecar_beside_the_media() {
+    let fixture = fixture();
+    fixture.config.lock().unwrap().metadata_storage = "media".to_owned();
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    crate::net::set_test_url_override("https://api.opensubtitles.com", &server.uri());
+    mount_opensubtitles_mocks(&server).await;
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/library/metadata/1-1/subtitles?language=en",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let stream_id = body["MediaContainer"]["Stream"][0]["id"].as_u64().unwrap();
+    let key = body["MediaContainer"]["Stream"][0]["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let put = send(
+        &fixture.app,
+        Method::PUT,
+        &format!("/library/metadata/1-1/subtitles?key={key}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::OK);
+
+    let stored = wait_for_subtitle_condition(|| {
+        fixture
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT storage_path FROM downloaded_subtitles WHERE stream_id = ?1",
+                [stream_id as i64],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await;
+    assert!(stored, "downloaded subtitle never recorded a sidecar path");
+    // The fixture already owns Demo.en.srt, so a numbered name is chosen
+    // instead of overwriting it.
+    let sidecar = fixture.root.join("media").join("Demo.en.2.srt");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !sidecar.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(sidecar.exists(), "media storage must write a sidecar beside the file");
+    let sidecar_bytes = std::fs::read(&sidecar).unwrap();
+    assert!(String::from_utf8_lossy(&sidecar_bytes).contains("Downloaded hello"));
+    // The user's own sidecar is untouched.
+    let own = std::fs::read(fixture.root.join("media").join("Demo.en.srt")).unwrap();
+    assert!(String::from_utf8_lossy(&own).contains("Hello"));
+
+    // The sidecar is listed once, as the downloaded stream, not again as an
+    // external subtitle file.
+    let downloaded = wait_for_metadata_stream(&fixture, stream_id)
+        .await
+        .expect("downloaded stream missing from the part's stream list");
+    assert_eq!(downloaded["downloaded"], true);
+    let metadata = send(
+        &fixture.app,
+        Method::GET,
+        "/library/metadata/1-1",
+        Body::empty(),
+    )
+    .await;
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &to_bytes(metadata.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let streams = metadata["MediaContainer"]["Metadata"][0]["Media"][0]["Part"][0]["Stream"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let sidecar_external_id = plex_external_subtitle_id(&media, &sidecar);
+    assert!(
+        streams
+            .iter()
+            .all(|stream| stream["id"].as_u64() != Some(sidecar_external_id)),
+        "the written sidecar must not also appear as an external track: {streams:#?}"
+    );
+    assert_eq!(
+        streams
+            .iter()
+            .filter(|stream| stream["downloaded"] == true)
+            .count(),
+        1
+    );
+
+    // Serving reads the sidecar; switching off deletes it and keeps the
+    // user's own subtitle.
+    let served = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/library/streams/{stream_id}.srt"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(served.status(), StatusCode::OK);
+    assert!(body_string(served).await.contains("Downloaded hello"));
+    let off = send(
+        &fixture.app,
+        Method::PUT,
+        &format!("/library/parts/{}?subtitleStreamID=0", fixture.part_id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(off.status(), StatusCode::OK);
+    let removed = wait_for_subtitle_condition(|| !sidecar.exists()).await;
+    assert!(removed, "delete-on-switch must remove the written sidecar");
+    assert!(fixture.root.join("media").join("Demo.en.srt").exists());
 }
 
 #[tokio::test]
@@ -23265,6 +23394,9 @@ async fn built_in_player_offers_subtitle_search_and_settings_section() {
     .await;
     assert!(view_js.contains("Subtitle search &amp; download"));
     assert!(view_js.contains("subtitle-search-form"));
+    // The note names the current metadata storage location for downloads.
+    assert!(view_js.contains("Downloaded subtitles are stored in the config folder, deduplicated by content."));
+    assert!(view_js.contains("Downloaded subtitles are written beside each media file (Demo.mkv → Demo.en.srt)"));
     let settings = send(
         &fixture.app,
         Method::GET,
@@ -23279,4 +23411,5 @@ async fn built_in_player_offers_subtitle_search_and_settings_section() {
     assert_eq!(settings["subtitleSearch"]["available"], true);
     assert_eq!(settings["subtitleSearch"]["automaticDownload"], false);
     assert_eq!(settings["subtitleSearch"]["minimumScore"], 60);
+    assert_eq!(settings["subtitleSearch"]["storage"], "media");
 }

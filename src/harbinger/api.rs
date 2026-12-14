@@ -8784,11 +8784,9 @@ pub(crate) async fn web_subtitle(
             .parent()
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf();
-        let object_path = crate::harbinger::subtitle_provider::subtitle_object_path(
-            &config_dir,
-            &stored.content_sha256,
-        );
-        let Ok(bytes) = tokio::fs::read(&object_path).await else {
+        let path =
+            crate::harbinger::subtitle_provider::downloaded_subtitle_path(&config_dir, &stored);
+        let Ok(bytes) = tokio::fs::read(&path).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
         let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -16801,6 +16799,9 @@ pub(crate) async fn api_web_settings(State(state): State<AppState>) -> Response 
                 .is_some_and(|key| !key.trim().is_empty()),
             "automaticDownload": config.subtitle_automatic_download,
             "minimumScore": config.subtitle_minimum_score,
+            // Where a download will be written, so the settings note states
+            // the current location instead of a fixed claim.
+            "storage": config.metadata_storage.clone(),
         },
         "skipping": {
             "intro": config.skip_intro_mode.as_str(),

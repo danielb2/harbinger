@@ -1818,6 +1818,10 @@ pub(crate) struct DownloadedSubtitle {
     pub hash_matched: bool,
     pub timing: SubtitleTiming,
     pub content_sha256: String,
+    /// Where the bytes were written when the metadata storage mode puts them
+    /// beside the media file (e.g. `Movie.en.srt`); `None` for the
+    /// content-addressed config object store.
+    pub storage_path: Option<String>,
     #[allow(dead_code)]
     pub created_at: i64,
 }
@@ -1856,14 +1860,95 @@ fn row_to_downloaded(row: &rusqlite::Row) -> rusqlite::Result<DownloadedSubtitle
             offset_ms: row.get("timing_offset_ms")?,
         },
         content_sha256: row.get("content_sha256")?,
+        storage_path: row.get("storage_path")?,
         created_at: row.get("created_at")?,
     })
 }
 
-const DOWNLOADED_COLUMNS: &str = "id, stream_id, media_id, provider, provider_id, language, format, release, score, hearing_impaired, forced, hash_matched, timing_scale, timing_offset_ms, content_sha256, created_at";
+const DOWNLOADED_COLUMNS: &str = "id, stream_id, media_id, provider, provider_id, language, format, release, score, hearing_impaired, forced, hash_matched, timing_scale, timing_offset_ms, content_sha256, storage_path, created_at";
 
-/// Store a downloaded subtitle: write the object once (content-identified),
-/// upsert the record. Re-downloading the same candidate updates its row.
+/// The sidecar tag for a subtitle language: lowercase ASCII, safe in a file
+/// name (`pt-BR` → `pt-br`, an unknown language → `und`).
+fn subtitle_sidecar_tag(language: &str) -> String {
+    let tag = language
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let tag = tag.trim_matches('-').to_owned();
+    if tag.is_empty() {
+        "und".to_owned()
+    } else {
+        tag
+    }
+}
+
+/// Where a downloaded subtitle is written. Config storage keeps one
+/// content-addressed object under the config directory; media storage writes a
+/// Plex-style sidecar beside the file (`Movie.mkv` → `Movie.en.srt`), picking a
+/// numbered name rather than overwriting a file the server did not write.
+fn downloaded_subtitle_location(
+    db: &rusqlite::Connection,
+    config_dir: &Path,
+    media: &super::Media,
+    candidate: &SubtitleCandidate,
+    sha: &str,
+    media_storage: bool,
+) -> Result<PathBuf, String> {
+    if !media_storage {
+        return Ok(subtitle_object_path(config_dir, sha));
+    }
+    // A re-download of the same candidate reuses the sidecar it wrote before.
+    let existing = db
+        .query_row(
+            "SELECT storage_path FROM downloaded_subtitles
+             WHERE media_id = ?1 AND provider = ?2 AND provider_id = ?3",
+            rusqlite::params![media.id, candidate.provider, candidate.id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    if let Some(path) = existing.filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    let stem = media
+        .path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("subtitle");
+    let extension = {
+        let format = candidate.format.trim().to_ascii_lowercase();
+        if format.is_empty() {
+            "srt".to_owned()
+        } else {
+            format
+        }
+    };
+    let language = subtitle_sidecar_tag(&candidate.language);
+    for index in 1..=99 {
+        let name = if index == 1 {
+            format!("{stem}.{language}.{extension}")
+        } else {
+            format!("{stem}.{language}.{index}.{extension}")
+        };
+        let path = media.path.with_file_name(name);
+        if !path.exists() {
+            return Ok(path);
+        }
+    }
+    Err("no free subtitle sidecar name beside the media file".to_owned())
+}
+
+/// Store a downloaded subtitle following the metadata storage mode: one
+/// content-addressed object in config storage, or a sidecar beside the media
+/// file in media storage. Re-downloading the same candidate updates its row.
 pub(crate) fn store_downloaded_subtitle(
     db: &rusqlite::Connection,
     config_dir: &Path,
@@ -1871,25 +1956,27 @@ pub(crate) fn store_downloaded_subtitle(
     candidate: &SubtitleCandidate,
     bytes: &[u8],
     timing: SubtitleTiming,
+    media_storage: bool,
 ) -> Result<DownloadedSubtitle, String> {
     let sha = format!("{:x}", Sha256::digest(bytes));
-    let object_path = subtitle_object_path(config_dir, &sha);
-    if !object_path.exists() {
-        if let Some(parent) = object_path.parent() {
+    let path = downloaded_subtitle_location(db, config_dir, media, candidate, &sha, media_storage)?;
+    if media_storage || !path.exists() {
+        if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|error| format!("subtitle object directory: {error}"))?;
+                .map_err(|error| format!("subtitle directory: {error}"))?;
         }
-        std::fs::write(&object_path, bytes)
-            .map_err(|error| format!("subtitle object write: {error}"))?;
+        std::fs::write(&path, bytes)
+            .map_err(|error| format!("subtitle write: {error}"))?;
     }
+    let storage_path = media_storage.then(|| path.to_string_lossy().into_owned());
     let stream_id = subtitle_stream_id(&media.id, &candidate.provider, &candidate.id);
     let now = crate::clock::now_seconds();
     db.execute(
         "INSERT INTO downloaded_subtitles
             (media_id, provider, provider_id, language, format, release, score,
-             hearing_impaired, forced, hash_matched, content_sha256, stream_id,
-             timing_scale, timing_offset_ms, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             hearing_impaired, forced, hash_matched, content_sha256, storage_path,
+             stream_id, timing_scale, timing_offset_ms, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(media_id, provider, provider_id) DO UPDATE SET
             language = excluded.language,
             format = excluded.format,
@@ -1899,6 +1986,7 @@ pub(crate) fn store_downloaded_subtitle(
             forced = excluded.forced,
             hash_matched = excluded.hash_matched,
             content_sha256 = excluded.content_sha256,
+            storage_path = excluded.storage_path,
             timing_scale = excluded.timing_scale,
             timing_offset_ms = excluded.timing_offset_ms",
         rusqlite::params![
@@ -1913,6 +2001,7 @@ pub(crate) fn store_downloaded_subtitle(
             candidate.forced,
             candidate.hash_matched,
             sha,
+            storage_path,
             stream_id,
             timing.scale,
             timing.offset_ms,
@@ -1922,6 +2011,20 @@ pub(crate) fn store_downloaded_subtitle(
     .map_err(|error| format!("subtitle record: {error}"))?;
     downloaded_subtitle_for_candidate(db, &media.id, &candidate.provider, &candidate.id)
         .ok_or_else(|| "subtitle record vanished after insert".to_owned())
+}
+
+/// The stored file for one downloaded subtitle: the recorded sidecar beside
+/// the media, or the content-addressed object for config storage.
+pub(crate) fn downloaded_subtitle_path(
+    config_dir: &Path,
+    stored: &DownloadedSubtitle,
+) -> PathBuf {
+    stored
+        .storage_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| subtitle_object_path(config_dir, &stored.content_sha256))
 }
 
 pub(crate) fn downloaded_subtitle_for_candidate(
@@ -1987,6 +2090,15 @@ pub(crate) fn delete_downloaded_subtitle(
         [row.row_id],
     )
     .map_err(|error| format!("subtitle delete: {error}"))?;
+    // A sidecar is owned by exactly one record; remove the file this record
+    // wrote, never a user's own subtitle beside the media.
+    if let Some(path) = row.storage_path.as_deref().filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        return Ok(());
+    }
     let referenced = db
         .query_row(
             "SELECT COUNT(*) FROM downloaded_subtitles WHERE content_sha256 = ?1",
@@ -2116,6 +2228,11 @@ pub(crate) async fn download_and_store_subtitle(
     } else {
         SubtitleTiming::identity()
     };
+    let media_storage = state
+        .config
+        .lock()
+        .ok()
+        .is_some_and(|config| config.metadata_storage == "media");
     let db = state
         .db
         .lock()
@@ -2125,7 +2242,15 @@ pub(crate) async fn download_and_store_subtitle(
         .parent()
         .unwrap_or(std::path::Path::new("."))
         .to_path_buf();
-    store_downloaded_subtitle(&db, &config_dir, media, candidate, &bytes, timing)
+    store_downloaded_subtitle(
+        &db,
+        &config_dir,
+        media,
+        candidate,
+        &bytes,
+        timing,
+        media_storage,
+    )
 }
 
 /// Measure a downloaded candidate against the release's embedded text

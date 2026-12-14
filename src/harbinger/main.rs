@@ -3576,6 +3576,7 @@ pub(crate) fn open_database(
              forced INTEGER NOT NULL DEFAULT 0,
              hash_matched INTEGER NOT NULL DEFAULT 0,
              content_sha256 TEXT NOT NULL,
+             storage_path TEXT,
              stream_id INTEGER NOT NULL UNIQUE,
              timing_scale REAL NOT NULL DEFAULT 1,
              timing_offset_ms INTEGER NOT NULL DEFAULT 0,
@@ -3781,6 +3782,9 @@ pub(crate) fn open_database(
     // errors on a fresh schema that already has the column, so the failure is
     // expected and ignored there.
     let _ = connection.execute("ALTER TABLE image_info ADD COLUMN exif TEXT", []);
+    // Downloaded subtitles stored beside the media file record the sidecar
+    // they wrote; config-storage records leave it NULL.
+    let _ = connection.execute("ALTER TABLE downloaded_subtitles ADD COLUMN storage_path TEXT", []);
     // Chapter markers joined the duration cache after it shipped. SQLite only
     // reports an error when the column already exists; ignore it then.
     let _ = connection.execute("ALTER TABLE audio_durations ADD COLUMN chapters TEXT", []);
@@ -8114,6 +8118,12 @@ pub(crate) async fn add_plex_technical_metadata(
         subtitle_language_primary
     };
     let (enabled, language_primary, language_secondary) = configured_bilingual_languages(state);
+    let downloaded_subtitles = state
+        .db
+        .lock()
+        .ok()
+        .map(|db| subtitle_provider::downloaded_subtitles_for_media(&db, &media.id))
+        .unwrap_or_default();
     let external_subtitles = if enabled {
         if state
             .config
@@ -8131,6 +8141,21 @@ pub(crate) async fn add_plex_technical_metadata(
             .filter(|path| external_subtitle_pair(&media.path, path).is_none())
             .collect()
     };
+    // A downloaded subtitle written beside the media is listed once, as its
+    // downloaded stream, not again as an external file
+    // (@rules.subtitles.downloaded_storage).
+    let downloaded_paths = downloaded_subtitles
+        .iter()
+        .filter_map(|downloaded| downloaded.storage_path.as_deref())
+        .collect::<Vec<_>>();
+    let external_subtitles = external_subtitles
+        .into_iter()
+        .filter(|path| {
+            !downloaded_paths
+                .iter()
+                .any(|owned| std::path::Path::new(owned) == path)
+        })
+        .collect::<Vec<_>>();
     let has_requested_bilingual_file = external_subtitles.iter().any(|path| {
         external_subtitle_pair(&media.path, path).is_some_and(|(first, second)| {
             first == language_primary && second == language_secondary
@@ -8164,12 +8189,6 @@ pub(crate) async fn add_plex_technical_metadata(
                     && selected_checkpoint,
             });
     let selection = stored_plex_stream_selection(state, media);
-    let downloaded_subtitles = state
-        .db
-        .lock()
-        .ok()
-        .map(|db| subtitle_provider::downloaded_subtitles_for_media(&db, &media.id))
-        .unwrap_or_default();
     apply_plex_technical_metadata(
         item,
         media,
@@ -10463,12 +10482,30 @@ pub(crate) async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<Subt
             let _ = ensure_merged_bilingual_sidecar(media, first, second).await;
         }
     }
+    let downloaded_subtitles = state
+        .db
+        .lock()
+        .ok()
+        .map(|db| subtitle_provider::downloaded_subtitles_for_media(&db, &media.id))
+        .unwrap_or_default();
+    let downloaded_paths = downloaded_subtitles
+        .iter()
+        .filter_map(|downloaded| downloaded.storage_path.as_deref())
+        .collect::<Vec<_>>();
     let generated_bilingual_paths = languages.as_ref().map(|(first, second)| {
         ["srt", "vtt", "ass"].map(|extension| {
             configured_bilingual_subtitle_path(state, media, first, second, extension)
         })
     });
     for path in external_subtitle_files(&media.path).await {
+        // A downloaded subtitle written beside the media is listed once, as
+        // its downloaded stream, not again as an external file.
+        if downloaded_paths
+            .iter()
+            .any(|owned| std::path::Path::new(owned) == path)
+        {
+            continue;
+        }
         if !bilingual_enabled && external_subtitle_pair(&media.path, &path).is_some() {
             continue;
         }
@@ -10550,27 +10587,25 @@ pub(crate) async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<Subt
     }
     // Provider-downloaded subtitles are addressed by their stable stream id
     // like every other source (@rules.subtitles.downloaded_storage).
-    if let Ok(db) = state.db.lock() {
-        for downloaded in subtitle_provider::downloaded_subtitles_for_media(&db, &media.id) {
-            let provider_title = if downloaded.provider == "plex" {
-                "Plex"
-            } else {
-                "OpenSubtitles"
-            };
-            tracks.push(SubtitleTrack {
-                label: format!(
-                    "Downloaded: {} ({provider_title})",
-                    plex_language(&downloaded.language).1
-                ),
-                url: web_subtitle_stream_url(media, downloaded.stream_id),
-                stream_id: downloaded.stream_id,
-                language: Some(downloaded.language.clone()),
-                source: SubtitleSource::Downloaded,
-                bilingual: false,
-                pending_bilingual: false,
-                generating: false,
-            });
-        }
+    for downloaded in downloaded_subtitles {
+        let provider_title = if downloaded.provider == "plex" {
+            "Plex"
+        } else {
+            "OpenSubtitles"
+        };
+        tracks.push(SubtitleTrack {
+            label: format!(
+                "Downloaded: {} ({provider_title})",
+                plex_language(&downloaded.language).1
+            ),
+            url: web_subtitle_stream_url(media, downloaded.stream_id),
+            stream_id: downloaded.stream_id,
+            language: Some(downloaded.language.clone()),
+            source: SubtitleSource::Downloaded,
+            bilingual: false,
+            pending_bilingual: false,
+            generating: false,
+        });
     }
     let info = media_info_for(state, media).await;
     if supports_embedded_subtitle_extraction(media) {
