@@ -7074,15 +7074,15 @@ async fn web_generate_bilingual_stream_serves_checkpoint_immediately() {
     super::finish_translation_job(&job_key);
     let cancellation = super::start_translation_job(job_key.clone(), media.id.clone(), true)
         .expect("test should reserve the generation job to avoid network translation");
-    std::fs::write(
-        super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "vtt")
-            .with_extension("vtt.part"),
-        "WEBVTT\n\n00:00:00.000 --> 09:00:00.000\nGenerating bilingual subtitles, please reload\n",
-    )
-    .unwrap();
     let checkpoint =
         super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "vtt");
     let checkpoint = PathBuf::from(format!("{}.part", checkpoint.to_string_lossy()));
+    std::fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
+    std::fs::write(
+        &checkpoint,
+        "WEBVTT\n\n00:00:00.000 --> 09:00:00.000\nGenerating bilingual subtitles, please reload\n",
+    )
+    .unwrap();
 
     let response = send(
         &fixture.app,
@@ -7521,7 +7521,7 @@ async fn bilingual_sidecar_is_recognized_and_reused_without_translation() {
 async fn completed_bilingual_track_is_written_as_a_named_srt_sidecar() {
     let fixture = fixture();
     let media = fixture.state.media.read().unwrap()[0].clone();
-    let sidecar = super::bilingual_subtitle_path(&media, "en", "vi", "srt");
+    let sidecar = super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "srt");
     super::save_bilingual_sidecar(
         &sidecar,
         "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\nXin chào\n\n",
@@ -7529,7 +7529,7 @@ async fn completed_bilingual_track_is_written_as_a_named_srt_sidecar() {
     )
     .await
     .unwrap();
-    assert_eq!(sidecar.file_name().unwrap(), "Demo.en-vi.srt");
+    assert_eq!(sidecar.file_name().unwrap(), "en-vi.srt");
     let contents = std::fs::read_to_string(sidecar).unwrap();
     assert!(contents.starts_with("1\n00:00:01,000 --> 00:00:02,000"));
     assert!(contents.contains("Hello\nXin chào"));
@@ -7539,11 +7539,12 @@ async fn completed_bilingual_track_is_written_as_a_named_srt_sidecar() {
 async fn successful_translation_removes_its_part_checkpoint_but_failures_keep_it() {
     let fixture = fixture();
     let media = fixture.state.media.read().unwrap()[0].clone();
-    let sidecar = super::bilingual_subtitle_path(&media, "en", "vi", "srt");
+    let sidecar = super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "srt");
     let checkpoint = std::path::PathBuf::from(format!(
         "{}.part",
-        super::bilingual_subtitle_path(&media, "en", "vi", "vtt").display()
+        super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "vtt").display()
     ));
+    std::fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
     std::fs::write(
         &checkpoint,
         "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\nXin chào\n\n",
@@ -7579,7 +7580,7 @@ async fn successful_translation_removes_its_part_checkpoint_but_failures_keep_it
 async fn changing_translation_source_resets_the_partial_without_mixing_cues() {
     let fixture = fixture();
     let media = fixture.state.media.read().unwrap()[0].clone();
-    let checkpoint = super::bilingual_subtitle_path(&media, "en", "vi", "vtt");
+    let checkpoint = super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "vtt");
     let checkpoint = std::path::PathBuf::from(format!("{}.part", checkpoint.to_string_lossy()));
     let source_a = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
     let source_b = "1\n00:00:01,000 --> 00:00:02,000\nGoodbye\n";
@@ -7604,6 +7605,7 @@ async fn changing_translation_source_resets_the_partial_without_mixing_cues() {
     )
     .unwrap();
     assert_ne!(fingerprint_a, fingerprint_b);
+    std::fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
     std::fs::write(
         &checkpoint,
         "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\nXin chào\n\n",
@@ -7627,7 +7629,7 @@ async fn changing_translation_source_resets_the_partial_without_mixing_cues() {
 async fn translation_checkpoint_preparation_preserves_the_initial_generating_notice() {
     let fixture = fixture();
     let media = fixture.state.media.read().unwrap()[0].clone();
-    let checkpoint = super::bilingual_subtitle_path(&media, "en", "vi", "vtt");
+    let checkpoint = super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "vtt");
     let checkpoint = std::path::PathBuf::from(format!("{}.part", checkpoint.to_string_lossy()));
     let source = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
     let fingerprint = super::subtitle_translation_fingerprint(
@@ -7644,6 +7646,7 @@ async fn translation_checkpoint_preparation_preserves_the_initial_generating_not
         "WEBVTT\n\n00:00:00.000 --> 09:00:00.000\n{}\n",
         super::BILINGUAL_GENERATING_NOTICE
     );
+    std::fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
     std::fs::write(&checkpoint, &notice).unwrap();
 
     super::prepare_translation_checkpoint(&checkpoint, source, &fingerprint, Some("stream:1"))
@@ -7660,7 +7663,7 @@ async fn translation_checkpoint_preparation_preserves_the_initial_generating_not
 async fn bilingual_sidecar_keeps_vtt_or_ass_source_format() {
     let fixture = fixture();
     let media = fixture.state.media.read().unwrap()[0].clone();
-    let vtt = super::bilingual_subtitle_path(&media, "en", "vi", "vtt");
+    let vtt = super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "vtt");
     super::save_bilingual_sidecar(
         &vtt,
         "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\nXin chào\n\n",
@@ -7671,7 +7674,7 @@ async fn bilingual_sidecar_keeps_vtt_or_ass_source_format() {
     assert_eq!(vtt.extension().unwrap(), "vtt");
     assert!(std::fs::read_to_string(vtt).unwrap().starts_with("WEBVTT"));
 
-    let ass = super::bilingual_subtitle_path(&media, "en", "vi", "ass");
+    let ass = super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "ass");
     super::save_bilingual_sidecar(
         &ass,
         "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\nXin chào\n\n",
@@ -7686,7 +7689,7 @@ async fn bilingual_sidecar_keeps_vtt_or_ass_source_format() {
 }
 
 #[tokio::test]
-async fn individual_language_sidecars_are_merged_and_marked_in_extended_title() {
+async fn individual_language_sidecars_merge_into_the_bilingual_object() {
     let fixture = fixture();
     let media = fixture.state.media.read().unwrap()[0].clone();
     std::fs::write(
@@ -7694,16 +7697,22 @@ async fn individual_language_sidecars_are_merged_and_marked_in_extended_title() 
         "1\n00:00:01,000 --> 00:00:02,000\nXin chào\n",
     )
     .unwrap();
-    let merged = super::ensure_merged_bilingual_sidecar(&media, "en", "vi")
+    let merged = super::ensure_merged_bilingual_sidecar(&fixture.state, &media, "en", "vi")
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(merged.file_name().unwrap(), "Demo.en-vi.merge.srt");
+    assert_eq!(merged.file_name().unwrap(), "en-vi.srt");
+    let mid = crate::media_store::short_id(&media.id);
+    assert!(merged.starts_with(
+        media
+            .path
+            .parent()
+            .unwrap()
+            .join(".hbgr/objects")
+            .join(mid)
+    ));
     let contents = std::fs::read_to_string(&merged).unwrap();
     assert!(contents.contains("Hello\nXin chào"));
-    let (display, extended) = super::external_subtitle_titles(&media.path, &merged);
-    assert_eq!(display, "English + Vietnamese");
-    assert_eq!(extended, "Bilingual SRT External · Merged");
     let metadata = send(
         &fixture.app,
         Method::GET,
@@ -7718,7 +7727,7 @@ async fn individual_language_sidecars_are_merged_and_marked_in_extended_title() 
         .unwrap();
     assert!(streams.iter().any(|stream| {
         stream["displayTitle"] == "English + Vietnamese"
-            && stream["extendedDisplayTitle"] == "Bilingual SRT External · Merged"
+            && stream["extendedDisplayTitle"] == "Bilingual SRT External"
     }));
 }
 
@@ -7726,8 +7735,9 @@ async fn individual_language_sidecars_are_merged_and_marked_in_extended_title() 
 async fn plex_translated_stream_returns_the_staged_part_without_waiting_for_completion() {
     let fixture = fixture();
     let media = fixture.state.media.read().unwrap()[0].clone();
-    let checkpoint = super::bilingual_subtitle_path(&media, "en", "vi", "vtt");
+    let checkpoint = super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "vtt");
     let checkpoint = std::path::PathBuf::from(format!("{}.part", checkpoint.to_string_lossy()));
+    std::fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
     std::fs::write(
         &checkpoint,
         "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\nXin chào\n\n",
@@ -7736,7 +7746,7 @@ async fn plex_translated_stream_returns_the_staged_part_without_waiting_for_comp
     super::write_subtitle_source_marker(&checkpoint, "test-source", Some("stream:7"), Some(1))
         .await
         .unwrap();
-    let final_path = super::bilingual_subtitle_path(&media, "en", "vi", "vtt");
+    let final_path = super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "vtt");
     let (resume_job, wait_for_resume) = tokio::sync::oneshot::channel::<()>();
     let contents = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -7953,8 +7963,9 @@ async fn unprepared_subtitle_requests_are_rejected_without_creating_output() {
 async fn web_translation_progress_reports_staged_cues_and_completed_srt() {
     let fixture = fixture();
     let media = fixture.state.media.read().unwrap()[0].clone();
-    let checkpoint = super::bilingual_subtitle_path(&media, "en", "vi", "vtt");
+    let checkpoint = super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "vtt");
     let checkpoint = std::path::PathBuf::from(format!("{}.part", checkpoint.to_string_lossy()));
+    std::fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
     std::fs::write(
         &checkpoint,
         "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\nXin chào\n\n",
@@ -7987,7 +7998,8 @@ async fn web_translation_progress_reports_staged_cues_and_completed_srt() {
     assert_eq!(progress["percent"], 100);
     assert_eq!(progress["complete"], false);
 
-    let final_path = super::bilingual_subtitle_path(&media, "en", "vi", "srt");
+    let final_path = super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "srt");
+    std::fs::create_dir_all(final_path.parent().unwrap()).unwrap();
     std::fs::write(
         &final_path,
         "1\n00:00:01,000 --> 00:00:02,000\nHello\nXin chào\n",
@@ -8080,7 +8092,7 @@ async fn single_language_translations_are_listed_and_served() {
 }
 
 #[test]
-fn storage_copy_renames_single_subtitles_to_the_media_name() {
+fn storage_copy_keeps_single_subtitles_in_the_mid_object_directory() {
     let fixture = fixture();
     fixture.state.config.lock().unwrap().metadata_storage = "config".to_owned();
     let media = fixture.state.media.read().unwrap()[0].clone();
@@ -8090,15 +8102,26 @@ fn storage_copy_renames_single_subtitles_to_the_media_name() {
 
     super::copy_metadata_storage(&fixture.state, "config", "media").unwrap();
 
-    let beside = media.path.parent().unwrap().join("Demo.sv.srt");
-    assert!(
-        beside.is_file(),
-        "the translation must sit beside the video under the media name"
+    fixture.state.config.lock().unwrap().metadata_storage = "media".to_owned();
+    let destination = super::configured_single_subtitle_path(&fixture.state, &media, "sv", "srt");
+    let mid = crate::media_store::short_id(&media.id);
+    assert_eq!(
+        destination,
+        media
+            .path
+            .parent()
+            .unwrap()
+            .join(".hbgr/objects")
+            .join(&mid)
+            .join("sv.srt")
     );
-    let inside = media.path.parent().unwrap().join(".hbgr").join("sv.srt");
     assert!(
-        !inside.exists(),
-        "the object-directory name must not leak into the media folder"
+        destination.is_file(),
+        "the translation must move into the media object directory"
+    );
+    assert!(
+        !media.path.parent().unwrap().join("Demo.sv.srt").exists(),
+        "a subtitle must never be written beside the media file"
     );
     assert!(source.is_file(), "the config copy is kept");
 }
@@ -16062,6 +16085,7 @@ async fn saved_bilingual_sidecar_is_listed_once_and_its_stream_loads() {
     let media = fixture.state.media.read().unwrap()[0].clone();
     let saved =
         super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "srt");
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
     std::fs::write(
         &saved,
         "1\n00:00:01,000 --> 00:00:02,000\nHello\nXin chào\n",
@@ -22992,6 +23016,26 @@ async fn subtitle_download_stores_selects_and_serves_with_timing() {
     })
     .await;
     assert!(stored, "downloaded subtitle record never landed");
+    let storage_path: String = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT storage_path FROM downloaded_subtitles WHERE stream_id = ?1",
+            [stream_id as i64],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mid = crate::media_store::short_id("1-1");
+    let config_object_dir = fixture
+        .root
+        .join("config/data")
+        .join(&mid[..2])
+        .join(&mid);
+    assert!(
+        std::path::PathBuf::from(&storage_path).starts_with(&config_object_dir),
+        "config storage must keep the download in {config_object_dir:?}, got {storage_path:?}"
+    );
     assert!(
         !fixture.root.join("media").join("Demo.en.download.srt").exists(),
         "downloaded subtitles must not become sidecars in the media folder"
@@ -23042,7 +23086,7 @@ async fn subtitle_download_stores_selects_and_serves_with_timing() {
 }
 
 #[tokio::test]
-async fn subtitle_media_storage_writes_a_sidecar_beside_the_media() {
+async fn subtitle_media_storage_keeps_downloads_in_the_mid_object_directory() {
     let fixture = fixture();
     fixture.config.lock().unwrap().metadata_storage = "media".to_owned();
     let _guard = provider_mock_context().await;
@@ -23091,23 +23135,39 @@ async fn subtitle_media_storage_writes_a_sidecar_beside_the_media() {
             .is_some()
     })
     .await;
-    assert!(stored, "downloaded subtitle never recorded a sidecar path");
-    // The fixture already owns Demo.en.srt, so a numbered name is chosen
-    // instead of overwriting it.
-    let sidecar = fixture.root.join("media").join("Demo.en.2.srt");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !sidecar.exists() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert!(sidecar.exists(), "media storage must write a sidecar beside the file");
+    assert!(stored, "downloaded subtitle never recorded a storage path");
+    let storage_path: String = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT storage_path FROM downloaded_subtitles WHERE stream_id = ?1",
+            [stream_id as i64],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mid = crate::media_store::short_id("1-1");
+    let object_dir = fixture
+        .root
+        .join("media/.hbgr/objects")
+        .join(&mid);
+    let sidecar = std::path::PathBuf::from(&storage_path);
+    assert!(
+        sidecar.starts_with(&object_dir),
+        "media storage must keep the download in {object_dir:?}, got {sidecar:?}"
+    );
+    assert!(
+        !fixture.root.join("media").join("Demo.en.2.srt").exists(),
+        "a subtitle must never be written beside the media file"
+    );
     let sidecar_bytes = std::fs::read(&sidecar).unwrap();
     assert!(String::from_utf8_lossy(&sidecar_bytes).contains("Downloaded hello"));
     // The user's own sidecar is untouched.
     let own = std::fs::read(fixture.root.join("media").join("Demo.en.srt")).unwrap();
     assert!(String::from_utf8_lossy(&own).contains("Hello"));
 
-    // The sidecar is listed once, as the downloaded stream, not again as an
-    // external subtitle file.
+    // The stored subtitle is listed once, as the downloaded stream, not again
+    // as an external subtitle file.
     let downloaded = wait_for_metadata_stream(&fixture, stream_id)
         .await
         .expect("downloaded stream missing from the part's stream list");
@@ -23143,7 +23203,7 @@ async fn subtitle_media_storage_writes_a_sidecar_beside_the_media() {
         1
     );
 
-    // Serving reads the sidecar; switching off deletes it and keeps the
+    // Serving reads the stored object; switching off deletes it and keeps the
     // user's own subtitle.
     let served = send(
         &fixture.app,
@@ -23165,6 +23225,44 @@ async fn subtitle_media_storage_writes_a_sidecar_beside_the_media() {
     let removed = wait_for_subtitle_condition(|| !sidecar.exists()).await;
     assert!(removed, "delete-on-switch must remove the written sidecar");
     assert!(fixture.root.join("media").join("Demo.en.srt").exists());
+}
+
+#[tokio::test]
+async fn generated_subtitles_stay_in_the_item_mid_directory() {
+    // @rules.subtitles.subtitle_storage_mid: generated files live in the MID
+    // object directory in both storage modes, never beside the media file.
+    let fixture = fixture();
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let mid = crate::media_store::short_id(&media.id);
+    let config_dir = fixture.root.join("config/data").join(&mid[..2]).join(&mid);
+    let media_dir = fixture
+        .root
+        .join("media/.hbgr/objects")
+        .join(&mid);
+
+    fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
+    assert_eq!(
+        super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "srt"),
+        config_dir.join("en-vi.srt")
+    );
+    assert_eq!(
+        super::configured_single_subtitle_path(&fixture.state, &media, "vi", "srt"),
+        config_dir.join("vi.srt")
+    );
+
+    fixture.config.lock().unwrap().metadata_storage = "media".to_owned();
+    assert_eq!(
+        super::configured_bilingual_subtitle_path(&fixture.state, &media, "en", "vi", "srt"),
+        media_dir.join("en-vi.srt")
+    );
+    assert_eq!(
+        super::configured_single_subtitle_path(&fixture.state, &media, "vi", "srt"),
+        media_dir.join("vi.srt")
+    );
+    assert!(
+        !fixture.root.join("media").join("Demo.en-vi.srt").exists(),
+        "generated subtitles must not be written beside the media file"
+    );
 }
 
 #[tokio::test]

@@ -4382,53 +4382,35 @@ async fn translate_subtitle_cached_with_progress(
     } else {
         configured_bilingual_subtitle_path(state, media, first, second, &output_extension)
     };
-    if single_language {
-        // A user's own `<video>.<lang>.srt` beside the video is never a
-        // translation artifact; refuse rather than overwrite it.
-        let config_mode = state
-            .config
-            .lock()
-            .is_ok_and(|config| config.metadata_storage == "config");
-        if !config_mode
-            && tokio::fs::metadata(&sidecar_path).await.is_ok()
-            && tokio::fs::metadata(subtitle_source_marker_path(&sidecar_path))
-                .await
-                .is_err()
-        {
-            return Err(format!(
-                "A {} subtitle already exists beside the video; refusing to overwrite it",
-                second
-            ));
-        }
-    } else {
-        let media_sidecar_path = bilingual_subtitle_path(media, first, second, &output_extension);
-        if media_sidecar_path != sidecar_path
-            && tokio::fs::metadata(&media_sidecar_path).await.is_ok()
-            && tokio::fs::metadata(&sidecar_path).await.is_err()
-        {
-            if let Ok(contents) = tokio::fs::read(&media_sidecar_path).await {
-                if let Some(parent) = sidecar_path.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
-                let _ = tokio::fs::write(&sidecar_path, contents).await;
-                let old_marker = subtitle_source_marker_path(&media_sidecar_path);
-                if let Ok(marker) = tokio::fs::read(old_marker).await {
-                    let _ = tokio::fs::write(subtitle_source_marker_path(&sidecar_path), marker).await;
+    // A generated file without a source marker predates the marker mechanism.
+    // Reuse it when it parses instead of overwriting it.
+    if tokio::fs::metadata(&sidecar_path).await.is_ok()
+        && tokio::fs::metadata(subtitle_source_marker_path(&sidecar_path))
+            .await
+            .is_err()
+    {
+        if let Ok(contents) = tokio::fs::read_to_string(&sidecar_path).await {
+            if let Ok(vtt) =
+                subtitles::parse_subtitles(&subtitle_to_vtt(&contents, &output_extension))
+            {
+                if !vtt.is_empty() {
+                    return Ok(subtitle_to_vtt(&contents, &output_extension));
                 }
             }
         }
-        if tokio::fs::metadata(&sidecar_path).await.is_ok()
-            && tokio::fs::metadata(subtitle_source_marker_path(&sidecar_path))
-                .await
-                .is_err()
-        {
-            if let Ok(contents) = tokio::fs::read_to_string(&sidecar_path).await {
-                if let Ok(vtt) =
-                    subtitles::parse_subtitles(&subtitle_to_vtt(&contents, &output_extension))
-                {
-                    if !vtt.is_empty() {
-                        return Ok(subtitle_to_vtt(&contents, &output_extension));
-                    }
+    }
+    if !single_language {
+        // A user's own bilingual sidecar beside the media is an external
+        // track; reuse it instead of generating a duplicate in the object
+        // directory, and never copy it out of the media folder.
+        let external =
+            external_bilingual_subtitle_path(media, first, second, &output_extension);
+        if let Ok(contents) = tokio::fs::read_to_string(&external).await {
+            if let Ok(vtt) =
+                subtitles::parse_subtitles(&subtitle_to_vtt(&contents, &output_extension))
+            {
+                if !vtt.is_empty() {
+                    return Ok(subtitle_to_vtt(&contents, &output_extension));
                 }
             }
         }
@@ -4471,9 +4453,11 @@ async fn translate_subtitle_cached_with_progress(
         }
     }
     let client = translation_http_client()?;
-    tokio::fs::create_dir_all(state.subtitle_checkpoints_dir.as_path())
-        .await
-        .map_err(|_| "Could not create subtitle checkpoint directory".to_owned())?;
+    if let Some(parent) = sidecar_part_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|_| "Could not create subtitle checkpoint directory".to_owned())?;
+    }
     prepare_translation_checkpoint(
         &sidecar_part_path,
         &translation_input,
@@ -4590,6 +4574,11 @@ async fn save_bilingual_sidecar(
         "ass" => vtt_to_ass(vtt),
         _ => return Err("This subtitle format cannot be written".to_owned()),
     };
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|_| "Could not create the subtitle object directory".to_owned())?;
+    }
     tokio::fs::write(&temporary, contents)
         .await
         .map_err(|_| "Could not write bilingual subtitle sidecar".to_owned())?;
@@ -4842,16 +4831,7 @@ pub(crate) async fn staged_single_vtt(state: &AppState, media: &Media, language:
 /// Target languages with a finished single-language translation in config
 /// mode. The per-item directory keeps this to one small listing.
 pub(crate) async fn generated_single_languages(state: &AppState, media: &Media) -> Vec<String> {
-    if !crate::harbinger::metadata_records::config_mode(state) {
-        return Vec::new();
-    }
-    let config_dir = state
-        .config_path
-        .parent()
-        .unwrap_or(std::path::Path::new("."));
-    let directory =
-        crate::media_store::object_dir(config_dir, "config", &media.path, &media.id);
-    let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+    let Ok(mut entries) = tokio::fs::read_dir(subtitle_object_dir(state, media)).await else {
         return Vec::new();
     };
     let mut languages = Vec::new();
@@ -5698,6 +5678,20 @@ fn copy_metadata_storage(
         .map_err(|_| std::io::Error::other("configuration lock is unavailable"))?
         .clone();
     let media_index = media_snapshot(state);
+    // Subtitles are per item and live in the MID object directory in both
+    // storage modes; move them even when several items share one group.
+    let config_dir = state
+        .config_path
+        .parent()
+        .unwrap_or(std::path::Path::new("."));
+    for media in media_index.iter() {
+        let from = crate::media_store::object_dir(config_dir, source, &media.path, &media.id);
+        let to =
+            crate::media_store::object_dir(config_dir, destination, &media.path, &media.id);
+        if from != to {
+            copy_subtitle_tree(&from, &to)?;
+        }
+    }
     let mut copied = 0;
     let mut copied_groups = HashSet::new();
     for (library_index, library) in config.libraries.iter().enumerate() {
@@ -5745,9 +5739,6 @@ fn copy_metadata_storage(
                 if copy_sidecar_tree(&from, &to)? {
                     copied += 1;
                 }
-                if source == "config" && destination == "media" {
-                    copy_single_subtitles_to_media(&from, &media)?;
-                }
             }
         }
     }
@@ -5773,12 +5764,10 @@ fn copy_sidecar_tree(
         let target = destination.join(entry.file_name());
         if file_type.is_dir() {
             copied |= copy_sidecar_tree(&entry.path(), &target)?;
-        } else if file_type.is_file() && std::fs::metadata(&target).is_err() {
-            // Subtitles are not metadata records; a generated single-language
-            // subtitle is copied beside the video under the media name instead.
-            if is_subtitle_artifact(&entry.path()) {
-                continue;
-            }
+        } else if file_type.is_file()
+            && !is_subtitle_artifact(&entry.path())
+            && std::fs::metadata(&target).is_err()
+        {
             std::fs::create_dir_all(destination)?;
             std::fs::copy(entry.path(), target)?;
             copied = true;
@@ -5788,56 +5777,50 @@ fn copy_sidecar_tree(
 }
 
 fn is_subtitle_artifact(path: &std::path::Path) -> bool {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
     matches!(
         path.extension()
             .and_then(|value| value.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase()
             .as_str(),
-        "srt" | "vtt" | "ass"
-    )
+        "srt" | "vtt" | "ass" | "ssa"
+    ) || name.ends_with(".source.json")
+        || name.contains(".vtt.part")
+        || name.contains(".srt.part")
+        || name.contains(".ass.part")
 }
 
-/// Copy generated single-language translations out of the config object
-/// directory and beside the video under the media name, where external
-/// subtitle discovery and Plex clients find them.
-fn copy_single_subtitles_to_media(
-    object_dir: &std::path::Path,
-    media: &Media,
-) -> Result<(), std::io::Error> {
-    let entries = match std::fs::read_dir(object_dir) {
+/// Copy subtitle artifacts between the config and media MID object
+/// directories, including checkpoints and source markers alongside them.
+fn copy_subtitle_tree(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<bool, std::io::Error> {
+    let entries = match std::fs::read_dir(source) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
+    let mut copied = false;
     for entry in entries {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
+        if !entry.file_type()?.is_file() || !is_subtitle_artifact(&entry.path()) {
             continue;
         }
-        let path = entry.path();
-        if !is_subtitle_artifact(&path) {
-            continue;
-        }
-        let Some(language) = path.file_stem().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        let language = language.to_ascii_lowercase();
-        if language.len() != 2 || isolang::Language::from_639_1(&language).is_none() {
-            continue;
-        }
-        let extension = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let target = single_subtitle_path(media, &language, &extension);
+        let target = destination.join(entry.file_name());
         if std::fs::metadata(&target).is_ok() {
             continue;
         }
-        std::fs::copy(&path, &target)?;
+        std::fs::create_dir_all(destination)?;
+        std::fs::copy(entry.path(), target)?;
+        copied = true;
     }
-    Ok(())
+    Ok(copied)
 }
 
 pub(crate) fn server_name(state: &AppState) -> String {
@@ -8125,14 +8108,9 @@ pub(crate) async fn add_plex_technical_metadata(
         .map(|db| subtitle_provider::downloaded_subtitles_for_media(&db, &media.id))
         .unwrap_or_default();
     let external_subtitles = if enabled {
-        if state
-            .config
-            .lock()
-            .is_ok_and(|config| config.metadata_storage == "media")
-        {
-            let _ = ensure_merged_bilingual_sidecar(media, &language_primary, &language_secondary)
+        let _ =
+            ensure_merged_bilingual_sidecar(state, media, &language_primary, &language_secondary)
                 .await;
-        }
         external_subtitle_files(&media.path).await
     } else {
         external_subtitle_files(&media.path)
@@ -10093,7 +10071,31 @@ pub(crate) fn external_subtitle_pair(
     Some((first, second))
 }
 
-fn bilingual_subtitle_path(media: &Media, first: &str, second: &str, extension: &str) -> PathBuf {
+/// The item's MID object directory (`data/<shard>/<MID>` in config storage,
+/// `.hbgr/objects/<MID>` in media storage). Every stored subtitle lives here,
+/// never beside the media file (@rules.subtitles.subtitle_storage_mid).
+fn subtitle_object_dir(state: &AppState, media: &Media) -> PathBuf {
+    let storage = state
+        .config
+        .lock()
+        .ok()
+        .map(|config| config.metadata_storage.clone())
+        .unwrap_or_else(|| "config".to_owned());
+    let config_dir = state
+        .config_path
+        .parent()
+        .unwrap_or(std::path::Path::new("."));
+    crate::media_store::object_dir(config_dir, &storage, &media.path, &media.id)
+}
+
+/// A user-provided bilingual subtitle beside the media. It is read and reused
+/// as an external track, never copied or overwritten.
+fn external_bilingual_subtitle_path(
+    media: &Media,
+    first: &str,
+    second: &str,
+    extension: &str,
+) -> PathBuf {
     let stem = media
         .path
         .file_stem()
@@ -10118,79 +10120,31 @@ pub(crate) fn configured_bilingual_subtitle_path(
     second: &str,
     extension: &str,
 ) -> PathBuf {
-    let config_mode = state
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "config");
-    if config_mode {
-        return state.subtitle_checkpoints_dir.join(format!(
-            "{}.{}-{}.{}",
-            media.id,
-            first.to_ascii_lowercase(),
-            second.to_ascii_lowercase(),
-            extension.to_ascii_lowercase()
-        ));
-    }
-    bilingual_subtitle_path(media, first, second, extension)
+    subtitle_object_dir(state, media).join(format!(
+        "{}-{}.{}",
+        first.to_ascii_lowercase(),
+        second.to_ascii_lowercase(),
+        extension.to_ascii_lowercase()
+    ))
 }
 
-fn single_subtitle_path(media: &Media, language: &str, extension: &str) -> PathBuf {
-    let stem = media
-        .path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("subtitle");
-    media
-        .path
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .join(format!(
-            "{stem}.{}.{}",
-            language.to_ascii_lowercase(),
-            extension.to_ascii_lowercase()
-        ))
-}
-
-/// A single-language translation. Config mode stores it in the item's sharded
-/// object directory (`data/<shard>/<MID>/<language>.<ext>`,
-/// @rules.harbinger.media_id_format), which is one small directory per item;
-/// media mode writes an ordinary external subtitle beside the video.
+/// A single-language translation, stored in the item's MID object directory in
+/// both storage modes.
 pub(crate) fn configured_single_subtitle_path(
     state: &AppState,
     media: &Media,
     language: &str,
     extension: &str,
 ) -> PathBuf {
-    if crate::harbinger::metadata_records::config_mode(state) {
-        let config_dir = state
-            .config_path
-            .parent()
-            .unwrap_or(std::path::Path::new("."));
-        return crate::media_store::object_dir(config_dir, "config", &media.path, &media.id)
-            .join(format!(
-                "{}.{}",
-                language.to_ascii_lowercase(),
-                extension.to_ascii_lowercase()
-            ));
-    }
-    single_subtitle_path(media, language, extension)
-}
-
-fn merged_bilingual_subtitle_path(
-    media: &Media,
-    first: &str,
-    second: &str,
-    extension: &str,
-) -> PathBuf {
-    let path = bilingual_subtitle_path(media, first, second, extension);
-    let stem = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("subtitle");
-    path.with_file_name(format!("{stem}.merge.{extension}"))
+    subtitle_object_dir(state, media).join(format!(
+        "{}.{}",
+        language.to_ascii_lowercase(),
+        extension.to_ascii_lowercase()
+    ))
 }
 
 async fn ensure_merged_bilingual_sidecar(
+    state: &AppState,
     media: &Media,
     first_language: &str,
     second_language: &str,
@@ -10222,8 +10176,15 @@ async fn ensure_merged_bilingual_sidecar(
     } else {
         "srt"
     };
-    let output_path =
-        merged_bilingual_subtitle_path(media, first_language, second_language, output_extension);
+    // Two individual external language files merge into the canonical
+    // bilingual artifact inside the item's MID object directory.
+    let output_path = configured_bilingual_subtitle_path(
+        state,
+        media,
+        first_language,
+        second_language,
+        output_extension,
+    );
     if tokio::fs::metadata(&output_path).await.is_ok() {
         return Ok(Some(output_path));
     }
@@ -10474,13 +10435,7 @@ pub(crate) async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<Subt
     let languages = bilingual_enabled.then_some((subtitle_primary, subtitle_secondary));
     let bilingual_enabled = languages.is_some();
     if let Some((first, second)) = languages.as_ref() {
-        if state
-            .config
-            .lock()
-            .is_ok_and(|config| config.metadata_storage == "media")
-        {
-            let _ = ensure_merged_bilingual_sidecar(media, first, second).await;
-        }
+        let _ = ensure_merged_bilingual_sidecar(state, media, first, second).await;
     }
     let downloaded_subtitles = state
         .db
@@ -10515,13 +10470,22 @@ pub(crate) async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<Subt
         {
             continue;
         }
+        let pair = external_subtitle_pair(&media.path, &path);
+        let label = match pair.as_ref() {
+            Some((first, second)) => format!(
+                "Bilingual: {} + {}",
+                plex_language(first).1,
+                plex_language(second).1
+            ),
+            None => format!("External: {}", external_subtitle_label(&media.path, &path)),
+        };
         tracks.push(SubtitleTrack {
-            label: format!("External: {}", external_subtitle_label(&media.path, &path)),
+            label,
             url: web_subtitle_stream_url(media, plex_external_subtitle_id(media, &path)),
             stream_id: plex_external_subtitle_id(media, &path),
             language: Some(external_subtitle_language(&media.path, &path).0.to_owned()),
             source: SubtitleSource::External,
-            bilingual: external_subtitle_pair(&media.path, &path).is_some(),
+            bilingual: pair.is_some(),
             pending_bilingual: false,
             generating: false,
         });
