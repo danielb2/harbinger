@@ -9001,7 +9001,7 @@ fn tv_episode_cache_stem(episode: &TvEpisodeInfo) -> String {
     format!("s{:02}e{:02}", episode.season, episode.episode)
 }
 
-fn tv_episode_artwork_path(
+pub(crate) fn tv_episode_artwork_path(
     state: &AppState,
     library_key: usize,
     root: &std::path::Path,

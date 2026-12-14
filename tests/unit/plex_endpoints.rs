@@ -1880,6 +1880,31 @@ async fn missing_artwork_does_not_wait_for_a_running_inventory_scan() {
 }
 
 #[tokio::test]
+async fn plex_episode_still_outranks_the_season_cover() {
+    // Plex clients draw one card per episode; an episode's own TMDB still
+    // must answer its `cover.jpg` request even when a season poster exists.
+    let fixture = tv_fixture();
+    let snapshot = super::media_snapshot(&fixture.state);
+    let media = snapshot
+        .iter()
+        .find(|media| media.id == "tv-0")
+        .cloned()
+        .expect("the TV fixture has an episode");
+    let season = media.path.parent().unwrap();
+    let episode_artwork = season.join(".hbgr/episodes");
+    std::fs::create_dir_all(&episode_artwork).unwrap();
+    std::fs::write(episode_artwork.join("s01e01.jpg"), b"episode still").unwrap();
+    // The season's poster would otherwise win the shared cover lookup.
+    std::fs::create_dir_all(season.join(".hbgr")).unwrap();
+    std::fs::write(season.join(".hbgr/cover.jpg"), b"season cover").unwrap();
+
+    let response = super::plex_artwork(&fixture.state, &media.id, "cover.jpg").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), b"episode still");
+}
+
+#[tokio::test]
 async fn other_video_cover_upload_overrides_artwork() {
     let fixture = fixture();
     fixture.config.lock().unwrap().libraries[0].kind = "other".to_owned();

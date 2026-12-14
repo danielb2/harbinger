@@ -9485,6 +9485,23 @@ pub(crate) async fn plex_artwork_with_cache(
         "cover.jpg" | "banner.jpg" => filename,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
+    // A TV episode's own TMDB still outranks the season/show poster: Plex
+    // clients draw one card per episode and expect a different image for each
+    // (rules/subtitles style shared resolution: the web surface reads the same
+    // file through tv_episode_artwork_path).
+    if filename == "cover.jpg" && library.kind == "tv" {
+        if let Some(still) = crate::harbinger::tv_episode_artwork_path(
+            state,
+            library_id,
+            root,
+            &media,
+            !config_mode,
+        ) {
+            if let Ok(bytes) = tokio::fs::read(&still).await {
+                return image_response("image/jpeg", bytes, cache_seconds);
+            }
+        }
+    }
     let group_path = metadata_group_path(root, &media.path, &library.kind);
     let media_index = media_snapshot(state);
     let group_candidates = media_index
