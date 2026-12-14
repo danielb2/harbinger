@@ -9513,14 +9513,19 @@ pub(crate) async fn plex_artwork_with_cache(
         .collect::<Vec<_>>();
     let mut config_artwork_paths = Vec::new();
     let mut seen_config_paths = HashSet::new();
-    for candidate in std::iter::once(&media).chain(group_candidates.iter().copied()) {
-        let media_key = database_media_key(library_id, &candidate.id);
-        let path = config_metadata_sidecar_path(state, &media_key)
-            .parent()
-            .unwrap_or(state.subtitle_checkpoints_dir.as_path())
-            .join(filename);
-        if seen_config_paths.insert(path.clone()) {
-            config_artwork_paths.push(path);
+    if library.kind == "tv" {
+        // A show's poster and backdrop are stored once in the show's own
+        // object directory (its MID), never per episode. Episodes fall back
+        // to them after their own still, and group cards use the same file.
+        let show_key = group_object_key(library_id, &library.kind, root, &group_path, &media);
+        config_artwork_paths.push(config_object_dir(state, &show_key).join(filename));
+    } else {
+        for candidate in std::iter::once(&media).chain(group_candidates.iter().copied()) {
+            let media_key = database_media_key(library_id, &candidate.id);
+            let path = config_object_dir(state, &media_key).join(filename);
+            if seen_config_paths.insert(path.clone()) {
+                config_artwork_paths.push(path);
+            }
         }
     }
     let group_directory = if group_path.is_file() {

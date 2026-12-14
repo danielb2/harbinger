@@ -1745,7 +1745,7 @@ async fn generated_video_frame_cover_is_cached_and_reused() {
 }
 
 #[tokio::test]
-async fn tv_artwork_uses_the_earliest_episode_object_directory() {
+async fn tv_artwork_comes_from_the_show_object_directory() {
     let fixture = fixture();
     {
         let mut config = fixture.config.lock().unwrap();
@@ -1755,13 +1755,13 @@ async fn tv_artwork_uses_the_earliest_episode_object_directory() {
     let show = fixture.root.join("media/Show");
     let season = show.join("season.01");
     std::fs::create_dir_all(&season).unwrap();
-    let first_path = season.join("e01.mkv");
-    let second_path = season.join("e02.mkv");
+    let first_path = season.join("Show.S01E01.mkv");
+    let second_path = season.join("Show.S01E02.mkv");
     std::fs::write(&first_path, b"first").unwrap();
     std::fs::write(&second_path, b"second").unwrap();
     let first = Media {
         id: "1-1".to_owned(),
-        title: "e01".to_owned(),
+        title: "Show.S01E01".to_owned(),
         path: first_path,
         size: 5,
         container: "mkv".to_owned(),
@@ -1771,7 +1771,7 @@ async fn tv_artwork_uses_the_earliest_episode_object_directory() {
     };
     let second = Media {
         id: "1-2".to_owned(),
-        title: "e02".to_owned(),
+        title: "Show.S01E02".to_owned(),
         path: second_path,
         size: 6,
         container: "mkv".to_owned(),
@@ -1779,14 +1779,12 @@ async fn tv_artwork_uses_the_earliest_episode_object_directory() {
         metadata_revision: 0,
         modified_at: 0,
     };
-    // Put the later episode first in the snapshot. Artwork must still be read
-    // from the deterministic group representative, not the snapshot order.
+    // Put the later episode first in the snapshot. The show's cover is stored
+    // once in the show's own object directory, so snapshot order and which
+    // episode requested it never matter.
     *fixture.state.media.write().unwrap() = Arc::new(vec![second.clone(), first.clone()]);
-    let key = super::database_media_key(1, &first.id);
-    let cover_path = super::config_metadata_sidecar_path(&fixture.state, &key)
-        .parent()
-        .unwrap()
-        .join("cover.jpg");
+    let show_key = super::metadata_records::show_key(1, std::path::Path::new("Show"));
+    let cover_path = super::config_object_dir(&fixture.state, &show_key).join("cover.jpg");
     std::fs::create_dir_all(cover_path.parent().unwrap()).unwrap();
     std::fs::write(&cover_path, b"tv cover").unwrap();
 
@@ -1807,7 +1805,7 @@ async fn tv_artwork_uses_the_earliest_episode_object_directory() {
 }
 
 #[tokio::test]
-async fn tv_artwork_finds_a_group_cover_in_any_episode_object_directory() {
+async fn tv_artwork_ignores_episode_object_directories() {
     let fixture = fixture();
     {
         let mut config = fixture.config.lock().unwrap();
@@ -1816,13 +1814,13 @@ async fn tv_artwork_finds_a_group_cover_in_any_episode_object_directory() {
     }
     let season = fixture.root.join("media/Show/season.01");
     std::fs::create_dir_all(&season).unwrap();
-    let first_path = season.join("e01.mkv");
-    let second_path = season.join("e02.mkv");
+    let first_path = season.join("Show.S01E01.mkv");
+    let second_path = season.join("Show.S01E02.mkv");
     std::fs::write(&first_path, b"first").unwrap();
     std::fs::write(&second_path, b"second").unwrap();
     let first = Media {
         id: "1-1".to_owned(),
-        title: "e01".to_owned(),
+        title: "Show.S01E01".to_owned(),
         path: first_path,
         size: 5,
         container: "mkv".to_owned(),
@@ -1832,7 +1830,7 @@ async fn tv_artwork_finds_a_group_cover_in_any_episode_object_directory() {
     };
     let second = Media {
         id: "1-2".to_owned(),
-        title: "e02".to_owned(),
+        title: "Show.S01E02".to_owned(),
         path: second_path,
         size: 6,
         container: "mkv".to_owned(),
@@ -1841,13 +1839,12 @@ async fn tv_artwork_finds_a_group_cover_in_any_episode_object_directory() {
         modified_at: 0,
     };
     *fixture.state.media.write().unwrap() = Arc::new(vec![first.clone(), second.clone()]);
+    // An image in an episode object directory is not show artwork: the show's
+    // own object directory owns the poster and backdrop.
     let key = super::database_media_key(1, &second.id);
-    let cover_path = super::config_metadata_sidecar_path(&fixture.state, &key)
-        .parent()
-        .unwrap()
-        .join("cover.jpg");
+    let cover_path = super::config_object_dir(&fixture.state, &key).join("cover.jpg");
     std::fs::create_dir_all(cover_path.parent().unwrap()).unwrap();
-    std::fs::write(&cover_path, b"shared cover").unwrap();
+    std::fs::write(&cover_path, b"wrong place").unwrap();
 
     let app = build_web_listener_app(fixture.state.clone())
         .layer(axum::middleware::from_fn(inject_test_cookie));
@@ -1860,9 +1857,7 @@ async fn tv_artwork_finds_a_group_cover_in_any_episode_object_directory() {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(body.as_ref(), b"shared cover");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -19325,11 +19320,12 @@ async fn season_response_seeds_explicit_episode_facts_without_per_episode_calls(
             serde_json::json!({
                 "overview": "Season summary",
                 "air_date": "2020-01-01",
-                "episode_count": 2,
+                "episode_count": 3,
                 "poster_path": "/poster.jpg",
                 "episodes": [
                     {"episode_number": 1, "name": "Pilot", "overview": "Pilot summary", "air_date": "2020-01-02", "runtime": 42, "still_path": null},
-                    {"episode_number": 2, "name": "Next", "overview": "Next summary", "air_date": "2020-01-09", "runtime": 41, "still_path": null}
+                    {"episode_number": 2, "name": "Next", "overview": "Next summary", "air_date": "2020-01-09", "runtime": 41, "still_path": null},
+                    {"episode_number": 3, "name": "Later", "overview": "Later summary", "air_date": "2020-01-16", "runtime": 40, "still_path": null}
                 ]
             }),
         ))
@@ -19360,6 +19356,7 @@ async fn season_response_seeds_explicit_episode_facts_without_per_episode_calls(
     let season = record.season_record(1).expect("season record");
     assert_eq!(season.overview, "Season summary");
     assert!(season.fetched);
+    assert!(season.episodes_complete);
     let fact = record.episode(1, 1).expect("seeded pilot fact");
     assert_eq!(fact.title.as_deref(), Some("Pilot"));
     assert_eq!(fact.overview.as_deref(), Some("Pilot summary"));
@@ -19372,6 +19369,13 @@ async fn season_response_seeds_explicit_episode_facts_without_per_episode_calls(
             .and_then(|fact| fact.title.as_deref()),
         Some("Next")
     );
+    // The season call stores the full episode list, not only files on disk:
+    // an episode that appears later already has its facts and still path.
+    let later = record.episode(1, 3).expect("seeded later fact");
+    assert_eq!(later.title.as_deref(), Some("Later"));
+    assert_eq!(later.runtime, Some(40));
+    assert!(later.fetched);
+    assert!(later.files.is_empty());
 
     // Seeded episodes never make their own details request: no episode
     // endpoint is mocked, and the per-episode pass is a no-op.
@@ -19389,6 +19393,119 @@ async fn season_response_seeds_explicit_episode_facts_without_per_episode_calls(
     .await
     .unwrap();
     assert!(!changed, "seeded episodes need no per-episode request");
+}
+
+#[tokio::test]
+async fn show_artwork_is_stored_in_the_show_object_directory() {
+    let _prompt = provider_mock_context().await;
+    let fixture = tv_fixture();
+    fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
+    let server = wiremock::MockServer::start().await;
+    for (path, bytes) in [
+        ("/t/p/w780/poster.jpg", b"poster".to_vec()),
+        ("/t/p/w780/backdrop.jpg", b"backdrop".to_vec()),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(path))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(bytes, "image/jpeg"),
+            )
+            .mount(&server)
+            .await;
+    }
+    crate::net::set_test_url_override("https://image.tmdb.org", &server.uri());
+
+    let media_root = fixture.root.join("media");
+    let show_directory = media_root.join("Example Show");
+    let show_key = super::metadata_records::show_key(1, std::path::Path::new("Example Show"));
+    let metadata = serde_json::json!({
+        "poster_path": "/poster.jpg",
+        "backdrop_path": "/backdrop.jpg",
+    });
+    super::download_tmdb_artwork(
+        &reqwest::Client::new(),
+        "token",
+        &media_root,
+        &show_directory,
+        &show_key,
+        &metadata,
+        &fixture.state,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // The show's poster and backdrop belong to the show's own object
+    // directory (its MID), not to the episode that represented the group.
+    let show_object_dir = super::config_object_dir(&fixture.state, &show_key);
+    assert_eq!(
+        std::fs::read(show_object_dir.join("cover.jpg")).unwrap(),
+        b"poster"
+    );
+    assert_eq!(
+        std::fs::read(show_object_dir.join("banner.jpg")).unwrap(),
+        b"backdrop"
+    );
+    for media in fixture.state.media.read().unwrap().iter() {
+        let episode_dir = super::config_object_dir(
+            &fixture.state,
+            &super::database_media_key(1, &media.id),
+        );
+        assert!(!episode_dir.join("cover.jpg").exists());
+        assert!(!episode_dir.join("banner.jpg").exists());
+    }
+
+    // Every episode resolves the same show artwork after its own still.
+    for id in ["tv-0", "tv-1"] {
+        let thumb = send(
+            &fixture.app,
+            Method::GET,
+            &format!("/library/metadata/{id}/thumb"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(thumb.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(thumb.into_body(), usize::MAX).await.unwrap().as_ref(),
+            b"poster"
+        );
+        let art = send(
+            &fixture.app,
+            Method::GET,
+            &format!("/library/metadata/{id}/art"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(art.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(art.into_body(), usize::MAX).await.unwrap().as_ref(),
+            b"backdrop"
+        );
+    }
+
+    // A user-selected show cover also lands in the show object directory;
+    // uploading it from any episode must not create an episode cover.
+    let uploaded = b"\xFF\xD8\xFF\xE0uploaded show cover";
+    let upload = send(
+        &fixture.app,
+        Method::POST,
+        "/web/audiobook-cover?id=tv-1",
+        Body::from(uploaded.to_vec()),
+    )
+    .await;
+    assert_eq!(upload.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        std::fs::read(show_object_dir.join("cover.jpg")).unwrap(),
+        uploaded
+    );
+    assert!(super::user_cover_marker(&show_object_dir).exists());
+    for media in fixture.state.media.read().unwrap().iter() {
+        let episode_dir = super::config_object_dir(
+            &fixture.state,
+            &super::database_media_key(1, &media.id),
+        );
+        assert!(!episode_dir.join("cover.jpg").exists());
+    }
 }
 
 #[tokio::test]

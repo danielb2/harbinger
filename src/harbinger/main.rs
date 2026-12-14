@@ -5711,13 +5711,11 @@ fn copy_metadata_storage(
             if !copied_groups.insert((section, group_path.clone())) {
                 continue;
             }
-            let media_key = database_media_key(section, &media.id);
+            let object_key =
+                group_object_key(section, &library.kind, root, &group_path, &media);
             let (from, to) = if source == "config" {
                 (
-                    config_metadata_sidecar_path(state, &media_key)
-                        .parent()
-                        .unwrap()
-                        .to_path_buf(),
+                    config_object_dir(state, &object_key),
                     metadata_sidecar_info_path(&group_path)
                         .parent()
                         .unwrap()
@@ -5729,10 +5727,7 @@ fn copy_metadata_storage(
                         .parent()
                         .unwrap()
                         .to_path_buf(),
-                    config_metadata_sidecar_path(state, &media_key)
-                        .parent()
-                        .unwrap()
-                        .to_path_buf(),
+                    config_object_dir(state, &object_key),
                 )
             };
             if source != destination {
@@ -6306,6 +6301,27 @@ fn tv_group_show_directory(
     }
 }
 
+/// The object key that owns a metadata group's stored artwork and cover
+/// marker: a TV group's belongs to the show's own object directory (the show
+/// MID), because its poster and backdrop are the show's, not an episode's.
+/// Every other group uses its representative media item's key.
+pub(crate) fn group_object_key(
+    section: usize,
+    kind: &str,
+    root: &std::path::Path,
+    group_path: &std::path::Path,
+    representative: &Media,
+) -> String {
+    if kind == "tv" {
+        if let Some(show_directory) = tv_group_show_directory(group_path) {
+            if let Ok(show_relative) = show_directory.strip_prefix(root) {
+                return crate::harbinger::metadata_records::show_key(section, show_relative);
+            }
+        }
+    }
+    database_media_key(section, &representative.id)
+}
+
 /// Give every episode file in the group its canonical fact, seeded from the
 /// filename, and reference the file from that fact. Existing facts (fetch
 /// state, provider details, user-driven values) are preserved.
@@ -6449,13 +6465,13 @@ async fn scan_tv_group(
             .map_err(|error| format!("Could not save the show record: {error}"))?;
         mark_tv_show_matched(state, section, show_relative, &record.title);
         if let Some(token) = token {
-            let media_key = database_media_key(section, &group[0].id);
+            let artwork_key = group_object_key(section, "tv", folder, group_path, &group[0]);
             if let Err(error) = download_tmdb_artwork(
                 client,
                 token,
                 folder,
                 group_path,
-                &media_key,
+                &artwork_key,
                 &record_artwork_payload(&record),
                 state,
                 false,
@@ -6555,13 +6571,13 @@ async fn scan_tv_group(
     write_show_record(state, section, folder, &show_directory, &record)
         .map_err(|error| format!("Could not save the matched show record: {error}"))?;
     mark_tv_show_matched(state, section, show_relative, &record.title);
-    let media_key = database_media_key(section, &group[0].id);
+    let artwork_key = group_object_key(section, "tv", folder, group_path, &group[0]);
     if let Err(error) = download_tmdb_artwork(
         client,
         token,
         folder,
         group_path,
-        &media_key,
+        &artwork_key,
         &full_result,
         state,
         true,
@@ -6710,13 +6726,13 @@ async fn refresh_tv_matched_metadata(
     apply_group_episodes(&mut record, folder, group);
     write_show_record(state, section, folder, &show_directory, &record)
         .map_err(|_| "Could not save refreshed metadata".to_owned())?;
-    let media_key = database_media_key(section, &group[0].id);
+    let artwork_key = group_object_key(section, "tv", folder, group_path, &group[0]);
     if let Err(error) = download_tmdb_artwork(
         client,
         token,
         folder,
         group_path,
-        &media_key,
+        &artwork_key,
         &record_artwork_payload(&record),
         state,
         true,
@@ -6896,13 +6912,19 @@ pub(crate) fn database_media_key(section_id: usize, media_id: &str) -> String {
     }
 }
 
-pub(crate) fn config_metadata_sidecar_path(state: &AppState, media_key: &str) -> PathBuf {
+/// The config-storage object directory for an object key: a media id or a
+/// TV show key. Every artifact stored for that object in config mode lives
+/// here — metadata, artwork, subtitle artifacts, and stills.
+pub(crate) fn config_object_dir(state: &AppState, object_key: &str) -> PathBuf {
     let config_dir = state
         .config_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
-    crate::media_store::object_dir(config_dir, "config", std::path::Path::new(""), media_key)
-        .join("data.json")
+    crate::media_store::object_dir(config_dir, "config", std::path::Path::new(""), object_key)
+}
+
+pub(crate) fn config_metadata_sidecar_path(state: &AppState, media_key: &str) -> PathBuf {
+    config_object_dir(state, media_key).join("data.json")
 }
 
 pub(crate) fn read_config_metadata(state: &AppState, media_key: &str) -> Option<serde_json::Value> {
@@ -8596,7 +8618,7 @@ async fn download_tmdb_artwork(
     token: &str,
     folder: &PathBuf,
     group_path: &std::path::Path,
-    media_key: &str,
+    object_key: &str,
     metadata: &serde_json::Value,
     state: &AppState,
     replace_existing: bool,
@@ -8612,11 +8634,12 @@ async fn download_tmdb_artwork(
     } else {
         group_path
     };
+    // A TV group's poster and backdrop belong to the show, so they live in
+    // the show's own object directory (its MID) in config mode and beside
+    // the show record in media mode — never in whichever episode happens to
+    // represent the group. Every other group owns its artwork itself.
     let artwork = if config_mode {
-        config_metadata_sidecar_path(state, media_key)
-            .parent()
-            .unwrap_or(state.subtitle_checkpoints_dir.as_path())
-            .to_path_buf()
+        config_object_dir(state, object_key)
     } else {
         media_directory.join(".hbgr")
     };
@@ -8852,64 +8875,97 @@ async fn fetch_tv_season_details(
         .filter(|path| !path.is_empty())
         .map(str::to_owned);
     season_record.fetched = true;
-    // The season response already lists every episode of the season. Seed the
-    // canonical facts for files whose coordinates are explicit (`SxxExx` or a
-    // season folder), so those episodes never need their own request.
-    // Absolute-numbered files keep per-episode fetches: their filename
-    // coordinates do not match TMDB's episode numbers.
+    season_record.episodes_complete = true;
+    // The season response already lists every episode of the season. Store
+    // the whole list once so episode facts never need their own details
+    // request: a still is downloaded straight from the stored path when its
+    // file exists. Absolute-numbered files (no `SxxExx` and no season folder)
+    // keep file-coordinate seeding, because TMDB's episode numbers do not
+    // match their filename coordinates.
     if let Some(list) = season_metadata
         .get("episodes")
         .and_then(serde_json::Value::as_array)
     {
-        for media in episodes {
-            let Some(info) = tv_episode_info(folder, &media.path) else {
-                continue;
-            };
-            if info.season != season || !tv_episode_has_explicit_season(folder, &media.path) {
-                continue;
-            }
-            let Some(entry) = list.iter().find(|entry| {
-                entry
+        let explicit = episodes
+            .iter()
+            .all(|media| tv_episode_has_explicit_season(folder, &media.path));
+        if explicit {
+            for entry in list {
+                let Some(number) = entry
                     .get("episode_number")
                     .and_then(serde_json::Value::as_u64)
-                    == Some(info.episode as u64)
-            }) else {
-                continue;
-            };
-            let fact = record.ensure_episode(info.season, info.episode);
-            if let Some(name) = entry
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .filter(|name| !name.is_empty())
-            {
-                fact.title = Some(name.to_owned());
+                else {
+                    continue;
+                };
+                let Ok(number) = u32::try_from(number) else {
+                    continue;
+                };
+                let fact = record.ensure_episode(season, number);
+                apply_tv_episode_entry(fact, entry);
+                fact.fetched = true;
+                fact.not_found = false;
             }
-            if let Some(overview) = entry
-                .get("overview")
-                .and_then(serde_json::Value::as_str)
-                .filter(|overview| !overview.is_empty())
-            {
-                fact.overview = Some(overview.to_owned());
+        } else {
+            for media in episodes {
+                let Some(info) = tv_episode_info(folder, &media.path) else {
+                    continue;
+                };
+                if info.season != season || !tv_episode_has_explicit_season(folder, &media.path) {
+                    continue;
+                }
+                let Some(entry) = list.iter().find(|entry| {
+                    entry
+                        .get("episode_number")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(info.episode as u64)
+                }) else {
+                    continue;
+                };
+                let fact = record.ensure_episode(info.season, info.episode);
+                apply_tv_episode_entry(fact, entry);
+                fact.fetched = true;
+                fact.not_found = false;
             }
-            fact.air_date = entry
-                .get("air_date")
-                .and_then(serde_json::Value::as_str)
-                .filter(|date| !date.is_empty())
-                .map(str::to_owned);
-            fact.runtime = entry
-                .get("runtime")
-                .or_else(|| entry.get("episode_run_time"))
-                .and_then(serde_json::Value::as_u64);
-            fact.still_path = entry
-                .get("still_path")
-                .and_then(serde_json::Value::as_str)
-                .filter(|path| !path.is_empty())
-                .map(str::to_owned);
-            fact.fetched = true;
-            fact.not_found = false;
         }
     }
     Ok(true)
+}
+
+/// Copy one TMDB season-list episode entry onto its canonical fact. Only the
+/// provider facts are touched: file references and the scan-seeded title stay
+/// as they are.
+fn apply_tv_episode_entry(
+    fact: &mut crate::harbinger::metadata_records::EpisodeFact,
+    entry: &serde_json::Value,
+) {
+    if let Some(name) = entry
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+    {
+        fact.title = Some(name.to_owned());
+    }
+    if let Some(overview) = entry
+        .get("overview")
+        .and_then(serde_json::Value::as_str)
+        .filter(|overview| !overview.is_empty())
+    {
+        fact.overview = Some(overview.to_owned());
+    }
+    fact.air_date = entry
+        .get("air_date")
+        .and_then(serde_json::Value::as_str)
+        .filter(|date| !date.is_empty())
+        .map(str::to_owned);
+    fact.runtime = entry
+        .get("runtime")
+        .or_else(|| entry.get("episode_run_time"))
+        .and_then(serde_json::Value::as_u64);
+    fact.still_path = entry
+        .get("still_path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned);
 }
 
 
@@ -9293,10 +9349,10 @@ async fn ensure_tv_season_metadata(
             continue;
         };
         // Season-level info: description, air date, episode count, poster.
-        let season_fetched = record
+        let season_complete = record
             .season_record(season)
-            .is_some_and(|season| season.fetched);
-        if (replace_existing || !season_fetched)
+            .is_some_and(|season| season.fetched && season.episodes_complete);
+        if (replace_existing || !season_complete)
             && fetch_tv_season_details(client, token, show_id, season, record, folder, &episodes, manual)
                 .await?
         {

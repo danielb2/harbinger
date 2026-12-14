@@ -56,6 +56,11 @@ pub(crate) struct SeasonRecord {
     /// season still counts as fetched so routine scans stop retrying it.
     #[serde(default)]
     pub fetched: bool,
+    /// The season response's complete episode list is stored on the show
+    /// record, so it is never re-requested only to fill episode facts. Older
+    /// records without this flag get one backfill request per season.
+    #[serde(default)]
+    pub episodes_complete: bool,
 }
 
 /// One canonical episode of the series, stored once in the show record no

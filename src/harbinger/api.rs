@@ -2033,10 +2033,14 @@ fn video_cover_directory(
             })
             .min_by(|left, right| left.path.cmp(&right.path))
             .unwrap_or(media);
-        let key = database_media_key(library_index + 1, &representative.id);
-        return config_metadata_sidecar_path(state, &key)
-            .parent()
-            .map(|path| path.to_path_buf());
+        let key = group_object_key(
+            library_index + 1,
+            &library.kind,
+            root,
+            &group_path,
+            representative,
+        );
+        return Some(config_object_dir(state, &key));
     }
     let group_directory = if group_path.is_file() {
         group_path.parent()?.to_path_buf()
@@ -3417,12 +3421,14 @@ pub(crate) async fn tv_match_select(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         super::mark_tv_show_matched(&state, section, show_relative, &record.title);
+        let artwork_key =
+            group_object_key(section, "tv", &root, &media_directory, &media_items[0]);
         if let Err(error) = download_tmdb_artwork(
             &client,
             &token,
             &root,
             &media_directory,
-            &database_media_key(section, &media_items[0].id),
+            &artwork_key,
             &metadata,
             &state,
             true,
@@ -3594,13 +3600,13 @@ pub(crate) async fn scan_media_metadata(
             return settings_error("Could not write matched metadata");
         }
         super::mark_tv_show_matched(&state, section, show_relative, &record.title);
-        let media_key = database_media_key(section, &media.id);
+        let artwork_key = group_object_key(section, "tv", root, &show_directory, &media);
         let _ = download_tmdb_artwork(
             &client,
             token,
             root,
             &show_directory,
-            &media_key,
+            &artwork_key,
             &result,
             &state,
             true,
@@ -5197,10 +5203,8 @@ pub(crate) async fn library_artwork(
         } else {
             group_path.as_path()
         };
-        let key = database_media_key(index + 1, &media.id);
-        let config_dir = config_metadata_sidecar_path(state, &key)
-            .parent()
-            .map(|path| path.to_path_buf())?;
+        let key = group_object_key(index + 1, &library.kind, root, &group_path, media);
+        let config_dir = config_object_dir(state, &key);
         let media_dir = parent.join(".hbgr");
         let mut paths = [config_dir.join("cover.jpg"), media_dir.join("cover.jpg")];
         if !config_mode {
