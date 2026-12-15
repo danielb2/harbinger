@@ -11776,14 +11776,13 @@ fn stable_marker_fingerprints(
     let info = tv_episode_info(&root.to_path_buf(), &media.path)?;
     let show_directory = metadata_records::show_directory_for_media(root, &media.path)
         .unwrap_or_else(|| root.to_path_buf());
-    if let Some(record) = metadata_records::season_fingerprint_path(
+    if let Some(record) = metadata_records::read_season_fingerprint(
         state,
         library_key,
         root,
         &show_directory,
         info.season,
     )
-    .and_then(|path| metadata_records::read_season_fingerprint(&path))
     .filter(markers::SeasonFingerprint::is_compatible)
     {
         return Some((
@@ -12936,7 +12935,6 @@ struct SeasonDetection<'a> {
     show_title: String,
     season: u32,
     episode_groups: BTreeMap<u32, Vec<Media>>,
-    record_path: PathBuf,
     record: Option<markers::SeasonFingerprint>,
     windows: HashMap<u32, Option<markers::WindowFingerprint>>,
     kinds: &'a [markers::MarkerKind],
@@ -12970,9 +12968,17 @@ impl SeasonDetection<'_> {
         record.item_ms = f64::from(config.item_duration_in_seconds()) * 1000.0;
         record.updated_at = crate::clock::now_seconds();
         let id = markers::season_fingerprint_id(record);
-        let path = self.record_path.clone();
-        metadata_records::write_season_fingerprint(&path, record)
-            .map_err(|error| format!("could not write season fingerprint: {error}"))?;
+        let title = self.show_title.clone();
+        metadata_records::write_season_fingerprint(
+            self.state,
+            self.section,
+            &self.root,
+            &self.show_directory,
+            &title,
+            self.season,
+            record,
+        )
+        .map_err(|error| format!("could not write season fingerprint: {error}"))?;
         Ok(Some(id))
     }
 
@@ -13010,15 +13016,7 @@ impl SeasonDetection<'_> {
     }
 
     fn templates(&self, kind: markers::MarkerKind) -> Vec<(u32, markers::FingerprintSlot)> {
-        let Some(directory) = metadata_records::season_fingerprints_directory(
-            self.state,
-            self.section,
-            &self.root,
-            &self.show_directory,
-        ) else {
-            return Vec::new();
-        };
-        metadata_records::read_season_fingerprints_in(&directory)
+        metadata_records::season_fingerprints(self.state, self.section, &self.root, &self.show_directory)
             .into_iter()
             .filter(|(season, _)| *season != self.season)
             .filter_map(|(season, record)| {
@@ -13096,8 +13094,8 @@ impl SeasonDetection<'_> {
         &mut self,
         files: &[Media],
         episode: u32,
+        kinds: &[markers::MarkerKind],
     ) -> Result<usize, String> {
-        let kinds = self.kinds;
         detect_introdb_markers_for_episode(
             self.state,
             &self.root,
@@ -13110,19 +13108,24 @@ impl SeasonDetection<'_> {
         .await
     }
 
-    async fn attempt_template_pass(&mut self, kind: markers::MarkerKind) -> Result<usize, String> {
+    /// Attempt to inherit this season's slice from another season's built
+    /// slice. Pure verdict pass: persists inheritance, pending counters, or
+    /// refutation and never calls TheIntroDB. `detect_kind` runs the
+    /// per-episode fallback afterwards whenever the slot is still not built,
+    /// so a failed lookup is retried on the next scan without special-casing
+    /// failed episodes here.
+    async fn attempt_template_pass(&mut self, kind: markers::MarkerKind) -> Result<(), String> {
         let templates = self.templates(kind);
         if templates.is_empty() {
-            return self.try_build_or_fallback(kind).await;
+            self.try_build(kind).await?;
+            return Ok(());
         }
-        let mut updated = 0usize;
         let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
         for episode in episode_numbers {
             let label = self.episode_label(episode);
             let (failures, failed_episodes) = match self.record.as_ref().and_then(|r| r.slot(kind)) {
                 Some(slot) => match slot.state {
-                    markers::SlotState::Built => return Ok(updated),
-                    markers::SlotState::Refuted => return Ok(updated),
+                    markers::SlotState::Built | markers::SlotState::Refuted => return Ok(()),
                     markers::SlotState::Pending => (slot.failures, slot.failed_episodes.clone()),
                 },
                 None => (0, Vec::new()),
@@ -13148,7 +13151,7 @@ impl SeasonDetection<'_> {
                     source_season,
                     "season fingerprint inherited from another season"
                 );
-                return Ok(updated);
+                return Ok(());
             }
             let mut failed = failed_episodes;
             if !failed.contains(&label) {
@@ -13168,8 +13171,8 @@ impl SeasonDetection<'_> {
                     failures,
                     "season fingerprint template refuted"
                 );
-                updated += self.try_build_or_fallback(kind).await?;
-                return Ok(updated);
+                self.try_build(kind).await?;
+                return Ok(());
             }
             if let Some(record) = self.record.as_mut() {
                 record.set_slot(kind, Some(markers::FingerprintSlot::pending(failures, failed)));
@@ -13183,88 +13186,82 @@ impl SeasonDetection<'_> {
                 failures,
                 "season fingerprint template did not match; keeping pending state"
             );
-            let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
-            updated += self.introdb_fallback_for_episode(&files, episode).await?;
         }
-        Ok(updated)
+        Ok(())
     }
 
-    async fn try_build_or_fallback(&mut self, kind: markers::MarkerKind) -> Result<usize, String> {
-        if self.episode_groups.len() >= 2 {
-            let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
-            let mut episodes = Vec::new();
-            for episode in &episode_numbers {
-                let Some(window) = self.window_for(*episode).await else {
-                    continue;
-                };
-                episodes.push(markers::EpisodeAudioWindow {
-                    episode_label: self.episode_label(*episode),
-                    window,
-                });
-            }
-            if episodes.len() >= 2 {
-                if let Some((frames, source_episode, score)) =
-                    markers::build_slot_frames(&episodes, kind, self.max_distance)
-                {
-                    let ms = markers::frames_duration_ms(frames.len());
-                    let built_from = episodes
-                        .iter()
-                        .map(|episode| episode.episode_label.clone())
-                        .collect::<Vec<_>>();
-                    self.ensure_record();
-                    if let Some(record) = self.record.as_mut() {
-                        record.set_slot(
-                            kind,
-                            Some(markers::FingerprintSlot::built(
-                                frames,
-                                ms,
-                                source_episode,
-                                score,
-                                built_from,
-                            )),
-                        );
-                    }
-                    self.save_record()?;
-                    info!(tag = "mark",
-                        marker_type = kind.as_str(),
-                        show = %self.show_title,
-                        season = self.season,
-                        score,
-                        episodes = episodes.len(),
-                        "season fingerprint built"
-                    );
-                    return Ok(0);
-                }
-            }
-            let labels = episode_numbers
-                .iter()
-                .map(|episode| self.episode_label(*episode))
-                .collect::<Vec<_>>();
-            if let Some(record) = self.record.as_mut() {
-                if let Some(slot) = record.slot(kind) {
-                    if slot.state == markers::SlotState::Refuted {
-                        let mut slot = slot.clone();
-                        for label in &labels {
-                            if !slot.failed_episodes.contains(label) {
-                                slot.failed_episodes.push(label.clone());
-                            }
-                        }
-                        record.set_slot(kind, Some(slot));
-                    }
-                }
-            }
-            self.save_record()?;
-            return Ok(0);
+    /// Build this season's slice from two or more episodes on disk, if
+    /// possible. Returns whether a built slot now exists.
+    async fn try_build(&mut self, kind: markers::MarkerKind) -> Result<bool, String> {
+        if self.episode_groups.len() < 2 {
+            return Ok(false);
         }
-        let Some((episode, files)) = self
-            .episode_groups
+        let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
+        let mut episodes = Vec::new();
+        for episode in &episode_numbers {
+            let Some(window) = self.window_for(*episode).await else {
+                continue;
+            };
+            episodes.push(markers::EpisodeAudioWindow {
+                episode_label: self.episode_label(*episode),
+                window,
+            });
+        }
+        if episodes.len() >= 2 {
+            if let Some((frames, source_episode, score)) =
+                markers::build_slot_frames(&episodes, kind, self.max_distance)
+            {
+                let ms = markers::frames_duration_ms(frames.len());
+                let built_from = episodes
+                    .iter()
+                    .map(|episode| episode.episode_label.clone())
+                    .collect::<Vec<_>>();
+                self.ensure_record();
+                if let Some(record) = self.record.as_mut() {
+                    record.set_slot(
+                        kind,
+                        Some(markers::FingerprintSlot::built(
+                            frames,
+                            ms,
+                            source_episode,
+                            score,
+                            built_from,
+                        )),
+                    );
+                }
+                self.save_record()?;
+                info!(tag = "mark",
+                    marker_type = kind.as_str(),
+                    show = %self.show_title,
+                    season = self.season,
+                    score,
+                    episodes = episodes.len(),
+                    "season fingerprint built"
+                );
+                return Ok(true);
+            }
+        }
+        // Fail closed. Remember the attempted episodes on a refuted slot so a
+        // later scan does not rebuild on every pass; a new episode retries.
+        let labels = episode_numbers
             .iter()
-            .next()
-            .map(|(episode, files)| (*episode, files.clone()))
-        else {
-            return Ok(0);
-        };
-        self.introdb_fallback_for_episode(&files, episode).await
+            .map(|episode| self.episode_label(*episode))
+            .collect::<Vec<_>>();
+        if let Some(record) = self.record.as_mut() {
+            if let Some(slot) = record.slot(kind) {
+                if slot.state == markers::SlotState::Refuted {
+                    let mut slot = slot.clone();
+                    for label in &labels {
+                        if !slot.failed_episodes.contains(label) {
+                            slot.failed_episodes.push(label.clone());
+                        }
+                    }
+                    record.set_slot(kind, Some(slot));
+                }
+            }
+        }
+        self.save_record()?;
+        Ok(false)
     }
 
     async fn mark_episodes(
@@ -13363,7 +13360,7 @@ impl SeasonDetection<'_> {
         match slot_state {
             Some(markers::SlotState::Built) => {}
             Some(markers::SlotState::Pending) | None => {
-                updated += self.attempt_template_pass(kind).await?;
+                self.attempt_template_pass(kind).await?;
             }
             Some(markers::SlotState::Refuted) => {
                 let has_new_episode = self.force
@@ -13377,9 +13374,54 @@ impl SeasonDetection<'_> {
                             })
                         });
                 if has_new_episode {
-                    updated += self.try_build_or_fallback(kind).await?;
+                    self.try_build(kind).await?;
                 }
             }
+        }
+        let slot_state = self
+            .record
+            .as_ref()
+            .and_then(|record| record.slot(kind))
+            .map(|slot| slot.state);
+        if slot_state != Some(markers::SlotState::Built) {
+            let fallback_applies = match slot_state {
+                Some(markers::SlotState::Pending) => true,
+                Some(markers::SlotState::Refuted) | None => self.episode_groups.len() < 2,
+                Some(markers::SlotState::Built) => false,
+            };
+            if fallback_applies {
+                let fallback_kinds: Vec<markers::MarkerKind> = self
+                    .kinds
+                    .iter()
+                    .copied()
+                    .filter(|candidate| {
+                        self.record
+                            .as_ref()
+                            .and_then(|record| record.slot(*candidate))
+                            .map(|slot| slot.state)
+                            != Some(markers::SlotState::Built)
+                    })
+                    .collect();
+                if fallback_kinds.contains(&kind) {
+                    let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
+                    for episode in episode_numbers {
+                        let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
+                        match self
+                            .introdb_fallback_for_episode(&files, episode, &fallback_kinds)
+                            .await
+                        {
+                            Ok(count) => updated += count,
+                            Err(error) => warn!(tag = "mark",
+                                marker_type = kind.as_str(),
+                                episode = %self.episode_label(episode),
+                                %error,
+                                "TheIntroDB fallback failed; a later scan retries it"
+                            ),
+                        }
+                    }
+                }
+            }
+            return Ok(updated);
         }
         let Some(record) = self.record.as_ref() else {
             return Ok(updated);
@@ -13387,9 +13429,6 @@ impl SeasonDetection<'_> {
         let Some(slot) = record.slot(kind) else {
             return Ok(updated);
         };
-        if slot.state != markers::SlotState::Built {
-            return Ok(updated);
-        }
         let slot = slot.clone();
         let group_id = markers::season_fingerprint_id(record);
         let marked = self.mark_episodes(kind, &slot, &group_id).await?;
@@ -13431,16 +13470,14 @@ async fn detect_markers_for_episode_kinds(
     if episode_groups.is_empty() {
         return Ok(0);
     }
-    let record_path = metadata_records::season_fingerprint_path(
+    let record = metadata_records::read_season_fingerprint(
         &state,
         section,
         &root,
         &show_directory,
         episode_info.season,
     )
-    .ok_or_else(|| "season fingerprint location was not found".to_owned())?;
-    let record = metadata_records::read_season_fingerprint(&record_path)
-        .filter(markers::SeasonFingerprint::is_compatible);
+    .filter(markers::SeasonFingerprint::is_compatible);
     let mut detection = SeasonDetection {
         state: &state,
         section,
@@ -13449,7 +13486,6 @@ async fn detect_markers_for_episode_kinds(
         show_title: show_title.clone(),
         season: episode_info.season,
         episode_groups,
-        record_path,
         record,
         windows: HashMap::new(),
         kinds,
@@ -13619,26 +13655,27 @@ pub(crate) async fn detect_markers_for_library(
             };
             let show_directory = metadata_records::show_directory_for_media(root, &media.path)
                 .unwrap_or_else(|| root.clone());
-            let season_record =
-                metadata_records::season_fingerprint_path(&state, library_id, root, &show_directory, season)
-                    .and_then(|path| metadata_records::read_season_fingerprint(&path))
-                    .filter(markers::SeasonFingerprint::is_compatible);
+            let season_record = metadata_records::read_season_fingerprint(
+                &state,
+                library_id,
+                root,
+                &show_directory,
+                season,
+            )
+            .filter(markers::SeasonFingerprint::is_compatible);
             let template_available =
-                metadata_records::season_fingerprints_directory(&state, library_id, root, &show_directory)
-                    .is_some_and(|directory| {
-                        metadata_records::read_season_fingerprints_in(&directory)
-                            .iter()
-                            .any(|(other, record)| {
-                                *other != season
-                                    && [markers::MarkerKind::Intro, markers::MarkerKind::Credits]
-                                        .iter()
-                                        .any(|kind| {
-                                            record.slot(*kind).is_some_and(|slot| {
-                                                slot.state == markers::SlotState::Built
-                                                    && slot.frames.is_some()
-                                            })
-                                        })
-                            })
+                metadata_records::season_fingerprints(&state, library_id, root, &show_directory)
+                    .iter()
+                    .any(|(other, record)| {
+                        *other != season
+                            && [markers::MarkerKind::Intro, markers::MarkerKind::Credits]
+                                .iter()
+                                .any(|kind| {
+                                    record.slot(*kind).is_some_and(|slot| {
+                                        slot.state == markers::SlotState::Built
+                                            && slot.frames.is_some()
+                                    })
+                                })
                     });
             let fingerprint_work = season_record.is_some() || template_available;
             let needs_introdb = episode_introdb_lookup_needed(&state, root, &files, force)

@@ -23841,6 +23841,21 @@ fn fixture_intro_markers(fixture: &Fixture, media_id: &str) -> Vec<markers::Skip
         .collect()
 }
 
+/// The show record is where season fingerprints live: `seasons[].fingerprint`.
+fn fixture_season_fingerprint(fixture: &Fixture, show: &str, season: u32) -> serde_json::Value {
+    let path = fixture.root.join(format!("media/{show}/.hbgr/show.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    record["seasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["number"].as_u64() == Some(u64::from(season)))
+        .and_then(|entry| entry.get("fingerprint"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)
+}
+
 #[tokio::test]
 async fn chromaprint_detection_builds_season_fingerprint_and_reuses_it_for_new_episodes() {
     let fixture = tv_fixture();
@@ -23877,11 +23892,7 @@ async fn chromaprint_detection_builds_season_fingerprint_and_reuses_it_for_new_e
     .unwrap();
     assert_eq!(updated, 2);
 
-    let season_one_path = fixture
-        .root
-        .join(format!("media/{show}/.hbgr/fingerprints/s01.json"));
-    let record: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&season_one_path).unwrap()).unwrap();
+    let record = fixture_season_fingerprint(&fixture, show, 1);
     assert_eq!(record["intro"]["state"], "built");
     assert!(record["intro"]["frames"].as_str().is_some_and(|frames| !frames.is_empty()));
     assert_eq!(record["intro"]["built_from"].as_array().unwrap().len(), 2);
@@ -23950,11 +23961,7 @@ async fn chromaprint_detection_builds_season_fingerprint_and_reuses_it_for_new_e
     .await
     .unwrap();
     assert!(updated >= 1);
-    let season_nine_path = fixture
-        .root
-        .join(format!("media/{show}/.hbgr/fingerprints/s09.json"));
-    let record: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&season_nine_path).unwrap()).unwrap();
+    let record = fixture_season_fingerprint(&fixture, show, 9);
     assert_eq!(record["intro"]["state"], "built");
     assert_eq!(record["intro"]["inherited_from"], 1);
     let intro = fixture_intro_markers(&fixture, &season_nine_episode_one.id);
@@ -24015,11 +24022,7 @@ async fn chromaprint_template_verdict_is_deferred_and_refuted_after_three_failur
     )
     .await
     .unwrap();
-    let season_two_path = fixture
-        .root
-        .join(format!("media/{show}/.hbgr/fingerprints/s02.json"));
-    let record: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&season_two_path).unwrap()).unwrap();
+    let record = fixture_season_fingerprint(&fixture, show, 2);
     assert_eq!(record["intro"]["state"], "pending");
     assert_eq!(record["intro"]["failures"], 1);
     assert!(fixture_intro_markers(&fixture, &s02e01.id).is_empty());
@@ -24042,8 +24045,7 @@ async fn chromaprint_template_verdict_is_deferred_and_refuted_after_three_failur
     )
     .await
     .unwrap();
-    let record: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&season_two_path).unwrap()).unwrap();
+    let record = fixture_season_fingerprint(&fixture, show, 2);
     assert_eq!(record["intro"]["state"], "built");
     assert_eq!(record["intro"]["inherited_from"], 1);
     assert_eq!(fixture_intro_markers(&fixture, &s02e02.id).len(), 1);
@@ -24075,11 +24077,139 @@ async fn chromaprint_template_verdict_is_deferred_and_refuted_after_three_failur
         .unwrap();
         assert!(fixture_intro_markers(&fixture, &media.id).is_empty());
     }
-    let season_three_path = fixture
-        .root
-        .join(format!("media/{show}/.hbgr/fingerprints/s03.json"));
-    let record: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&season_three_path).unwrap()).unwrap();
+    let record = fixture_season_fingerprint(&fixture, show, 3);
     assert_eq!(record["intro"]["state"], "refuted");
     assert!(record["intro"]["failures"].as_u64().unwrap() >= 3);
+}
+
+#[test]
+fn season_fingerprint_show_record_writes_are_atomic_and_preserve_metadata() {
+    let fixture = tv_fixture();
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Record Test Show");
+    let mut fingerprint = markers::SeasonFingerprint::new();
+    fingerprint.set_slot(
+        markers::MarkerKind::Intro,
+        Some(markers::FingerprintSlot::built(
+            vec![7, 8, 9],
+            18_000,
+            "S01E01".to_owned(),
+            2.0,
+            vec!["S01E01".to_owned()],
+        )),
+    );
+    use super::metadata_records;
+    metadata_records::write_season_fingerprint(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        "Record Test Show",
+        1,
+        &fingerprint,
+    )
+    .unwrap();
+    let stored = metadata_records::read_season_fingerprint(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        stored
+            .slot(markers::MarkerKind::Intro)
+            .and_then(|slot| slot.decoded_frames()),
+        Some(vec![7, 8, 9])
+    );
+
+    // A metadata rewrite (scan/refresh path) must not erase the fingerprint
+    // even though it writes a record built from its own earlier copy.
+    let mut record = metadata_records::read_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+    )
+    .unwrap();
+    record.title = "Renamed Show".to_owned();
+    metadata_records::write_show_record(&fixture.state, 1, &root, &show_directory, &record).unwrap();
+    let record =
+        metadata_records::read_show_record(&fixture.state, 1, &root, &show_directory).unwrap();
+    assert_eq!(record.title, "Renamed Show");
+    assert!(record
+        .season_record(1)
+        .and_then(|season| season.fingerprint.as_ref())
+        .is_some());
+
+    // An unreadable existing record is never silently replaced with a fresh
+    // one; the write fails and leaves the file untouched.
+    let path = show_directory.join(".hbgr/show.json");
+    std::fs::write(&path, b"{ not valid show json").unwrap();
+    assert!(metadata_records::write_season_fingerprint(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        "Record Test Show",
+        2,
+        &fingerprint,
+    )
+    .is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"{ not valid show json");
+}
+
+#[test]
+fn season_fingerprint_show_record_respects_config_mode() {
+    let fixture = tv_fixture();
+    fixture.state.config.lock().unwrap().metadata_storage = "config".to_owned();
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Config Mode Show");
+    let mut fingerprint = markers::SeasonFingerprint::new();
+    fingerprint.set_slot(
+        markers::MarkerKind::Intro,
+        Some(markers::FingerprintSlot::built(
+            vec![4, 5, 6],
+            18_000,
+            "S02E03".to_owned(),
+            1.5,
+            vec!["S02E02".to_owned(), "S02E03".to_owned()],
+        )),
+    );
+    use super::metadata_records;
+    metadata_records::write_season_fingerprint(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        "Config Mode Show",
+        2,
+        &fingerprint,
+    )
+    .unwrap();
+    assert!(
+        !show_directory.join(".hbgr").exists(),
+        "config mode must not write into the media directory"
+    );
+    let stored = metadata_records::read_season_fingerprint(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        stored
+            .slot(markers::MarkerKind::Intro)
+            .and_then(|slot| slot.decoded_frames()),
+        Some(vec![4, 5, 6])
+    );
+    let config_store = fixture.root.join("config");
+    let config_path =
+        metadata_records::show_record_path(&fixture.state, 1, &root, &show_directory).unwrap();
+    assert!(config_path.exists());
+    assert!(config_path.starts_with(&config_store));
+    assert!(config_path.ends_with("show.json"));
 }
