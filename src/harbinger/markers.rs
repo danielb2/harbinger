@@ -1,25 +1,39 @@
 use std::{
     collections::BTreeMap,
+    io::Read as _,
     path::Path,
     process::Stdio,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rusqlite::{params, Connection, OptionalExtension};
+use rusty_chromaprint::{match_fingerprints, Configuration, Fingerprinter};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
+use sha2::{Digest, Sha256};
 
-const SAMPLE_RATE: u32 = 2_000;
-const FRAME_SAMPLES: usize = (SAMPLE_RATE / 2) as usize;
-const FRAME_MS: i64 = 500;
 const SEARCH_WINDOW: Duration = Duration::from_secs(600);
-const BAND_COUNT: usize = 16;
-const MIN_USEFUL_RMS: f32 = 0.008;
-const MIN_RUN_FRAMES: usize = 24;
-const MAX_RUN_FRAMES: usize = 360;
-const MIN_USEFUL_FRAME_RATIO: f32 = 0.8;
-const DEFAULT_THRESHOLD: f32 = 0.6;
+/// Maximum average Hamming bit distance (0–32, lower is stronger similarity)
+/// accepted between an episode window and its own season's fingerprint slice.
+/// `match_fingerprints` only emits segments below its built-in 10.0 cap, and
+/// the crate's own comparison example prints 0.69 for a real 14 s match;
+/// chromaprint documents no recommended cutoff, so this is a named constant
+/// rather than a magic number.
+pub(crate) const MATCH_DISTANCE: f64 = 8.0;
+/// Stricter bar for adopting another season's fingerprint as this season's
+/// template: inheriting the wrong theme would misplace markers on every later
+/// episode, while a missed template only costs one season build.
+pub(crate) const TEMPLATE_DISTANCE: f64 = 5.0;
+pub(crate) const TEMPLATE_MAX_FAILURES: u32 = 3;
+const DEFAULT_THRESHOLD: f64 = MATCH_DISTANCE;
+const MAX_DISTANCE: f64 = 10.0;
+/// Shared audio shorter than this is not treated as a recurring theme.
+const MIN_SEGMENT_MS: i64 = 15_000;
+/// A window match must cover most of the stored season slice; matching a
+/// couple of stray frames is not the theme.
+const MIN_SLICE_COVERAGE: f64 = 0.8;
+pub(crate) const SEASON_FINGERPRINT_VERSION: u32 = 1;
 const DETECTION_NICE: i32 = 19;
 const DETECTION_WORK_SLICE: Duration = Duration::from_millis(4);
 const DETECTION_PAUSE: Duration = Duration::from_millis(4);
@@ -714,30 +728,371 @@ pub(crate) struct DetectedRange {
     pub(crate) end_ms: i64,
 }
 
+pub(crate) fn detection_threshold(value: Option<f64>) -> f64 {
+    value
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(DEFAULT_THRESHOLD)
+        .clamp(0.001, MAX_DISTANCE)
+}
+
 #[derive(Clone, Debug)]
-pub(crate) struct EpisodeAudio {
-    pub(crate) frames: Vec<AudioFrame>,
+pub(crate) struct WindowFingerprint {
+    pub(crate) frames: Vec<u32>,
     pub(crate) window_start_ms: i64,
     pub(crate) duration_ms: i64,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AudioFrame {
-    pub(crate) bands: [f32; BAND_COUNT],
-    pub(crate) useful: bool,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FingerprintMatch {
+    pub(crate) start_ms: i64,
+    pub(crate) end_ms: i64,
+    pub(crate) score: f64,
 }
 
-pub(crate) fn detection_threshold(value: Option<f64>) -> f32 {
-    let threshold = value
-        .and_then(|value| {
-            if value.is_finite() && value > 0.0 {
-                Some(value as f32)
-            } else {
-                None
+#[derive(Clone, Debug)]
+pub(crate) struct EpisodeAudioWindow {
+    pub(crate) episode_label: String,
+    pub(crate) window: WindowFingerprint,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SlotState {
+    Built,
+    Pending,
+    Refuted,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct FingerprintSlot {
+    pub(crate) state: SlotState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frames: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_episode: Option<String>,
+    #[serde(default)]
+    pub(crate) score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inherited_from: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) built_from: Vec<String>,
+    #[serde(default)]
+    pub(crate) failures: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) failed_episodes: Vec<String>,
+}
+
+impl FingerprintSlot {
+    pub(crate) fn built(frames: Vec<u32>, ms: i64, source_episode: String, score: f64, built_from: Vec<String>) -> Self {
+        Self {
+            state: SlotState::Built,
+            frames: Some(encode_frames(&frames)),
+            ms: Some(ms),
+            source_episode: Some(source_episode),
+            score,
+            inherited_from: None,
+            built_from,
+            failures: 0,
+            failed_episodes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn inherited(slot: &FingerprintSlot, source_season: u32) -> Self {
+        Self {
+            state: SlotState::Built,
+            frames: slot.frames.clone(),
+            ms: slot.ms,
+            source_episode: slot.source_episode.clone(),
+            score: slot.score,
+            inherited_from: Some(source_season),
+            built_from: Vec::new(),
+            failures: 0,
+            failed_episodes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn pending(failures: u32, failed_episodes: Vec<String>) -> Self {
+        Self {
+            state: SlotState::Pending,
+            frames: None,
+            ms: None,
+            source_episode: None,
+            score: 0.0,
+            inherited_from: None,
+            built_from: Vec::new(),
+            failures,
+            failed_episodes,
+        }
+    }
+
+    pub(crate) fn refuted(failures: u32, failed_episodes: Vec<String>) -> Self {
+        Self {
+            state: SlotState::Refuted,
+            frames: None,
+            ms: None,
+            source_episode: None,
+            score: 0.0,
+            inherited_from: None,
+            built_from: Vec::new(),
+            failures,
+            failed_episodes,
+        }
+    }
+
+    pub(crate) fn decoded_frames(&self) -> Option<Vec<u32>> {
+        if self.state != SlotState::Built {
+            return None;
+        }
+        decode_frames(self.frames.as_deref()?)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct SeasonFingerprint {
+    pub(crate) version: u32,
+    pub(crate) config_id: u8,
+    pub(crate) sample_rate: u32,
+    pub(crate) item_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) intro: Option<FingerprintSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) credits: Option<FingerprintSlot>,
+    #[serde(default)]
+    pub(crate) updated_at: i64,
+}
+
+impl SeasonFingerprint {
+    pub(crate) fn new() -> Self {
+        let config = fingerprint_config();
+        Self {
+            version: SEASON_FINGERPRINT_VERSION,
+            config_id: config.id(),
+            sample_rate: config.sample_rate(),
+            item_ms: f64::from(config.item_duration_in_seconds()) * 1000.0,
+            intro: None,
+            credits: None,
+            updated_at: 0,
+        }
+    }
+
+    pub(crate) fn is_compatible(&self) -> bool {
+        self.version == SEASON_FINGERPRINT_VERSION
+            && self.config_id == fingerprint_config_id()
+            && self.sample_rate == fingerprint_config().sample_rate()
+    }
+
+    pub(crate) fn slot(&self, kind: MarkerKind) -> Option<&FingerprintSlot> {
+        match kind {
+            MarkerKind::Intro => self.intro.as_ref(),
+            MarkerKind::Credits => self.credits.as_ref(),
+        }
+    }
+
+    pub(crate) fn set_slot(&mut self, kind: MarkerKind, slot: Option<FingerprintSlot>) {
+        match kind {
+            MarkerKind::Intro => self.intro = slot,
+            MarkerKind::Credits => self.credits = slot,
+        }
+    }
+
+    pub(crate) fn has_slots(&self) -> bool {
+        self.intro.is_some() || self.credits.is_some()
+    }
+}
+
+pub(crate) fn season_fingerprint_id(record: &SeasonFingerprint) -> String {
+    let mut stable = record.clone();
+    stable.updated_at = 0;
+    let bytes = serde_json::to_vec(&stable).unwrap_or_default();
+    format!("{:x}", Sha256::digest(&bytes))
+}
+
+pub(crate) fn fingerprint_config() -> Configuration {
+    Configuration::preset_test2()
+}
+
+pub(crate) fn fingerprint_config_id() -> u8 {
+    fingerprint_config().id()
+}
+
+pub(crate) fn encode_frames(frames: &[u32]) -> String {
+    let mut bytes = Vec::with_capacity(frames.len() * 4);
+    for frame in frames {
+        bytes.extend_from_slice(&frame.to_le_bytes());
+    }
+    BASE64.encode(bytes)
+}
+
+pub(crate) fn decode_frames(encoded: &str) -> Option<Vec<u32>> {
+    let bytes = BASE64.decode(encoded).ok()?;
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect(),
+    )
+}
+
+fn frames_to_ms(index: usize, config: &Configuration) -> i64 {
+    (index as f64 * f64::from(config.item_duration_in_seconds()) * 1000.0).round() as i64
+}
+
+pub(crate) fn frames_duration_ms(frames: usize) -> i64 {
+    frames_to_ms(frames, &fingerprint_config())
+}
+
+/// Fingerprint a window of PCM samples (mono, at the config's sample rate)
+/// directly, bypassing ffmpeg. Used by tests and by callers that already hold
+/// decoded samples.
+#[cfg(test)]
+pub(crate) fn fingerprint_pcm(samples: &[i16]) -> Vec<u32> {
+    let config = fingerprint_config();
+    let mut printer = Fingerprinter::new(&config);
+    if printer.start(config.sample_rate(), 1).is_err() {
+        return Vec::new();
+    }
+    printer.consume(samples);
+    printer.finish();
+    printer.fingerprint().to_vec()
+}
+
+/// Match a built season slice against a full window fingerprint, returning the
+/// time range of the recurring theme inside the window.
+pub(crate) fn match_slot_against_window(
+    slot: &FingerprintSlot,
+    window: &WindowFingerprint,
+    max_distance: f64,
+) -> Option<FingerprintMatch> {
+    let slice_frames = slot.decoded_frames()?;
+    if slice_frames.len() < 2 || window.frames.len() < 2 {
+        return None;
+    }
+    let config = fingerprint_config();
+    let item_seconds = f64::from(config.item_duration_in_seconds());
+    let slice_len = slice_frames.len();
+    let segments = match_fingerprints(&slice_frames, &window.frames, &config).ok()?;
+    let mut best: Option<FingerprintMatch> = None;
+    for segment in segments {
+        if segment.score > max_distance {
+            continue;
+        }
+        let duration_ms = (segment.items_count as f64 * item_seconds * 1000.0).round() as i64;
+        if duration_ms < MIN_SEGMENT_MS {
+            continue;
+        }
+        let matched_start = segment.offset1;
+        let matched_end = (segment.offset1 + segment.items_count).min(slice_len);
+        if matched_end <= matched_start {
+            continue;
+        }
+        let coverage = (matched_end - matched_start) as f64 / slice_len as f64;
+        if coverage < MIN_SLICE_COVERAGE {
+            continue;
+        }
+        let start_ms = window
+            .window_start_ms
+            .saturating_add(frames_to_ms(segment.offset2, &config));
+        let end_ms = window
+            .window_start_ms
+            .saturating_add(frames_to_ms(segment.offset2 + segment.items_count, &config))
+            .min(window.duration_ms);
+        if end_ms <= start_ms || end_ms - start_ms < MIN_SEGMENT_MS {
+            continue;
+        }
+        let candidate = FingerprintMatch {
+            start_ms,
+            end_ms,
+            score: segment.score,
+        };
+        let better = match &best {
+            None => true,
+            Some(current) => {
+                candidate.score < current.score
+                    || (candidate.score == current.score
+                        && (candidate.end_ms - candidate.start_ms)
+                            > (current.end_ms - current.start_ms))
             }
-        })
-        .unwrap_or(DEFAULT_THRESHOLD);
-    threshold.clamp(0.001, 1.0)
+        };
+        if better {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+/// Pick the best recurring segment shared by at least two episode windows and
+/// slice it out of the source window's fingerprint.
+pub(crate) fn build_slot_frames(
+    episodes: &[EpisodeAudioWindow],
+    kind: MarkerKind,
+    max_distance: f64,
+) -> Option<(Vec<u32>, String, f64)> {
+    if episodes.len() < 2 {
+        return None;
+    }
+    let config = fingerprint_config();
+    let item_seconds = f64::from(config.item_duration_in_seconds());
+    let mut budget = DetectionBudget::new();
+    // (score, items_count, position, source index, slice offset, slice len, label)
+    let mut best: Option<(f64, usize, usize, usize, usize, usize, String)> = None;
+    for first in 0..episodes.len() {
+        for second in (first + 1)..episodes.len() {
+            budget.check();
+            let Ok(segments) = match_fingerprints(
+                &episodes[first].window.frames,
+                &episodes[second].window.frames,
+                &config,
+            ) else {
+                continue;
+            };
+            for segment in segments {
+                if segment.score > max_distance {
+                    continue;
+                }
+                let duration_ms = (segment.items_count as f64 * item_seconds * 1000.0).round() as i64;
+                if duration_ms < MIN_SEGMENT_MS {
+                    continue;
+                }
+                let position = match kind {
+                    MarkerKind::Intro => segment.offset2,
+                    MarkerKind::Credits => usize::MAX - (segment.offset2 + segment.items_count),
+                };
+                let better = match &best {
+                    None => true,
+                    Some((score, best_count, best_position, _, _, _, _)) => {
+                        segment.score < *score
+                            || (segment.score == *score && segment.items_count > *best_count)
+                            || (segment.score == *score
+                                && segment.items_count == *best_count
+                                && position < *best_position)
+                    }
+                };
+                if better {
+                    best = Some((
+                        segment.score,
+                        segment.items_count,
+                        position,
+                        first,
+                        segment.offset1,
+                        segment.items_count,
+                        episodes[first].episode_label.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    let (score, _, _, index, offset1, items_count, label) = best?;
+    let frames = &episodes[index].window.frames;
+    let end = (offset1 + items_count).min(frames.len());
+    if end <= offset1 {
+        return None;
+    }
+    Some((frames[offset1..end].to_vec(), label, score))
 }
 
 struct LowPriorityGuard {
@@ -835,13 +1190,23 @@ where
     .map_err(|error| format!("marker detection task failed: {error}"))
 }
 
-pub(crate) async fn decode_audio_window(
+pub(crate) async fn fingerprint_audio_window(
     path: &std::path::Path,
     kind: MarkerKind,
     duration_ms: Option<i64>,
-) -> Result<EpisodeAudio, String> {
+) -> Result<WindowFingerprint, String> {
+    let path = path.to_path_buf();
+    run_low_priority(move || fingerprint_audio_window_blocking(&path, kind, duration_ms)).await?
+}
+
+fn fingerprint_audio_window_blocking(
+    path: &std::path::Path,
+    kind: MarkerKind,
+    duration_ms: Option<i64>,
+) -> Result<WindowFingerprint, String> {
     let started = Instant::now();
-    let ffmpeg = std::env::var("HARBINGER_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
+    let config = fingerprint_config();
+    let sample_rate = config.sample_rate();
     let window_ms = SEARCH_WINDOW.as_millis() as i64;
     let window_start_ms = match kind {
         MarkerKind::Intro => 0,
@@ -852,6 +1217,7 @@ pub(crate) async fn decode_audio_window(
     };
     let window_seconds = (window_ms as f64) / 1000.0;
     let start_seconds = (window_start_ms as f64) / 1000.0;
+    let ffmpeg = std::env::var("HARBINGER_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
     tracing::info!(tag = "mark",
         marker_type = kind.as_str(),
         path = %path.display(),
@@ -861,10 +1227,10 @@ pub(crate) async fn decode_audio_window(
         window_ms,
         window_start_ms,
         duration_ms = duration_ms.unwrap_or(-1),
-        "starting ffmpeg audio window decode for marker detection"
+        "starting ffmpeg audio window decode for fingerprinting"
     );
 
-    let mut command = Command::new(ffmpeg);
+    let mut command = std::process::Command::new(&ffmpeg);
     command
         .arg("-nostdin")
         .arg("-hide_banner")
@@ -884,7 +1250,7 @@ pub(crate) async fn decode_audio_window(
         .arg("-ac")
         .arg("1")
         .arg("-ar")
-        .arg(SAMPLE_RATE.to_string())
+        .arg(sample_rate.to_string())
         .arg("-f")
         .arg("s16le")
         .arg("-c:a")
@@ -897,32 +1263,72 @@ pub(crate) async fn decode_audio_window(
     {
         use std::os::unix::process::CommandExt;
         unsafe {
-            command.as_std_mut().pre_exec(|| {
+            command.pre_exec(|| {
                 libc::setpriority(libc::PRIO_PROCESS, 0, DETECTION_NICE);
                 Ok(())
             });
         }
     }
-    let output = command
-        .output()
-        .await
+    let mut child = command
+        .spawn()
         .map_err(|error| format!("could not start ffmpeg audio decoder: {error}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg audio stdout was not piped".to_owned())?;
+    let stderr = child.stderr.take();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut stderr) = stderr {
+            let _ = stderr.read_to_string(&mut text);
+        }
+        text
+    });
+    let mut printer = Fingerprinter::new(&config);
+    printer
+        .start(sample_rate, 1)
+        .map_err(|error| format!("could not start chromaprint fingerprinter: {error:?}"))?;
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut carry: Option<u8> = None;
+    let mut budget = DetectionBudget::new();
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("could not read ffmpeg audio output: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        budget.check();
+        let mut bytes = &buffer[..read];
+        let mut samples: Vec<i16> = Vec::with_capacity(bytes.len() / 2 + 1);
+        if let Some(previous) = carry.take() {
+            samples.push(i16::from_le_bytes([previous, bytes[0]]));
+            bytes = &bytes[1..];
+        }
+        let mut pairs = bytes.chunks_exact(2);
+        for pair in &mut pairs {
+            samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+        }
+        if let Some(&last) = pairs.remainder().first() {
+            carry = Some(last);
+        }
+        printer.consume(&samples);
+    }
+    printer.finish();
+    let frames = printer.fingerprint().to_vec();
+    let status = child
+        .wait()
+        .map_err(|error| format!("could not wait for ffmpeg audio decoder: {error}"))?;
+    let stderr_text = stderr_reader.join().unwrap_or_default().trim().to_owned();
+    if !status.success() {
+        return Err(if stderr_text.is_empty() {
             "ffmpeg could not decode the audio stream".to_owned()
         } else {
-            format!("ffmpeg could not decode the audio stream: {stderr}")
+            format!("ffmpeg could not decode the audio stream: {stderr_text}")
         });
     }
-
-    let frames = run_low_priority({
-        let pcm = output.stdout;
-        move || frames_from_pcm(&pcm)
-    })
-    .await?;
-    if frames.len() < MIN_RUN_FRAMES {
+    if frames.is_empty() {
         return Err("audio window is too short for marker detection".to_owned());
     }
     tracing::info!(tag = "mark",
@@ -930,281 +1336,13 @@ pub(crate) async fn decode_audio_window(
         path = %path.display(),
         elapsed_ms = started.elapsed().as_millis(),
         frames = frames.len(),
-        "ffmpeg audio window decode finished"
+        "ffmpeg audio window fingerprint finished"
     );
-
-    Ok(EpisodeAudio {
+    Ok(WindowFingerprint {
         frames,
         window_start_ms,
         duration_ms: duration_ms.unwrap_or(i64::MAX),
     })
-}
-
-pub(crate) fn detect_shared_ranges(
-    episodes: &[EpisodeAudio],
-    threshold: f32,
-) -> Vec<Option<DetectedRange>> {
-    let started = Instant::now();
-    let mut best = vec![None; episodes.len()];
-    if episodes.len() < 2 {
-        return best;
-    }
-    tracing::info!(
-        tag = "mark",
-        episodes = episodes.len(),
-        comparisons = episodes.len() * (episodes.len() - 1) / 2,
-        threshold,
-        "starting shared-audio correlation for marker detection"
-    );
-
-    let mut budget = DetectionBudget::new();
-    for first in 0..episodes.len() {
-        for second in (first + 1)..episodes.len() {
-            let (first_range, second_range) =
-                longest_shared_run(&episodes[first], &episodes[second], threshold, &mut budget);
-            keep_better(&mut best[first], first_range);
-            keep_better(&mut best[second], second_range);
-        }
-    }
-    tracing::info!(
-        tag = "mark",
-        episodes = episodes.len(),
-        elapsed_ms = started.elapsed().as_millis(),
-        ranges_found = best.iter().filter(|range| range.is_some()).count(),
-        "shared-audio correlation finished"
-    );
-    best
-}
-
-fn keep_better(current: &mut Option<DetectedRange>, candidate: Option<DetectedRange>) {
-    let Some(candidate) = candidate else { return };
-    let replace = match current {
-        Some(current) => {
-            (candidate.end_ms - candidate.start_ms) > (current.end_ms - current.start_ms)
-                || ((candidate.end_ms - candidate.start_ms) == (current.end_ms - current.start_ms)
-                    && candidate.start_ms < current.start_ms)
-        }
-        None => true,
-    };
-    if replace {
-        *current = Some(candidate);
-    }
-}
-
-fn longest_shared_run(
-    first: &EpisodeAudio,
-    second: &EpisodeAudio,
-    threshold: f32,
-    budget: &mut DetectionBudget,
-) -> (Option<DetectedRange>, Option<DetectedRange>) {
-    let (first_frames, second_frames) = (&first.frames, &second.frames);
-    if first_frames.len() < MIN_RUN_FRAMES || second_frames.len() < MIN_RUN_FRAMES {
-        return (None, None);
-    }
-
-    let mut baseline_sum = 0.0f64;
-    let mut baseline_count = 0usize;
-    for first_frame in first_frames {
-        for second_frame in second_frames {
-            if first_frame.useful && second_frame.useful {
-                baseline_sum += band_distance(&first_frame.bands, &second_frame.bands) as f64;
-                baseline_count += 1;
-            }
-        }
-    }
-    budget.check();
-    if baseline_count == 0 {
-        return (None, None);
-    }
-    let baseline = baseline_sum / baseline_count as f64;
-    if !baseline.is_finite() || baseline <= f64::EPSILON {
-        return (None, None);
-    }
-    let limit = baseline * threshold as f64;
-
-    let mut best: Option<(usize, f64, usize, usize)> = None;
-    let first_len = first_frames.len() as isize;
-    let second_len = second_frames.len() as isize;
-    for lag in -(second_len - 1)..first_len {
-        budget.check();
-        let (first_base, second_base, overlap) = if lag >= 0 {
-            let lag = lag as usize;
-            (
-                0usize,
-                lag,
-                first_frames
-                    .len()
-                    .min(second_frames.len().saturating_sub(lag)),
-            )
-        } else {
-            let lag = (-lag) as usize;
-            (
-                lag,
-                0usize,
-                second_frames
-                    .len()
-                    .min(first_frames.len().saturating_sub(lag)),
-            )
-        };
-        if overlap < MIN_RUN_FRAMES {
-            continue;
-        }
-
-        let mut prefix_sum = Vec::with_capacity(overlap + 1);
-        let mut useful_counts = Vec::with_capacity(overlap + 1);
-        prefix_sum.push(0.0f64);
-        useful_counts.push(0usize);
-        let mut low_frames = 0usize;
-        for offset in 0..overlap {
-            let first_frame = &first_frames[first_base + offset];
-            let second_frame = &second_frames[second_base + offset];
-            let useful = first_frame.useful && second_frame.useful;
-            let distance = if useful {
-                band_distance(&first_frame.bands, &second_frame.bands) as f64
-            } else {
-                limit * 2.0
-            };
-            if useful && distance <= limit {
-                low_frames += 1;
-            }
-            prefix_sum.push(prefix_sum[offset] + distance);
-            useful_counts.push(useful_counts[offset] + usize::from(useful));
-        }
-        if low_frames < MIN_RUN_FRAMES {
-            continue;
-        }
-
-        for window in MIN_RUN_FRAMES..=overlap.min(MAX_RUN_FRAMES) {
-            for start in 0..=(overlap - window) {
-                let end = start + window;
-                let useful = useful_counts[end] - useful_counts[start];
-                if (useful as f32) < (window as f32) * MIN_USEFUL_FRAME_RATIO {
-                    continue;
-                }
-                let mean = (prefix_sum[end] - prefix_sum[start]) / window as f64;
-                if mean > limit {
-                    continue;
-                }
-                let score = mean * (MIN_RUN_FRAMES as f64 / window as f64).sqrt();
-                let better = match best {
-                    Some((best_window, best_mean, _, _)) => {
-                        let best_score =
-                            best_mean * (MIN_RUN_FRAMES as f64 / best_window as f64).sqrt();
-                        score < best_score || (score == best_score && window > best_window)
-                    }
-                    None => true,
-                };
-                if better {
-                    best = Some((window, mean, first_base + start, second_base + start));
-                }
-            }
-        }
-    }
-
-    let Some((window, _, first_start, second_start)) = best else {
-        return (None, None);
-    };
-    (
-        range_for(first, first_start, window),
-        range_for(second, second_start, window),
-    )
-}
-
-fn range_for(episode: &EpisodeAudio, start_frame: usize, length: usize) -> Option<DetectedRange> {
-    let start_ms = episode
-        .window_start_ms
-        .saturating_add((start_frame as i64).saturating_mul(FRAME_MS));
-    let end_ms = episode
-        .window_start_ms
-        .saturating_add(((start_frame + length) as i64).saturating_mul(FRAME_MS))
-        .min(episode.duration_ms);
-    if start_ms < 0 || end_ms <= start_ms || end_ms - start_ms < (MIN_RUN_FRAMES as i64) * FRAME_MS
-    {
-        return None;
-    }
-    Some(DetectedRange { start_ms, end_ms })
-}
-
-fn band_distance(first: &[f32; BAND_COUNT], second: &[f32; BAND_COUNT]) -> f32 {
-    first
-        .iter()
-        .zip(second.iter())
-        .map(|(first, second)| {
-            let delta = first - second;
-            delta * delta
-        })
-        .sum()
-}
-
-fn frames_from_pcm(bytes: &[u8]) -> Vec<AudioFrame> {
-    let samples: Vec<f32> = bytes
-        .chunks_exact(2)
-        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0)
-        .collect();
-    if samples.len() < FRAME_SAMPLES {
-        return Vec::new();
-    }
-
-    let cosines = band_table(true);
-    let sines = band_table(false);
-    samples
-        .chunks_exact(FRAME_SAMPLES)
-        .map(|frame| AudioFrame::from_samples(frame, &cosines, &sines))
-        .collect()
-}
-
-fn band_table(cosine: bool) -> Vec<[f32; FRAME_SAMPLES]> {
-    (0..BAND_COUNT)
-        .map(|band| {
-            let frequency = 80.0 + (band as f32) * 55.0;
-            (0..FRAME_SAMPLES)
-                .map(|index| {
-                    let angle = 2.0 * std::f32::consts::PI * frequency * (index as f32)
-                        / (SAMPLE_RATE as f32);
-                    if cosine {
-                        angle.cos()
-                    } else {
-                        -angle.sin()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("fixed-size band table"))
-        })
-        .collect()
-}
-
-impl AudioFrame {
-    fn from_samples(
-        samples: &[f32],
-        cosines: &[[f32; FRAME_SAMPLES]],
-        sines: &[[f32; FRAME_SAMPLES]],
-    ) -> Self {
-        let rms = (samples.iter().map(|sample| sample * sample).sum::<f32>()
-            / samples.len() as f32)
-            .sqrt();
-        let mut bands = [0.0f32; BAND_COUNT];
-        for (band, (cosine, sine)) in cosines.iter().zip(sines.iter()).enumerate() {
-            let mut real = 0.0f32;
-            let mut imaginary = 0.0f32;
-            for (sample, (cosine_value, sine_value)) in samples.iter().zip(cosine.iter().zip(sine))
-            {
-                real += sample * cosine_value;
-                imaginary += sample * sine_value;
-            }
-            bands[band] = real.hypot(imaginary) / samples.len() as f32;
-        }
-        let norm = bands.iter().map(|value| value * value).sum::<f32>().sqrt();
-        if norm > f32::EPSILON {
-            for value in &mut bands {
-                *value /= norm;
-            }
-        }
-        Self {
-            bands,
-            useful: rms > MIN_USEFUL_RMS && norm > f32::EPSILON,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1252,181 +1390,6 @@ mod tests {
         assert_eq!(markers[0].start_ms, 2_000);
     }
 
-    fn synthetic_frame(seed: usize) -> AudioFrame {
-        let mut bands = [0.0f32; BAND_COUNT];
-        for (index, band) in bands.iter_mut().enumerate() {
-            let wave = (((seed + index * 3) % 11) as f32) / 10.0;
-            *band = 0.2 + wave * 0.8;
-        }
-        let norm = bands.iter().map(|value| value * value).sum::<f32>().sqrt();
-        for value in &mut bands {
-            *value /= norm;
-        }
-        AudioFrame {
-            bands,
-            useful: true,
-        }
-    }
-
-    fn episode(frames: Vec<AudioFrame>, window_start_ms: i64, duration_ms: i64) -> EpisodeAudio {
-        EpisodeAudio {
-            frames,
-            window_start_ms,
-            duration_ms,
-        }
-    }
-
-    fn shared_sequence(length: usize) -> Vec<AudioFrame> {
-        (0..length).map(synthetic_frame).collect()
-    }
-
-    fn padding_frame() -> AudioFrame {
-        let mut bands = [0.0f32; BAND_COUNT];
-        bands[0] = 1.0;
-        AudioFrame {
-            bands,
-            useful: true,
-        }
-    }
-
-    #[test]
-    fn detects_shared_audio_at_different_offsets() {
-        let shared = shared_sequence(40);
-        let mut first = vec![synthetic_frame(900); 7];
-        first.extend(shared.iter().cloned());
-        let mut second = vec![synthetic_frame(901); 19];
-        second.extend(shared.iter().cloned());
-
-        let detected = detect_shared_ranges(
-            &[episode(first, 0, 60_000), episode(second, 0, 60_000)],
-            DEFAULT_THRESHOLD,
-        );
-
-        assert_eq!(
-            detected[0],
-            Some(DetectedRange {
-                start_ms: 3_500,
-                end_ms: 23_500,
-            })
-        );
-        assert_eq!(
-            detected[1],
-            Some(DetectedRange {
-                start_ms: 9_500,
-                end_ms: 29_500,
-            })
-        );
-    }
-
-    #[test]
-    fn detects_shared_window_with_imperfect_frames() {
-        let shared = (0..48)
-            .map(|index| {
-                let mut frame = synthetic_frame(index);
-                if index % 2 == 0 {
-                    frame.bands[0] += 0.01;
-                    let norm = frame
-                        .bands
-                        .iter()
-                        .map(|value| value * value)
-                        .sum::<f32>()
-                        .sqrt();
-                    for value in &mut frame.bands {
-                        *value /= norm;
-                    }
-                }
-                frame
-            })
-            .collect::<Vec<_>>();
-        let mut first = vec![padding_frame(); 9];
-        first.extend(shared.iter().cloned());
-        let mut second = vec![synthetic_frame(700); 21];
-        second.extend(shared.iter().cloned());
-
-        let detected = detect_shared_ranges(
-            &[episode(first, 0, 60_000), episode(second, 0, 60_000)],
-            DEFAULT_THRESHOLD,
-        );
-
-        let first_range = detected[0]
-            .as_ref()
-            .expect("first shared window was not detected");
-        let second_range = detected[1]
-            .as_ref()
-            .expect("second shared window was not detected");
-        assert!(first_range.start_ms <= 5_000 && first_range.start_ms >= 4_000);
-        assert!(second_range.start_ms <= 11_000 && second_range.start_ms >= 10_000);
-        assert!(first_range.end_ms - first_range.start_ms >= 20_000);
-        assert!(second_range.end_ms - second_range.start_ms >= 20_000);
-    }
-
-    #[test]
-    fn detects_ending_audio_with_different_window_offsets() {
-        let shared = shared_sequence(36);
-        let mut first = vec![padding_frame(); 5];
-        first.extend(shared.clone());
-        let mut second = vec![padding_frame(); 11];
-        second.extend(shared.clone());
-
-        let detected = detect_shared_ranges(
-            &[
-                episode(first, 30_000, 50_500),
-                episode(second, 31_000, 54_500),
-            ],
-            DEFAULT_THRESHOLD,
-        );
-
-        assert!(detected[0].is_some());
-        assert_eq!(detected[0].as_ref().unwrap().end_ms, 50_500);
-        assert!(detected[1].is_some());
-        assert_eq!(detected[1].as_ref().unwrap().end_ms, 54_500);
-    }
-
-    #[test]
-    fn ignores_silence_and_unrelated_audio() {
-        let silence = AudioFrame {
-            bands: [0.0; BAND_COUNT],
-            useful: false,
-        };
-        let first = vec![silence; 60];
-        let second = (0..60).map(|index| synthetic_frame(index + 30)).collect();
-
-        let detected = detect_shared_ranges(
-            &[episode(first, 0, 60_000), episode(second, 0, 60_000)],
-            DEFAULT_THRESHOLD,
-        );
-
-        assert_eq!(detected, vec![None, None]);
-    }
-
-    #[test]
-    fn ignores_short_shared_runs() {
-        let shared = shared_sequence(12);
-        let first = [vec![synthetic_frame(500); 5], shared.clone()].concat();
-        let second = [vec![synthetic_frame(501); 17], shared].concat();
-
-        let detected = detect_shared_ranges(
-            &[episode(first, 0, 60_000), episode(second, 0, 60_000)],
-            DEFAULT_THRESHOLD,
-        );
-
-        assert_eq!(detected, vec![None, None]);
-    }
-
-    #[test]
-    fn ignores_steady_tones() {
-        let tone = synthetic_frame(42);
-        let first = vec![tone; 60];
-        let second = vec![tone; 60];
-
-        let detected = detect_shared_ranges(
-            &[episode(first, 0, 60_000), episode(second, 0, 60_000)],
-            DEFAULT_THRESHOLD,
-        );
-
-        assert_eq!(detected, vec![None, None]);
-    }
-
     #[test]
     fn marker_json_uses_plex_field_names() {
         let marker = SkipMarker {
@@ -1463,17 +1426,199 @@ mod tests {
     }
 
     #[test]
-    fn decoding_band_table_is_fixed_size() {
-        let cosines = band_table(true);
-        assert_eq!(cosines.len(), BAND_COUNT);
-        assert!(cosines.iter().all(|table| table.len() == FRAME_SAMPLES));
+    fn threshold_is_clamped() {
+        assert_eq!(detection_threshold(None), MATCH_DISTANCE);
+        assert_eq!(detection_threshold(Some(-1.0)), MATCH_DISTANCE);
+        assert_eq!(detection_threshold(Some(10.0)), MAX_DISTANCE);
+        assert_eq!(detection_threshold(Some(99.0)), MAX_DISTANCE);
+        assert_eq!(detection_threshold(Some(4.0)), 4.0);
     }
 
     #[test]
-    fn threshold_is_clamped() {
-        assert_eq!(detection_threshold(None), DEFAULT_THRESHOLD);
-        assert_eq!(detection_threshold(Some(-1.0)), DEFAULT_THRESHOLD);
-        assert_eq!(detection_threshold(Some(10.0)), 1.0);
+    fn frames_round_trip_through_base64() {
+        let frames = vec![0u32, 3_125_461_905, u32::MAX, 1];
+        let encoded = encode_frames(&frames);
+        assert_eq!(decode_frames(&encoded), Some(frames));
+        assert_eq!(decode_frames(""), Some(Vec::new()));
+        assert_eq!(decode_frames("%%%"), None);
+    }
+
+    #[test]
+    fn season_fingerprint_slots_round_trip_and_identify_contents() {
+        let mut record = SeasonFingerprint::new();
+        assert!(record.is_compatible());
+        assert!(!record.has_slots());
+        record.set_slot(
+            MarkerKind::Intro,
+            Some(FingerprintSlot::built(
+                vec![1, 2, 3],
+                18_000,
+                "S01E02".to_owned(),
+                1.5,
+                vec!["S01E01".to_owned(), "S01E02".to_owned()],
+            )),
+        );
+        record.set_slot(
+            MarkerKind::Credits,
+            Some(FingerprintSlot::pending(1, vec!["S02E01".to_owned()])),
+        );
+        let encoded = serde_json::to_string(&record).unwrap();
+        let decoded: SeasonFingerprint = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.is_compatible());
+        let intro = decoded.slot(MarkerKind::Intro).unwrap();
+        assert_eq!(intro.state, SlotState::Built);
+        assert_eq!(intro.decoded_frames(), Some(vec![1, 2, 3]));
+        assert_eq!(intro.built_from.len(), 2);
+        let credits = decoded.slot(MarkerKind::Credits).unwrap();
+        assert_eq!(credits.state, SlotState::Pending);
+        assert_eq!(credits.failures, 1);
+        assert_eq!(credits.failed_episodes, vec!["S02E01"]);
+        assert_eq!(credits.decoded_frames(), None);
+
+        let mut inherited = SeasonFingerprint::new();
+        inherited.set_slot(
+            MarkerKind::Intro,
+            Some(FingerprintSlot::inherited(intro, 4)),
+        );
+        let inherited_intro = inherited.slot(MarkerKind::Intro).unwrap();
+        assert_eq!(inherited_intro.inherited_from, Some(4));
+        assert_eq!(inherited_intro.decoded_frames(), Some(vec![1, 2, 3]));
+
+        let id_one = season_fingerprint_id(&record);
+        record.updated_at = 123;
+        assert_eq!(season_fingerprint_id(&record), id_one);
+        record.set_slot(
+            MarkerKind::Credits,
+            Some(FingerprintSlot::refuted(3, vec!["S02E01".to_owned()])),
+        );
+        assert_ne!(season_fingerprint_id(&record), id_one);
+    }
+
+    /// Deterministic synthetic melody: a sequence of short sine notes. It has
+    /// enough harmonic variation for chromaprint to fingerprint, and it is
+    /// fully reproducible so tests never depend on external audio files.
+    fn melody(seed: u64, milliseconds: usize) -> Vec<i16> {
+        let config = fingerprint_config();
+        let rate = config.sample_rate() as usize;
+        let samples = rate * milliseconds / 1000;
+        let note_samples = rate / 8;
+        let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let mut out = Vec::with_capacity(samples);
+        let mut remaining = note_samples;
+        let mut phase = 0.0f64;
+        let mut frequency = 220.0f64;
+        for _ in 0..samples {
+            if remaining == 0 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let step = ((state >> 33) % 12) as f64;
+                frequency = 220.0 * 2f64.powf(step / 12.0);
+                remaining = note_samples;
+                phase = 0.0;
+            }
+            phase += 2.0 * std::f64::consts::PI * frequency / rate as f64;
+            let sample = (phase.sin() * 9_000.0 + (phase * 2.0).sin() * 1_500.0) as i16;
+            out.push(sample);
+            remaining -= 1;
+        }
+        out
+    }
+
+    fn window_from_samples(samples: &[i16], window_start_ms: i64, duration_ms: i64) -> WindowFingerprint {
+        WindowFingerprint {
+            frames: fingerprint_pcm(samples),
+            window_start_ms,
+            duration_ms,
+        }
+    }
+
+    #[test]
+    fn builds_a_theme_slice_and_matches_it_in_another_episode() {
+        let intro = melody(11, 18_000);
+        let mut first = melody(1, 4_000);
+        first.extend_from_slice(&intro);
+        first.extend_from_slice(&melody(2, 4_000));
+        let mut second = melody(3, 7_000);
+        second.extend_from_slice(&intro);
+        second.extend_from_slice(&melody(4, 3_000));
+
+        let episodes = vec![
+            EpisodeAudioWindow {
+                episode_label: "S01E01".to_owned(),
+                window: window_from_samples(&first, 0, 26_000),
+            },
+            EpisodeAudioWindow {
+                episode_label: "S01E02".to_owned(),
+                window: window_from_samples(&second, 0, 28_000),
+            },
+        ];
+        let (frames, source, score) =
+            build_slot_frames(&episodes, MarkerKind::Intro, MATCH_DISTANCE).unwrap();
+        assert!(!frames.is_empty());
+        assert_eq!(source, "S01E01");
+        assert!(score <= MATCH_DISTANCE, "shared theme score {score}");
+        let ms = (frames.len() as f64 * f64::from(fingerprint_config().item_duration_in_seconds()) * 1000.0).round() as i64;
+        let slot = FingerprintSlot::built(frames, ms, source, score, vec!["S01E01".to_owned(), "S01E02".to_owned()]);
+
+        let mut third = melody(5, 9_000);
+        third.extend_from_slice(&intro);
+        third.extend_from_slice(&melody(6, 5_000));
+        let third_window = window_from_samples(&third, 0, 32_000);
+        let found = match_slot_against_window(&slot, &third_window, MATCH_DISTANCE)
+            .expect("theme was not found in the third episode");
+        // Chromaprint aligns on smoothed item windows, so the segment starts a
+        // few items (well under a second) before the exact audio boundary.
+        assert!(
+            (found.start_ms - 9_000).abs() <= 1_000,
+            "intro started at {} instead of ~9000",
+            found.start_ms
+        );
+        assert!(
+            (found.end_ms - 27_000).abs() <= 2_000,
+            "intro ended at {} instead of ~27000",
+            found.end_ms
+        );
+        assert!(found.end_ms - found.start_ms >= 15_000);
+    }
+
+    #[test]
+    fn unrelated_windows_do_not_produce_a_theme() {
+        let first = window_from_samples(&melody(21, 22_000), 0, 22_000);
+        let second = window_from_samples(&melody(22, 22_000), 0, 22_000);
+        let episodes = vec![
+            EpisodeAudioWindow {
+                episode_label: "S01E01".to_owned(),
+                window: first,
+            },
+            EpisodeAudioWindow {
+                episode_label: "S01E02".to_owned(),
+                window: second,
+            },
+        ];
+        assert!(build_slot_frames(&episodes, MarkerKind::Intro, MATCH_DISTANCE).is_none());
+    }
+
+    #[test]
+    fn short_shared_runs_are_not_a_theme() {
+        let intro = melody(31, 5_000);
+        let mut first = melody(32, 6_000);
+        first.extend_from_slice(&intro);
+        first.extend_from_slice(&melody(33, 6_000));
+        let mut second = melody(34, 8_000);
+        second.extend_from_slice(&intro);
+        second.extend_from_slice(&melody(35, 4_000));
+        let episodes = vec![
+            EpisodeAudioWindow {
+                episode_label: "S01E01".to_owned(),
+                window: window_from_samples(&first, 0, 17_000),
+            },
+            EpisodeAudioWindow {
+                episode_label: "S01E02".to_owned(),
+                window: window_from_samples(&second, 0, 17_000),
+            },
+        ];
+        assert!(build_slot_frames(&episodes, MarkerKind::Intro, MATCH_DISTANCE).is_none());
     }
 
     #[test]

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{database_media_key, tv_episode_info, AppState, Media};
+use super::{database_media_key, markers, tv_episode_info, AppState, Media};
 use crate::media_store::{object_dir, short_id};
 
 /// Schema version written into every record. A file without a matching
@@ -685,4 +685,96 @@ pub(crate) fn write_episode_record(
         std::fs::create_dir_all(directory)?;
     }
     std::fs::write(path, serde_json::to_vec_pretty(record)?)
+}
+
+/// Directory holding one show's per-season skip fingerprints:
+/// `<show dir>/.hbgr/fingerprints` in media mode, the show's config object
+/// directory in config mode (@rules.harbinger.media_sidecars_portable /
+/// config_storage_read_only).
+pub(crate) fn season_fingerprints_directory(
+    state: &AppState,
+    section: usize,
+    root: &Path,
+    show_directory: &Path,
+) -> Option<PathBuf> {
+    if !config_mode(state) {
+        return Some(show_directory.join(".hbgr").join("fingerprints"));
+    }
+    let show_relative = show_directory.strip_prefix(root).ok()?;
+    let config_dir = state.config_path.parent()?;
+    Some(
+        object_dir(
+            config_dir,
+            "config",
+            Path::new(""),
+            &show_key(section, show_relative),
+        )
+        .join("fingerprints"),
+    )
+}
+
+pub(crate) fn season_fingerprint_path(
+    state: &AppState,
+    section: usize,
+    root: &Path,
+    show_directory: &Path,
+    season: u32,
+) -> Option<PathBuf> {
+    Some(
+        season_fingerprints_directory(state, section, root, show_directory)?
+            .join(format!("s{season:02}.json")),
+    )
+}
+
+pub(crate) fn read_season_fingerprint(path: &Path) -> Option<markers::SeasonFingerprint> {
+    let contents = std::fs::read(path).ok()?;
+    let record: markers::SeasonFingerprint = serde_json::from_slice(&contents).ok()?;
+    (record.version == markers::SEASON_FINGERPRINT_VERSION).then_some(record)
+}
+
+pub(crate) fn write_season_fingerprint(
+    path: &Path,
+    record: &markers::SeasonFingerprint,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let contents = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    std::fs::write(Path::new(&temporary), contents)?;
+    std::fs::rename(Path::new(&temporary), path)
+}
+
+/// All compatible season fingerprint records stored for a show, ordered by
+/// season number, for template matching. Scanning the directory (rather than
+/// the media index) finds fingerprints for seasons whose files are not on disk.
+pub(crate) fn read_season_fingerprints_in(
+    directory: &Path,
+) -> Vec<(u32, markers::SeasonFingerprint)> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(number) = name
+            .strip_prefix('s')
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .and_then(|digits| digits.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(record) = read_season_fingerprint(&entry.path()) else {
+            continue;
+        };
+        if record.is_compatible() {
+            records.push((number, record));
+        }
+    }
+    records.sort_by_key(|(season, _)| *season);
+    records
 }

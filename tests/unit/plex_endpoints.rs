@@ -23744,3 +23744,342 @@ async fn built_in_player_offers_subtitle_search_and_settings_section() {
     assert_eq!(settings["subtitleSearch"]["minimumScore"], 60);
     assert_eq!(settings["subtitleSearch"]["storage"], "media");
 }
+
+// --- rusty-chromaprint season fingerprint detection -----------------------
+
+fn chromaprint_test_melody(seed: u64, milliseconds: usize) -> Vec<i16> {
+    let rate = 11_025usize;
+    let samples = rate * milliseconds / 1000;
+    let note_samples = rate / 8;
+    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+    let mut out = Vec::with_capacity(samples);
+    let mut remaining = note_samples;
+    let mut phase = 0.0f64;
+    let mut frequency = 220.0f64;
+    for _ in 0..samples {
+        if remaining == 0 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let step = ((state >> 33) % 12) as f64;
+            frequency = 220.0 * 2f64.powf(step / 12.0);
+            remaining = note_samples;
+            phase = 0.0;
+        }
+        phase += 2.0 * std::f64::consts::PI * frequency / rate as f64;
+        out.push((phase.sin() * 9_000.0 + (phase * 2.0).sin() * 1_500.0) as i16);
+        remaining -= 1;
+    }
+    out
+}
+
+fn write_chromaprint_test_wav(path: &Path, samples: &[i16]) {
+    let data_len = (samples.len() * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&11_025u32.to_le_bytes());
+    bytes.extend_from_slice(&(11_025u32 * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn chromaprint_test_media(
+    fixture_root: &Path,
+    show: &str,
+    season: u32,
+    episode: u32,
+    samples: &[i16],
+) -> Media {
+    let far: String = show.chars().filter(|c| !c.is_whitespace()).collect();
+    let name = format!("{far}.S{season:02}E{episode:02}.mkv");
+    let path = fixture_root.join(format!(
+        "media/{show}/Season {season:02}/{name}"
+    ));
+    write_chromaprint_test_wav(&path, samples);
+    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    Media {
+        id: format!("cp-{}-s{season:02}e{episode:02}", show.replace(' ', "-")),
+        title: format!("Episode {episode}"),
+        path,
+        size,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+        modified_at: 0,
+    }
+}
+
+fn chromaprint_test_episode_with_intro(filler_seed: u64, intro_seed: u64, lead_ms: usize, tail_ms: usize) -> Vec<i16> {
+    let mut samples = chromaprint_test_melody(filler_seed, lead_ms);
+    samples.extend(chromaprint_test_melody(intro_seed, 18_000));
+    samples.extend(chromaprint_test_melody(filler_seed + 500, tail_ms));
+    samples
+}
+
+fn set_fixture_media(fixture: &Fixture, items: Vec<Media>) {
+    *fixture.state.media.write().unwrap() = Arc::new(items);
+}
+
+fn fixture_intro_markers(fixture: &Fixture, media_id: &str) -> Vec<markers::SkipMarker> {
+    let db = fixture.db.lock().unwrap();
+    markers::markers_for_media(&db, media_id)
+        .unwrap()
+        .into_iter()
+        .filter(|marker| marker.kind == markers::MarkerKind::Intro)
+        .collect()
+}
+
+#[tokio::test]
+async fn chromaprint_detection_builds_season_fingerprint_and_reuses_it_for_new_episodes() {
+    let fixture = tv_fixture();
+    let show = "Chromaprint Show";
+    let season_one_episode_one = chromaprint_test_media(
+        &fixture.root,
+        show,
+        1,
+        1,
+        &chromaprint_test_episode_with_intro(11, 101, 3_000, 3_000),
+    );
+    let season_one_episode_two = chromaprint_test_media(
+        &fixture.root,
+        show,
+        1,
+        2,
+        &chromaprint_test_episode_with_intro(12, 101, 5_000, 2_000),
+    );
+    set_fixture_media(
+        &fixture,
+        vec![season_one_episode_one.clone(), season_one_episode_two.clone()],
+    );
+
+    // Two episodes of season 1 build the season's intro fingerprint and mark
+    // both episodes.
+    let updated = super::detect_markers_for_episode(
+        fixture.state.clone(),
+        season_one_episode_one.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated, 2);
+
+    let season_one_path = fixture
+        .root
+        .join(format!("media/{show}/.hbgr/fingerprints/s01.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&season_one_path).unwrap()).unwrap();
+    assert_eq!(record["intro"]["state"], "built");
+    assert!(record["intro"]["frames"].as_str().is_some_and(|frames| !frames.is_empty()));
+    assert_eq!(record["intro"]["built_from"].as_array().unwrap().len(), 2);
+
+    for (media, expected_start) in [
+        (&season_one_episode_one, 3_000i64),
+        (&season_one_episode_two, 5_000i64),
+    ] {
+        let intro = fixture_intro_markers(&fixture, &media.id);
+        assert_eq!(intro.len(), 1, "intro marker missing for {}", media.id);
+        assert!(
+            (intro[0].start_ms - expected_start).abs() <= 1_000,
+            "intro for {} started at {} instead of ~{expected_start}",
+            media.id,
+            intro[0].start_ms
+        );
+    }
+
+    // Remove the first two episode files: a single newly downloaded episode
+    // must resolve its intro from the stored season fingerprint alone.
+    std::fs::remove_file(&season_one_episode_one.path).unwrap();
+    std::fs::remove_file(&season_one_episode_two.path).unwrap();
+    let season_one_episode_three = chromaprint_test_media(
+        &fixture.root,
+        show,
+        1,
+        3,
+        &chromaprint_test_episode_with_intro(13, 101, 7_000, 3_000),
+    );
+    set_fixture_media(&fixture, vec![season_one_episode_three.clone()]);
+    let updated = super::detect_markers_for_episode(
+        fixture.state.clone(),
+        season_one_episode_three.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated, 1);
+    let intro = fixture_intro_markers(&fixture, &season_one_episode_three.id);
+    assert_eq!(intro.len(), 1);
+    assert!(
+        (intro[0].start_ms - 7_000).abs() <= 1_000,
+        "solo episode intro started at {} instead of ~7000",
+        intro[0].start_ms
+    );
+
+    // Season 9 brings back season 1's theme: a single season 9 episode
+    // inherits from any other season of the show that has a fingerprint.
+    let season_nine_episode_one = chromaprint_test_media(
+        &fixture.root,
+        show,
+        9,
+        1,
+        &chromaprint_test_episode_with_intro(19, 101, 4_000, 2_000),
+    );
+    set_fixture_media(&fixture, vec![season_nine_episode_one.clone()]);
+    let updated = super::detect_markers_for_episode(
+        fixture.state.clone(),
+        season_nine_episode_one.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(None),
+    )
+    .await
+    .unwrap();
+    assert!(updated >= 1);
+    let season_nine_path = fixture
+        .root
+        .join(format!("media/{show}/.hbgr/fingerprints/s09.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&season_nine_path).unwrap()).unwrap();
+    assert_eq!(record["intro"]["state"], "built");
+    assert_eq!(record["intro"]["inherited_from"], 1);
+    let intro = fixture_intro_markers(&fixture, &season_nine_episode_one.id);
+    assert_eq!(intro.len(), 1);
+    assert!(
+        (intro[0].start_ms - 4_000).abs() <= 1_000,
+        "season 9 intro started at {} instead of ~4000",
+        intro[0].start_ms
+    );
+}
+
+#[tokio::test]
+async fn chromaprint_template_verdict_is_deferred_and_refuted_after_three_failures() {
+    let fixture = tv_fixture();
+    let show = "Verdict Show";
+    let s01e01 = chromaprint_test_media(
+        &fixture.root,
+        show,
+        1,
+        1,
+        &chromaprint_test_episode_with_intro(21, 301, 3_000, 3_000),
+    );
+    let s01e02 = chromaprint_test_media(
+        &fixture.root,
+        show,
+        1,
+        2,
+        &chromaprint_test_episode_with_intro(22, 301, 4_000, 3_000),
+    );
+    set_fixture_media(&fixture, vec![s01e01.clone(), s01e02.clone()]);
+    super::detect_markers_for_episode(
+        fixture.state.clone(),
+        s01e01.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture_intro_markers(&fixture, &s01e01.id).len(), 1);
+
+    // Season 2 starts with a different theme: the first mismatch leaves the
+    // verdict pending instead of rejecting the template.
+    let s02e01 = chromaprint_test_media(
+        &fixture.root,
+        show,
+        2,
+        1,
+        &chromaprint_test_episode_with_intro(31, 401, 3_000, 3_000),
+    );
+    set_fixture_media(&fixture, vec![s02e01.clone()]);
+    super::detect_markers_for_episode(
+        fixture.state.clone(),
+        s02e01.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(None),
+    )
+    .await
+    .unwrap();
+    let season_two_path = fixture
+        .root
+        .join(format!("media/{show}/.hbgr/fingerprints/s02.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&season_two_path).unwrap()).unwrap();
+    assert_eq!(record["intro"]["state"], "pending");
+    assert_eq!(record["intro"]["failures"], 1);
+    assert!(fixture_intro_markers(&fixture, &s02e01.id).is_empty());
+
+    // The next episode still checks every season template and inherits.
+    let s02e02 = chromaprint_test_media(
+        &fixture.root,
+        show,
+        2,
+        2,
+        &chromaprint_test_episode_with_intro(32, 301, 6_000, 3_000),
+    );
+    set_fixture_media(&fixture, vec![s02e01.clone(), s02e02.clone()]);
+    super::detect_markers_for_episode(
+        fixture.state.clone(),
+        s02e02.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(None),
+    )
+    .await
+    .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&season_two_path).unwrap()).unwrap();
+    assert_eq!(record["intro"]["state"], "built");
+    assert_eq!(record["intro"]["inherited_from"], 1);
+    assert_eq!(fixture_intro_markers(&fixture, &s02e02.id).len(), 1);
+
+    // Season 3 keeps changing its theme: three consecutive mismatches refute
+    // the template and the season stays fail-closed.
+    for episode in 1..=3u32 {
+        let media = chromaprint_test_media(
+            &fixture.root,
+            show,
+            3,
+            episode,
+            &chromaprint_test_episode_with_intro(
+                40 + u64::from(episode) * 10,
+                500 + u64::from(episode) * 50,
+                3_000,
+                3_000,
+            ),
+        );
+        set_fixture_media(&fixture, vec![media.clone()]);
+        super::detect_markers_for_episode(
+            fixture.state.clone(),
+            media.clone(),
+            markers::MarkerKind::Intro,
+            false,
+            markers::detection_threshold(None),
+        )
+        .await
+        .unwrap();
+        assert!(fixture_intro_markers(&fixture, &media.id).is_empty());
+    }
+    let season_three_path = fixture
+        .root
+        .join(format!("media/{show}/.hbgr/fingerprints/s03.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&season_three_path).unwrap()).unwrap();
+    assert_eq!(record["intro"]["state"], "refuted");
+    assert!(record["intro"]["failures"].as_u64().unwrap() >= 3);
+}
