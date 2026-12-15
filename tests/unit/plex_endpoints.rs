@@ -24161,6 +24161,58 @@ fn season_fingerprint_show_record_writes_are_atomic_and_preserve_metadata() {
 }
 
 #[test]
+fn show_record_rewrite_preserves_fingerprint_for_seasons_missing_from_copy() {
+    let fixture = tv_fixture();
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Stale Copy Show");
+    let mut fingerprint = markers::SeasonFingerprint::new();
+    fingerprint.set_slot(
+        markers::MarkerKind::Intro,
+        Some(markers::FingerprintSlot::built(
+            vec![9, 10, 11],
+            18_000,
+            "S02E01".to_owned(),
+            1.2,
+            vec!["S02E01".to_owned()],
+        )),
+    );
+    use super::metadata_records;
+    metadata_records::write_season_fingerprint(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        "Stale Copy Show",
+        2,
+        &fingerprint,
+    )
+    .unwrap();
+
+    // A metadata writer whose earlier read predates the season detection holds
+    // a show record with no season entries; rewriting it must keep the stored
+    // season fingerprint.
+    let stale = metadata_records::ShowRecord::new(
+        metadata_records::show_id_for(1, std::path::Path::new("Stale Copy Show")),
+        "Stale Copy Show".to_owned(),
+    );
+    metadata_records::write_show_record(&fixture.state, 1, &root, &show_directory, &stale).unwrap();
+    let stored = metadata_records::read_season_fingerprint(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        stored
+            .slot(markers::MarkerKind::Intro)
+            .and_then(|slot| slot.decoded_frames()),
+        Some(vec![9, 10, 11])
+    );
+}
+
+#[test]
 fn season_fingerprint_show_record_respects_config_mode() {
     let fixture = tv_fixture();
     fixture.state.config.lock().unwrap().metadata_storage = "config".to_owned();

@@ -700,6 +700,14 @@ pub(crate) fn write_show_record(
                     season.fingerprint = Some(stored.clone());
                 }
             }
+            // A stale metadata copy that never saw a season detection created
+            // must not drop that season's fingerprint (or entry) either.
+            for stored in &existing.seasons {
+                if stored.fingerprint.is_none() || record.season_record(stored.number).is_some() {
+                    continue;
+                }
+                record.seasons.push(stored.clone());
+            }
         }
     }
     write_show_record_unlocked(&path, &record)

@@ -11726,7 +11726,25 @@ struct SeasonFingerprintKey {
     season: u32,
 }
 
-type SeasonFingerprintCache = HashMap<SeasonFingerprintKey, HashMap<String, (String, String)>>;
+#[derive(Hash, Eq, PartialEq)]
+struct SeasonFingerprintRecordKey {
+    library: usize,
+    root: PathBuf,
+    show_directory: PathBuf,
+    season: u32,
+}
+
+#[derive(Default)]
+struct SeasonFingerprintCache {
+    records: HashMap<SeasonFingerprintRecordKey, Option<String>>,
+    legacy: HashMap<SeasonFingerprintKey, HashMap<String, (String, String)>>,
+}
+
+impl SeasonFingerprintCache {
+    fn new() -> Self {
+        Self::default()
+    }
+}
 
 fn season_fingerprints(
     state: &AppState,
@@ -11776,19 +11794,29 @@ fn stable_marker_fingerprints(
     let info = tv_episode_info(&root.to_path_buf(), &media.path)?;
     let show_directory = metadata_records::show_directory_for_media(root, &media.path)
         .unwrap_or_else(|| root.to_path_buf());
-    if let Some(record) = metadata_records::read_season_fingerprint(
-        state,
-        library_key,
-        root,
-        &show_directory,
-        info.season,
-    )
-    .filter(markers::SeasonFingerprint::is_compatible)
-    {
-        return Some((
-            media_fingerprint(root, media),
-            markers::season_fingerprint_id(&record),
-        ));
+    let record_key = SeasonFingerprintRecordKey {
+        library: library_key,
+        root: root.to_path_buf(),
+        show_directory: show_directory.clone(),
+        season: info.season,
+    };
+    let record_id = if let Some(cached) = cache.records.get(&record_key) {
+        cached.clone()
+    } else {
+        let id = metadata_records::read_season_fingerprint(
+            state,
+            library_key,
+            root,
+            &show_directory,
+            info.season,
+        )
+        .filter(markers::SeasonFingerprint::is_compatible)
+        .map(|record| markers::season_fingerprint_id(&record));
+        cache.records.insert(record_key, id.clone());
+        id
+    };
+    if let Some(group_id) = record_id {
+        return Some((media_fingerprint(root, media), group_id));
     }
     let key = SeasonFingerprintKey {
         library: library_key,
@@ -11796,11 +11824,11 @@ fn stable_marker_fingerprints(
         show_title: tv_show_title(&root.to_path_buf(), &media.path),
         season: info.season,
     };
-    let fingerprints = if let Some(cached) = cache.get(&key) {
+    let fingerprints = if let Some(cached) = cache.legacy.get(&key) {
         cached
     } else {
         let computed = season_fingerprints(state, library, root, &key.show_title, key.season);
-        cache.entry(key).or_insert(computed)
+        cache.legacy.entry(key).or_insert(computed)
     };
     fingerprints.get(&media.id).cloned()
 }
@@ -12725,9 +12753,9 @@ async fn detect_introdb_markers_for_episode(
     episode: u32,
     kinds: &[markers::MarkerKind],
     force: bool,
-) -> Result<usize, String> {
+) -> Result<(usize, bool), String> {
     let Some(representative) = files.first() else {
-        return Ok(0);
+        return Ok((0, false));
     };
     let fingerprints = files
         .iter()
@@ -12749,14 +12777,14 @@ async fn detect_introdb_markers_for_episode(
         })
         .collect::<Vec<_>>();
     if needed.is_empty() {
-        return Ok(0);
+        return Ok((0, false));
     }
     let Some(tmdb_id) = media_tmdb_id(state, representative) else {
         debug!(tag = "mark",
             path = %representative.path.display(),
             "TheIntroDB fallback skipped because the episode has no TMDB show match"
         );
-        return Ok(0);
+        return Ok((0, false));
     };
     let duration = media_duration_from_cache(state, representative).await;
     let started = Instant::now();
@@ -12782,7 +12810,7 @@ async fn detect_introdb_markers_for_episode(
                 elapsed_ms = started.elapsed().as_millis(),
                 "TheIntroDB single-episode marker lookup finished"
             );
-            Ok(updated)
+            Ok((updated, true))
         }
         Err(introdb::LookupError::Missing) => {
             store_missing_introdb_lookup(state, files, &fingerprints, &group_fingerprint, &needed)?;
@@ -12792,7 +12820,7 @@ async fn detect_introdb_markers_for_episode(
                 elapsed_ms = started.elapsed().as_millis(),
                 "TheIntroDB has no timestamps for this episode"
             );
-            Ok(0)
+            Ok((0, true))
         }
         Err(error) => Err(error.to_string()),
     }
@@ -12924,7 +12952,18 @@ pub(crate) async fn detect_markers_for_episode(
     force: bool,
     threshold: f64,
 ) -> Result<usize, String> {
-    detect_markers_for_episode_kinds(state, media, &[kind], force, threshold).await
+    detect_markers_for_episode_with_budget(state, media, kind, force, threshold, None).await
+}
+
+async fn detect_markers_for_episode_with_budget(
+    state: AppState,
+    media: Media,
+    kind: markers::MarkerKind,
+    force: bool,
+    threshold: f64,
+    introdb_budget: Option<&mut usize>,
+) -> Result<usize, String> {
+    detect_markers_for_episode_kinds(state, media, &[kind], force, threshold, introdb_budget).await
 }
 
 struct SeasonDetection<'a> {
@@ -12941,6 +12980,7 @@ struct SeasonDetection<'a> {
     force: bool,
     max_distance: f64,
     kind: markers::MarkerKind,
+    introdb_budget: Option<&'a mut usize>,
 }
 
 impl SeasonDetection<'_> {
@@ -13095,7 +13135,7 @@ impl SeasonDetection<'_> {
         files: &[Media],
         episode: u32,
         kinds: &[markers::MarkerKind],
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, bool), String> {
         detect_introdb_markers_for_episode(
             self.state,
             &self.root,
@@ -13405,18 +13445,43 @@ impl SeasonDetection<'_> {
                 if fallback_kinds.contains(&kind) {
                     let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
                     for episode in episode_numbers {
+                        if self.introdb_budget.as_deref() == Some(&0) {
+                            debug!(tag = "mark",
+                                marker_type = kind.as_str(),
+                                "TheIntroDB lookup budget for this pass is exhausted; remaining episodes resume on the next scan"
+                            );
+                            break;
+                        }
                         let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
                         match self
                             .introdb_fallback_for_episode(&files, episode, &fallback_kinds)
                             .await
                         {
-                            Ok(count) => updated += count,
-                            Err(error) => warn!(tag = "mark",
-                                marker_type = kind.as_str(),
-                                episode = %self.episode_label(episode),
-                                %error,
-                                "TheIntroDB fallback failed; a later scan retries it"
-                            ),
+                            Ok((count, lookup_attempted)) => {
+                                updated += count;
+                                if lookup_attempted {
+                                    if let Some(remaining) = self.introdb_budget.as_deref_mut() {
+                                        *remaining = remaining.saturating_sub(1);
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                // The lookup request was attempted before failing;
+                                // count it against the pass budget.
+                                if let Some(remaining) = self.introdb_budget.as_deref_mut() {
+                                    *remaining = remaining.saturating_sub(1);
+                                }
+                                warn!(tag = "mark",
+                                    marker_type = kind.as_str(),
+                                    episode = %self.episode_label(episode),
+                                    %error,
+                                    "TheIntroDB fallback failed; a later scan retries it"
+                                );
+                                // A transport or rate-limit failure would repeat
+                                // for the remaining episodes, so stop this season
+                                // instead of hammering.
+                                break;
+                            }
                         }
                     }
                 }
@@ -13442,6 +13507,7 @@ async fn detect_markers_for_episode_kinds(
     kinds: &[markers::MarkerKind],
     force: bool,
     threshold: f64,
+    introdb_budget: Option<&mut usize>,
 ) -> Result<usize, String> {
     let detection_started = Instant::now();
     let (section, library) = media_library(&state, &media)
@@ -13492,6 +13558,7 @@ async fn detect_markers_for_episode_kinds(
         force,
         max_distance: threshold,
         kind: kinds.first().copied().unwrap_or(markers::MarkerKind::Intro),
+        introdb_budget,
     };
     info!(tag = "mark",
         marker_type = ?kinds,
@@ -13692,15 +13759,12 @@ pub(crate) async fn detect_markers_for_library(
             if !fingerprint_work && !needs_introdb {
                 continue;
             }
-            if needs_introdb {
-                if introdb_lookups_remaining == 0 {
-                    debug!(tag = "mark",
-                        library_id,
-                        "TheIntroDB lookup budget for this pass is exhausted; remaining items resume on the next scan"
-                    );
-                    break;
-                }
-                introdb_lookups_remaining -= 1;
+            if needs_introdb && introdb_lookups_remaining == 0 {
+                debug!(tag = "mark",
+                    library_id,
+                    "TheIntroDB lookup budget for this pass is exhausted; remaining items resume on the next scan"
+                );
+                break;
             }
             let key = format!("{}|{}|{}|intro", library_id, show, season);
             let Some(_detection_activity) = begin_marker_detection_group(
@@ -13719,6 +13783,7 @@ pub(crate) async fn detect_markers_for_library(
                 &[markers::MarkerKind::Intro, markers::MarkerKind::Credits],
                 force,
                 threshold,
+                Some(&mut introdb_lookups_remaining),
             )
             .await
             {
@@ -13746,8 +13811,15 @@ pub(crate) async fn detect_markers_for_library(
             ) else {
                 continue;
             };
-            match detect_markers_for_episode(state.clone(), media.clone(), kind, force, threshold)
-                .await
+            match detect_markers_for_episode_with_budget(
+                state.clone(),
+                media.clone(),
+                kind,
+                force,
+                threshold,
+                Some(&mut introdb_lookups_remaining),
+            )
+            .await
             {
                 Ok(count) => updated += count,
                 Err(error) => warn!(tag = "mark",
