@@ -11151,12 +11151,24 @@ pub(crate) fn url_encode(value: &str) -> String {
 }
 
 pub(crate) fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            // XML 1.0 forbids C0 controls other than tab/LF/CR and the two
+            // noncharacters; a strict reader rejects the whole feed over one.
+            '\t' | '\n' | '\r'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}' => escaped.push(character),
+            _ => {}
+        }
+    }
+    escaped
 }
 
 async fn log_not_found(State(state): State<AppState>, req: Request<Body>) -> Response {
@@ -11726,7 +11738,25 @@ struct SeasonFingerprintKey {
     season: u32,
 }
 
-type SeasonFingerprintCache = HashMap<SeasonFingerprintKey, HashMap<String, (String, String)>>;
+#[derive(Hash, Eq, PartialEq)]
+struct SeasonFingerprintRecordKey {
+    library: usize,
+    root: PathBuf,
+    show_directory: PathBuf,
+    season: u32,
+}
+
+#[derive(Default)]
+struct SeasonFingerprintCache {
+    records: HashMap<SeasonFingerprintRecordKey, Option<String>>,
+    legacy: HashMap<SeasonFingerprintKey, HashMap<String, (String, String)>>,
+}
+
+impl SeasonFingerprintCache {
+    fn new() -> Self {
+        Self::default()
+    }
+}
 
 fn season_fingerprints(
     state: &AppState,
@@ -11774,17 +11804,43 @@ fn stable_marker_fingerprints(
         return None;
     }
     let info = tv_episode_info(&root.to_path_buf(), &media.path)?;
+    let show_directory = metadata_records::show_directory_for_media(root, &media.path)
+        .unwrap_or_else(|| root.to_path_buf());
+    let record_key = SeasonFingerprintRecordKey {
+        library: library_key,
+        root: root.to_path_buf(),
+        show_directory: show_directory.clone(),
+        season: info.season,
+    };
+    let record_id = if let Some(cached) = cache.records.get(&record_key) {
+        cached.clone()
+    } else {
+        let id = metadata_records::read_season_fingerprint(
+            state,
+            library_key,
+            root,
+            &show_directory,
+            info.season,
+        )
+        .filter(markers::SeasonFingerprint::is_compatible)
+        .map(|record| markers::season_fingerprint_id(&record));
+        cache.records.insert(record_key, id.clone());
+        id
+    };
+    if let Some(group_id) = record_id {
+        return Some((media_fingerprint(root, media), group_id));
+    }
     let key = SeasonFingerprintKey {
         library: library_key,
         root: root.to_path_buf(),
         show_title: tv_show_title(&root.to_path_buf(), &media.path),
         season: info.season,
     };
-    let fingerprints = if let Some(cached) = cache.get(&key) {
+    let fingerprints = if let Some(cached) = cache.legacy.get(&key) {
         cached
     } else {
         let computed = season_fingerprints(state, library, root, &key.show_title, key.season);
-        cache.entry(key).or_insert(computed)
+        cache.legacy.entry(key).or_insert(computed)
     };
     fingerprints.get(&media.id).cloned()
 }
@@ -12709,9 +12765,9 @@ async fn detect_introdb_markers_for_episode(
     episode: u32,
     kinds: &[markers::MarkerKind],
     force: bool,
-) -> Result<usize, String> {
+) -> Result<(usize, bool), String> {
     let Some(representative) = files.first() else {
-        return Ok(0);
+        return Ok((0, false));
     };
     let fingerprints = files
         .iter()
@@ -12733,14 +12789,14 @@ async fn detect_introdb_markers_for_episode(
         })
         .collect::<Vec<_>>();
     if needed.is_empty() {
-        return Ok(0);
+        return Ok((0, false));
     }
     let Some(tmdb_id) = media_tmdb_id(state, representative) else {
         debug!(tag = "mark",
             path = %representative.path.display(),
             "TheIntroDB fallback skipped because the episode has no TMDB show match"
         );
-        return Ok(0);
+        return Ok((0, false));
     };
     let duration = media_duration_from_cache(state, representative).await;
     let started = Instant::now();
@@ -12766,7 +12822,7 @@ async fn detect_introdb_markers_for_episode(
                 elapsed_ms = started.elapsed().as_millis(),
                 "TheIntroDB single-episode marker lookup finished"
             );
-            Ok(updated)
+            Ok((updated, true))
         }
         Err(introdb::LookupError::Missing) => {
             store_missing_introdb_lookup(state, files, &fingerprints, &group_fingerprint, &needed)?;
@@ -12776,7 +12832,7 @@ async fn detect_introdb_markers_for_episode(
                 elapsed_ms = started.elapsed().as_millis(),
                 "TheIntroDB has no timestamps for this episode"
             );
-            Ok(0)
+            Ok((0, true))
         }
         Err(error) => Err(error.to_string()),
     }
@@ -12889,7 +12945,7 @@ pub(crate) async fn detect_markers_for_media(
     media: Media,
     kind: markers::MarkerKind,
     force: bool,
-    threshold: f32,
+    threshold: f64,
 ) -> Result<usize, String> {
     let library_kind = media_library(&state, &media)
         .map(|(_, library)| library.kind)
@@ -12906,24 +12962,567 @@ pub(crate) async fn detect_markers_for_episode(
     media: Media,
     kind: markers::MarkerKind,
     force: bool,
-    threshold: f32,
+    threshold: f64,
 ) -> Result<usize, String> {
-    detect_markers_for_episode_kinds(state, media, &[kind], force, threshold).await
+    detect_markers_for_episode_with_budget(state, media, kind, force, threshold, None).await
 }
 
-/// `kinds` is a single type for the audio path. A single-episode season
-/// resolves every requested type from one TheIntroDB lookup, so the automatic
-/// scan passes both.
+async fn detect_markers_for_episode_with_budget(
+    state: AppState,
+    media: Media,
+    kind: markers::MarkerKind,
+    force: bool,
+    threshold: f64,
+    introdb_budget: Option<&mut usize>,
+) -> Result<usize, String> {
+    detect_markers_for_episode_kinds(state, media, &[kind], force, threshold, introdb_budget).await
+}
+
+struct SeasonDetection<'a> {
+    state: &'a AppState,
+    section: usize,
+    root: PathBuf,
+    show_directory: PathBuf,
+    show_title: String,
+    season: u32,
+    episode_groups: BTreeMap<u32, Vec<Media>>,
+    record: Option<markers::SeasonFingerprint>,
+    windows: HashMap<u32, Option<markers::WindowFingerprint>>,
+    kinds: &'a [markers::MarkerKind],
+    force: bool,
+    max_distance: f64,
+    kind: markers::MarkerKind,
+    introdb_budget: Option<&'a mut usize>,
+}
+
+impl SeasonDetection<'_> {
+    fn episode_label(&self, episode: u32) -> String {
+        format!("S{:02}E{:02}", self.season, episode)
+    }
+
+    fn ensure_record(&mut self) {
+        if self.record.is_none() {
+            self.record = Some(markers::SeasonFingerprint::new());
+        }
+    }
+
+    fn save_record(&mut self) -> Result<Option<String>, String> {
+        let Some(record) = self.record.as_mut() else {
+            return Ok(None);
+        };
+        if !record.has_slots() {
+            return Ok(None);
+        }
+        let config = markers::fingerprint_config();
+        record.version = markers::SEASON_FINGERPRINT_VERSION;
+        record.config_id = config.id();
+        record.sample_rate = config.sample_rate();
+        record.item_ms = f64::from(config.item_duration_in_seconds()) * 1000.0;
+        record.updated_at = crate::clock::now_seconds();
+        let id = markers::season_fingerprint_id(record);
+        let title = self.show_title.clone();
+        metadata_records::write_season_fingerprint(
+            self.state,
+            self.section,
+            &self.root,
+            &self.show_directory,
+            &title,
+            self.season,
+            record,
+        )
+        .map_err(|error| format!("could not write season fingerprint: {error}"))?;
+        Ok(Some(id))
+    }
+
+    async fn window_for(&mut self, episode: u32) -> Option<markers::WindowFingerprint> {
+        if let Some(cached) = self.windows.get(&episode) {
+            return cached.clone();
+        }
+        let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
+        let mut window = None;
+        for file in files {
+            let duration = media_duration_from_cache(self.state, &file).await;
+            if self.kind == markers::MarkerKind::Credits && duration.is_none() {
+                warn!(
+                    tag = "mark",
+                    path = %file.path.display(),
+                    "skipping credits fingerprint: duration is unknown"
+                );
+                continue;
+            }
+            match markers::fingerprint_audio_window(&file.path, self.kind, duration).await {
+                Ok(result) => {
+                    window = Some(result);
+                    break;
+                }
+                Err(error) => warn!(
+                    tag = "mark",
+                    path = %file.path.display(),
+                    %error,
+                    "skipping episode in marker detection"
+                ),
+            }
+        }
+        self.windows.insert(episode, window.clone());
+        window
+    }
+
+    fn templates(&self, kind: markers::MarkerKind) -> Vec<(u32, markers::FingerprintSlot)> {
+        metadata_records::season_fingerprints(self.state, self.section, &self.root, &self.show_directory)
+            .into_iter()
+            .filter(|(season, _)| *season != self.season)
+            .filter_map(|(season, record)| {
+                let slot = record.slot(kind)?;
+                (slot.state == markers::SlotState::Built && slot.frames.is_some())
+                    .then(|| (season, slot.clone()))
+            })
+            .collect()
+    }
+
+    fn best_template_match(
+        &self,
+        templates: &[(u32, markers::FingerprintSlot)],
+        window: &markers::WindowFingerprint,
+    ) -> Option<(u32, markers::FingerprintSlot)> {
+        let mut best: Option<(u32, markers::FingerprintSlot, f64)> = None;
+        for (season, slot) in templates {
+            let Some(matched) =
+                markers::match_slot_against_window(slot, window, markers::TEMPLATE_DISTANCE)
+            else {
+                continue;
+            };
+            let better = match &best {
+                None => true,
+                Some((best_season, _, best_score)) => {
+                    if matched.score != *best_score {
+                        matched.score < *best_score
+                    } else {
+                        let earlier = *season < self.season && *best_season >= self.season;
+                        let both_earlier = *season < self.season && *best_season < self.season;
+                        let both_later = *season > self.season && *best_season > self.season;
+                        earlier
+                            || (both_earlier
+                                && season.abs_diff(self.season)
+                                    < best_season.abs_diff(self.season))
+                            || (both_later
+                                && season.abs_diff(self.season)
+                                    < best_season.abs_diff(self.season))
+                    }
+                }
+            };
+            if better {
+                best = Some((*season, slot.clone(), matched.score));
+            }
+        }
+        best.map(|(season, slot, _)| (season, slot))
+    }
+
+    fn marker_fingerprint_current(
+        &self,
+        file: &Media,
+        kind: markers::MarkerKind,
+        group_id: &str,
+    ) -> bool {
+        let expected_media = media_fingerprint(&self.root, file);
+        let locations = marker_record_locations(self.state, file);
+        let from_record = locations.as_ref().and_then(|locations| {
+            std::iter::once(locations.primary.clone())
+                .chain(locations.fallback.clone())
+                .find_map(|path| markers::marker_fingerprint_from_record(&path, kind))
+        });
+        let from_database = self
+            .state
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| markers::marker_fingerprints(&db, &file.id, kind).ok().flatten());
+        [from_record, from_database]
+            .into_iter()
+            .flatten()
+            .any(|(media, group)| media == expected_media && group == group_id)
+    }
+
+    async fn introdb_fallback_for_episode(
+        &mut self,
+        files: &[Media],
+        episode: u32,
+        kinds: &[markers::MarkerKind],
+    ) -> Result<(usize, bool), String> {
+        detect_introdb_markers_for_episode(
+            self.state,
+            &self.root,
+            files,
+            self.season,
+            episode,
+            kinds,
+            self.force,
+        )
+        .await
+    }
+
+    /// Attempt to inherit this season's slice from another season's built
+    /// slice. Pure verdict pass: persists inheritance, pending counters, or
+    /// refutation and never calls TheIntroDB. `detect_kind` runs the
+    /// per-episode fallback afterwards whenever the slot is still not built,
+    /// so a failed lookup is retried on the next scan without special-casing
+    /// failed episodes here.
+    async fn attempt_template_pass(&mut self, kind: markers::MarkerKind) -> Result<(), String> {
+        let templates = self.templates(kind);
+        if templates.is_empty() {
+            self.try_build(kind).await?;
+            return Ok(());
+        }
+        let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
+        for episode in episode_numbers {
+            let label = self.episode_label(episode);
+            let (failures, failed_episodes) = match self.record.as_ref().and_then(|r| r.slot(kind)) {
+                Some(slot) => match slot.state {
+                    markers::SlotState::Built | markers::SlotState::Refuted => return Ok(()),
+                    markers::SlotState::Pending => (slot.failures, slot.failed_episodes.clone()),
+                },
+                None => (0, Vec::new()),
+            };
+            if failed_episodes.contains(&label) && !self.force {
+                continue;
+            }
+            let Some(window) = self.window_for(episode).await else {
+                continue;
+            };
+            if let Some((source_season, template_slot)) = self.best_template_match(&templates, &window) {
+                self.ensure_record();
+                let inherited = markers::FingerprintSlot::inherited(&template_slot, source_season);
+                if let Some(record) = self.record.as_mut() {
+                    record.set_slot(kind, Some(inherited));
+                }
+                self.save_record()?;
+                info!(tag = "mark",
+                    marker_type = kind.as_str(),
+                    show = %self.show_title,
+                    season = self.season,
+                    episode = %label,
+                    source_season,
+                    "season fingerprint inherited from another season"
+                );
+                return Ok(());
+            }
+            let mut failed = failed_episodes;
+            if !failed.contains(&label) {
+                failed.push(label.clone());
+            }
+            let failures = failures + 1;
+            self.ensure_record();
+            if failures >= markers::TEMPLATE_MAX_FAILURES {
+                if let Some(record) = self.record.as_mut() {
+                    record.set_slot(kind, Some(markers::FingerprintSlot::refuted(failures, failed)));
+                }
+                self.save_record()?;
+                info!(tag = "mark",
+                    marker_type = kind.as_str(),
+                    show = %self.show_title,
+                    season = self.season,
+                    failures,
+                    "season fingerprint template refuted"
+                );
+                self.try_build(kind).await?;
+                return Ok(());
+            }
+            if let Some(record) = self.record.as_mut() {
+                record.set_slot(kind, Some(markers::FingerprintSlot::pending(failures, failed)));
+            }
+            self.save_record()?;
+            info!(tag = "mark",
+                marker_type = kind.as_str(),
+                show = %self.show_title,
+                season = self.season,
+                episode = %label,
+                failures,
+                "season fingerprint template did not match; keeping pending state"
+            );
+        }
+        Ok(())
+    }
+
+    /// Build this season's slice from two or more episodes on disk, if
+    /// possible. Returns whether a built slot now exists.
+    async fn try_build(&mut self, kind: markers::MarkerKind) -> Result<bool, String> {
+        if self.episode_groups.len() < 2 {
+            return Ok(false);
+        }
+        let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
+        let mut episodes = Vec::new();
+        for episode in &episode_numbers {
+            let Some(window) = self.window_for(*episode).await else {
+                continue;
+            };
+            episodes.push(markers::EpisodeAudioWindow {
+                episode_label: self.episode_label(*episode),
+                window,
+            });
+        }
+        if episodes.len() >= 2 {
+            if let Some((frames, source_episode, score)) =
+                markers::build_slot_frames(&episodes, kind, self.max_distance)
+            {
+                let ms = markers::frames_duration_ms(frames.len());
+                let built_from = episodes
+                    .iter()
+                    .map(|episode| episode.episode_label.clone())
+                    .collect::<Vec<_>>();
+                self.ensure_record();
+                if let Some(record) = self.record.as_mut() {
+                    record.set_slot(
+                        kind,
+                        Some(markers::FingerprintSlot::built(
+                            frames,
+                            ms,
+                            source_episode,
+                            score,
+                            built_from,
+                        )),
+                    );
+                }
+                self.save_record()?;
+                info!(tag = "mark",
+                    marker_type = kind.as_str(),
+                    show = %self.show_title,
+                    season = self.season,
+                    score,
+                    episodes = episodes.len(),
+                    "season fingerprint built"
+                );
+                return Ok(true);
+            }
+        }
+        // Fail closed. Remember the attempted episodes on a refuted slot so a
+        // later scan does not rebuild on every pass; a new episode retries.
+        let labels = episode_numbers
+            .iter()
+            .map(|episode| self.episode_label(*episode))
+            .collect::<Vec<_>>();
+        if let Some(record) = self.record.as_mut() {
+            if let Some(slot) = record.slot(kind) {
+                if slot.state == markers::SlotState::Refuted {
+                    let mut slot = slot.clone();
+                    for label in &labels {
+                        if !slot.failed_episodes.contains(label) {
+                            slot.failed_episodes.push(label.clone());
+                        }
+                    }
+                    record.set_slot(kind, Some(slot));
+                }
+            }
+        }
+        self.save_record()?;
+        Ok(false)
+    }
+
+    async fn mark_episodes(
+        &mut self,
+        kind: markers::MarkerKind,
+        slot: &markers::FingerprintSlot,
+        group_id: &str,
+    ) -> Result<usize, String> {
+        let mut updated = 0usize;
+        let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
+        let mut records = MarkerRecordBatch::default();
+        for episode in episode_numbers {
+            let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
+            let needs_work = self.force
+                || files
+                    .iter()
+                    .any(|file| !self.marker_fingerprint_current(file, kind, group_id));
+            if !needs_work {
+                continue;
+            }
+            let Some(window) = self.window_for(episode).await else {
+                continue;
+            };
+            let range = markers::match_slot_against_window(slot, &window, self.max_distance)
+                .map(|matched| markers::DetectedRange {
+                    start_ms: matched.start_ms,
+                    end_ms: matched.end_ms,
+                });
+            let duration_ms = window.duration_ms;
+            let mut exports = Vec::new();
+            {
+                let db = self
+                    .state
+                    .db
+                    .lock()
+                    .map_err(|_| "marker database is unavailable".to_owned())?;
+                for file in &files {
+                    if range.is_none()
+                        && !self.force
+                        && markers::marker_fingerprints(&db, &file.id, kind)
+                            .ok()
+                            .flatten()
+                            .is_none()
+                    {
+                        // No theme match and the episode has no detected markers
+                        // to clear: keep any user/TheIntroDB marker rather than
+                        // treating a missed fingerprint as a deletion.
+                        continue;
+                    }
+                    let file_fingerprint = media_fingerprint(&self.root, file);
+                    match markers::replace_detected_markers(
+                        &db,
+                        &file.id,
+                        kind,
+                        range.as_ref(),
+                        &file_fingerprint,
+                        group_id,
+                        duration_ms,
+                    ) {
+                        Ok(()) => {
+                            updated += 1;
+                            let database_markers =
+                                markers::database_markers_for_sidecar(&db, &file.id).map_err(
+                                    |error| format!("could not read markers from database: {error}"),
+                                )?;
+                            exports.push((file.clone(), database_markers, file_fingerprint));
+                        }
+                        Err(error) => warn!(tag = "mark",
+                            path = %file.path.display(),
+                            %error,
+                            "could not persist detected marker"
+                        ),
+                    }
+                }
+            }
+            for (file, database_markers, file_fingerprint) in &exports {
+                records.stage(
+                    self.state,
+                    file,
+                    database_markers,
+                    Some((kind, file_fingerprint, group_id)),
+                )?;
+            }
+        }
+        records.flush()?;
+        Ok(updated)
+    }
+
+    async fn detect_kind(&mut self, kind: markers::MarkerKind) -> Result<usize, String> {
+        let mut updated = 0usize;
+        let slot_state = self
+            .record
+            .as_ref()
+            .and_then(|record| record.slot(kind))
+            .map(|slot| slot.state);
+        match slot_state {
+            Some(markers::SlotState::Built) => {}
+            Some(markers::SlotState::Pending) | None => {
+                self.attempt_template_pass(kind).await?;
+            }
+            Some(markers::SlotState::Refuted) => {
+                let has_new_episode = self.force
+                    || self
+                        .record
+                        .as_ref()
+                        .and_then(|record| record.slot(kind))
+                        .is_some_and(|slot| {
+                            self.episode_groups.keys().any(|episode| {
+                                !slot.failed_episodes.contains(&self.episode_label(*episode))
+                            })
+                        });
+                if has_new_episode {
+                    self.try_build(kind).await?;
+                }
+            }
+        }
+        let slot_state = self
+            .record
+            .as_ref()
+            .and_then(|record| record.slot(kind))
+            .map(|slot| slot.state);
+        if slot_state != Some(markers::SlotState::Built) {
+            let fallback_applies = match slot_state {
+                Some(markers::SlotState::Pending) => true,
+                Some(markers::SlotState::Refuted) | None => self.episode_groups.len() < 2,
+                Some(markers::SlotState::Built) => false,
+            };
+            if fallback_applies {
+                let fallback_kinds: Vec<markers::MarkerKind> = self
+                    .kinds
+                    .iter()
+                    .copied()
+                    .filter(|candidate| {
+                        self.record
+                            .as_ref()
+                            .and_then(|record| record.slot(*candidate))
+                            .map(|slot| slot.state)
+                            != Some(markers::SlotState::Built)
+                    })
+                    .collect();
+                if fallback_kinds.contains(&kind) {
+                    let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
+                    for episode in episode_numbers {
+                        if self.introdb_budget.as_deref() == Some(&0) {
+                            debug!(tag = "mark",
+                                marker_type = kind.as_str(),
+                                "TheIntroDB lookup budget for this pass is exhausted; remaining episodes resume on the next scan"
+                            );
+                            break;
+                        }
+                        let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
+                        match self
+                            .introdb_fallback_for_episode(&files, episode, &fallback_kinds)
+                            .await
+                        {
+                            Ok((count, lookup_attempted)) => {
+                                updated += count;
+                                if lookup_attempted {
+                                    if let Some(remaining) = self.introdb_budget.as_deref_mut() {
+                                        *remaining = remaining.saturating_sub(1);
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                // The lookup request was attempted before failing;
+                                // count it against the pass budget.
+                                if let Some(remaining) = self.introdb_budget.as_deref_mut() {
+                                    *remaining = remaining.saturating_sub(1);
+                                }
+                                warn!(tag = "mark",
+                                    marker_type = kind.as_str(),
+                                    episode = %self.episode_label(episode),
+                                    %error,
+                                    "TheIntroDB fallback failed; a later scan retries it"
+                                );
+                                // A transport or rate-limit failure would repeat
+                                // for the remaining episodes, so stop this season
+                                // instead of hammering.
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(updated);
+        }
+        let Some(record) = self.record.as_ref() else {
+            return Ok(updated);
+        };
+        let Some(slot) = record.slot(kind) else {
+            return Ok(updated);
+        };
+        let slot = slot.clone();
+        let group_id = markers::season_fingerprint_id(record);
+        let marked = self.mark_episodes(kind, &slot, &group_id).await?;
+        Ok(updated + marked)
+    }
+}
+
 async fn detect_markers_for_episode_kinds(
     state: AppState,
     media: Media,
     kinds: &[markers::MarkerKind],
     force: bool,
-    threshold: f32,
+    threshold: f64,
+    introdb_budget: Option<&mut usize>,
 ) -> Result<usize, String> {
-    let kind = kinds.first().copied().unwrap_or(markers::MarkerKind::Intro);
     let detection_started = Instant::now();
-    let (_, library) = media_library(&state, &media)
+    let (section, library) = media_library(&state, &media)
         .ok_or_else(|| "media item is not in a configured library".to_owned())?;
     if library.kind != "tv" {
         return Err("marker detection is only available for TV episodes".to_owned());
@@ -12937,6 +13536,8 @@ async fn detect_markers_for_episode_kinds(
     let episode_info = tv_episode_info(&root, &media.path)
         .ok_or_else(|| "media item is not a recognizable TV episode".to_owned())?;
     let show_title = tv_show_title(&root, &media.path);
+    let show_directory = metadata_records::show_directory_for_media(&root, &media.path)
+        .unwrap_or_else(|| root.clone());
     let episode_groups = season_episode_candidates_by_number(
         &state,
         &library,
@@ -12944,185 +13545,49 @@ async fn detect_markers_for_episode_kinds(
         &show_title,
         episode_info.season,
     );
-    if episode_groups.len() < 2 {
-        let Some(files) = episode_groups.values().next() else {
-            return Ok(0);
-        };
-        return detect_introdb_markers_for_episode(
-            &state,
-            &root,
-            files,
-            episode_info.season,
-            episode_info.episode,
-            kinds,
-            force,
-        )
-        .await;
+    if episode_groups.is_empty() {
+        return Ok(0);
     }
-    let episodes = episode_groups
-        .values()
-        .filter_map(|files| files.first().cloned())
-        .collect::<Vec<_>>();
-    let all_episode_files = episode_groups.values().flatten().collect::<Vec<_>>();
-
-    let group_fingerprint = group_fingerprint(&root, &episodes);
+    let record = metadata_records::read_season_fingerprint(
+        &state,
+        section,
+        &root,
+        &show_directory,
+        episode_info.season,
+    )
+    .filter(markers::SeasonFingerprint::is_compatible);
+    let mut detection = SeasonDetection {
+        state: &state,
+        section,
+        root,
+        show_directory,
+        show_title: show_title.clone(),
+        season: episode_info.season,
+        episode_groups,
+        record,
+        windows: HashMap::new(),
+        kinds,
+        force,
+        max_distance: threshold,
+        kind: kinds.first().copied().unwrap_or(markers::MarkerKind::Intro),
+        introdb_budget,
+    };
     info!(tag = "mark",
-        marker_type = kind.as_str(),
+        marker_type = ?kinds,
         show = %show_title,
         season = episode_info.season,
+        episodes = detection.episode_groups.len(),
         force,
         threshold,
-        episodes = episodes.len(),
-        all_files = all_episode_files.len(),
         "marker detection started"
     );
-    if !force {
-        let Ok(db) = state.db.lock() else {
-            return Err("marker database is unavailable".to_owned());
-        };
-        let mut files_checked = 0usize;
-        let mut record_fingerprints = 0usize;
-        let mut database_fingerprints = 0usize;
-        let fresh = all_episode_files.iter().all(|episode| {
-            files_checked += 1;
-            let expected_media = media_fingerprint(&root, episode);
-            let locations = marker_record_locations(&state, episode);
-            let from_record = locations.as_ref().and_then(|locations| {
-                std::iter::once(locations.primary.clone())
-                    .chain(locations.fallback.clone())
-                    .find_map(|path| markers::marker_fingerprint_from_record(&path, kind))
-            });
-            let from_database = markers::marker_fingerprints(&db, &episode.id, kind)
-                .ok()
-                .flatten();
-            if from_record.is_some() {
-                record_fingerprints += 1;
-            }
-            if from_database.is_some() {
-                database_fingerprints += 1;
-            }
-            [from_record, from_database]
-                .into_iter()
-                .flatten()
-                .any(|(media, group)| media == expected_media && group == group_fingerprint)
-        });
-        if fresh {
-            info!(tag = "mark",
-                marker_type = kind.as_str(),
-                show = %show_title,
-                season = episode_info.season,
-                files_checked,
-                record_fingerprints,
-                database_fingerprints,
-                "marker detection skipped because every episode has a current fingerprint"
-            );
-            return Ok(0);
-        }
-        info!(tag = "mark",
-            marker_type = kind.as_str(),
-            show = %show_title,
-            season = episode_info.season,
-            files_checked,
-            record_fingerprints,
-            database_fingerprints,
-            "marker detection fingerprint check found stale or missing markers"
-        );
-    }
-
-    let mut decoded = Vec::new();
-    for episode in &episodes {
-        let Some(episode_number) = tv_episode_info(&root, &episode.path).map(|info| info.episode)
-        else {
-            warn!(tag = "mark", path = %episode.path.display(), "skipping episode without a number in marker detection");
-            continue;
-        };
-        let duration = media_duration_from_cache(&state, episode).await;
-        if kind == markers::MarkerKind::Credits && duration.is_none() {
-            warn!(path = %episode.path.display(), "skipping credits detection: duration is unknown");
-            continue;
-        }
-        match markers::decode_audio_window(&episode.path, kind, duration).await {
-            Ok(audio) => decoded.push((
-                episode.clone(),
-                episode_number,
-                duration.unwrap_or(i64::MAX),
-                audio,
-            )),
-            Err(error) => warn!(tag = "mark",
-                path = %episode.path.display(),
-                %error,
-                "skipping episode in marker detection"
-            ),
-        }
-    }
-    info!(
-        tag = "mark",
-        marker_type = kind.as_str(),
-        episodes = episodes.len(),
-        decoded = decoded.len(),
-        "marker detection audio decoding finished"
-    );
-    if decoded.len() < 2 {
-        return Err("fewer than two episodes had decodable audio".to_owned());
-    }
-
-    let episode_audio = decoded
-        .iter()
-        .map(|(_, _, _, audio)| audio.clone())
-        .collect::<Vec<_>>();
-    let ranges =
-        markers::run_low_priority(move || markers::detect_shared_ranges(&episode_audio, threshold))
-            .await?;
     let mut updated = 0usize;
-    let mut records = MarkerRecordBatch::default();
-    let mut exports = Vec::<(Media, Vec<markers::PortableMarker>, String)>::new();
-    let Ok(db) = state.db.lock() else {
-        return Err("marker database is unavailable".to_owned());
-    };
-    for (index, (episode, episode_number, duration, _)) in decoded.iter().enumerate() {
-        let files = episode_groups
-            .get(episode_number)
-            .map(Vec::as_slice)
-            .unwrap_or(std::slice::from_ref(episode));
-        for file in files {
-            let file_fingerprint = media_fingerprint(&root, file);
-            match markers::replace_detected_markers(
-                &db,
-                &file.id,
-                kind,
-                ranges[index].as_ref(),
-                &file_fingerprint,
-                &group_fingerprint,
-                *duration,
-            ) {
-                Ok(()) => {
-                    updated += 1;
-                    let database_markers = markers::database_markers_for_sidecar(&db, &file.id)
-                        .map_err(|error| {
-                            format!("could not read markers from database: {error}")
-                        })?;
-                    exports.push(((*file).clone(), database_markers, file_fingerprint));
-                }
-                Err(error) => warn!(tag = "mark",
-                    path = %file.path.display(),
-                    %error,
-                    "could not persist detected marker"
-                ),
-            }
-        }
+    for &kind in kinds {
+        detection.kind = kind;
+        detection.windows.clear();
+        updated += detection.detect_kind(kind).await?;
     }
-    drop(db);
-    for (file, database_markers, file_fingerprint) in &exports {
-        records.stage(
-            &state,
-            file,
-            database_markers,
-            Some((kind, file_fingerprint, &group_fingerprint)),
-        )?;
-    }
-    records.flush()?;
     info!(tag = "mark",
-        marker_type = kind.as_str(),
         show = %show_title,
         season = episode_info.season,
         rows_updated = updated,
@@ -13140,7 +13605,7 @@ pub(crate) async fn detect_markers_for_library(
     state: AppState,
     library_id: usize,
     force: bool,
-    threshold: f32,
+    threshold: f64,
     manual: bool,
 ) -> Result<usize, String> {
     let (marker_detection_enabled, library) = {
@@ -13267,17 +13732,52 @@ pub(crate) async fn detect_markers_for_library(
             else {
                 continue;
             };
-            if !episode_introdb_lookup_needed(&state, root, &files, force) {
+            let show_directory = metadata_records::show_directory_for_media(root, &media.path)
+                .unwrap_or_else(|| root.clone());
+            let season_record = metadata_records::read_season_fingerprint(
+                &state,
+                library_id,
+                root,
+                &show_directory,
+                season,
+            )
+            .filter(markers::SeasonFingerprint::is_compatible);
+            let template_available =
+                metadata_records::season_fingerprints(&state, library_id, root, &show_directory)
+                    .iter()
+                    .any(|(other, record)| {
+                        *other != season
+                            && [markers::MarkerKind::Intro, markers::MarkerKind::Credits]
+                                .iter()
+                                .any(|kind| {
+                                    record.slot(*kind).is_some_and(|slot| {
+                                        slot.state == markers::SlotState::Built
+                                            && slot.frames.is_some()
+                                    })
+                                })
+                    });
+            let fingerprint_work = season_record.is_some() || template_available;
+            let needs_introdb = episode_introdb_lookup_needed(&state, root, &files, force)
+                || season_record.as_ref().is_some_and(|record| {
+                    [markers::MarkerKind::Intro, markers::MarkerKind::Credits]
+                        .iter()
+                        .any(|kind| {
+                            record
+                                .slot(*kind)
+                                .map_or(true, |slot| slot.state != markers::SlotState::Built)
+                        })
+                })
+                || (season_record.is_none() && template_available);
+            if !fingerprint_work && !needs_introdb {
                 continue;
             }
-            if introdb_lookups_remaining == 0 {
+            if needs_introdb && introdb_lookups_remaining == 0 {
                 debug!(tag = "mark",
                     library_id,
                     "TheIntroDB lookup budget for this pass is exhausted; remaining items resume on the next scan"
                 );
                 break;
             }
-            introdb_lookups_remaining -= 1;
             let key = format!("{}|{}|{}|intro", library_id, show, season);
             let Some(_detection_activity) = begin_marker_detection_group(
                 &state,
@@ -13295,6 +13795,7 @@ pub(crate) async fn detect_markers_for_library(
                 &[markers::MarkerKind::Intro, markers::MarkerKind::Credits],
                 force,
                 threshold,
+                Some(&mut introdb_lookups_remaining),
             )
             .await
             {
@@ -13322,8 +13823,15 @@ pub(crate) async fn detect_markers_for_library(
             ) else {
                 continue;
             };
-            match detect_markers_for_episode(state.clone(), media.clone(), kind, force, threshold)
-                .await
+            match detect_markers_for_episode_with_budget(
+                state.clone(),
+                media.clone(),
+                kind,
+                force,
+                threshold,
+                Some(&mut introdb_lookups_remaining),
+            )
+            .await
             {
                 Ok(count) => updated += count,
                 Err(error) => warn!(tag = "mark",

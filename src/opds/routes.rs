@@ -7,8 +7,8 @@
 //! which address one item — use the shared catalog loaders.
 
 use super::feeds::{
-    self, ACQUISITION_REL, CATALOG_MIME, IMAGE_REL, IMAGE_THUMBNAIL_REL, OpdsEntry, OpdsLink,
-    SUBSECTION_REL,
+    self, ACQUISITION_MIME, ACQUISITION_REL, IMAGE_REL, IMAGE_THUMBNAIL_REL, NAVIGATION_MIME,
+    OpdsEntry, OpdsLink, SUBSECTION_REL,
 };
 use crate::harbinger::{AppState, is_audiobook_library, is_book_library};
 use axum::{
@@ -17,13 +17,102 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-fn feed_response(body: String) -> Response {
+/// Feeds are paginated so low-memory OPDS readers (e-ink firmware with a
+/// fixed entry buffer) can browse a large library without parsing one huge
+/// document.
+const FEED_PAGE_SIZE: usize = 25;
+
+fn feed_response(body: String, mime: &'static str) -> Response {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, header::HeaderValue::from_static(CATALOG_MIME))],
+        [(header::CONTENT_TYPE, header::HeaderValue::from_static(mime))],
         body,
     )
         .into_response()
+}
+
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct PageQuery {
+    #[serde(default)]
+    pub(crate) page: Option<usize>,
+}
+
+fn page_bounds(total: usize, requested: Option<usize>) -> (usize, usize, usize, usize) {
+    let total_pages = total.div_ceil(FEED_PAGE_SIZE).max(1);
+    let page = requested.unwrap_or(1).clamp(1, total_pages);
+    let start = (page - 1) * FEED_PAGE_SIZE;
+    let end = (start + FEED_PAGE_SIZE).min(total);
+    (page, total_pages, start, end)
+}
+
+fn page_href(base: &str, query: Option<(&str, &str)>, page: usize) -> String {
+    let mut href = base.to_owned();
+    let mut separator = '?';
+    if let Some((name, value)) = query {
+        href.push('?');
+        href.push_str(name);
+        href.push('=');
+        href.push_str(&crate::harbinger::url_encode(value));
+        separator = '&';
+    }
+    if page > 1 {
+        href.push(separator);
+        href.push_str("page=");
+        href.push_str(&page.to_string());
+    }
+    href
+}
+
+fn pagination_links(
+    base: &str,
+    query: Option<(&str, &str)>,
+    page: usize,
+    total_pages: usize,
+) -> Vec<OpdsLink> {
+    let link = |rel: &'static str, target: usize| OpdsLink {
+        rel,
+        mime: ACQUISITION_MIME.to_owned(),
+        href: page_href(base, query, target),
+        title: None,
+    };
+    let mut links = Vec::new();
+    if page > 1 {
+        links.push(link("first", 1));
+        links.push(link("previous", page - 1));
+    }
+    if page < total_pages {
+        links.push(link("next", page + 1));
+        links.push(link("last", total_pages));
+    }
+    links
+}
+
+fn paged_feed_response(
+    title: &str,
+    id_key: &str,
+    base_href: &str,
+    query: Option<(&str, &str)>,
+    requested_page: Option<usize>,
+    entries: Vec<OpdsEntry>,
+) -> Response {
+    let (page, total_pages, start, end) = page_bounds(entries.len(), requested_page);
+    let page_entries = entries
+        .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect::<Vec<_>>();
+    let links = pagination_links(base_href, query, page, total_pages);
+    let self_href = page_href(base_href, query, page);
+    let body = feeds::render_feed(
+        title,
+        id_key,
+        ACQUISITION_MIME,
+        &self_href,
+        base_href,
+        &links,
+        &page_entries,
+    );
+    feed_response(body, ACQUISITION_MIME)
 }
 
 /// `GET /opds` — the root navigation document: one subsection per enabled
@@ -46,7 +135,7 @@ pub(crate) async fn root_document(State(state): State<AppState>) -> Response {
             language: None,
             links: vec![OpdsLink {
                 rel: SUBSECTION_REL,
-                mime: CATALOG_MIME.to_owned(),
+                mime: ACQUISITION_MIME.to_owned(),
                 href: format!("/opds/library/{index}"),
                 title: None,
             }],
@@ -54,7 +143,7 @@ pub(crate) async fn root_document(State(state): State<AppState>) -> Response {
     }
     let search = OpdsLink {
         rel: "search",
-        mime: CATALOG_MIME.to_owned(),
+        mime: ACQUISITION_MIME.to_owned(),
         href: "/opds/search?q={searchTerms}".to_owned(),
         title: None,
     };
@@ -63,14 +152,18 @@ pub(crate) async fn root_document(State(state): State<AppState>) -> Response {
         .read()
         .map(|name| name.clone())
         .unwrap_or_else(|_| "harbinger".to_owned());
-    feed_response(feeds::render_feed(
-        &server_name,
-        "root",
-        "/opds",
-        "/opds",
-        &[search],
-        &entries,
-    ))
+    feed_response(
+        feeds::render_feed(
+            &server_name,
+            "root",
+            NAVIGATION_MIME,
+            "/opds",
+            "/opds",
+            &[search],
+            &entries,
+        ),
+        NAVIGATION_MIME,
+    )
 }
 
 /// `GET /opds/library/:section` — the acquisition feed for one configured
@@ -78,6 +171,7 @@ pub(crate) async fn root_document(State(state): State<AppState>) -> Response {
 pub(crate) async fn library_feed(
     State(state): State<AppState>,
     Path(section): Path<usize>,
+    Query(query): Query<PageQuery>,
 ) -> Response {
     let Ok(config) = state.config.lock().map(|config| config.clone()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -89,53 +183,53 @@ pub(crate) async fn library_feed(
         return StatusCode::NOT_FOUND.into_response();
     }
     if is_book_library(&library.kind) {
-        return book_library_feed(&state, section, &library.name).await;
+        return book_library_feed(&state, section, &library.name, query.page).await;
     }
     if is_audiobook_library(&library.kind) {
-        return audiobook_library_feed(&state, section, &library.name).await;
+        return audiobook_library_feed(&state, section, &library.name, query.page).await;
     }
     StatusCode::NOT_FOUND.into_response()
 }
 
-async fn book_library_feed(state: &AppState, section: usize, name: &str) -> Response {
+async fn book_library_feed(
+    state: &AppState,
+    section: usize,
+    name: &str,
+    page: Option<usize>,
+) -> Response {
+    let base_href = format!("/opds/library/{section}");
+    let id_key = format!("library:{section}");
     let Some(catalog) = crate::books::catalog::Catalog::cached_or_refresh(state).await else {
         // The catalog is still warming: an empty feed answers immediately and
         // the reader retries, never blocking on the cold build.
-        return feed_response(feeds::render_feed(name, &format!("library:{section}"), &format!("/opds/library/{section}"), &format!("/opds/library/{section}"), &[], &[]));
+        return paged_feed_response(name, &id_key, &base_href, None, page, Vec::new());
     };
     let entries = work_entries(&catalog, catalog.works_for_library(section));
-    feed_response(feeds::render_feed(
-        name,
-        &format!("library:{section}"),
-        &format!("/opds/library/{section}"),
-        &format!("/opds/library/{section}"),
-        &[],
-        &entries,
-    ))
+    paged_feed_response(name, &id_key, &base_href, None, page, entries)
 }
 
-async fn audiobook_library_feed(state: &AppState, section: usize, name: &str) -> Response {
+async fn audiobook_library_feed(
+    state: &AppState,
+    section: usize,
+    name: &str,
+    page: Option<usize>,
+) -> Response {
+    let base_href = format!("/opds/library/{section}");
+    let id_key = format!("library:{section}");
     let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(state).await
     else {
-        return feed_response(feeds::render_feed(name, &format!("library:{section}"), &format!("/opds/library/{section}"), &format!("/opds/library/{section}"), &[], &[]));
+        return paged_feed_response(name, &id_key, &base_href, None, page, Vec::new());
     };
     let Some(library) = catalog.libraries.iter().find(|library| library.source_index == section)
     else {
-        return feed_response(feeds::render_feed(name, &format!("library:{section}"), &format!("/opds/library/{section}"), &format!("/opds/library/{section}"), &[], &[]));
+        return paged_feed_response(name, &id_key, &base_href, None, page, Vec::new());
     };
     let entries = library
         .items
         .iter()
-        .map(|item| audiobook_entry(item))
+        .map(audiobook_entry)
         .collect::<Vec<_>>();
-    feed_response(feeds::render_feed(
-        name,
-        &format!("library:{section}"),
-        &format!("/opds/library/{section}"),
-        &format!("/opds/library/{section}"),
-        &[],
-        &entries,
-    ))
+    paged_feed_response(name, &id_key, &base_href, None, page, entries)
 }
 
 /// `GET /opds/search?q=` — books first, then audiobooks, each in title order
@@ -146,14 +240,14 @@ pub(crate) async fn search_feed(
 ) -> Response {
     let needle = query.q.trim().to_lowercase();
     if needle.is_empty() {
-        return feed_response(feeds::render_feed(
+        return paged_feed_response(
             "Search",
             "search",
             "/opds/search",
-            "/opds",
-            &[],
-            &[],
-        ));
+            None,
+            query.page,
+            Vec::new(),
+        );
     }
     let mut entries = Vec::new();
     if let Some(catalog) = crate::books::catalog::Catalog::cached_or_refresh(&state).await {
@@ -178,20 +272,22 @@ pub(crate) async fn search_feed(
         });
         entries.extend(matches.iter().map(|item| audiobook_entry(item)));
     }
-    feed_response(feeds::render_feed(
+    paged_feed_response(
         "Search",
         "search",
         "/opds/search",
-        "/opds",
-        &[],
-        &entries,
-    ))
+        Some(("q", query.q.as_str())),
+        query.page,
+        entries,
+    )
 }
 
 #[derive(serde::Deserialize)]
 pub(crate) struct SearchQuery {
     #[serde(default)]
     pub(crate) q: String,
+    #[serde(default)]
+    pub(crate) page: Option<usize>,
 }
 
 fn book_matches(book: &crate::books::catalog::Book, needle: &str) -> bool {
