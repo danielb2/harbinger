@@ -362,6 +362,14 @@ fn plex_metadata_can_advertise_one_generated_bilingual_track() {
         format!("/library/streams/{}", generated["id"])
     );
     assert_eq!(generated["external"], true);
+    let first_subtitle = streams
+        .iter()
+        .find(|stream| stream["streamType"] == 3)
+        .unwrap();
+    assert_eq!(
+        first_subtitle["bilingual"], true,
+        "the bilingual subtitle stream must be listed first"
+    );
 }
 
 #[test]
@@ -428,6 +436,14 @@ fn plex_metadata_advertises_translation_for_embedded_text_subtitles() {
     assert_eq!(
         generated["key"],
         format!("/library/streams/{}", generated["id"])
+    );
+    let first_subtitle = streams
+        .iter()
+        .find(|stream| stream["streamType"] == 3)
+        .unwrap();
+    assert_eq!(
+        first_subtitle["bilingual"], true,
+        "the bilingual subtitle stream must precede embedded subtitles"
     );
 }
 

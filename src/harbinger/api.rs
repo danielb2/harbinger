@@ -15157,7 +15157,13 @@ fn media_card_json(
         "title": title,
         "subtitle": subtitle,
         "details": details,
-        "cover": media_cover_url(&media.id),
+        // A TV episode card on Home/search shows the series poster; only the
+        // season view lists episodes with their individual stills.
+        "cover": if tv {
+            group_artwork_url(&media.id, "cover")
+        } else {
+            media_cover_url(&media.id)
+        },
         // While this library's artwork work is running, cover-less cards say
         // "refreshing" instead of "unavailable" (client placeholder text).
         "backgroundWork": crate::harbinger::library_artwork_work_active(state, library_index),

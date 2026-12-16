@@ -8546,6 +8546,16 @@ fn apply_plex_technical_metadata(
             "forced": false
         }));
     }
+    // Bilingual subtitle first among subtitle streams: Plex clients list
+    // streams in array order. The same shared key orders the web track list.
+    plex_streams.sort_by_key(|stream| {
+        if !plex_stream_is_subtitle(stream) {
+            return (0u8, (false, String::new()));
+        }
+        let bilingual = stream["bilingual"] == serde_json::Value::Bool(true);
+        let label = stream["displayTitle"].as_str().unwrap_or_default();
+        (1, subtitle_order_key(bilingual, label))
+    });
     let saved_subtitle_stream_id = selection.and_then(|selection| selection.subtitle_stream_id);
     let selected_subtitle_stream_id = match saved_subtitle_stream_id {
         Some(0) => None,
@@ -10483,6 +10493,12 @@ pub(crate) async fn web_audio_tracks(state: &AppState, media: &Media) -> Vec<Aud
         .collect()
 }
 
+/// Shared subtitle display order: bilingual entries first, then alphabetical
+/// by label. Used by both the web track list and the Plex stream list.
+pub(crate) fn subtitle_order_key(is_bilingual: bool, label: &str) -> (bool, String) {
+    (!is_bilingual, label.to_ascii_lowercase())
+}
+
 pub(crate) async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<SubtitleTrack> {
     let started = Instant::now();
     let mut tracks = Vec::new();
@@ -10652,7 +10668,12 @@ pub(crate) async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<Subt
             }
         }
     }
-    tracks.sort_by_key(|track| track.label.to_ascii_lowercase());
+    tracks.sort_by_key(|track| {
+        subtitle_order_key(
+            track.bilingual || track.pending_bilingual || track.generating,
+            &track.label,
+        )
+    });
     let elapsed_ms = started.elapsed().as_millis();
     if elapsed_ms > 250 {
         info!(

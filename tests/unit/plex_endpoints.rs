@@ -5837,6 +5837,10 @@ async fn plex_dashboard_shows_the_next_episode_after_an_episode_is_watched() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["index"], 2);
     assert_eq!(items[0]["title"], "Episode 1");
+    assert_eq!(
+        items[0]["thumb"], items[0]["grandparentThumb"],
+        "a Continue Watching episode card uses the series poster"
+    );
 }
 
 #[tokio::test]
@@ -6945,6 +6949,25 @@ async fn missing_bilingual_combo_is_offered_for_generation_but_not_selected() {
     );
     assert!(!page.contains("Showing the original subtitle"));
     assert!(!page.contains("reload again"));
+}
+
+#[tokio::test]
+async fn bilingual_subtitle_option_is_listed_before_other_tracks() {
+    let fixture = fixture();
+    fixture.config.lock().unwrap().subtitle_language_primary = "ja".to_owned();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/?library=0&play=Demo.mkv",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = body_string(response).await;
+    let options = page.split("id=\"subtitle-switcher\"").nth(1).unwrap();
+    let bilingual = options.find("Japanese + Vietnamese (generate)").unwrap();
+    let external = options.find(">External: English").unwrap();
+    assert!(bilingual < external, "bilingual option must come first");
 }
 
 #[tokio::test]
@@ -8817,6 +8840,10 @@ async fn flat_tv_files_still_navigate_as_show_season_and_episode() {
     assert!(season_body.contains("Tales of the Gold Monkey 1982"));
     assert!(season_body.contains("S1 · E3"));
     assert!(season_body.contains("S1 · E4"));
+    assert!(
+        season_body.contains("/api/artwork/episode/"),
+        "season view episode cards keep their individual episode artwork"
+    );
 
     let episode_path = format!("Example Show/{}", file_names[0]);
     let episode_url = format!(
@@ -8930,6 +8957,15 @@ async fn home_page_renders_the_fix_match_dialog_for_home_card_actions() {
                 && card["kind"] == "tv"
         }),
         "a home card exposes the fix match action"
+    );
+    let tv_cards: Vec<&serde_json::Value> =
+        shelves.iter().copied().filter(|card| card["kind"] == "tv").collect();
+    assert!(!tv_cards.is_empty());
+    assert!(
+        tv_cards.iter().all(|card| card["cover"]
+            .as_str()
+            .is_some_and(|cover| cover.contains("group=1"))),
+        "Home TV cards use the series poster, not per-episode stills"
     );
 
     let cards_js = send(&fixture.app, Method::GET, "/web/views/cards.js", Body::empty()).await;

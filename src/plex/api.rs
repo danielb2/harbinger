@@ -3960,6 +3960,13 @@ pub(crate) async fn plex_continue_watching_hub(
     let mut metadata = Vec::new();
     for (media_id, position, duration, _, _) in items.into_iter().take(count) {
         if let Some(mut item) = plex_metadata_item_json(&state, &media_id).await {
+            // Home Continue Watching cards show the series poster for an
+            // episode; the per-episode still stays on the season listing.
+            if item["type"] == "episode" {
+                if let Some(show_thumb) = item.get("grandparentThumb").cloned() {
+                    item["thumb"] = show_thumb;
+                }
+            }
             item["viewOffset"] = serde_json::json!(position);
             if let Some(duration) = duration {
                 item["duration"] = serde_json::json!(duration);
