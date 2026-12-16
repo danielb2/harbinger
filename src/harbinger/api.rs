@@ -1216,12 +1216,15 @@ pub(crate) async fn update_web_progress(
         crate::progress::index_get(&db, USER_ID, &media_key).unwrap_or_default()
     };
     // The shared save writes the sidecar record first (the durable home),
-    // then the index row (@rules.harbinger.media_progress_portable).
+    // then the index row (@rules.harbinger.media_progress_portable). The
+    // player heartbeat only upgrades progress: once watched, it stays
+    // watched. Un-watching is an explicit action (/web/watch-action).
+    let watched = update.watched || existing.watched;
     let progress = crate::progress::ItemProgress {
         position_ms: update.position_ms.max(0),
         duration_ms: update.duration_ms,
-        watched: update.watched,
-        finished_at: update.watched.then(|| existing.finished_at.unwrap_or(updated_at)),
+        watched,
+        finished_at: watched.then(|| existing.finished_at.unwrap_or(updated_at)),
         updated_at,
         ..Default::default()
     };
@@ -5855,9 +5858,13 @@ async fn web_client(
                 .and_then(|name| name.to_str())
                 .and_then(parse_tv_season_directory)
                 .is_some());
+    // A show view is a browsing view, not a watch page: with a specific
+    // episode selected (a flat-layout show opened by `?id=`), the watch page
+    // needs the directory listing to find its file and render the player.
     let tv_show_view = library_kind.as_deref() == Some("tv")
         && relative.components().count() == 1
-        && !tv_season_view;
+        && !tv_season_view
+        && selected_relative.is_none();
 
     let info_panel = if audiobook_detail_item.is_some() {
         String::new()

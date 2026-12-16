@@ -2194,9 +2194,6 @@ pub(crate) fn plex_timeline(
     let position = query.time.unwrap_or_default().max(0);
     let duration = query.duration.filter(|duration| *duration > 0);
     let updated_at = crate::clock::now_seconds();
-    let watched =
-        duration.is_some_and(|duration| plex_scrobble_threshold_reached(position, duration));
-    let stored_position = if watched { 0 } else { position };
     let Some(media) = find_media(state, &media_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -2206,6 +2203,11 @@ pub(crate) fn plex_timeline(
         };
         crate::progress::index_get(&db, USER_ID, &path).unwrap_or_default()
     };
+    // A playback report only upgrades progress: once watched, an item stays
+    // watched. Un-watching is an explicit client action (/:/unscrobble).
+    let watched = existing.watched
+        || duration.is_some_and(|duration| plex_scrobble_threshold_reached(position, duration));
+    let stored_position = if watched { 0 } else { position };
     // The shared save writes the sidecar record first (the durable home),
     // then the index row (@rules.harbinger.media_progress_portable). The
     // timeline never touched finished_at, so it stays as it was.

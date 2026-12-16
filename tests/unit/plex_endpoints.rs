@@ -3317,6 +3317,10 @@ async fn body_string(response: axum::response::Response) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+async fn response_json(response: axum::response::Response) -> serde_json::Value {
+    serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+}
+
 #[tokio::test]
 async fn web_library_root_shows_audiobook_cards() {
     let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
@@ -5247,6 +5251,35 @@ async fn web_and_plex_clients_share_playback_progress() {
     let progress: serde_json::Value =
         serde_json::from_slice(&to_bytes(progress.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(progress["positionMs"], 0);
+    assert_eq!(progress["watched"], true);
+
+    // Re-watching a few seconds of the watched item, and a passive web
+    // heartbeat (watched:false on timeupdate/pause), must not un-mark it.
+    let rewatch = send(
+        &fixture.app,
+        Method::GET,
+        "/:/timeline?ratingKey=1-1&time=1000&duration=10000&state=playing",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(rewatch.status(), StatusCode::OK);
+    let heartbeat = send_json(
+        &fixture.app,
+        "/web/progress",
+        serde_json::json!({"id": demo_nav(), "position_ms": 3000, "duration_ms": 10000, "watched": false}),
+    )
+    .await;
+    assert_eq!(heartbeat.status(), StatusCode::NO_CONTENT);
+    let progress = response_json(
+        send(
+            &fixture.app,
+            Method::GET,
+            &format!("/web/progress?id={}", demo_nav()),
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
     assert_eq!(progress["watched"], true);
 }
 
@@ -8801,6 +8834,15 @@ async fn flat_tv_files_still_navigate_as_show_season_and_episode() {
     .unwrap();
     assert!(episode_body.contains("<video"));
     assert!(episode_body.contains("Tales of the Gold Monkey"));
+
+    // The show view's "Open" link addresses an episode by id only; a
+    // flat-layout episode must still render its player.
+    let id_response = send(&fixture.app, Method::GET, "/?id=tv-0", Body::empty()).await;
+    assert_eq!(id_response.status(), StatusCode::OK);
+    assert!(
+        body_string(id_response).await.contains("id=\"player-card\""),
+        "flat-layout episode opened by id must render the player"
+    );
 }
 
 #[tokio::test]
