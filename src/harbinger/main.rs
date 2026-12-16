@@ -11151,12 +11151,24 @@ pub(crate) fn url_encode(value: &str) -> String {
 }
 
 pub(crate) fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            // XML 1.0 forbids C0 controls other than tab/LF/CR and the two
+            // noncharacters; a strict reader rejects the whole feed over one.
+            '\t' | '\n' | '\r'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}' => escaped.push(character),
+            _ => {}
+        }
+    }
+    escaped
 }
 
 async fn log_not_found(State(state): State<AppState>, req: Request<Body>) -> Response {

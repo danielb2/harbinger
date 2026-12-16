@@ -32,7 +32,10 @@ pub(crate) const ACQUISITION_REL: &str = "http://opds-spec.org/acquisition";
 pub(crate) const IMAGE_REL: &str = "http://opds-spec.org/image";
 pub(crate) const IMAGE_THUMBNAIL_REL: &str = "http://opds-spec.org/image/thumbnail";
 pub(crate) const SUBSECTION_REL: &str = "subsection";
-pub(crate) const CATALOG_MIME: &str = "application/atom+xml;profile=opds-catalog";
+pub(crate) const NAVIGATION_MIME: &str =
+    "application/atom+xml;profile=opds-catalog;kind=navigation";
+pub(crate) const ACQUISITION_MIME: &str =
+    "application/atom+xml;profile=opds-catalog;kind=acquisition";
 
 /// A stable `urn:uuid` for one catalog object, derived from its key.
 pub(crate) fn entry_id(id_key: &str) -> String {
@@ -107,6 +110,7 @@ fn render_entry(entry: &OpdsEntry) -> String {
 pub(crate) fn render_feed(
     title: &str,
     id_key: &str,
+    mime: &str,
     self_href: &str,
     start_href: &str,
     extra_links: &[OpdsLink],
@@ -123,9 +127,9 @@ pub(crate) fn render_feed(
         entry_id(id_key),
         xml_escape(title),
         rfc3339(None),
-        CATALOG_MIME,
+        mime,
         xml_escape(self_href),
-        CATALOG_MIME,
+        mime,
         xml_escape(start_href),
     );
     for link in extra_links {
