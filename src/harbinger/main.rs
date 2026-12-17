@@ -454,7 +454,6 @@ pub(crate) fn default_scan_interval_unit() -> String {
 pub(crate) struct AppState {
     pub(crate) config: Arc<Mutex<Config>>,
     pub(crate) config_path: Arc<PathBuf>,
-    pub(crate) subtitle_checkpoints_dir: Arc<PathBuf>,
     pub(crate) db: Arc<Mutex<Connection>>,
     pub(crate) server_name: Arc<RwLock<String>>,
     pub(crate) machine_identifier: Arc<str>,
@@ -1684,13 +1683,6 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let (plex_notifications, _) = tokio::sync::broadcast::channel(64);
     let state = AppState {
         config: Arc::new(Mutex::new(config.clone())),
-        subtitle_checkpoints_dir: Arc::new(
-            config_path
-                .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join("data")
-                .join("subtitles"),
-        ),
         config_path: Arc::new(config_path),
         db: Arc::new(Mutex::new(db)),
         server_name: Arc::new(RwLock::new(server_name.clone())),

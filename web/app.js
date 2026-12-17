@@ -48,10 +48,8 @@ const viewRegistry = new Map();
 window.__harbingerRegisterView = (matcher, renderer) =>
   viewRegistry.set(matcher, { renderer });
 // Every registered view that claims this URL, in registration order. Item
-// URLs (e.g. `/?id=`) are claimed by several views — the photo, audiobook,
-// reader, and watch views all answer `/?id=` and each 404s for the other
-// kinds — so navigation probes their JSON endpoints (in parallel) until one
-// answers.
+// URLs (`/?id=`) are not claimed here: the router resolves them through the
+// item registry below instead of probing every kind's endpoint.
 const viewFor = url => {
   const matches = [];
   for (const [matcher, view] of viewRegistry) {
@@ -60,6 +58,15 @@ const viewFor = url => {
   }
   return matches;
 };
+
+// Item views: a bare `/?id=` URL resolves with one request — the server's
+// /api/web/item classifies the item and redirects to its kind's endpoint —
+// and the redirect target picks the renderer. Item kinds never probe each
+// other's endpoints (@rules.harbinger.ui_failure_feedback: no repeated
+// requests that only produce 404s).
+const itemViews = new Map();
+window.__harbingerRegisterItemView = (jsonPath, renderer) =>
+  itemViews.set(jsonPath, { renderer });
 
 const isUiPath = pathname =>
   pathname === "/" ||
@@ -420,6 +427,34 @@ const fetchJson = async (url, signal) => {
   return response.json();
 };
 
+// Resolve one item's view with a single request: /api/web/item classifies
+// the item and redirects to its kind's endpoint, and the redirect target
+// names the registered item view. A 404 means the item is genuinely gone.
+const fetchItemView = async (pageUrl, signal) => {
+  const response = await fetch(`/api/web/item?${pageUrl.searchParams.toString()}`, {
+    cache: "no-store",
+    credentials: "same-origin",
+    redirect: "follow",
+    signal,
+  });
+  if (response.status === 401) {
+    window.location.assign("/auth");
+    throw new Error("authentication required");
+  }
+  if (response.status === 404) throw notFoundError;
+  if (!response.ok) {
+    // Carry the status so callers can tell a running server that errored
+    // (HTTP 500) from a real network failure.
+    const error = new Error(`HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+  const json = await response.json();
+  const view = itemViews.get(new URL(response.url).pathname);
+  if (!view) throw notFoundError;
+  return { json, view };
+};
+
 const navigate = async (
   url,
   { push = false, restoreScroll = false, scrollY = 0, keepScroll = false, method = "GET", body = null } = {},
@@ -498,32 +533,49 @@ const navigate = async (
       }
       return navigate(responseUrl, { push, restoreScroll, scrollY, keepScroll });
     }
-    const views = viewFor(pageUrl);
-    // Probe every claiming view's endpoint in parallel: exactly one answers
-    // 200 for a given item (the others 404 by kind), so an item view costs
-    // one round-trip instead of one per registered view. Registration order
-    // still decides which answer wins if two somehow both succeed.
-    const probed = await Promise.allSettled(
-      views.map(async (view) => ({
-        view,
-        json: await fetchJson(view.jsonUrl, controller.signal),
-      })),
-    );
     let json = null;
     let renderedView = null;
     let firstError = null;
-    for (const result of probed) {
-      if (result.status === "fulfilled") {
-        if (json === null) {
-          json = result.value.json;
-          renderedView = result.value.view;
-        }
-        continue;
+    if (
+      pageUrl.pathname === "/" &&
+      pageUrl.searchParams.has("id") &&
+      !pageUrl.searchParams.has("view")
+    ) {
+      // A bare item URL: one resolution request decides the view. The server
+      // classifies the item and redirects to its kind's endpoint, so no kind
+      // probes another's endpoint and a URL that addresses one kind never
+      // emits 404s for the others (@rules.harbinger.ui_failure_feedback).
+      try {
+        const resolved = await fetchItemView(pageUrl, controller.signal);
+        json = resolved.json;
+        renderedView = resolved.view;
+      } catch (error) {
+        // A silent 404: the item is genuinely gone — leave `json` null so the
+        // not-found view renders below. Any other error (auth, 5xx, abort)
+        // surfaces once resolution is done.
+        if (error?.name !== "NotFound") firstError = error;
       }
-      // A silent 404: another claimed view may still answer this URL. Any
-      // other error (auth, 5xx, abort) surfaces once probing is done.
-      if (result.reason?.name !== "NotFound" && firstError === null) {
-        firstError = result.reason;
+    } else {
+      const views = viewFor(pageUrl);
+      const probed = await Promise.allSettled(
+        views.map(async (view) => ({
+          view,
+          json: await fetchJson(view.jsonUrl, controller.signal),
+        })),
+      );
+      for (const result of probed) {
+        if (result.status === "fulfilled") {
+          if (json === null) {
+            json = result.value.json;
+            renderedView = result.value.view;
+          }
+          continue;
+        }
+        // A silent 404: another claimed view may still answer this URL. Any
+        // other error (auth, 5xx, abort) surfaces once probing is done.
+        if (result.reason?.name !== "NotFound" && firstError === null) {
+          firstError = result.reason;
+        }
       }
     }
     if (firstError) throw firstError;

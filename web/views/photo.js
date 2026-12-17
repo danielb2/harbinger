@@ -31,14 +31,11 @@ function photoNavArrow(direction, href) {
   return link;
 }
 
-window.__harbingerRegisterView(
-  (url) => {
-    if (url.pathname !== "/") return null;
-    if (!url.searchParams.has("id")) return null;
-    // Book overviews and TV show/season views claim their own `?id=` URLs.
-    if (url.searchParams.has("view")) return null;
-    return "/api/web/photo?" + url.searchParams.toString();
-  },
+// Item view: the router resolves a bare `/?id=` URL through /api/web/item,
+// which redirects here for image items; the redirect target picks this
+// renderer. No probe, and no 404 when the item is another kind.
+window.__harbingerRegisterItemView(
+  "/api/web/photo",
   async (json, url, root) => {
     root.replaceChildren();
     // The info button uses the shared [data-media-info] dialog wiring — one

@@ -1181,18 +1181,11 @@ function renderAudiobook(json, url, root) {
   };
 }
 
-window.__harbingerRegisterView(
-  (url) => {
-    if (url.pathname !== "/") return null;
-    // Book overviews and TV show/season views claim their own `?id=` URLs.
-    if (url.searchParams.has("view")) return null;
-    // A bare `?id=` URL: the photo endpoint answers image items and this
-    // endpoint answers audiobook items; whichever matches renders, the other
-    // 404s and the router moves on. MID-only: no legacy `?library=&path=`
-    // resolution — Harbinger is in alpha.
-    if (!url.searchParams.has("id")) return null;
-    return "/api/web/audiobook?" + url.searchParams.toString();
-  },
+// Item view: the router resolves a bare `/?id=` URL through /api/web/item,
+// which redirects here for audiobook items; the redirect target picks this
+// renderer. No probe, and no 404 when the item is another kind.
+window.__harbingerRegisterItemView(
+  "/api/web/audiobook",
   async (json, url, root) => {
     if (json.preparing) {
       preparingAttempts += 1;

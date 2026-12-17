@@ -132,6 +132,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/api/web/watch", get(api_web_watch))
         .route("/api/web/home", get(api_web_home))
         .route("/api/web/library", get(api_web_library))
+        .route("/api/web/item", get(api_web_item))
         .route("/api/web/photo", get(api_web_photo))
         .route("/api/web/audiobook", get(api_web_audiobook))
         .route("/api/web/audiobook-bookmark", post(api_web_audiobook_bookmark_save))
@@ -8763,12 +8764,121 @@ pub(crate) async fn api_web_library(
     )
 }
 
+/// `GET /api/web/item?id=<mid>` — resolve one item's view with a single
+/// request: classify the item and redirect (307) to its kind's endpoint,
+/// carrying the query through unchanged.
+///
+/// The SPA opens every `/?id=` item with this one request instead of probing
+/// each kind's endpoint in parallel, where every kind that does not match
+/// answers a 404 the browser logs as an error
+/// (@rules.harbinger.ui_failure_feedback). Classification mirrors the kind
+/// guards of the four endpoints: the media inventory (warm) owns video and
+/// images, while books and audiobooks live in their own catalogs. Catalogs
+/// are read cached-only — never rebuilt on this hot path
+/// (@rules.harbinger.interactive_priority); a cold catalog for a configured
+/// library redirects to the kind endpoint so it answers its preparing payload
+/// and the client retries. An id nothing resolves answers 404 and the SPA
+/// renders its not-found view.
+pub(crate) async fn api_web_item(
+    State(s): State<AppState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let parsed: WebPath = serde_urlencoded::from_str(&query).unwrap_or_default();
+    let Some(id) = parsed
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let redirect = |target: &str| {
+        let suffix = if query.is_empty() {
+            String::new()
+        } else {
+            format!("?{query}")
+        };
+        Redirect::temporary(&format!("{target}{suffix}")).into_response()
+    };
+    // The media inventory owns video and image items and is warm (the cached
+    // inventory loads at startup), so classification never waits on it.
+    if let Some((library_index, _, _, media)) = media_for_item_id(&s, id) {
+        let library = s
+            .config
+            .lock()
+            .ok()
+            .and_then(|config| {
+                config
+                    .libraries
+                    .get(library_index)
+                    .filter(|library| library.enabled)
+                    .cloned()
+            });
+        let Some(library) = library else {
+            // A disabled library's item has no view, exactly as each kind
+            // endpoint answers today.
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let target = if is_book_library(&library.kind) {
+            "/api/web/read"
+        } else if is_audiobook_library(&library.kind) {
+            "/api/web/audiobook"
+        } else if crate::harbinger::images::is_image_library(&library.kind)
+            && crate::harbinger::images::is_image_item(&media.path)
+        {
+            "/api/web/photo"
+        } else {
+            "/api/web/watch"
+        };
+        return redirect(target);
+    }
+    // Books and audiobooks live in their own catalogs, not the inventory.
+    if crate::books::catalog::Catalog::cached(&s)
+        .is_some_and(|catalog| catalog.find_id(id).is_some())
+    {
+        return redirect("/api/web/read");
+    }
+    if crate::audiobookshelf::catalog::Catalog::cached(&s)
+        .is_some_and(|catalog| catalog.find_item(id).is_some())
+    {
+        return redirect("/api/web/audiobook");
+    }
+    // A cold catalog for a configured library may simply not know the item
+    // yet: redirect to the kind endpoint so it answers its preparing payload
+    // and the client retries, exactly as the parallel probes did. The config
+    // guard is dropped before the cached reads — `Catalog::cached` locks the
+    // config internally, so holding the guard across it would deadlock.
+    let (has_book_library, has_audiobook_library) = {
+        let config = s.config.lock().ok();
+        let has = |is_kind: fn(&str) -> bool| {
+            config.as_ref().is_some_and(|config| {
+                config
+                    .libraries
+                    .iter()
+                    .any(|library| library.enabled && is_kind(&library.kind))
+            })
+        };
+        (has(is_book_library), has(is_audiobook_library))
+    };
+    if has_book_library && crate::books::catalog::Catalog::cached(&s).is_none() {
+        return redirect("/api/web/read");
+    }
+    if has_audiobook_library && crate::audiobookshelf::catalog::Catalog::cached(&s).is_none() {
+        return redirect("/api/web/audiobook");
+    }
+    // Nothing resolves the id: the item is genuinely gone.
+    StatusCode::NOT_FOUND.into_response()
+}
+
 /// `GET /api/web/photo?id=<mid>` — photo viewer data for web/views/photo.js:
 /// the card identity, EXIF rows, header chips, GPS position, the original
 /// photo URL, and prev/next links following the library's active sort order.
 /// An id that is not an image item (watch page, reader, audiobook detail)
-/// answers 404 so the client router falls back to those views; a missing
-/// file answers 404 the same way the photo artwork route does.
+/// answers 404; the SPA router reaches items through /api/web/item, which
+/// redirects to the matching kind endpoint, so this 404 only answers a direct
+/// wrong-kind request. A missing file answers 404 the same way the photo
+/// artwork route does.
 pub(crate) async fn api_web_photo(
     State(s): State<AppState>,
     Query(query): Query<WebPath>,
@@ -9834,8 +9944,9 @@ pub(crate) async fn api_web_show(
 /// mime, poster artwork, audio/subtitle tracks with selections, bilingual
 /// state, skip modes and markers), the secondary rail (poster summary and up
 /// next / related items), the cross-reference links, and the action state.
-/// Only video items answer; every other `?id=` target 404s so the client
-/// router moves on to the reader/photo/audiobook endpoints.
+/// Only video items answer; every other `?id=` target 404s. The SPA router
+/// reaches items through /api/web/item, which redirects to the matching kind
+/// endpoint, so this 404 only answers a direct wrong-kind request.
 pub(crate) async fn api_web_watch(
     State(s): State<AppState>,
     Query(query): Query<WebPath>,

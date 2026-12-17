@@ -1478,17 +1478,11 @@ function wireWatchPlayer(json, root) {
   void player;
 }
 
-window.__harbingerRegisterView(
-  (url) => {
-    if (url.pathname !== "/") return null;
-    if (!url.searchParams.has("id")) return null;
-    // Book overviews and TV show/season views claim their own `?id=` URLs.
-    if (url.searchParams.has("view")) return null;
-    // MID-only: every `?id=` URL probes the watch endpoint; non-video items
-    // (reader, photo, audiobook) 404 here and the router moves on to their
-    // own view module.
-    return "/api/web/watch?" + url.searchParams.toString();
-  },
+// Item view: the router resolves a bare `/?id=` URL through /api/web/item,
+// which redirects here for video items; the redirect target picks this
+// renderer. No probe, and no 404 when the item is another kind.
+window.__harbingerRegisterItemView(
+  "/api/web/watch",
   async (json, url, root) => {
     renderWatch(json, url, root);
   },

@@ -192,7 +192,6 @@ fn fixture() -> Fixture {
     let (plex_notifications, _) = tokio::sync::broadcast::channel(64);
     let state = AppState {
         config: shared_config.clone(),
-        subtitle_checkpoints_dir: Arc::new(config_dir.join("translated_subtitles")),
         config_path: Arc::new(config_path),
         db: shared_db.clone(),
         server_name: Arc::new(super::RwLock::new("harbinger".to_owned())),
@@ -630,7 +629,6 @@ fn tv_fixture() -> Fixture {
     let (plex_notifications, _) = tokio::sync::broadcast::channel(64);
     let state = AppState {
         config: shared_config.clone(),
-        subtitle_checkpoints_dir: Arc::new(config_dir.join("translated_subtitles")),
         config_path: Arc::new(config_path),
         db: shared_db.clone(),
         server_name: Arc::new(super::RwLock::new("harbinger".to_owned())),
@@ -18260,6 +18258,138 @@ async fn photo_view_prev_next_follows_the_grid_sort_order() {
         payload["navigation"]["next"].is_null(),
         "last item must have no next link: {payload}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Item view resolution: /api/web/item classifies an item and redirects to its
+// kind's endpoint, so the SPA opens one item with one request and no kind ever
+// probes another's endpoint (@rules.harbinger.ui_failure_feedback).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn web_item_resolution_redirects_video_to_the_watch_endpoint() {
+    let fixture = fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/item?id={}", demo_nav()),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/api/web/watch?id={}", demo_nav())
+    );
+    // The query carries through unchanged for the kind endpoint.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/item?id={}&library=0", demo_nav()),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/api/web/watch?id={}&library=0", demo_nav())
+    );
+}
+
+#[tokio::test]
+async fn web_item_resolution_redirects_photos_to_the_photo_endpoint() {
+    let fixture = photo_grid_fixture(&["alpha.jpg"], &[1_704_067_200]);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/item?id={}", crate::media_store::short_id("1-1")),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/api/web/photo?id={}", crate::media_store::short_id("1-1"))
+    );
+}
+
+#[tokio::test]
+async fn web_item_resolution_redirects_books_to_the_reader_endpoint() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/books");
+    std::fs::create_dir_all(&books_dir).unwrap();
+    write_test_epub(&books_dir.join("Author/Book.epub"));
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    let book_id = crate::books::catalog::Catalog::load_async(&fixture.state)
+        .await
+        .find(1, "Author/Book.epub")
+        .expect("book catalog entry")
+        .id
+        .clone();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/item?id={book_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/api/web/read?id={book_id}")
+    );
+}
+
+#[tokio::test]
+async fn web_item_resolution_redirects_audiobooks_to_their_endpoint() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let root = fixture.root.join("item-resolution-audiobook");
+    let book_dir = root.join("Author One").join("Book One");
+    std::fs::create_dir_all(&book_dir).unwrap();
+    std::fs::write(book_dir.join("Chapter 01.m4b"), b"0123456789abcdef").unwrap();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].name = "item-resolution-audiobook Library".to_owned();
+        config.libraries[0].kind = "audiobooks".to_owned();
+        config.libraries[0].folders = vec![root];
+    }
+    // Build this fixture's catalog under its unique cache key WITHOUT
+    // clearing the process-wide cache (as `audiobook_web_fixture` does): a
+    // clear here could land inside another test's request window, and a cold
+    // catalog build re-seeds progress sidecars — resurrecting rows another
+    // test just deleted. This fixture's name and folder are unique, so no
+    // stale entry can exist under its key and the clear buys nothing.
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let nav_id = crate::media_store::short_id(&catalog.libraries[0].items[0].id);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/item?id={nav_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/api/web/audiobook?id={nav_id}")
+    );
+}
+
+#[tokio::test]
+async fn web_item_resolution_rejects_unknown_and_missing_ids() {
+    let fixture = fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/item?id=zzzzzzz",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = send(&fixture.app, Method::GET, "/api/web/item", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

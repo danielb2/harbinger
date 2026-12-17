@@ -757,17 +757,11 @@ function renderReader(json, url, root, chapterJson) {
   };
 }
 
-window.__harbingerRegisterView(
-  (url) => {
-    if (url.pathname !== "/") return null;
-    // Book overviews and TV show/season views claim their own `?id=` URLs.
-    if (url.searchParams.has("view")) return null;
-    // A bare `?id=` URL: the reader endpoint answers book items and 404s for
-    // every other kind, so the router moves on. MID-only: no legacy
-    // `?library=&path=` resolution — Harbinger is in alpha.
-    if (!url.searchParams.has("id")) return null;
-    return "/api/web/read?" + url.searchParams.toString();
-  },
+// Item view: the router resolves a bare `/?id=` URL through /api/web/item,
+// which redirects here for book items; the redirect target picks this
+// renderer. No probe, and no 404 when the item is another kind.
+window.__harbingerRegisterItemView(
+  "/api/web/read",
   async (json, url, root) => {
     if (json.preparing) {
       preparingAttempts += 1;

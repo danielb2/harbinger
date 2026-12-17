@@ -161,7 +161,6 @@ fn fixture() -> Fixture {
     };
     let state = AppState {
         config: Arc::new(Mutex::new(config)),
-        subtitle_checkpoints_dir: Arc::new(config_dir.join("translated_subtitles")),
         config_path: Arc::new(config_dir.join("config.toml")),
         db: Arc::new(Mutex::new(db)),
         server_name: Arc::new(RwLock::new("harbinger".to_owned())),
