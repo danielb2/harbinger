@@ -714,9 +714,11 @@ fn the_slowest_requests_survive_the_ring_rolling_over() {
 
 #[test]
 fn log_query_filters_and_bounds() {
-    push_log_line("ts=\"x\" level=info tag=hb msg=\"scan started\"".to_owned());
-    push_log_line("ts=\"x\" level=warn tag=hb msg=\"scan slow\"".to_owned());
-    push_log_line("ts=\"x\" level=error tag=plex msg=\"provider failed\"".to_owned());
+    // The ring receives display-formatted lines (the buffer layer's format),
+    // so the filter must match their bracketed level tokens.
+    push_log_line("2026-12-16 21:52:11 +0700 [INF] tag=hb msg=\"scan started\"".to_owned());
+    push_log_line("2026-12-16 21:52:12 +0700 [WRN] tag=hb msg=\"scan slow\"".to_owned());
+    push_log_line("2026-12-16 21:52:13 +0700 [ERR] tag=plex msg=\"provider failed\"".to_owned());
 
     let (lines, scanned) = crate::harbinger::query_log_lines(
         crate::harbinger::LogQueryFilter {
@@ -735,7 +737,33 @@ fn log_query_filters_and_bounds() {
         levels: &levels,
         limit: 50,
     });
-    assert_eq!(errors.len(), 1, "{errors:?}");
+    // Parallel tests may add their own [ERR] lines, so assert on this test's
+    // marker and on the token contract, not on an exact count.
+    assert!(
+        errors.iter().any(|line| line.contains("provider failed")),
+        "{errors:?}"
+    );
+    assert!(errors.iter().all(|line| line.contains("[ERR]")), "{errors:?}");
+
+    // Every level name resolves to its display token.
+    for (name, token) in [
+        ("error", "[ERR]"),
+        ("warn", "[WRN]"),
+        ("info", "[INF]"),
+        ("debug", "[DBG]"),
+        ("trace", "[TRC]"),
+    ] {
+        let levels = vec![name.to_owned()];
+        let (matched, _) = crate::harbinger::query_log_lines(crate::harbinger::LogQueryFilter {
+            contains: None,
+            levels: &levels,
+            limit: 50,
+        });
+        assert!(
+            matched.iter().all(|line| line.contains(token)),
+            "level {name} must match only {token} lines: {matched:?}"
+        );
+    }
 
     let (bounded, _) = crate::harbinger::query_log_lines(crate::harbinger::LogQueryFilter {
         contains: None,
@@ -743,6 +771,80 @@ fn log_query_filters_and_bounds() {
         limit: 1,
     });
     assert_eq!(bounded.len(), 1);
+}
+
+/// The log file keeps the retained history alive across restarts: startup
+/// seeds the ring from the file's tail, pushes append to it, rotation keeps
+/// the tail bounded, and a failed file never blocks logging. Serialized
+/// because the log file is one process-wide slot.
+static LOG_FILE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn log_file_persists_seeds_and_rotates() {
+    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    let root = std::env::temp_dir().join(format!("harbinger-log-file-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("harbinger.log");
+    // A previous process's tail: seeding must bring it into the ring.
+    std::fs::write(
+        &path,
+        "2026-12-15 10:00:00 +0700 [ERR] msg=\"previous process crashed\"\n",
+    )
+    .unwrap();
+
+    crate::harbinger::init_log_file(path.clone());
+    let (errors, _) = crate::harbinger::query_log_lines(crate::harbinger::LogQueryFilter {
+        contains: Some("previous process crashed"),
+        levels: &[],
+        limit: 50,
+    });
+    assert_eq!(errors.len(), 1, "the seed must reach the query window");
+
+    // New lines append to the file.
+    push_log_line("2026-12-16 11:00:00 +0700 [INF] msg=\"log-file-append-marker\"".to_owned());
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("log-file-append-marker"), "{content}");
+    assert!(content.contains("previous process crashed"), "{content}");
+
+    // Past the cap the file keeps the retained tail: the oldest lines go.
+    crate::harbinger::set_log_file_cap_for_test(120);
+    for index in 0..40 {
+        push_log_line(format!("2026-12-16 12:00:{index:02} +0700 [INF] msg=\"rotate-{index}\""));
+    }
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("rotate-39"), "the newest line must survive: {content}");
+    assert!(
+        !content.contains("rotate-0\""),
+        "the oldest lines must be dropped: {content}"
+    );
+
+    crate::harbinger::reset_log_file_for_test();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn log_file_failure_never_blocks_logging() {
+    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    // A config path whose parent cannot hold a file: init must disable file
+    // persistence without panicking, and pushes must keep updating the ring.
+    let blocker = std::env::temp_dir().join(format!("harbinger-log-file-blocker-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let path = blocker.join("nested").join("harbinger.log");
+    crate::harbinger::init_log_file(path.clone());
+    let (enabled, _, write_errors) = crate::harbinger::log_file_state();
+    assert!(!enabled, "a file that cannot open must report disabled");
+    assert!(write_errors >= 1);
+
+    push_log_line("2026-12-16 13:00:00 +0700 [INF] msg=\"log-file-failure-marker\"".to_owned());
+    let (lines, _) = crate::harbinger::query_log_lines(crate::harbinger::LogQueryFilter {
+        contains: Some("log-file-failure-marker"),
+        levels: &[],
+        limit: 50,
+    });
+    assert_eq!(lines.len(), 1, "the ring must still receive the line");
+
+    crate::harbinger::reset_log_file_for_test();
+    let _ = std::fs::remove_dir_all(&blocker);
 }
 
 #[tokio::test]

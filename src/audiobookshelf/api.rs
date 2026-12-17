@@ -956,7 +956,7 @@ async fn all_progress(
 }
 
 #[derive(Clone, Debug)]
-struct AbsBookmark {
+pub(crate) struct AbsBookmark {
     id: String,
     item_id: String,
     time: f64,
@@ -965,7 +965,7 @@ struct AbsBookmark {
     updated_at: i64,
 }
 
-fn bookmark_json(bookmark: &AbsBookmark) -> Value {
+pub(crate) fn bookmark_json(bookmark: &AbsBookmark) -> Value {
     json!({
         "id": bookmark.id,
         "libraryItemId": bookmark.item_id,
@@ -976,7 +976,7 @@ fn bookmark_json(bookmark: &AbsBookmark) -> Value {
     })
 }
 
-fn read_bookmarks(
+pub(crate) fn read_bookmarks(
     state: &crate::harbinger::AppState,
     user_id: &str,
     item_id: Option<&str>,
@@ -1012,7 +1012,7 @@ fn read_bookmarks(
         .unwrap_or_default()
 }
 
-fn read_bookmark(
+pub(crate) fn read_bookmark(
     state: &crate::harbinger::AppState,
     user_id: &str,
     item_id: &str,
@@ -1021,6 +1021,68 @@ fn read_bookmark(
     read_bookmarks(state, user_id, Some(item_id))
         .into_iter()
         .find(|bookmark| bookmark.time == time)
+}
+
+/// The bookmark storage operations shared by the ABS surface's handlers and
+/// the web surface's audiobook bookmark endpoint, so both surfaces write one
+/// implementation (@rules.dry). Callers own auth, item validation, and
+/// status codes.
+
+/// Create or update the bookmark at `time` for one item — the same
+/// upsert-by-time key the ABS surface uses. Returns the stored bookmark, or
+/// None when the database is unavailable.
+pub(crate) fn upsert_bookmark_record(
+    state: &crate::harbinger::AppState,
+    user_id: &str,
+    item_id: &str,
+    time: f64,
+    title: &str,
+) -> Option<AbsBookmark> {
+    let now = now_millis();
+    let existing = read_bookmark(state, user_id, item_id, time).is_some();
+    {
+        let db = state.db.lock().ok()?;
+        if existing {
+            let _ = db.execute(
+                "UPDATE abs_bookmarks SET title = ?1, updated_at = ?2
+                  WHERE user_id = ?3 AND item_id = ?4 AND time = ?5",
+                params![title, now, user_id, item_id, time],
+            );
+        } else {
+            let _ = db.execute(
+                "INSERT INTO abs_bookmarks
+                    (id, user_id, item_id, time, title, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![
+                    format!("bm_{}", random_hex(16)),
+                    user_id,
+                    item_id,
+                    time,
+                    title,
+                    now
+                ],
+            );
+        }
+    }
+    read_bookmark(state, user_id, item_id, time)
+}
+
+/// Delete the bookmark at `time` for one item. None when the database is
+/// unavailable; otherwise whether a row was removed.
+pub(crate) fn delete_bookmark_record(
+    state: &crate::harbinger::AppState,
+    user_id: &str,
+    item_id: &str,
+    time: f64,
+) -> Option<bool> {
+    let db = state.db.lock().ok()?;
+    let changed = db
+        .execute(
+            "DELETE FROM abs_bookmarks WHERE user_id = ?1 AND item_id = ?2 AND time = ?3",
+            params![user_id, item_id, time],
+        )
+        .unwrap_or(0);
+    Some(changed > 0)
 }
 
 fn bookmark_values(state: &crate::harbinger::AppState, user_id: &str) -> Vec<Value> {
@@ -1109,34 +1171,8 @@ async fn create_bookmark(
     if title.is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let now = now_millis();
-    let existing = read_bookmark(&state, &identity.id, &item_id, time).is_some();
-    let Ok(db) = state.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    if existing {
-        let _ = db.execute(
-            "UPDATE abs_bookmarks SET title = ?1, updated_at = ?2
-              WHERE user_id = ?3 AND item_id = ?4 AND time = ?5",
-            params![title, now, identity.id, item_id, time],
-        );
-    } else {
-        let _ = db.execute(
-            "INSERT INTO abs_bookmarks
-                (id, user_id, item_id, time, title, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![
-                format!("bm_{}", random_hex(16)),
-                identity.id,
-                item_id,
-                time,
-                title,
-                now
-            ],
-        );
-    }
-    drop(db);
-    let Some(bookmark) = read_bookmark(&state, &identity.id, &item_id, time) else {
+    let Some(bookmark) = upsert_bookmark_record(&state, &identity.id, &item_id, time, title)
+    else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     Json(bookmark_json(&bookmark)).into_response()
@@ -1167,18 +1203,9 @@ async fn update_bookmark(
     if read_bookmark(&state, &identity.id, &item_id, time).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let now = now_millis();
-    let Ok(db) = state.db.lock() else {
+    let Some(bookmark) = upsert_bookmark_record(&state, &identity.id, &item_id, time, title)
+    else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let _ = db.execute(
-        "UPDATE abs_bookmarks SET title = ?1, updated_at = ?2
-          WHERE user_id = ?3 AND item_id = ?4 AND time = ?5",
-        params![title, now, identity.id, item_id, time],
-    );
-    drop(db);
-    let Some(bookmark) = read_bookmark(&state, &identity.id, &item_id, time) else {
-        return StatusCode::NOT_FOUND.into_response();
     };
     Json(bookmark_json(&bookmark)).into_response()
 }
@@ -1203,14 +1230,10 @@ async fn remove_bookmark(
     if read_bookmark(&state, &identity.id, &item_id, time).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Ok(db) = state.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let _ = db.execute(
-        "DELETE FROM abs_bookmarks WHERE user_id = ?1 AND item_id = ?2 AND time = ?3",
-        params![identity.id, item_id, time],
-    );
-    StatusCode::OK.into_response()
+    match delete_bookmark_record(&state, &identity.id, &item_id, time) {
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Some(_) => StatusCode::OK.into_response(),
+    }
 }
 
 async fn items_in_progress(

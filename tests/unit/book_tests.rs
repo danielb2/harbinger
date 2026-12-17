@@ -190,11 +190,12 @@ fn editing_book_match_title_keeps_the_author() {
 
 #[test]
 fn book_placeholder_uses_the_same_square_box_as_a_cover() {
-    let style = super::api::books_style();
-    assert!(style.contains(".media-card-book .media-card-cover{aspect-ratio:1/1}"));
-    assert!(style.contains(
-        ".media-cover-placeholder{display:grid;place-items:center;width:100%;height:100%;"
-    ));
+    // The client grid owns the card geometry (web/styles.css): book-kind
+    // cards — books and audiobooks, both carrying media-card-book — tile
+    // square, and the placeholder matches the cover box.
+    let style = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+    assert!(style.contains(".media-card-book .media-card-cover img { aspect-ratio: 1 / 1; }"));
+    assert!(style.contains(".media-card-book .media-cover-placeholder { aspect-ratio: 1 / 1; }"));
 }
 
 #[test]

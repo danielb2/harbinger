@@ -46,18 +46,24 @@ const VIEW_FETCH_MAX_RETRIES = 2;
 //   window.__harbingerRegisterView(matcher, renderer, { fallbackHtml })
 // matcher:  (url: URL) => string | null  — the /api/web/* JSON URL to fetch
 // renderer: async (json, url, root) => void
-// fallbackHtml: when the JSON endpoint 404s (e.g. the URL actually resolves
-// to the watch page or a book reader), fall back to the X-Harbinger-View
-// HTML swap instead of rendering a not-found view.
+// fallbackHtml: when every claimed view's endpoint 404s (e.g. the URL
+// resolves to the watch page or a book reader), fall back to the
+// X-Harbinger-View HTML swap instead of rendering a not-found view.
 const viewRegistry = new Map();
 window.__harbingerRegisterView = (matcher, renderer, options) =>
   viewRegistry.set(matcher, { renderer, fallbackHtml: options?.fallbackHtml === true });
+// Every registered view that claims this URL, in registration order. Item
+// URLs (e.g. `/?id=`) can be claimed by several views while their endpoints
+// migrate one at a time — the photo, audiobook, watch, and reader views all
+// answer `/?id=` and each 404s for the other kinds — so navigation tries
+// their JSON endpoints in order until one answers.
 const viewFor = url => {
+  const matches = [];
   for (const [matcher, view] of viewRegistry) {
     const jsonUrl = matcher(url);
-    if (jsonUrl) return { ...view, jsonUrl };
+    if (jsonUrl) matches.push({ ...view, jsonUrl });
   }
-  return null;
+  return matches;
 };
 
 const isUiPath = pathname =>
@@ -593,47 +599,85 @@ const navigate = async (
   document.documentElement.classList.add("spa-loading");
   try {
     const pageUrl = new URL(url, location.href);
-    applyRememberedSort(pageUrl);
-    const view = method === "GET" ? viewFor(pageUrl) : null;
-    let json = null;
-    if (view) {
-      try {
-        json = await fetchJson(view.jsonUrl, controller.signal, view.fallbackHtml);
-      } catch (error) {
-        if (!(error?.name === "NotFound" && view.fallbackHtml)) throw error;
+    // @rules.harbinger.library_context_nav — opening an item never moves the
+    // navigation chrome: an id-addressed item URL (no library of its own)
+    // inherits the library context of the page it was navigated from. From a
+    // library grid the item page keeps that library active; from Home it
+    // stays on Home. URLs that already carry a library (cross-references,
+    // folder views) are left untouched. The inheritance lives here, not in
+    // the click handler, so every path — link clicks and a view's internal
+    // navigation — inherits alike.
+    if (
+      pageUrl.pathname === "/" &&
+      !pageUrl.searchParams.has("library") &&
+      pageUrl.searchParams.has("id")
+    ) {
+      const current = new URLSearchParams(location.search);
+      const currentLibrary = current.get("library");
+      if (currentLibrary !== null) {
+        pageUrl.searchParams.set("library", currentLibrary);
+        // Carry the grid's folder so the item's back link restores where the
+        // user was, not the item's own folder. Sort stays out of item URLs:
+        // a bare grid re-applies the per-library remembered sort, and the
+        // item's prev/next walk its default order.
+        const currentPath = current.get("path");
+        if (currentPath) pageUrl.searchParams.set("path", currentPath);
       }
-      if (json !== null) {
-        if (sequence !== navigationSequence) return;
-        const target = appRoot();
-        if (!target) throw new Error("The app shell is missing.");
-        window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
-        window.__harbingerViewCleanup?.();
-        window.__harbingerDashboardCleanup?.();
-        target.id = "app";
-        target.className = "spa-view";
-        try {
-          await view.renderer(json, pageUrl, target);
-        } catch (error) {
-          console.error(`[harbinger] failed to render view for ${pageUrl}:`, error);
-          throw Object.assign(
-            new Error("This view could not be rendered. Use Retry to try again."),
-            { viewError: true },
-          );
-        }
-        updateChrome(pageUrl);
-        if (push) history.pushState({ scrollY: 0 }, "", pageUrl);
-        // A rendered view may own the scroll position (grid previous-state
-        // restore); otherwise the navigation options decide.
-        const viewScroll = window.__mplexViewScroll;
-        delete window.__mplexViewScroll;
-        const scrollTop = viewScroll ?? options_scrollTop(restoreScroll, keepScroll, scrollY);
-        requestAnimationFrame(() =>
-          requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
-        );
-        return;
-      }
-      // 404 with fallbackHtml: continue below with the HTML view swap.
     }
+    applyRememberedSort(pageUrl);
+    const views = method === "GET" ? viewFor(pageUrl) : [];
+    let json = null;
+    let renderedView = null;
+    let fallbackRequested = false;
+    for (const view of views) {
+      fallbackRequested = fallbackRequested || view.fallbackHtml;
+      try {
+        // A silent 404: another claimed view may still answer this URL.
+        json = await fetchJson(view.jsonUrl, controller.signal, true);
+        renderedView = view;
+        break;
+      } catch (error) {
+        if (error?.name !== "NotFound") throw error;
+      }
+    }
+    if (json !== null && renderedView) {
+      if (sequence !== navigationSequence) return;
+      const target = appRoot();
+      if (!target) throw new Error("The app shell is missing.");
+      window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
+      window.__harbingerViewCleanup?.();
+      window.__harbingerDashboardCleanup?.();
+      target.id = "app";
+      target.className = "spa-view";
+      try {
+        await renderedView.renderer(json, pageUrl, target);
+      } catch (error) {
+        console.error(`[harbinger] failed to render view for ${pageUrl}:`, error);
+        throw Object.assign(
+          new Error("This view could not be rendered. Use Retry to try again."),
+          { viewError: true },
+        );
+      }
+      updateChrome(pageUrl);
+      if (push) history.pushState({ scrollY: 0 }, "", pageUrl);
+      // A rendered view may own the scroll position (grid previous-state
+      // restore); otherwise the navigation options decide.
+      const viewScroll = window.__mplexViewScroll;
+      delete window.__mplexViewScroll;
+      const scrollTop = viewScroll ?? options_scrollTop(restoreScroll, keepScroll, scrollY);
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
+      );
+      return;
+    }
+    if (views.length > 0 && !fallbackRequested) {
+      // Every claimed view answered 404 and none falls back: the item or
+      // page is genuinely gone.
+      renderNotFound(pageUrl.href, false);
+      return;
+    }
+    // No view claimed the URL, or a 404ed view asked for the fallback:
+    // continue below with the HTML view swap.
     const response = await fetch(url, {
       method,
       body,
@@ -772,25 +816,8 @@ window.addEventListener("click", (event) => {
   }
   if (url.hash && url.pathname === location.pathname && url.search === location.search) return;
   if (!isUiUrl(url)) return;
-  // @rules.harbinger.library_context_nav — opening an item never moves the
-  // navigation chrome: an id-addressed item link (no library of its own)
-  // inherits the library context of the page it was clicked from. From a
-  // library grid the item page keeps that library active; from Home it
-  // stays on Home. Links that already carry a library (cross-references,
-  // folder views) are left untouched.
-  if (url.pathname === "/" && !url.searchParams.has("library") && url.searchParams.has("id")) {
-    const current = new URLSearchParams(location.search);
-    const currentLibrary = current.get("library");
-    if (currentLibrary !== null) {
-      url.searchParams.set("library", currentLibrary);
-      // Carry the grid's folder so the item's back link restores where the
-      // user was, not the item's own folder. Sort stays out of item URLs:
-      // a bare grid re-applies the per-library remembered sort, and the
-      // item's prev/next walk its default order.
-      const currentPath = current.get("path");
-      if (currentPath) url.searchParams.set("path", currentPath);
-    }
-  }
+  // The library-context inheritance lives in navigate(), so every navigation
+  // path inherits alike (@rules.harbinger.library_context_nav).
   event.preventDefault();
   navigate(url.href, { push: true });
 });
@@ -1497,6 +1524,9 @@ const boot = async () => {
     import("./views/books.js"),
     import("./views/settings.js"),
     import("./views/show.js"),
+    import("./views/photo.js"),
+    import("./views/audiobook.js"),
+    import("./views/reader.js"),
   ]);
   navigate(location.href);
   startBackgroundWorkIndicator();

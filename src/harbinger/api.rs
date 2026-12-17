@@ -9,6 +9,9 @@ const VIEWS_LIBRARY_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), 
 const VIEWS_BOOKS_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/books.js"));
 const VIEWS_SETTINGS_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/settings.js"));
 const VIEWS_SHOW_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/show.js"));
+const VIEWS_PHOTO_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+const VIEWS_AUDIOBOOK_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/audiobook.js"));
+const VIEWS_READER_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/reader.js"));
 const SHELL_HTML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/index.html"));
 const SHELL_CSS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
 const SIDEBAR_MOBILE_CSS: &str = r#"
@@ -297,20 +300,6 @@ pub(crate) fn universal_ui_style() -> String {
     format!("<style data-shell-style>{UNIVERSAL_UI_CSS}</style>")
 }
 
-const SPA_UI_CSS: &str = r#"
-#spa-status { position: fixed; left: 50%; bottom: 1.25rem; z-index: 120; display: flex; align-items: center; gap: .75rem; max-width: min(34rem, calc(100vw - 2rem)); padding: .6rem .9rem; border: 1px solid rgba(248, 113, 113, .45); border-radius: 999px; color: #fee2e2; background: rgba(69, 10, 10, .94); box-shadow: 0 12px 30px rgba(0, 0, 0, .55); font-size: .82rem; transform: translateX(-50%); }
-#spa-status[hidden] { display: none; }
-#spa-status .spa-status-text { min-width: 0; overflow-wrap: anywhere; }
-#spa-status #spa-status-retry { flex: 0 0 auto; height: 26px; padding: 0 10px; color: #fff; background: rgba(248, 113, 113, .22); border-color: rgba(248, 113, 113, .55); }
-html.spa-loading { cursor: progress; }
-body:not(.has-player) #btn-topbar-theater { display: none; }
-body.reader-mode .global-topbar,
-body.reader-mode .sidebar,
-body.reader-mode #mobile-drawer-backdrop { display: none !important; }
-body.reader-mode .app-shell { display: block; padding-top: 0; }
-body.reader-mode .app-shell > main { height: 100vh; padding: 0; max-width: none; }
-.spa-view { min-height: 60vh; }
-"#;
 
 async fn web_app_js() -> Response {
     js_module_response(APP_JS).await
@@ -338,6 +327,18 @@ async fn web_views_settings_js() -> Response {
 
 async fn web_views_show_js() -> Response {
     js_module_response(VIEWS_SHOW_JS).await
+}
+
+async fn web_views_photo_js() -> Response {
+    js_module_response(VIEWS_PHOTO_JS).await
+}
+
+async fn web_views_audiobook_js() -> Response {
+    js_module_response(VIEWS_AUDIOBOOK_JS).await
+}
+
+async fn web_views_reader_js() -> Response {
+    js_module_response(VIEWS_READER_JS).await
 }
 
 async fn js_module_response(source: &'static str) -> Response {
@@ -429,10 +430,22 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/web/views/books.js", get(web_views_books_js))
         .route("/web/views/settings.js", get(web_views_settings_js))
         .route("/web/views/show.js", get(web_views_show_js))
+        .route("/web/views/photo.js", get(web_views_photo_js))
+        .route("/web/views/audiobook.js", get(web_views_audiobook_js))
+        .route("/web/views/reader.js", get(web_views_reader_js))
         .route("/api/web/home", get(api_web_home))
         .route("/api/web/library", get(api_web_library))
+        .route("/api/web/photo", get(api_web_photo))
+        .route("/api/web/audiobook", get(api_web_audiobook))
+        .route("/api/web/audiobook-bookmark", post(api_web_audiobook_bookmark_save))
+        .route("/api/web/audiobook-bookmark/delete", post(api_web_audiobook_bookmark_delete))
         .route("/api/web/show", get(api_web_show))
         .route("/api/web/books/:library/:item", get(api_web_book))
+        .route("/api/web/read", get(crate::books::api::reader_metadata))
+        .route(
+            "/api/web/read/:library/:item/chapter/:index",
+            get(crate::books::api::reader_chapter),
+        )
         .route("/api/web/settings", get(api_web_settings))
         .route("/api/web/browse", get(api_web_browse))
         .merge(crate::mcp::web::routes())
@@ -5678,30 +5691,6 @@ async fn web_client(
     } else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let audiobook_catalog = if audiobook_request {
-        Some(crate::audiobookshelf::catalog::Catalog::load_async(&s).await)
-    } else {
-        None
-    };
-    let mut audiobook_detail_item = audiobook_catalog.as_ref().and_then(|catalog| {
-        catalog
-            .find_item_path(
-                query.library.unwrap_or_default(),
-                &relative,
-                &library_root,
-                &requested_path,
-            )
-            .cloned()
-    });
-    // Opening an item page re-reads its stored metadata.json so edits show
-    // up immediately, without a catalog rebuild or restart.
-    if let Some(item) = audiobook_detail_item.as_mut() {
-        crate::audiobookshelf::catalog::refresh_item_metadata(
-            &s,
-            query.library.unwrap_or_default(),
-            item,
-        );
-    }
     let selected_relative = query
         .episode
         .as_deref()
@@ -5740,18 +5729,15 @@ async fn web_client(
         .as_ref()
         .is_some_and(|media| crate::harbinger::media_type(&media.path).is_some());
     // A movie/tv item always gets the watch page; so does a video that happens
-    // to live in an `images` library (handled per-item as a video).
+    // to live in an `images` library (handled per-item as a video). Photos
+    // get their own client-rendered view from /api/web/photo (web/views/
+    // photo.js), so this handler never builds a photo page.
     let watch_page = !audiobook_request
         && selected_relative.is_some()
         && (library_kind
             .as_deref()
             .is_some_and(|kind| kind == "movie" || kind == "tv")
             || selected_is_video);
-    // Photos get their own detail view (large image, EXIF, map) instead of a
-    // watch page or a folder listing. A video in an `images` library is an
-    // actual video item, so it takes the watch page, not the photo view.
-    let image_photo_item = selected_media
-        .filter(|media| crate::harbinger::images::is_image_item(&media.path));
     let mut player_article = String::new();
     let mut watch_audio_summary = TrackSummary::default();
     let mut watch_subtitle_summary = TrackSummary::default();
@@ -5866,14 +5852,7 @@ async fn web_client(
         && !tv_season_view
         && selected_relative.is_none();
 
-    let info_panel = if audiobook_detail_item.is_some() {
-        String::new()
-    } else if image_photo_item.is_some() {
-        // A photo's own detail view (large image, EXIF, map) is shown in the
-        // main view; the metadata info panel (title, release date, runtime,
-        // rating) has nothing useful for an image.
-        String::new()
-    } else if let Some(selected_relative) = selected_relative.as_deref() {
+    let info_panel = if let Some(selected_relative) = selected_relative.as_deref() {
         if tv_episode_info(&library_root, &library_root.join(selected_relative)).is_some() {
             episode_info_panel(&s, &library_root, selected_relative).await
         } else {
@@ -6067,15 +6046,10 @@ async fn web_client(
         && !watch_page
         && !tv_show_view
         && !tv_season_view
-        && audiobook_detail_item.is_none()
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if audiobook_detail_item.is_none()
-        && image_photo_item.is_none()
-        && !library_top_level
-        && !virtual_tv_view
-    {
+    if !library_top_level && !virtual_tv_view {
         let mut entries = match tokio::fs::read_dir(&directory).await {
             Ok(entries) => entries,
             Err(_) => return StatusCode::NOT_FOUND.into_response(),
@@ -6106,24 +6080,17 @@ async fn web_client(
     files.sort_by_key(|(name, _, _)| name.to_ascii_lowercase());
 
     let mut items = String::new();
-    // The photo view gets no folder breadcrumb: the page shell's sidebar and
-    // the browser's own back button navigate, and a path-based `?library=&path=`
-    // link above every photo is clutter the photo page never needs.
-    let breadcrumb_markup = if audiobook_detail_item.is_none() && image_photo_item.is_none() {
-        if library_kind.as_deref() == Some("movie") {
-            // Movies have no breadcrumb chain: the page's own title and
-            // info strip already carry the context.
-            String::new()
-        } else {
-            breadcrumb_nav(
-                &relative,
-                &query,
-                selected_relative.as_deref(),
-                library_kind.as_deref(),
-            )
-        }
-    } else {
+    let breadcrumb_markup = if library_kind.as_deref() == Some("movie") {
+        // Movies have no breadcrumb chain: the page's own title and
+        // info strip already carry the context.
         String::new()
+    } else {
+        breadcrumb_nav(
+            &relative,
+            &query,
+            selected_relative.as_deref(),
+            library_kind.as_deref(),
+        )
     };
     if !watch_page {
         items.push_str(&breadcrumb_markup);
@@ -6135,60 +6102,9 @@ async fn web_client(
             .and_then(|config| (!config.libraries.is_empty()).then_some(0))
     });
     let sidebar = sidebar_nav_for(&s, &relative, sidebar_library);
-    let page_heading = audiobook_detail_item
-        .as_ref()
-        .map(|item| {
-            let title = if item.metadata.title.is_some() {
-                if item.author.trim().is_empty() {
-                    html(&item.title)
-                } else {
-                    format!("{} - {}", html(&item.author), html(&item.title))
-                }
-            } else {
-                relative
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(html)
-                    .unwrap_or_else(|| html(&item.title))
-            };
-            format!("<h1 id=\"page-title\" class=\"page-title\">{title}</h1>")
-        })
-        .unwrap_or_default();
     let mut folder_cards = String::new();
     let mut season_sections = String::new();
     let mut has_content = false;
-    if let Some(item) = audiobook_detail_item.as_ref() {
-        items.push_str(&audiobook_detail(
-            &s,
-            item,
-            query.library.unwrap_or_default(),
-            audiobook_catalog.as_deref(),
-        ));
-        items.push_str(&crate::harbinger::cross_reference::detail_section(
-            &crate::harbinger::cross_reference::links_for(
-                &s,
-                &crate::harbinger::cross_reference::audiobook_identity(
-                    query.library.unwrap_or_default(),
-                    item,
-                ),
-            ),
-        ));
-        has_content = true;
-    }
-    if let Some(media) = image_photo_item.as_ref() {
-        if selected_relative.is_some() {
-            items.push_str(
-                &photo_view_page(
-                    &s,
-                    query.library,
-                    media,
-                    crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref()),
-                )
-                .await,
-            );
-            has_content = true;
-        }
-    }
     let section_metadata = query
         .library
         .map(|index| plex_section_metadata(&s, index + 1))
@@ -7082,10 +6998,9 @@ async fn web_client(
     } else {
         format!(
             r#"<div class="standard-layout">
-  {heading}{info}
+  {info}
   <section class="library">{items}</section>
 </div>"#,
-            heading = page_heading,
             info = info_panel,
             items = items
         )
@@ -7218,199 +7133,6 @@ async fn web_client(
     .metadata-panel-layout.metadata-panel-layout-no-cover {{ grid-template-columns: minmax(0, 1fr); }}
     .metadata-panel-layout.metadata-panel-layout-no-cover > .metadata-panel {{ grid-column: 1; }}
     .metadata-panel-cover {{ display: block; width: 100%; aspect-ratio: 2 / 3; object-fit: cover; border: 1px solid rgba(148,163,184,.28); border-radius: .8rem; background: linear-gradient(135deg, #1e3a8a, #312e81); box-shadow: 0 18px 36px rgba(2,6,23,.55); }}
-    .audiobook-detail {{ --abp-canvas: #090b10; --abp-surface: #0f131c; --abp-elevated: #151b28; --abp-hover: #1d2638; --abp-input: #0b0f17; --abp-border: rgba(148, 163, 184, .14); --abp-border-strong: rgba(148, 163, 184, .28); --abp-accent: #3b82f6; --abp-text: #f1f5f9; --abp-secondary: #94a3b8; --abp-muted: #64748b; position: relative; grid-column: 1 / -1; width: 100%; max-width: 1380px; margin: 0 auto; overflow: visible; border: 0; background: transparent; box-shadow: none; color: var(--abp-text); font-family: var(--hb-font-sans, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); font-size: 14px; line-height: 1.5; }}
-    .audiobook-detail *, .audiobook-detail *::before, .audiobook-detail *::after {{ box-sizing: border-box; }}
-    .audiobook-detail svg {{ display: block; }}
-    .audiobook-glow {{ position: absolute; top: -8rem; left: 50%; z-index: 0; width: min(920px, 100%); height: 540px; transform: translateX(-50%); border-radius: 9999px; background: radial-gradient(circle, #3b82f6 0%, #1e1b4b 60%, transparent 100%); opacity: .18; filter: blur(130px); pointer-events: none; }}
-    .audiobook-stage {{ position: relative; z-index: 1; display: grid; grid-template-columns: minmax(0, 380px) minmax(0, 1fr); align-items: start; gap: 20px; }}
-    .audiobook-player-shell {{ min-width: 0; position: sticky; top: 72px; }}
-    .audiobook-player-card {{ overflow: hidden; border: 1px solid rgba(148, 163, 184, .18); border-radius: 16px; background: linear-gradient(to bottom, #131a29, #0e121b); box-shadow: 0 25px 50px -12px rgba(0, 0, 0, .6); }}
-    .audiobook-player-top {{ padding: 20px 20px 16px; }}
-    .audiobook-player-cover {{ position: relative; width: 100%; max-width: 270px; margin: 0 auto; overflow: hidden; aspect-ratio: 1; border: 1px solid rgba(148, 163, 184, .25); border-radius: 12px; background: #0b101d; box-shadow: 0 20px 45px rgba(2, 6, 23, .75); }}
-    .audiobook-player-cover img, .audiobook-cover-placeholder {{ display: block; width: 100%; height: 100%; object-fit: cover; }}
-    .audiobook-player-cover img {{ transition: transform .5s ease; }}
-    .audiobook-player-cover:hover img {{ transform: scale(1.02); }}
-    .audiobook-cover-placeholder {{ display: grid; place-items: center; padding: 12px; color: #bfdbfe; font-size: 12px; text-align: center; background: linear-gradient(135deg, #1e3a8a, #312e81); }}
-    .audiobook-cover-badge {{ position: absolute; top: 10px; left: 10px; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid rgba(255, 255, 255, .15); border-radius: 9999px; background: rgba(9, 11, 16, .8); color: var(--abp-text); font-size: 11px; font-weight: 600; backdrop-filter: blur(8px); }}
-    .audiobook-eq {{ display: inline-flex; height: 12px; align-items: flex-end; gap: 2px; }}
-    .audiobook-eq i {{ display: block; width: 2.5px; height: 12px; border-radius: 9999px; background: #60a5fa; transform-origin: bottom; animation: abp-eq .9s ease-in-out infinite; }}
-    .audiobook-eq i:nth-child(2) {{ animation-delay: .2s; }}
-    .audiobook-eq i:nth-child(3) {{ animation-delay: .4s; }}
-    .audiobook-detail:not(.is-playing) .audiobook-eq i {{ animation-play-state: paused; transform: scaleY(.35); }}
-    @keyframes abp-eq {{ 0%, 100% {{ transform: scaleY(.35); }} 50% {{ transform: scaleY(1); }} }}
-    .audiobook-cover-play {{ position: absolute; top: 50%; left: 50%; display: grid; place-items: center; width: 64px; height: 64px; padding: 0; transform: translate(-50%, -50%); border: 1px solid rgba(255, 255, 255, .3); border-radius: 9999px; background: rgba(37, 99, 235, .95); color: #fff; box-shadow: 0 12px 30px rgba(37, 99, 235, .55); cursor: pointer; backdrop-filter: blur(4px); transition: transform .15s ease, background-color .15s ease; }}
-    .audiobook-cover-play:hover {{ background: #3b82f6; transform: translate(-50%, -50%) scale(1.05); }}
-    .audiobook-cover-play:active {{ transform: translate(-50%, -50%) scale(.95); }}
-    .audiobook-cover-play svg {{ width: 28px; height: 28px; margin-left: 2px; }}
-    .audiobook-player-heading {{ margin-top: 16px; text-align: center; }}
-    .audiobook-player-position {{ color: #60a5fa; font-size: 11px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }}
-    .audiobook-current-title {{ margin: 4px 0 0; overflow: hidden; color: var(--abp-text); font-size: 16px; font-weight: 700; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }}
-    .audiobook-player-narrator {{ margin: 2px 0 0; color: var(--abp-secondary); font-size: 12px; }}
-    .audiobook-player-controls {{ border-top: 1px solid rgba(148, 163, 184, .12); background: rgba(11, 15, 23, .8); padding: 16px 20px; }}
-    .audiobook-seek {{ --fill-pct: 0%; width: 100%; height: 6px; margin: 0; appearance: none; -webkit-appearance: none; background: transparent; cursor: pointer; }}
-    .audiobook-seek::-webkit-slider-runnable-track {{ height: 6px; border-radius: 9999px; background: linear-gradient(90deg, #3b82f6 var(--fill-pct, 0%), rgba(148, 163, 184, .22) var(--fill-pct, 0%)); }}
-    .audiobook-seek::-webkit-slider-thumb {{ -webkit-appearance: none; appearance: none; width: 14px; height: 14px; margin-top: -4px; border: 2px solid #090b10; border-radius: 9999px; background: #93c5fd; box-shadow: 0 0 0 2px rgba(59, 130, 246, .35); transition: transform .12s ease, background-color .12s ease; }}
-    .audiobook-seek:hover::-webkit-slider-thumb {{ transform: scale(1.15); background: #fff; }}
-    .audiobook-seek::-moz-range-track {{ height: 6px; border-radius: 9999px; background: rgba(148, 163, 184, .22); }}
-    .audiobook-seek::-moz-range-progress {{ height: 6px; border-radius: 9999px; background: #3b82f6; }}
-    .audiobook-seek::-moz-range-thumb {{ width: 12px; height: 12px; border: 2px solid #090b10; border-radius: 9999px; background: #93c5fd; box-shadow: 0 0 0 2px rgba(59, 130, 246, .35); }}
-    .audiobook-times {{ display: flex; justify-content: space-between; margin-top: 4px; color: var(--abp-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
-    .audiobook-remaining-time {{ color: var(--abp-muted); }}
-    .audiobook-transport {{ display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 14px; }}
-    .audiobook-transport button {{ display: inline-flex; align-items: center; justify-content: center; gap: 2px; padding: 0; border: 1px solid rgba(148, 163, 184, .18); border-radius: 9999px; background: var(--abp-elevated); color: var(--abp-secondary); font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; transition: border-color .15s ease, background-color .15s ease, color .15s ease; }}
-    .audiobook-transport button:hover {{ border-color: rgba(148, 163, 184, .35); background: var(--abp-hover); color: var(--abp-text); }}
-    .audiobook-transport button:disabled {{ opacity: .4; cursor: default; }}
-    .audiobook-previous-chapter, .audiobook-next-chapter {{ width: 36px; height: 36px; }}
-    .audiobook-previous-chapter svg, .audiobook-next-chapter svg {{ width: 16px; height: 16px; }}
-    .audiobook-skip-back, .audiobook-skip-forward {{ height: 40px; padding: 0 12px; color: var(--abp-text); }}
-    .audiobook-skip-back svg, .audiobook-skip-forward svg {{ width: 14px; height: 14px; color: var(--abp-secondary); }}
-    .audiobook-transport .audiobook-transport-play {{ width: 48px; height: 48px; border: 0; background: #2563eb; color: #fff; box-shadow: 0 10px 15px -3px rgba(37, 99, 235, .3); }}
-    .audiobook-transport .audiobook-transport-play:hover {{ background: #3b82f6; color: #fff; }}
-    .audiobook-transport-play svg {{ width: 20px; height: 20px; margin-left: 2px; }}
-    .audiobook-player-options {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 1px solid rgba(148, 163, 184, .1); }}
-    .audiobook-chip-button {{ display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border: 1px solid rgba(148, 163, 184, .18); border-radius: 8px; background: var(--abp-elevated); color: #93c5fd; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer; appearance: none; -webkit-appearance: none; text-align: center; }}
-    select.audiobook-chip-button {{ padding-right: 10px; background-image: none; }}
-    .audiobook-chip-button:hover {{ border-color: rgba(59, 130, 246, .4); background: var(--abp-hover); }}
-    .audiobook-bookmark-button {{ display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 1px solid rgba(148, 163, 184, .16); border-radius: 8px; background: var(--abp-elevated); color: var(--abp-secondary); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }}
-    .audiobook-bookmark-button:hover {{ border-color: rgba(148, 163, 184, .3); background: var(--abp-hover); color: var(--abp-text); }}
-    .audiobook-bookmark-button svg {{ width: 14px; height: 14px; color: #fbbf24; }}
-    .audiobook-volume-group {{ display: flex; align-items: center; gap: 6px; }}
-    .audiobook-mute {{ display: grid; place-items: center; padding: 4px; border: 0; border-radius: 6px; background: transparent; color: var(--abp-secondary); cursor: pointer; }}
-    .audiobook-mute:hover {{ background: var(--abp-hover); color: var(--abp-text); }}
-    .audiobook-mute svg {{ width: 16px; height: 16px; }}
-    .audiobook-volume {{ --vol-pct: 100%; width: 64px; height: 4px; margin: 0; appearance: none; -webkit-appearance: none; background: transparent; cursor: pointer; }}
-    .audiobook-volume::-webkit-slider-runnable-track {{ height: 4px; border-radius: 9999px; background: linear-gradient(90deg, #94a3b8 var(--vol-pct, 80%), rgba(148, 163, 184, .22) var(--vol-pct, 80%)); }}
-    .audiobook-volume::-webkit-slider-thumb {{ -webkit-appearance: none; appearance: none; width: 11px; height: 11px; margin-top: -3.5px; border: 0; border-radius: 9999px; background: var(--abp-text); }}
-    .audiobook-volume::-moz-range-track {{ height: 4px; border-radius: 9999px; background: rgba(148, 163, 184, .22); }}
-    .audiobook-volume::-moz-range-progress {{ height: 4px; border-radius: 9999px; background: #94a3b8; }}
-    .audiobook-volume::-moz-range-thumb {{ width: 11px; height: 11px; border: 0; border-radius: 9999px; background: var(--abp-text); }}
-    .audiobook-status {{ min-height: 16px; margin: 12px 0 0; color: #fca5a5; font-size: 12px; text-align: center; }}
-    .audiobook-audio {{ display: none; }}
-    .audiobook-side {{ display: grid; min-width: 0; gap: 16px; }}
-    .audiobook-info, .audiobook-tabs, .audiobook-related {{ border: 1px solid rgba(148, 163, 184, .16); border-radius: 16px; background: var(--abp-surface); box-shadow: 0 10px 15px -3px rgba(0, 0, 0, .3); }}
-    .audiobook-info {{ padding: 20px; }}
-    .audiobook-chips {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
-    .audiobook-chip {{ display: inline-flex; align-items: center; padding: 2px 8px; border: 1px solid rgba(148, 163, 184, .16); border-radius: 6px; background: var(--abp-elevated); color: var(--abp-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
-    .audiobook-chip-muted {{ border-color: rgba(148, 163, 184, .14); color: var(--abp-muted); }}
-    .audiobook-progress-pill {{ margin-left: auto; padding: 2px 10px; border: 1px solid rgba(59, 130, 246, .3); border-radius: 9999px; background: rgba(59, 130, 246, .1); color: #93c5fd; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 500; }}
-    .audiobook-title {{ margin: 8px 0 0; overflow-wrap: anywhere; color: var(--abp-text); font-size: 26px; font-weight: 800; letter-spacing: -.02em; line-height: 1.2; }}
-    .audiobook-subtitle {{ margin: 2px 0 0; color: var(--abp-secondary); font-size: 13px; font-weight: 500; }}
-    .audiobook-byline {{ display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 6px; color: var(--abp-secondary); font-size: 12px; }}
-    .audiobook-link {{ color: #60a5fa; font-weight: 600; text-decoration: none; }}
-    .audiobook-link:hover {{ color: #93c5fd; text-decoration: underline; }}
-    .audiobook-dot {{ margin: 0 2px; color: var(--abp-muted); }}
-    .audiobook-byline-strong {{ color: var(--abp-text); font-weight: 500; }}
-    .audiobook-genres {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }}
-    .audiobook-genre {{ padding: 2px 10px; border: 1px solid rgba(148, 163, 184, .15); border-radius: 9999px; background: rgba(21, 27, 40, .8); color: var(--abp-secondary); font-size: 11px; font-weight: 500; text-decoration: none; }}
-    .audiobook-genre:hover {{ border-color: rgba(59, 130, 246, .4); color: #bfdbfe; }}
-    .audiobook-synopsis {{ margin-top: 14px; padding: 14px; border: 1px solid rgba(148, 163, 184, .1); border-radius: 12px; background: rgba(11, 15, 23, .75); }}
-    .audiobook-description {{ max-width: none; margin: 0; color: #cbd5e1; font-size: 13px; line-height: 1.625; overflow-wrap: anywhere; white-space: normal; }}
-    .audiobook-description p {{ margin: 0 0 .65em; }}
-    .audiobook-description p:last-child {{ margin-bottom: 0; }}
-    .audiobook-actions {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; }}
-    .audiobook-action {{ display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 1px solid rgba(148, 163, 184, .18); border-radius: 8px; background: var(--abp-elevated); color: var(--abp-text); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; transition: border-color .15s ease, background-color .15s ease, color .15s ease; }}
-    .audiobook-action:hover {{ border-color: rgba(148, 163, 184, .32); background: var(--abp-hover); }}
-    .audiobook-action[aria-pressed="true"] {{ border-color: rgba(16, 185, 129, .45); background: rgba(16, 185, 129, .15); }}
-    .audiobook-action-icon {{ display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; }}
-    .audiobook-action-icon svg {{ width: 14px; height: 14px; }}
-    .audiobook-action-icon.is-emerald {{ color: #34d399; }}
-    .audiobook-action-icon.is-rose {{ color: #fb7185; }}
-    .audiobook-action-icon.is-blue {{ color: #60a5fa; }}
-    .audiobook-action-icon.is-sky {{ color: #38bdf8; }}
-    .audiobook-matched {{ margin: 0; min-width: 0; }}
-    .audiobook-matched[open] {{ flex-basis: 100%; }}
-    .audiobook-matched summary {{ display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border: 1px solid rgba(16, 185, 129, .35); border-radius: 9999px; background: rgba(16, 185, 129, .12); color: #6ee7b7; font-size: 11px; font-weight: 600; list-style: none; cursor: pointer; }}
-    .audiobook-matched summary::-webkit-details-marker {{ display: none; }}
-    .audiobook-matched-check {{ color: #34d399; font-weight: 700; }}
-    .audiobook-match-detail {{ margin-top: 8px; padding: 12px 14px; border: 1px solid rgba(16, 185, 129, .3); border-radius: 10px; background: rgba(16, 185, 129, .08); }}
-    .audiobook-match-detail dl {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px 14px; margin: 0; }}
-    .audiobook-match-detail dt {{ color: var(--abp-muted); font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; }}
-    .audiobook-match-detail dd {{ margin: 2px 0 0; overflow-wrap: anywhere; font-size: 12px; }}
-    .audiobook-tabs {{ overflow: hidden; }}
-    .audiobook-tabbar {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 16px; border-bottom: 1px solid rgba(148, 163, 184, .14); background: #0c1018; }}
-    .audiobook-tablist {{ display: flex; align-items: center; gap: 4px; }}
-    .audiobook-tab {{ display: inline-flex; align-items: center; gap: 4px; padding: 6px 12px; border: 0; border-radius: 8px; background: transparent; color: var(--abp-secondary); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color .15s ease, color .15s ease; }}
-    .audiobook-tab:hover {{ background: var(--abp-hover); color: var(--abp-text); }}
-    .audiobook-tab.is-active {{ background: #2563eb; color: #fff; font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .2); }}
-    .audiobook-tab-count {{ padding: 0 6px; border-radius: 9999px; background: rgba(59, 130, 246, .5); color: #fff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; }}
-    .audiobook-tab-count-quiet {{ background: rgba(255, 255, 255, .1); }}
-    .audiobook-chapter-filter {{ position: relative; width: 208px; }}
-    .audiobook-chapter-filter input {{ width: 100%; height: 28px; padding: 0 10px; border: 1px solid rgba(148, 163, 184, .16); border-radius: 8px; background: var(--abp-input); color: var(--abp-text); font: inherit; font-size: 12px; outline: none; }}
-    .audiobook-chapter-filter input::placeholder {{ color: var(--abp-muted); }}
-    .audiobook-chapter-filter input:focus {{ border-color: #3b82f6; }}
-    .audiobook-panel[hidden] {{ display: none; }}
-    .audiobook-chapter-row[hidden] {{ display: none; }}
-    .audiobook-chapter-list {{ max-height: 430px; overflow-y: auto; border-top: 1px solid rgba(148, 163, 184, .08); }}
-    .audiobook-chapter-row {{ display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border: 0; border-bottom: 1px solid rgba(148, 163, 184, .08); border-left: 2px solid transparent; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; transition: background-color .15s ease; }}
-    .audiobook-chapter-row:hover {{ background: rgba(21, 27, 40, .7); }}
-    .audiobook-chapter-row.is-current {{ border-left-color: #3b82f6; background: rgba(59, 130, 246, .12); }}
-    .audiobook-chapter-row:last-child {{ border-bottom: 0; }}
-    .audiobook-chapter-status {{ display: grid; flex: 0 0 28px; place-items: center; width: 28px; height: 28px; border: 1px solid rgba(148, 163, 184, .14); border-radius: 8px; background: var(--abp-elevated); color: var(--abp-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 700; }}
-    .audiobook-chapter-status.is-current {{ border-color: transparent; background: #2563eb; color: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .2); }}
-    .audiobook-chapter-status.is-complete {{ border-color: rgba(16, 185, 129, .3); background: rgba(16, 185, 129, .15); color: #34d399; }}
-    .audiobook-chapter-copy {{ display: block; min-width: 0; flex: 1 1 auto; }}
-    .audiobook-chapter-title-row {{ display: flex; align-items: center; gap: 8px; min-width: 0; }}
-    .audiobook-chapter-now {{ flex: 0 0 auto; padding: 2px 6px; border-radius: 4px; background: rgba(59, 130, 246, .2); color: #93c5fd; font-size: 10px; font-weight: 600; }}
-    .audiobook-chapter-now[hidden] {{ display: none; }}
-    .audiobook-chapter-progress {{ color: #60a5fa; }}
-    .audiobook-chapter-progress:empty {{ display: none; }}
-    .audiobook-chapter-title {{ display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--abp-text); font-size: 13px; font-weight: 500; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }}
-    .audiobook-chapter-row.is-current .audiobook-chapter-title {{ color: #fff; font-weight: 700; }}
-    .audiobook-chapter-meta {{ display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 2px; color: var(--abp-muted); font-size: 11px; }}
-    .audiobook-chapter-duration {{ flex: 0 0 auto; color: var(--abp-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }}
-    .audiobook-empty {{ padding: 32px 16px; color: var(--abp-muted); font-size: 12px; text-align: center; }}
-    .audiobook-facts-panel {{ display: grid; gap: 16px; max-height: 430px; padding: 16px 20px; overflow-y: auto; }}
-    .audiobook-facts {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0; }}
-    .audiobook-fact {{ padding: 12px; border: 1px solid rgba(148, 163, 184, .12); border-radius: 12px; background: rgba(11, 15, 23, .8); }}
-    .audiobook-fact dt, .audiobook-fact-label {{ color: var(--abp-muted); font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }}
-    .audiobook-fact dd {{ margin: 4px 0 0; overflow-wrap: anywhere; color: var(--abp-text); font-size: 12px; font-weight: 600; }}
-    .audiobook-source-track, .audiobook-tracks {{ padding: 12px; border: 1px solid rgba(148, 163, 184, .12); border-radius: 12px; background: rgba(11, 15, 23, .8); }}
-    .audiobook-source-row {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; color: var(--abp-text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }}
-    .audiobook-source-path {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
-    .audiobook-source-duration {{ flex: 0 0 auto; color: var(--abp-secondary); }}
-    .audiobook-tracks ul {{ display: grid; gap: 4px; margin: 8px 0 0; padding: 0; list-style: none; }}
-    .audiobook-tracks li {{ display: flex; justify-content: space-between; gap: 12px; padding: 6px 8px; border-radius: 6px; background: rgba(15, 23, 42, .55); font-size: 12px; }}
-    .audiobook-track-name {{ overflow-wrap: anywhere; }}
-    .audiobook-track-meta {{ flex: 0 0 auto; color: var(--abp-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; white-space: nowrap; }}
-    .audiobook-bookmark-row {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-bottom: 1px solid rgba(148, 163, 184, .08); }}
-    .audiobook-bookmark-main {{ min-width: 0; flex: 1 1 auto; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }}
-    .audiobook-bookmark-time {{ display: inline-block; padding: 2px 6px; border-radius: 4px; background: rgba(245, 158, 11, .15); color: #fcd34d; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 600; }}
-    .audiobook-bookmark-note {{ font-size: 12px; font-weight: 600; color: var(--abp-text); }}
-    .audiobook-bookmark-chapter {{ display: block; margin-top: 2px; overflow: hidden; color: var(--abp-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }}
-    .audiobook-bookmark-remove {{ padding: 4px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--abp-muted); font: inherit; font-size: 11px; cursor: pointer; }}
-    .audiobook-bookmark-remove:hover {{ background: rgba(244, 63, 94, .15); color: #fda4af; }}
-    .audiobook-related {{ padding: 16px 20px; }}
-    .audiobook-related-heading {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }}
-    .audiobook-related-heading h2 {{ margin: 0; color: var(--abp-secondary); font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }}
-    .audiobook-related-library {{ color: var(--abp-muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
-    .audiobook-related-grid {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }}
-    .audiobook-related-card {{ display: flex; align-items: center; gap: 12px; padding: 10px; border: 1px solid rgba(148, 163, 184, .12); border-radius: 12px; background: rgba(11, 15, 23, .7); color: inherit; text-decoration: none; transition: border-color .15s ease, background-color .15s ease; }}
-    .audiobook-related-card:hover {{ border-color: rgba(59, 130, 246, .4); background: var(--abp-elevated); }}
-    .audiobook-related-cover {{ width: 56px; height: 56px; flex: 0 0 56px; border: 1px solid rgba(255, 255, 255, .1); border-radius: 8px; object-fit: cover; }}
-    .audiobook-related-copy {{ min-width: 0; }}
-    .audiobook-related-title {{ display: block; overflow: hidden; color: var(--abp-text); font-size: 12px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }}
-    .audiobook-related-card:hover .audiobook-related-title {{ color: #93c5fd; }}
-    .audiobook-related-author {{ display: block; overflow: hidden; color: var(--abp-secondary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }}
-    .audiobook-related-meta {{ display: block; margin-top: 2px; color: var(--abp-muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; }}
-    @media (min-width: 1280px) {{ .audiobook-stage {{ grid-template-columns: minmax(0, 410px) minmax(0, 1fr); }} }}
-    @media (max-width: 1023px) {{ .audiobook-stage {{ grid-template-columns: minmax(0, 1fr); }} .audiobook-player-shell {{ position: static; }} }}
-    @media (max-width: 900px) {{ .audiobook-facts {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} .audiobook-related-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
-    @media (max-width: 640px) {{
-      .audiobook-player-top {{ padding: 16px 16px 12px; }}
-      .audiobook-player-controls {{ padding: 14px 16px; }}
-      .audiobook-info {{ padding: 16px; }}
-      .audiobook-title {{ font-size: 22px; }}
-      .audiobook-facts {{ grid-template-columns: minmax(0, 1fr); }}
-      .audiobook-related-grid {{ grid-template-columns: minmax(0, 1fr); }}
-      .audiobook-related {{ padding: 16px; }}
-      .audiobook-tabbar {{ padding: 8px 12px; }}
-      .audiobook-chapter-filter {{ width: 100%; }}
-      .audiobook-chapter-row {{ padding: 10px 12px; }}
-      .audiobook-progress-pill {{ margin-left: 0; }}
-      .audiobook-player-options {{ flex-wrap: wrap; gap: 8px; }}
-      .audiobook-volume {{ width: 56px; }}
-    }}
-
     .folder-card {{ display: block; width: 100%; overflow: hidden; color: inherit; text-decoration: none; border: 1px solid #374151; border-radius: .75rem; background: #1f2937; transition: border-color .15s, transform .15s; }}
     .folder-card:hover {{ border-color: #60a5fa; transform: translateY(-2px); }}
     .folder-preview {{ position: relative; display: grid; place-items: center; overflow: hidden; aspect-ratio: 2 / 3; color: #bfdbfe; font-size: 3rem; background: linear-gradient(135deg, #1e3a8a, #312e81 55%, #111827); }}
@@ -8265,357 +7987,6 @@ async fn web_client(
           ], {{ type: "application/json" }}));
         }}
       }}, {{ once: true }});
-    }});
-    document.querySelectorAll("[data-audiobook-player]").forEach(player => {{
-      const audio = player.querySelector(".audiobook-audio");
-      const seek = player.querySelector(".audiobook-seek");
-      const status = player.querySelector(".audiobook-status");
-      const currentLabel = player.querySelector(".audiobook-current-time");
-      const totalLabel = player.querySelector(".audiobook-total-time");
-      const remainingLabel = player.querySelector(".audiobook-remaining-time");
-      const titleLabel = player.querySelector(".audiobook-current-title");
-      const positionLabel = player.querySelector(".audiobook-player-position");
-      const badgeLabel = player.querySelector(".audiobook-chapter-badge-label");
-      const progressPill = player.querySelector(".audiobook-progress-pill");
-      const toggleButtons = [...player.querySelectorAll(".audiobook-toggle-button")];
-      const chapterSelect = player.querySelector(".audiobook-chapter-select");
-      const chapterRows = [...player.querySelectorAll(".audiobook-chapter-row")];
-      const previousChapter = player.querySelector(".audiobook-previous-chapter");
-      const nextChapter = player.querySelector(".audiobook-next-chapter");
-      const volumeSlider = player.querySelector(".audiobook-volume");
-      const muteButton = player.querySelector(".audiobook-mute");
-      const bookmarkList = player.querySelector('#audiobook-bookmark-list');
-      const bookmarkCount = player.querySelector('#bookmark-count-pill');
-      if (!audio || !seek) return;
-      let tracks = [];
-      let chapters = [];
-      try {{ tracks = JSON.parse(player.dataset.tracks || "[]"); }} catch (_) {{ tracks = []; }}
-      try {{ chapters = JSON.parse(player.dataset.chapters || "[]"); }} catch (_) {{ chapters = []; }}
-      if (!tracks.length) {{
-        if (status) status.textContent = "No playable audio files were found for this book.";
-        return;
-      }}
-      const playSvg = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>';
-      const pauseSvg = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>';
-      const escapeHtml = value => String(value)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
-      const bookmarks = [];
-      const durations = tracks.map(track => Math.max(0, Number(track.duration) || 0));
-      let duration = Math.max(0, Number(player.dataset.duration) || 0);
-      if (duration <= 0) duration = durations.reduce((sum, value) => sum + value, 0);
-      let trackIndex = 0;
-      let pendingSeek = null;
-      let resumed = false;
-      let hasStarted = false;
-      let pageClosing = false;
-      let saveTimer = null;
-      let lastSave = 0;
-      let lastPaused = null;
-      const trackStart = index => durations.slice(0, index).reduce((sum, value) => sum + value, 0);
-      const absoluteTime = () => trackStart(trackIndex) + (Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
-      const formatTime = seconds => {{
-        const total = Math.max(0, Math.round(Number(seconds) || 0));
-        const hours = Math.floor(total / 3600);
-        const minutes = Math.floor((total % 3600) / 60);
-        const remainder = total % 60;
-        return hours > 0
-          ? `${{hours}}:${{String(minutes).padStart(2, "0")}}:${{String(remainder).padStart(2, "0")}}`
-          : `${{minutes}}:${{String(remainder).padStart(2, "0")}}`;
-      }};
-      const chapterAt = time => chapters.find(chapter => time >= Number(chapter.start) && time < Number(chapter.end));
-      const syncPlayIcons = () => {{
-        const paused = audio.paused;
-        player.classList.toggle("is-playing", !paused);
-        if (paused === lastPaused) return;
-        lastPaused = paused;
-        toggleButtons.forEach(button => {{
-          button.innerHTML = paused ? playSvg : pauseSvg;
-          button.setAttribute("aria-label", paused ? "Play" : "Pause");
-          button.setAttribute("title", paused ? "Play" : "Pause");
-        }});
-      }};
-      const updateChapterRows = (time, chapterIndex) => {{
-        chapterRows.forEach((row, index) => {{
-          const start = Number(row.dataset.start || 0);
-          const end = Number(row.dataset.end || 0);
-          const current = index === chapterIndex;
-          const complete = !current && time >= end - 0.25;
-          row.classList.toggle("is-current", current);
-          row.classList.toggle("is-complete", complete);
-          row.setAttribute("aria-current", current ? "true" : "false");
-          const statusBadge = row.querySelector(".audiobook-chapter-status");
-          if (statusBadge) {{
-            statusBadge.classList.toggle("is-current", current);
-            statusBadge.classList.toggle("is-complete", complete);
-            statusBadge.textContent = current
-              ? (audio.paused ? String(index + 1) : "❚❚")
-              : (complete ? "✓" : String(index + 1));
-          }}
-          const nowBadge = row.querySelector(".audiobook-chapter-now");
-          if (nowBadge) nowBadge.hidden = !current;
-          const progress = row.querySelector(".audiobook-chapter-progress");
-          if (progress) {{
-            const percent = current && end > start
-              ? Math.max(0, Math.min(100, Math.round(((time - start) / (end - start)) * 100)))
-              : 0;
-            progress.textContent = percent > 0 && percent < 100 ? `• ${{percent}}%` : "";
-          }}
-        }});
-      }};
-      const update = () => {{
-        const time = absoluteTime();
-        if (duration <= 0 && Number.isFinite(audio.duration) && audio.duration > 0) {{
-          duration = trackStart(trackIndex) + audio.duration;
-        }}
-        const maximum = Math.max(0, duration);
-        seek.max = String(maximum);
-        seek.value = String(Math.max(0, Math.min(time, maximum)));
-        const filling = maximum > 0 ? ((Math.min(time, maximum) / maximum) * 100).toFixed(2) : "0";
-        seek.style.setProperty("--fill-pct", `${{filling}}%`);
-        if (currentLabel) currentLabel.textContent = formatTime(time);
-        if (totalLabel) totalLabel.textContent = formatTime(duration);
-        if (remainingLabel) remainingLabel.textContent = `-${{formatTime(Math.max(0, duration - time))}}`;
-        const chapter = chapterAt(time);
-        const chapterIndex = chapter
-          ? chapters.indexOf(chapter)
-          : (chapters.length && time >= duration ? chapters.length - 1 : 0);
-        if (titleLabel) titleLabel.textContent = chapter
-          ? chapter.title
-          : ((tracks[trackIndex] && tracks[trackIndex].title) || player.dataset.title || "Audiobook");
-        if (positionLabel) positionLabel.textContent = chapters.length
-          ? `Chapter ${{chapterIndex + 1}}`
-          : `Track ${{trackIndex + 1}} of ${{tracks.length}}`;
-        if (badgeLabel) badgeLabel.textContent = chapters.length
-          ? `Ch. ${{chapterIndex + 1}} of ${{chapters.length}}`
-          : `Track ${{trackIndex + 1}} of ${{tracks.length}}`;
-        if (chapterSelect) chapterSelect.value = String(chapter ? chapterIndex : 0);
-        if (previousChapter) previousChapter.disabled = !chapters.length || (chapter && chapterIndex === 0 && time < chapter.start + 3);
-        if (nextChapter) nextChapter.disabled = !chapters.length || !chapter || chapterIndex === chapters.length - 1;
-        if (progressPill && duration > 0) {{
-          const percent = Math.min(99, Math.round((time / duration) * 100));
-          const left = Math.max(0, duration - time);
-          progressPill.textContent = `${{percent}}% · ${{Math.floor(left / 3600)}}h ${{Math.floor((left % 3600) / 60)}}m left`;
-        }}
-        updateChapterRows(time, chapterIndex);
-        syncPlayIcons();
-      }};
-      const setTrack = (index, autoplay) => {{
-        trackIndex = Math.max(0, Math.min(index, tracks.length - 1));
-        audio.src = tracks[trackIndex].url;
-        audio.load();
-        if (autoplay) audio.play().catch(error => {{
-          if (status) status.textContent = error && error.message ? error.message : "Playback could not start.";
-        }});
-        update();
-      }};
-      const seekTo = target => {{
-        const wanted = Math.max(0, Math.min(duration || Number(seek.max) || 0, Number(target) || 0));
-        let remaining = wanted;
-        for (let index = 0; index < tracks.length; index += 1) {{
-          const trackDuration = durations[index];
-          if (remaining < trackDuration || index === tracks.length - 1 || trackDuration <= 0) {{
-            if (index !== trackIndex) setTrack(index, false);
-            pendingSeek = remaining;
-            if (audio.readyState >= 1) {{
-              audio.currentTime = Math.min(remaining, audio.duration || remaining);
-              pendingSeek = null;
-            }} else {{
-              audio.addEventListener("loadedmetadata", () => {{
-                if (pendingSeek !== null) {{
-                  audio.currentTime = Math.min(pendingSeek, audio.duration || pendingSeek);
-                  pendingSeek = null;
-                }}
-              }}, {{ once: true }});
-            }}
-            update();
-            return;
-          }}
-          remaining -= trackDuration;
-        }}
-      }};
-      const sendProgress = watched => {{
-        const positionMs = Math.round(Math.min(absoluteTime(), duration || absoluteTime()) * 1000);
-        fetch("/web/progress", {{
-          method: "POST", headers: {{ "content-type": "application/json" }}, keepalive: true,
-          body: JSON.stringify({{
-            id: player.dataset.itemId,
-            position_ms: watched ? 0 : positionMs,
-            duration_ms: duration > 0 ? Math.round(duration * 1000) : null,
-            watched
-          }})
-        }}).catch(() => {{}});
-        lastSave = Date.now();
-      }};
-      const save = watched => {{
-        if (watched || audio.paused) {{
-          clearTimeout(saveTimer);
-          saveTimer = null;
-          sendProgress(watched);
-          return;
-        }}
-        if (saveTimer !== null) return;
-        const delay = Math.max(0, 5000 - (Date.now() - lastSave));
-        saveTimer = setTimeout(() => {{ saveTimer = null; if (!audio.paused) sendProgress(false); }}, delay);
-      }};
-      const flushProgress = () => {{
-        if (pageClosing || !hasStarted) return;
-        pageClosing = true;
-        sendProgress(false);
-      }};
-      window.addEventListener("pagehide", flushProgress);
-      document.addEventListener("visibilitychange", () => {{
-        if (document.visibilityState === "hidden") flushProgress();
-        else pageClosing = false;
-      }});
-      const togglePlayback = () => {{
-        if (!audio.paused) {{ audio.pause(); return; }}
-        if (status) status.textContent = "";
-        audio.play().catch(error => {{
-          if (status) status.textContent = error && error.message ? error.message : "Playback could not start.";
-        }});
-      }};
-      const moveChapter = step => {{
-        const time = absoluteTime();
-        const index = chapters.findIndex(chapter => time >= chapter.start && time < chapter.end);
-        if (chapters.length === 0) return;
-        const target = chapters[Math.max(0, Math.min(chapters.length - 1, (index < 0 ? 0 : index) + step))];
-        if (target) seekTo(Number(target.start));
-      }};
-      const syncVolume = () => {{
-        if (!volumeSlider) return;
-        const value = audio.muted ? 0 : audio.volume;
-        volumeSlider.value = String(value);
-        volumeSlider.style.setProperty("--vol-pct", `${{value * 100}}%`);
-      }};
-      const renderBookmarks = () => {{
-        const itemKey = player.dataset.itemId || "audiobook";
-        if (bookmarkCount) bookmarkCount.textContent = String(bookmarks.length);
-        if (!bookmarkList) return;
-        if (!bookmarks.length) {{
-          bookmarkList.innerHTML = '<div class="audiobook-empty" id="audiobook-bookmark-empty">No bookmarks yet. Click "Bookmark" in the player to save a timestamp.</div>';
-          return;
-        }}
-        bookmarkList.innerHTML = bookmarks.map((bookmark, index) => `
-          <div class="audiobook-bookmark-row" id="audiobook-bookmark-${{itemKey}}-${{index}}">
-            <button type="button" class="audiobook-bookmark-main" id="audiobook-bookmark-jump-${{itemKey}}-${{index}}" data-bookmark-jump="${{index}}">
-              <span class="audiobook-bookmark-time tabular-nums">${{formatTime(bookmark.time)}}</span>
-              <span class="audiobook-bookmark-note">${{escapeHtml(bookmark.note)}}</span>
-              <span class="audiobook-bookmark-chapter">${{escapeHtml(bookmark.chapter)}}</span>
-            </button>
-            <button type="button" class="audiobook-bookmark-remove" id="audiobook-bookmark-remove-${{itemKey}}-${{index}}" data-bookmark-remove="${{index}}" aria-label="Remove bookmark">Remove</button>
-          </div>
-        `).join("");
-        bookmarkList.querySelectorAll("[data-bookmark-jump]").forEach(button => button.addEventListener("click", () => {{
-          const bookmark = bookmarks[Number(button.dataset.bookmarkJump)];
-          if (bookmark) {{ seekTo(bookmark.time); togglePlayback(); }}
-        }}));
-        bookmarkList.querySelectorAll("[data-bookmark-remove]").forEach(button => button.addEventListener("click", () => {{
-          bookmarks.splice(Number(button.dataset.bookmarkRemove), 1);
-          renderBookmarks();
-        }}));
-      }};
-      const switchTab = tab => {{
-        player.querySelectorAll("[data-audiobook-tab]").forEach(button => {{
-          const active = button.dataset.audiobookTab === tab;
-          button.classList.toggle("is-active", active);
-          button.setAttribute("aria-selected", active ? "true" : "false");
-          const panel = player.querySelector(`#panel-${{button.dataset.audiobookTab}}`);
-          if (panel) panel.hidden = !active;
-        }});
-        const filterBox = player.querySelector('#chapter-filter-box');
-        if (filterBox) filterBox.hidden = tab !== "chapters";
-        if (tab === "chapters") applyChapterFilter(player.querySelector('#chapter-filter-input')?.value || "");
-      }};
-      const applyChapterFilter = value => {{
-        const query = String(value || "").trim().toLowerCase();
-        let visible = 0;
-        chapterRows.forEach(row => {{
-          const matches = !query || (row.textContent || "").toLowerCase().includes(query);
-          row.hidden = !matches;
-          if (matches) visible += 1;
-        }});
-        const empty = player.querySelector(".audiobook-filter-empty");
-        if (empty) empty.hidden = visible !== 0;
-      }};
-      seek.addEventListener("input", () => seekTo(seek.value));
-      toggleButtons.forEach(button => button.addEventListener("click", togglePlayback));
-      player.querySelector(".audiobook-skip-back")?.addEventListener("click", () => seekTo(absoluteTime() - 15));
-      player.querySelector(".audiobook-skip-forward")?.addEventListener("click", () => seekTo(absoluteTime() + 30));
-      previousChapter?.addEventListener("click", () => moveChapter(-1));
-      nextChapter?.addEventListener("click", () => moveChapter(1));
-      chapterRows.forEach(row => row.addEventListener("click", () => seekTo(Number(row.dataset.start || 0))));
-      chapterSelect?.addEventListener("change", event => {{
-        const option = event.target.selectedOptions[0];
-        if (option) seekTo(Number(option.dataset.audiobookSeek || 0));
-      }});
-      player.querySelector(".audiobook-speed")?.addEventListener("change", event => {{
-        audio.playbackRate = Number(event.target.value) || 1;
-      }});
-      volumeSlider?.addEventListener("input", event => {{
-        audio.volume = Math.max(0, Math.min(1, Number(event.target.value)));
-        audio.muted = audio.volume === 0;
-        event.target.style.setProperty("--vol-pct", `${{audio.volume * 100}}%`);
-      }});
-      muteButton?.addEventListener("click", () => {{
-        audio.muted = !audio.muted;
-        syncVolume();
-      }});
-      player.querySelector(".audiobook-bookmark-button")?.addEventListener("click", () => {{
-        const chapter = chapterAt(absoluteTime());
-        bookmarks.unshift({{
-          time: absoluteTime(),
-          chapter: chapter ? chapter.title : (player.dataset.title || "Audiobook"),
-          note: `Saved position at ${{formatTime(absoluteTime())}}`,
-        }});
-        renderBookmarks();
-      }});
-      player.querySelectorAll("[data-audiobook-tab]").forEach(button => button.addEventListener("click", () => switchTab(button.dataset.audiobookTab)));
-      player.querySelector('#chapter-filter-input')?.addEventListener("input", event => applyChapterFilter(event.target.value));
-      const finishedButton = player.querySelector('#audiobook-mark-finished');
-      finishedButton?.addEventListener("click", () => {{
-        const next = finishedButton.getAttribute("aria-pressed") !== "true";
-        finishedButton.setAttribute("aria-pressed", next ? "true" : "false");
-        const label = finishedButton.querySelector('#audiobook-label-finished');
-        if (label) label.textContent = next ? "Finished ✓" : "Mark finished";
-        if (next && progressPill) progressPill.textContent = "100% finished";
-        sendProgress(next);
-        if (!next) update();
-      }});
-      const favoriteButton = player.querySelector('#audiobook-favorite');
-      favoriteButton?.addEventListener("click", () => {{
-        const next = favoriteButton.getAttribute("aria-pressed") !== "true";
-        favoriteButton.setAttribute("aria-pressed", next ? "true" : "false");
-        const label = favoriteButton.querySelector('#audiobook-label-favorite');
-        if (label) label.textContent = next ? "Favorited" : "Favorite";
-      }});
-      audio.addEventListener("loadedmetadata", () => {{
-        if (pendingSeek !== null) {{
-          audio.currentTime = Math.min(pendingSeek, audio.duration || pendingSeek);
-          pendingSeek = null;
-        }}
-        if (!resumed && Number(player.dataset.start || 0) > 2) {{
-          resumed = true;
-          seekTo(Number(player.dataset.start));
-        }}
-        update();
-      }});
-      audio.addEventListener("timeupdate", () => {{ update(); if (!audio.paused) save(false); }});
-      audio.addEventListener("play", () => {{ hasStarted = true; update(); }});
-      audio.addEventListener("pause", () => {{ update(); if (hasStarted && !pageClosing) save(false); }});
-      audio.addEventListener("error", () => {{
-        if (status) status.textContent = "This audio file could not be played. Try another track or check the server log.";
-      }});
-      audio.addEventListener("ended", () => {{
-        if (trackIndex + 1 < tracks.length) {{ setTrack(trackIndex + 1, true); return; }}
-        save(true);
-        update();
-      }});
-      syncVolume();
-      renderBookmarks();
-      update();
     }});
     if (!window.__mplexMediaHotkeysBound) {{
       window.__mplexMediaHotkeysBound = true;
@@ -9861,253 +9232,6 @@ fn image_timeline_points(
     Some(serde_json::json!(points))
 }
 
-/// Photo detail page for `?id=` on `images` libraries: the full-size image,
-/// an EXIF summary, prev/next navigation following the library's current
-/// sort order, and — when the photo carries GPS EXIF — an embedded
-/// Google map of where it was taken. Navigation chrome (sidebar, browser
-/// back) belongs to the page shell: the view carries no back link of its
-/// own.
-async fn photo_view_page(
-    state: &AppState,
-    library_index: Option<usize>,
-    media: &Media,
-    sort_mode: crate::harbinger::library_sort::LibrarySort,
-) -> String {
-    let info = state
-        .db
-        .lock()
-        .ok()
-        .and_then(|db| crate::harbinger::images::image_info_read(&db, media));
-    let exif = info.as_ref().map(|info| &info.exif);
-    let exif_str = |key: &str| -> Option<String> {
-        exif.and_then(|exif| exif.get(key)).and_then(serde_json::Value::as_str).map(str::to_owned)
-    };
-    let exif_num = |key: &str| -> Option<f64> {
-        exif.and_then(|exif| exif.get(key)).and_then(serde_json::Value::as_f64)
-    };
-    let mut rows: Vec<(&str, String)> = Vec::new();
-    if let Some(info) = info.as_ref() {
-        if info.taken_at > 0 {
-            if let Some(date) = chrono::DateTime::from_timestamp(info.taken_at, 0) {
-                rows.push(("Taken", date.format("%Y-%m-%d %H:%M").to_string()));
-            }
-        }
-    }
-    if let Some(value) = exif_str("camera") {
-        rows.push(("Camera", value));
-    }
-    if let Some(value) = exif_str("lens") {
-        rows.push(("Lens", value));
-    }
-    if let Some(value) = exif_num("aperture") {
-        rows.push(("Aperture", format!("f/{value:.1}")));
-    }
-    if let Some(value) = exif_num("shutterSeconds") {
-        let label = photo_exif_label(value, "s", true);
-        if !label.is_empty() {
-            rows.push(("Shutter", label));
-        }
-    }
-    if let Some(value) = exif_num("iso") {
-        if value > 0.0 {
-            rows.push(("ISO", format!("{}", value.round())));
-        }
-    }
-    if let Some(value) = exif_num("focalLengthMm") {
-        rows.push(("Focal length", photo_exif_label(value, "mm", false)));
-    }
-    // The indexer stores the GPS position and altitude; the panel shows the
-    // position on the embedded map but carried no numeric facts for it.
-    if let (Some(latitude), Some(longitude)) = (exif_num("latitude"), exif_num("longitude")) {
-        if latitude.abs() <= 90.0 && longitude.abs() <= 180.0 {
-            rows.push(("Position", photo_exif_coordinates(latitude, longitude)));
-            if let Some(altitude) = exif_num("altitudeMeters") {
-                rows.push(("Altitude", photo_altitude_label(altitude)));
-            }
-        }
-    }
-    if let Some(info) = info.as_ref() {
-        if info.width > 0 && info.height > 0 {
-            rows.push(("Dimensions", format!("{} × {}", info.width, info.height)));
-        }
-    }
-    rows.push(("File size", format_file_size(media.size)));
-    if !media.container.is_empty() {
-        rows.push(("Format", media.container.to_ascii_uppercase()));
-    }
-
-    let exif_rows = rows
-        .iter()
-        .map(|(label, value)| {
-            format!(
-                r#"<div class="photo-exif-row" id="photo-exif-{slug}"><dt>{label}</dt><dd>{value}</dd></div>"#,
-                slug = slugify_label(label),
-                label = html(label),
-                value = html(value),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("");
-
-    // Embedded Google map when the photo's EXIF carries a GPS position.
-    let map_markup = match (exif_num("latitude"), exif_num("longitude")) {
-        (Some(latitude), Some(longitude))
-            if latitude.abs() <= 90.0 && longitude.abs() <= 180.0 =>
-        {
-            format!(
-                r#"<div class="photo-map" id="photo-view-map"><div class="photo-map-title" id="photo-view-map-title">Taken here</div><iframe id="photo-view-map-frame" title="Photo location" loading="lazy" referrerpolicy="no-referrer-when-downgrade" src="https://www.google.com/maps?q={},{}&z=15&amp;output=embed"></iframe></div>"#,
-                latitude, longitude
-            )
-        }
-        _ => String::new(),
-    };
-
-    let mut chips: Vec<String> = rows
-        .iter()
-        .filter(|(label, _)| matches!(*label, "Taken" | "Dimensions" | "File size"))
-        .take(3)
-        .map(|(label, value)| {
-            format!(
-                r#"<span id="photo-chip-{}" class="meta-chip tabular-nums">{}</span>"#,
-                slugify_label(label),
-                html(value)
-            )
-        })
-        .collect();
-    // Every other media page carries an ID chip; on the photo view it ties
-    // the item to its id-keyed storage so a file can be located on disk.
-    // The chip shows the navigation id — the same 7-char id the URLs and
-    // object directories use (the movie watch page's convention).
-    chips.push(format!(
-        r#"<span id="photo-id-chip" class="meta-chip tabular-nums">ID: {}</span>"#,
-        html(&crate::media_store::short_id(&media.id))
-    ));
-    let chips = chips.join("");
-
-    let info_url = web_info_url(&media.id);
-    let photo_url = item_artwork_url(&media.id, "photo");
-    let title = media.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| media.title.clone());
-    // Prev/next follow the grid's active sort order — the same items the
-    // neighboring cards show (DRY with the grid through
-    // sorted_image_library_media). The page URL carries the library
-    // (`?library=N`) for the sidebar chrome; when it does not, resolve the
-    // library from the item itself.
-    let (prev_href, next_href) = match library_index
-        .and_then(|index| {
-            state
-                .config
-                .lock()
-                .ok()
-                .and_then(|config| config.libraries.get(index).cloned())
-        })
-        .or_else(|| media_library(state, media).map(|(_, library)| library))
-    {
-        Some(library) => {
-            let media_index = media_snapshot(state);
-            photo_view_neighbors(state, &library, &media_index, sort_mode, &media.id)
-        }
-        None => (None, None),
-    };
-    format!(
-        r#"<section class="photo-view" id="photo-view" data-media-id="{media_id}">
-  <header class="photo-view-header" id="photo-view-header">
-    <div class="photo-view-heading">
-      <h1 id="photo-view-title">{title}</h1>
-      <div class="meta-badges-row">{chips}<button type="button" id="photo-view-info" class="photo-info-icon-btn" data-media-info data-info-url="{info_url}" aria-label="File information" title="File information">{info_icon}</button></div>
-    </div>
-  </header>
-  <div class="photo-view-stage-row" id="photo-view-stage-row">
-    {prev_button}
-    <figure class="photo-view-stage" id="photo-view-stage">
-      <img id="photo-view-photo" src="{photo_url}" alt="{title}" decoding="async">
-    </figure>
-    {next_button}
-  </div>
-  <div class="photo-view-details" id="photo-view-details">
-    <dl class="photo-exif" id="photo-exif">{exif_rows}</dl>
-    {map_markup}
-  </div>
-  <script>{photo_view_script}</script>
-</section>"#,
-        media_id = html(&media.id),
-        title = html(&title),
-        chips = chips,
-        info_url = html(&info_url),
-        info_icon = crate::harbinger::info_button_icon(14),
-        photo_url = html(&photo_url),
-        exif_rows = exif_rows,
-        map_markup = map_markup,
-        prev_button = photo_nav_button("prev", prev_href.as_deref()),
-        next_button = photo_nav_button("next", next_href.as_deref()),
-        photo_view_script = PHOTO_VIEW_SCRIPT,
-    )
-}
-
-/// One flanking navigation arrow for the photo view stage. Absent (not just
-/// disabled) at the ends of the sorted list, so the stage never leaves a
-/// dead gap. The arrow is an ordinary id-only SPA link, never a bespoke
-/// navigation path: the shared link handler keeps the library context on the
-/// URL when the item is opened from a library grid
-/// (@rules.harbinger.library_context_nav), so the sidebar never jumps to
-/// Home while stepping through photos.
-fn photo_nav_button(direction: &str, href: Option<&str>) -> String {
-    const PREV: (&str, &str, char) = ("photo-view-prev", "Previous in this library", '‹');
-    const NEXT: (&str, &str, char) = ("photo-view-next", "Next in this library", '›');
-    let (id, aria, glyph) = match direction {
-        "prev" => PREV,
-        _ => NEXT,
-    };
-    let keys = if direction == "prev" { "← / &lt;" } else { "→ / &gt;" };
-    href.map_or_else(String::new, |href| {
-        format!(
-            r#"<a class="photo-view-arrow" id="{id}" data-spa-link href="{href}" aria-label="{aria}" title="{aria} ({keys})">{glyph}</a>"#
-        )
-    })
-}
-
-/// Photo view behavior: ‹/› buttons, ←/→ and </> keys move to the
-/// neighbors rendered into the page (the grid's sort order), and `f`
-/// toggles fullscreen — the same convention as the video player. The
-/// cleanup slot keeps one document-level keydown listener at a time
-/// across in-page swaps.
-const PHOTO_VIEW_SCRIPT: &str = r#"
-(() => {
-  window.__harbingerViewCleanup?.();
-  const view = document.getElementById("photo-view");
-  if (!view) {
-    window.__harbingerViewCleanup = null;
-    return;
-  }
-  const stage = document.getElementById("photo-view-stage");
-  const prevLink = document.getElementById("photo-view-prev");
-  const nextLink = document.getElementById("photo-view-next");
-  // The arrows are ordinary id-only SPA links: their navigation runs through
-  // the shared link handler, which keeps the library context on the URL
-  // (@rules.harbinger.library_context_nav) so the nav chrome never jumps.
-  // The arrow keys reuse the links' own click behavior — one implementation.
-  const goto = (link) => link?.click();
-  const toggleFullscreen = () => {
-    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
-    else stage?.requestFullscreen?.().catch(() => {});
-  };
-  const onKey = (event) => {
-    if (event.metaKey || event.ctrlKey || event.altKey) return;
-    const target = event.target;
-    if (target instanceof Element && target.closest("input, textarea, select, [contenteditable='true']")) return;
-    if (event.key === "ArrowLeft" || event.key === "<") goto(prevLink);
-    else if (event.key === "ArrowRight" || event.key === ">") goto(nextLink);
-    else if (event.key.toLowerCase() === "f") {
-      event.preventDefault();
-      toggleFullscreen();
-    }
-  };
-  document.addEventListener("keydown", onKey);
-  window.__harbingerViewCleanup = () => {
-    document.removeEventListener("keydown", onKey);
-  };
-})();
-"#;
-
 /// Stored cover for an audiobook item: sidecar cover first, then a cover
 /// extracted from the embedded audio metadata. Missing covers spawn the
 /// background extraction and 404 so the client falls back to a placeholder.
@@ -10906,50 +10030,6 @@ pub(crate) fn translation_language_options(selected: &str) -> String {
     .collect()
 }
 
-pub(crate) fn app_shell_style() -> String {
-    let mut style = format!(
-        r#"<style>:root {{ color-scheme: dark; }}
-html {{ -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }}
-body {{ margin: 0; background: #111827; color: #f9fafb; }}
-a, button, summary, select {{ touch-action: manipulation; }}
-img, video {{ max-width: 100%; }}
-.app-shell {{ display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; transition: grid-template-columns .2s ease; }}
-.app-shell.sidebar-collapsed {{ grid-template-columns: 68px minmax(0, 1fr); }}
-.sidebar {{ position: sticky; top: 0; height: 100vh; box-sizing: border-box; padding: 1.25rem .9rem; border-right: 1px solid #263244; background: #0d1421; }}
-.sidebar-brand {{ display: block; padding: .5rem .7rem 1.5rem; color: #f9fafb; font-size: 1.25rem; font-weight: 700; text-decoration: none; letter-spacing: .02em; }}
-.sidebar-top {{ display: flex; align-items: center; justify-content: space-between; gap: .4rem; padding-bottom: 1rem; }}
-.sidebar-top .sidebar-brand {{ padding-bottom: 0; }}
-.sidebar-toggle {{ display: grid; place-items: center; width: 2rem; height: 2rem; border: 0; border-radius: .4rem; color: #cbd5e1; background: transparent; cursor: pointer; font-size: 1.15rem; }}
-.sidebar-toggle:hover {{ background: #17243a; color: #fff; }}
-.sidebar-label {{ padding: 0 .7rem .45rem; color: #6b7280; font-size: .7rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; }}
-.sidebar-nav {{ display: grid; gap: .25rem; }}
-.sidebar-link {{ display: flex; align-items: center; gap: .7rem; padding: .65rem .7rem; border-radius: .5rem; color: #cbd5e1; text-decoration: none; }}
-.sidebar-link:hover {{ background: #17243a; color: #fff; }}
-.sidebar-link.active {{ background: #1d4ed8; color: #fff; }}
-.sidebar-icon {{ width: 1.3rem; text-align: center; font-size: 1.1rem; }}
-.sidebar-library {{ overflow-wrap: anywhere; }}
-.sidebar-collapsed .sidebar-top {{ justify-content: center; }}
-.sidebar-collapsed .sidebar-brand, .sidebar-collapsed .sidebar-label, .sidebar-collapsed .sidebar-link {{ font-size: 0; }}
-.sidebar-collapsed .sidebar-toggle {{ transform: rotate(180deg); }}
-.sidebar-collapsed .sidebar-link {{ justify-content: center; padding-left: 0; padding-right: 0; }}
-.sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }}
-.sidebar-settings-group {{ margin: 0; }}
-.sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }}
-.sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }}
-.sidebar-settings-group > summary::marker {{ content: ""; }}
-.sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }}
-.sidebar-collapsed .sidebar-chevron {{ display: none; }}
-main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; margin: 0 auto; padding: 2rem 1rem; }}
-@media (max-width: 700px) {{ .app-shell {{ display: block; }} .sidebar {{ position: static; height: auto; padding: .7rem; border-right: 0; border-bottom: 1px solid #263244; }} .sidebar-top {{ justify-content: flex-start; padding-bottom: .35rem; }} .sidebar-brand {{ padding: .35rem .55rem; }} .sidebar-toggle {{ display: none; }} .sidebar-label {{ display: none; }} .sidebar-collapsed .sidebar-top {{ justify-content: flex-start; }} .sidebar-collapsed .sidebar-brand {{ font-size: 1.25rem; }} .sidebar-collapsed .sidebar-link {{ justify-content: flex-start; padding-left: .7rem; padding-right: .7rem; font-size: 1rem; }} .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }} .sidebar-nav {{ display: flex; flex-wrap: wrap; gap: .35rem; padding-bottom: .2rem; }} .sidebar-link {{ min-height: 2.75rem; white-space: nowrap; }} main {{ padding: 1rem .9rem max(2rem, calc(1.25rem + env(safe-area-inset-bottom, 0px))); }} }} {}
-"#,
-        SIDEBAR_MOBILE_CSS
-    );
-    style.push_str(crate::harbinger::cross_reference::style());
-    style.push_str("</style>");
-    style.push_str(&universal_ui_style());
-    style.push_str(&format!("<style>{SPA_UI_CSS}</style>"));
-    style
-}
 
 pub(crate) fn app_shell_script() -> &'static str {
     r##"<script>
@@ -13654,647 +12734,6 @@ pub(crate) fn description_html(value: &str) -> String {
     sanitizer.clean(value).to_string()
 }
 
-fn audiobook_detail(
-    state: &AppState,
-    item: &crate::audiobookshelf::catalog::Item,
-    library: usize,
-    catalog: Option<&crate::audiobookshelf::catalog::Catalog>,
-) -> String {
-    let book = &item.metadata;
-    let item_short_id = crate::media_store::short_id(&item.id);
-    // The item id addresses the cover through the uniform artwork route
-    // (@rules.harbinger.media_artwork_ids). The opened detail page's cover
-    // is full-size (@rules.harbinger.grid_artwork_small_avif).
-    let cover_url = item
-        .cover_path
-        .as_ref()
-        .map(|_| item_cover_full_url_with_version(&item.id, item.cover_version));
-    let cover = match cover_url.as_deref() {
-        Some(url) => format!(
-            r#"<img src="{}" alt="Cover for {}">"#,
-            html(url),
-            html(&item.title)
-        ),
-        None => format!(
-            r#"<div class="audiobook-cover-placeholder" role="img" aria-label="Cover unavailable for {}">No cover available</div>"#,
-            html(&item.title)
-        ),
-    };
-    let chapters = item.chapters();
-    let chapter_end = chapters
-        .last()
-        .map(|chapter| chapter.end)
-        .unwrap_or_default();
-    let duration = item.duration.max(chapter_end).max(0.0);
-    let (saved_position, saved_duration, watched) = audiobook_saved_progress(state, &item.id);
-    let saved_seconds = if watched {
-        duration
-    } else {
-        let reported = if saved_duration.unwrap_or_default() > 0 {
-            saved_position as f64 / saved_duration.unwrap() as f64 * duration
-        } else {
-            saved_position as f64 / 1000.0
-        };
-        reported.clamp(0.0, duration)
-    };
-    let total_size = item.audio_files.iter().map(|file| file.size).sum::<u64>();
-    let tracks = item
-        .audio_files
-        .iter()
-        .map(|file| {
-            let estimated_duration = if file.duration > 0.0 {
-                file.duration
-            } else if total_size > 0 {
-                duration * file.size as f64 / total_size as f64
-            } else if !item.audio_files.is_empty() {
-                duration / item.audio_files.len() as f64
-            } else {
-                0.0
-            };
-            // Tracks are addressed by the audiobook's 7-char item id and the
-            // track index, never by a filesystem path
-            // (@rules.harbinger.media_artwork_ids).
-            serde_json::json!({
-                "title": file.title,
-                "url": web_stream_url_for_track(&item.id, file.index),
-                "duration": estimated_duration,
-            })
-        })
-        .collect::<Vec<_>>();
-    let track_json = serde_json::to_string(&tracks).unwrap_or_else(|_| "[]".to_owned());
-    let chapter_json = serde_json::to_string(
-        &chapters
-            .iter()
-            .map(|chapter| {
-                serde_json::json!({
-                    "id": chapter.id,
-                    "title": chapter.title,
-                    "start": chapter.start,
-                    "end": chapter.end,
-                })
-            })
-            .collect::<Vec<_>>(),
-    )
-    .unwrap_or_else(|_| "[]".to_owned());
-    let chapter_options = if chapters.is_empty() {
-        r#"<option value="0">No chapters</option>"#.to_owned()
-    } else {
-        chapters
-            .iter()
-            .enumerate()
-            .map(|(index, chapter)| {
-                format!(
-                    r#"<option value="{}" data-audiobook-seek="{}">{} · {}</option>"#,
-                    index,
-                    chapter.start,
-                    html(&chapter.title),
-                    html(&clock_duration(chapter.end - chapter.start))
-                )
-            })
-            .collect::<String>()
-    };
-    let active_chapter_index = if chapters.is_empty() {
-        0
-    } else {
-        chapters
-            .iter()
-            .position(|chapter| saved_seconds >= chapter.start && saved_seconds < chapter.end)
-            .unwrap_or_else(|| {
-                if saved_seconds > 0.0 {
-                    chapters.len() - 1
-                } else {
-                    0
-                }
-            })
-    };
-    let active_chapter = chapters.get(active_chapter_index);
-    let active_number = active_chapter_index + 1;
-    let active_title = active_chapter
-        .map(|chapter| chapter.title.as_str())
-        .unwrap_or(&item.title);
-    let narrator_line = if book.narrators.is_empty() {
-        String::new()
-    } else {
-        format!(
-            r#"<p class="audiobook-player-narrator" id="audiobook-player-narrator">Narrated by {}</p>"#,
-            html(&book.narrators.join(", "))
-        )
-    };
-    let mut chapter_rows = String::new();
-    if chapters.is_empty() {
-        chapter_rows.push_str(
-            r#"<div class="audiobook-empty" id="audiobook-chapters-empty">No chapter markers were found for this audiobook.</div>"#,
-        );
-    } else {
-        for (index, chapter) in chapters.iter().enumerate() {
-            let current = index == active_chapter_index;
-            let complete = !current && saved_seconds >= chapter.end;
-            let status_label = if complete {
-                "✓".to_owned()
-            } else {
-                (index + 1).to_string()
-            };
-            let chapter_progress = if current && chapter.end > chapter.start {
-                (((saved_seconds - chapter.start) / (chapter.end - chapter.start)) * 100.0)
-                    .clamp(0.0, 100.0)
-                    .round() as i64
-            } else {
-                0
-            };
-            chapter_rows.push_str(&format!(
-                r#"<button type="button" id="audiobook-chapter-{short_id}-{index}" class="audiobook-chapter-row{current_class}" data-audiobook-chapter="{index}" data-start="{start}" data-end="{end}" data-number="{number}" aria-current="{current_attr}">
-  <span class="audiobook-chapter-status{status_class}" aria-hidden="true">{status_label}</span>
-  <span class="audiobook-chapter-copy">
-    <span class="audiobook-chapter-title-row"><span class="audiobook-chapter-title">{title}</span><span class="audiobook-chapter-now"{now_hidden}>Now Playing</span></span>
-    <span class="audiobook-chapter-meta"><span>Chapter {number}</span><span class="audiobook-dot">•</span><span>Starts {start_label}</span><span class="audiobook-chapter-progress">{chapter_progress_label}</span></span>
-  </span>
-  <span class="audiobook-chapter-duration">{duration_label}</span>
-</button>"#,
-                current_class = if current { " is-current" } else { "" },
-                status_class = if complete {
-                    " is-complete"
-                } else if current {
-                    " is-current"
-                } else {
-                    ""
-                },
-                index = index,
-                short_id = item_short_id.as_str(),
-                start = chapter.start,
-                end = chapter.end,
-                number = index + 1,
-                current_attr = if current { "true" } else { "false" },
-                now_hidden = if current { "" } else { " hidden" },
-                chapter_progress_label = if chapter_progress > 0 && chapter_progress < 100 {
-                    format!("• {chapter_progress}%")
-                } else {
-                    String::new()
-                },
-                status_label = status_label,
-                title = html(&chapter.title),
-                start_label = html(&clock_duration(chapter.start)),
-                duration_label = html(&clock_duration(chapter.end - chapter.start)),
-            ));
-        }
-    }
-    let published = if book.published_year.is_empty() {
-        book.published_date.as_str()
-    } else {
-        book.published_year.as_str()
-    };
-    let mut facts = Vec::new();
-    if !book.publisher.is_empty() {
-        facts.push(("Publisher", book.publisher.clone()));
-    }
-    if !published.is_empty() {
-        facts.push(("Release Year", published.to_owned()));
-    }
-    if !book.language.is_empty() {
-        facts.push(("Language", book.language.clone()));
-    }
-    let identifier = if !book.asin.is_empty() {
-        Some(("ASIN / ISBN", book.asin.clone()))
-    } else if !book.isbn.is_empty() {
-        Some(("ASIN / ISBN", book.isbn.clone()))
-    } else {
-        None
-    };
-    if let Some(identifier) = identifier {
-        facts.push(identifier);
-    }
-    let format_label = item
-        .audio_files
-        .first()
-        .map(|file| {
-            std::path::Path::new(&file.rel_path)
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .map(|extension| extension.to_ascii_uppercase())
-                .unwrap_or_else(|| "AUDIO".to_owned())
-        })
-        .unwrap_or_else(|| "AUDIO".to_owned());
-    let bitrate_label = if duration > 0.0 && item.size > 0 {
-        format!(
-            "{} · {} kbps",
-            format_label,
-            ((item.size as f64 * 8.0) / duration / 1000.0).round() as i64
-        )
-    } else {
-        format_label.clone()
-    };
-    facts.push(("Format & Bitrate", bitrate_label));
-    if item.size > 0 {
-        facts.push(("File Size", format_file_size(item.size)));
-    }
-    let fact_tiles = facts
-        .iter()
-        .take(6)
-        .enumerate()
-        .map(|(index, (label, value))| {
-            format!(
-                r#"<div class="audiobook-fact" id="audiobook-fact-{index}"><dt>{}</dt><dd>{}</dd></div>"#,
-                html(label),
-                html(value)
-            )
-        })
-        .collect::<String>();
-    let track_items = item
-        .audio_files
-        .iter()
-        .enumerate()
-        .map(|(index, file)| {
-            let name = std::path::Path::new(&file.rel_path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(&file.title);
-            let mut meta = vec![clock_duration(file.duration)];
-            if file.size > 0 {
-                meta.push(format_file_size(file.size));
-            }
-            format!(
-                r#"<li id="audiobook-track-{short_id}-{index}"><span class="audiobook-track-name">{}</span><span class="audiobook-track-meta">{}</span></li>"#,
-                html(name),
-                html(&meta.join(" · ")),
-                short_id = item_short_id.as_str(),
-            )
-        })
-        .collect::<String>();
-    let track_count = item.audio_files.len();
-    let source_track = item
-        .audio_files
-        .first()
-        .map(|file| file.rel_path.clone())
-        .unwrap_or_default();
-    let matched_markup = book
-        .match_provider
-        .as_deref()
-        .filter(|provider| !provider.trim().is_empty())
-        .map(|provider| {
-            let provider_name = crate::audiobookshelf::providers::Provider::from_key(provider)
-                .map(|provider| provider.display_name())
-                .unwrap_or(provider);
-            let match_mode = if book.match_manual {
-                "Manual match"
-            } else {
-                "Automatic match"
-            };
-            let cover_mode = if book.cover_kept {
-                "Kept current cover"
-            } else {
-                "Replaced with matched cover"
-            };
-            let provider_id = book
-                .match_provider_id
-                .as_deref()
-                .filter(|provider_id| !provider_id.trim().is_empty())
-                .map(|provider_id| {
-                    format!(
-                        r#"<div><dt>Provider ID</dt><dd>{}</dd></div>"#,
-                        html(provider_id)
-                    )
-                })
-                .unwrap_or_default();
-            format!(
-                r#"<details class="audiobook-matched" id="audiobook-matched"><summary title="Matched from {}"><span class="audiobook-matched-check" aria-hidden="true">✓</span><span>Matched · {}</span></summary><div class="audiobook-match-detail"><dl><div><dt>Provider</dt><dd>{}</dd></div>{}<div><dt>Matched title</dt><dd>{}</dd></div><div><dt>Match</dt><dd>{}</dd></div><div><dt>Cover</dt><dd>{}</dd></div></dl></div></details>"#,
-                html(provider_name),
-                html(provider_name),
-                html(provider_name),
-                provider_id,
-                html(book.title.as_deref().unwrap_or(&item.title)),
-                match_mode,
-                cover_mode
-            )
-        })
-        .unwrap_or_default();
-    let mut byline = Vec::new();
-    if !item.author.is_empty() {
-        byline.push(format!(
-            r#"<span id="audiobook-byline-author">By <a class="audiobook-link" data-spa-link href="/?library={library}&author={}">{}</a></span>"#,
-            html(&url_encode(&item.author)),
-            html(&item.author)
-        ));
-    } else if !book.authors.is_empty() {
-        let author = book.authors.join(", ");
-        byline.push(format!(
-            r#"<span id="audiobook-byline-author">By <a class="audiobook-link" data-spa-link href="/?library={library}&author={}">{}</a></span>"#,
-            html(&url_encode(&author)),
-            html(&author)
-        ));
-    }
-    if !book.narrators.is_empty() {
-        byline.push(format!(
-            r#"<span id="audiobook-byline-narrator">Narrated by <span class="audiobook-link">{}</span></span>"#,
-            html(&book.narrators.join(", "))
-        ));
-    }
-    if !book.series.is_empty() {
-        byline.push(format!(
-            r#"<span id="audiobook-byline-series"><a class="audiobook-link" data-spa-link href="/?library={library}&series={}">{}</a></span>"#,
-            html(&url_encode(&crate::harbinger::library_sort::series_base(&book.series[0]))),
-            html(&book.series[0])
-        ));
-    }
-    byline.push(format!(
-        r#"<span id="audiobook-byline-duration" class="audiobook-byline-strong tabular-nums">{}</span>"#,
-        html(&clock_duration(duration))
-    ));
-    if !published.is_empty() {
-        byline.push(format!(
-            r#"<span id="audiobook-byline-published" class="tabular-nums">{}</span>"#,
-            html(published)
-        ));
-    }
-    let byline = byline.join(r#"<span class="audiobook-dot">•</span>"#);
-    let mut genre_tags: Vec<(String, String)> = Vec::new();
-    for (index, genre) in book.genres.iter().chain(book.tags.iter()).enumerate() {
-        let genre = genre.trim();
-        if genre.is_empty()
-            || genre_tags
-                .iter()
-                .any(|(existing, _)| existing.as_str() == genre)
-        {
-            continue;
-        }
-        if genre_tags.len() >= 6 {
-            break;
-        }
-        genre_tags.push((
-            genre.to_owned(),
-            format!(
-                r#"<a class="audiobook-genre" id="audiobook-genre-{index}" data-spa-link href="/?library={library}&genre={}">{}</a>"#,
-                html(&url_encode(genre)),
-                html(genre)
-            ),
-        ));
-    }
-    let genre_markup = if genre_tags.is_empty() {
-        String::new()
-    } else {
-        format!(
-            r#"<div class="audiobook-genres" id="audiobook-genres">{}</div>"#,
-            genre_tags
-                .into_iter()
-                .map(|(_, markup)| markup)
-                .collect::<String>()
-        )
-    };
-    let description_source = if item.description.trim().is_empty() {
-        "No book description is available in metadata.json."
-    } else {
-        &item.description
-    };
-    let description = description_html(description_source);
-    let subtitle_markup = if book.subtitle.trim().is_empty() {
-        String::new()
-    } else {
-        format!(
-            r#"<p class="audiobook-subtitle">{}</p>"#,
-            html(book.subtitle.trim())
-        )
-    };
-    let progress_percent = if watched {
-        100.0
-    } else if duration > 0.0 {
-        ((saved_seconds / duration) * 100.0).clamp(0.0, 99.0)
-    } else {
-        0.0
-    };
-    let remaining_seconds = (duration - saved_seconds).max(0.0);
-    let progress_label = if watched {
-        "100% finished".to_owned()
-    } else {
-        format!(
-            "{}% · {}h {}m left",
-            progress_percent.round() as i64,
-            (remaining_seconds / 3600.0).floor() as i64,
-            ((remaining_seconds % 3600.0) / 60.0).floor() as i64
-        )
-    };
-    let related_markup = catalog
-        .and_then(|catalog| {
-            catalog.libraries.iter().find(|candidate| {
-                candidate.id == item.library_id || candidate.source_index == library
-            })
-        })
-        .map(|catalog_library| {
-            let others = catalog_library
-                .items
-                .iter()
-                .filter(|other| other.id != item.id)
-                .take(3)
-                .map(|other| {
-                    let other_short_id = crate::media_store::short_id(&other.id);
-                    let href = format!("/?id={}", url_encode(&other_short_id));
-                    let cover =
-                        item_artwork_url_with_version(&other.id, "cover", other.cover_version);
-                    format!(
-                        r#"<a class="audiobook-related-card" id="audiobook-related-{other_short_id}" data-spa-link href="{}">
-  <img class="audiobook-related-cover" src="{}" alt="" loading="lazy">
-  <span class="audiobook-related-copy"><span class="audiobook-related-title">{}</span><span class="audiobook-related-author">{}</span><span class="audiobook-related-meta tabular-nums">{}</span></span>
-</a>"#,
-                        html(&href),
-                        html(&cover),
-                        html(&other.title),
-                        html(&other.author),
-                        html(&clock_duration(other.duration))
-                    )
-                })
-                .collect::<String>();
-            if others.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    r#"<section class="audiobook-related" id="audiobook-related" aria-label="More in Audiobooks">
-  <div class="audiobook-related-heading" id="audiobook-related-heading"><h2 id="audiobook-related-title">More in Audiobooks</h2><span class="audiobook-related-library" id="audiobook-related-library">Library #{}</span></div>
-  <div class="audiobook-related-grid" id="audiobook-related-grid">{}</div>
-</section>"#,
-                    library, others
-                )
-            }
-        })
-        .unwrap_or_default();
-    let first_track = tracks
-        .first()
-        .and_then(|track| track["url"].as_str())
-        .unwrap_or_default();
-    let chapters_label = chapters.len().to_string();
-    let duration_label = clock_duration(duration);
-
-    format!(
-        r#"<article class="audiobook-detail" id="audiobook-detail" data-audiobook-player data-item-id="{item_id}" data-title="{book_title}" data-author="{author_name}" data-duration="{duration}" data-start="{saved_seconds}" data-tracks="{tracks}" data-chapters="{chapters}">
-  <div class="audiobook-glow" id="audiobook-glow" aria-hidden="true"></div>
-  <div class="audiobook-stage" id="audiobook-stage">
-    <section class="audiobook-player-shell" id="audiobook-player-shell" aria-label="Audiobook player">
-      <div class="audiobook-player-card" id="audiobook-player-card">
-        <div class="audiobook-player-top" id="audiobook-player-top">
-          <div class="audiobook-player-cover" id="audiobook-player-cover">
-            {cover}
-            <div class="audiobook-cover-badge" id="audiobook-cover-badge">
-              <span class="audiobook-eq" id="audiobook-eq" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span class="audiobook-chapter-badge-label tabular-nums" id="audiobook-chapter-badge">Ch. {active_number} of {chapter_total}</span>
-            </div>
-            <button type="button" class="audiobook-toggle-button audiobook-cover-play" id="audiobook-cover-play" title="Play or pause" aria-label="Play or pause">{play_icon}</button>
-          </div>
-          <div class="audiobook-player-heading" id="audiobook-player-heading">
-            <div class="audiobook-player-position" id="audiobook-player-position">Chapter {active_number}</div>
-            <h3 class="audiobook-current-title" id="audiobook-current-title">{initial_title}</h3>
-            {narrator_line}
-          </div>
-        </div>
-        <div class="audiobook-player-controls" id="audiobook-player-controls">
-          <input class="audiobook-seek" id="audiobook-seek" type="range" min="0" max="{duration}" value="0" step="0.1" aria-label="Seek through audiobook">
-          <div class="audiobook-times" id="audiobook-times"><span class="audiobook-current-time tabular-nums" id="audiobook-current-time">0:00</span><span class="audiobook-remaining-time tabular-nums" id="audiobook-remaining-time">-{duration_label}</span><span class="audiobook-total-time tabular-nums" id="audiobook-total-time">{duration_label}</span></div>
-          <div class="audiobook-transport" id="audiobook-transport">
-            <button type="button" class="audiobook-previous-chapter" id="audiobook-previous-chapter" title="Previous chapter" aria-label="Previous chapter">{prev_icon}</button>
-            <button type="button" class="audiobook-skip-back" id="audiobook-skip-back" title="Back 15 seconds" aria-label="Back 15 seconds">{back_icon}<span>15s</span></button>
-            <button type="button" class="audiobook-toggle-button audiobook-transport-play" id="audiobook-transport-play" title="Play or pause" aria-label="Play or pause">{play_icon}</button>
-            <button type="button" class="audiobook-skip-forward" id="audiobook-skip-forward" title="Forward 30 seconds" aria-label="Forward 30 seconds"><span>30s</span>{forward_icon}</button>
-            <button type="button" class="audiobook-next-chapter" id="audiobook-next-chapter" title="Next chapter" aria-label="Next chapter">{next_icon}</button>
-          </div>
-          <div class="audiobook-player-options" id="audiobook-player-options">
-            <select class="audiobook-speed audiobook-chip-button" id="audiobook-speed" aria-label="Playback speed"><option value="0.5">0.50×</option><option value="0.75">0.75×</option><option value="1" selected>1.00×</option><option value="1.1">1.10×</option><option value="1.25">1.25×</option><option value="1.5">1.50×</option><option value="1.75">1.75×</option><option value="2">2.00×</option><option value="2.5">2.50×</option><option value="3">3.00×</option></select>
-            <button type="button" class="audiobook-bookmark-button" id="audiobook-bookmark-button" title="Add bookmark at current timestamp">{bookmark_icon}<span>Bookmark</span></button>
-            <div class="audiobook-volume-group" id="audiobook-volume-group">
-              <button type="button" class="audiobook-mute" id="audiobook-mute" aria-label="Mute or unmute">{volume_icon}</button>
-              <input class="audiobook-volume" id="audiobook-volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume">
-            </div>
-            <label class="audiobook-chapter-control sr-only" id="audiobook-chapter-control">Chapter <select class="audiobook-chapter-select" id="audiobook-chapter-select" aria-label="Select chapter">{chapter_options}</select></label>
-          </div>
-          <p class="audiobook-status" id="audiobook-status" role="status" aria-live="polite"></p>
-        </div>
-      </div>
-    </section>
-    <div class="audiobook-side" id="audiobook-side">
-      <section class="audiobook-info" id="audiobook-info" aria-label="Audiobook details">
-        <div class="audiobook-chips" id="audiobook-chips">
-          {matched_markup}
-          <span class="audiobook-chip" id="audiobook-format-chip">{format_label}</span>
-          <span class="audiobook-chip audiobook-chip-muted" id="audiobook-id-chip">ID: {item_id}</span>
-          <span class="audiobook-progress-pill tabular-nums" id="audiobook-progress-pill">{progress_label}</span>
-        </div>
-        <h2 class="audiobook-title" id="audiobook-title">{book_title}</h2>
-        {subtitle_markup}
-        <div class="audiobook-byline" id="audiobook-byline">{byline}</div>
-        {genre_markup}
-        <div class="audiobook-synopsis" id="audiobook-synopsis">
-          <div class="audiobook-description" id="audiobook-description" data-expandable>{description}</div>
-        </div>
-        <div class="audiobook-actions" id="audiobook-actions">
-          <button type="button" class="audiobook-action" id="audiobook-mark-finished" aria-pressed="{watched_attr}"><span class="audiobook-action-icon is-emerald" aria-hidden="true">✓</span><span id="audiobook-label-finished">{finished_label}</span></button>
-          <button type="button" class="audiobook-action" id="audiobook-favorite" aria-pressed="false"><span class="audiobook-action-icon is-rose" aria-hidden="true">♥</span><span id="audiobook-label-favorite">Favorite</span></button>
-          <button type="button" class="audiobook-action" id="audiobook-fix-match" data-book-match><span class="audiobook-action-icon is-blue" aria-hidden="true">{search_icon}</span><span>Fix match</span></button>
-          <button type="button" class="audiobook-action" id="audiobook-set-cover" data-set-cover><span class="audiobook-action-icon is-blue" aria-hidden="true">{image_icon}</span><span>Set cover image</span></button>
-          <button type="button" class="audiobook-action" id="audiobook-file-info" data-media-info data-info-url="{info_url}" aria-label="File information" title="File information"><span class="audiobook-action-icon is-sky" aria-hidden="true">{info_icon}</span><span>Audio &amp; file info</span></button>
-        </div>
-      </section>
-      <section class="audiobook-tabs" id="audiobook-tabs" aria-label="Audiobook sections">
-        <div class="audiobook-tabbar" id="audiobook-tabbar">
-          <div class="audiobook-tablist" id="audiobook-tablist" role="tablist" aria-label="Audiobook sections">
-            <button type="button" id="tab-btn-chapters" role="tab" aria-selected="true" aria-controls="panel-chapters" data-audiobook-tab="chapters" class="audiobook-tab is-active">Chapters <span class="audiobook-tab-count" id="chapter-count-pill">{chapter_total}</span></button>
-            <button type="button" id="tab-btn-bookmarks" role="tab" aria-selected="false" aria-controls="panel-bookmarks" data-audiobook-tab="bookmarks" class="audiobook-tab">Bookmarks <span class="audiobook-tab-count audiobook-tab-count-quiet" id="bookmark-count-pill">0</span></button>
-            <button type="button" id="tab-btn-specs" role="tab" aria-selected="false" aria-controls="panel-specs" data-audiobook-tab="specs" class="audiobook-tab">Tracks &amp; Facts</button>
-          </div>
-          <div class="audiobook-chapter-filter" id="chapter-filter-box">
-            <input id="chapter-filter-input" type="search" placeholder="Filter chapters…" aria-label="Filter chapters">
-          </div>
-        </div>
-        <div id="panel-chapters" role="tabpanel" aria-labelledby="tab-btn-chapters" class="audiobook-panel audiobook-chapter-list">
-          {chapter_rows}
-          <div class="audiobook-empty audiobook-filter-empty" id="audiobook-filter-empty" hidden>No chapters match that filter.</div>
-        </div>
-        <div id="panel-bookmarks" role="tabpanel" aria-labelledby="tab-btn-bookmarks" class="audiobook-panel" hidden>
-          <div id="audiobook-bookmark-list"><div class="audiobook-empty" id="audiobook-bookmark-empty">No bookmarks yet. Click "Bookmark" in the player to save a timestamp.</div></div>
-        </div>
-        <div id="panel-specs" role="tabpanel" aria-labelledby="tab-btn-specs" class="audiobook-panel audiobook-facts-panel" hidden>
-          <dl class="audiobook-facts" id="audiobook-facts">{fact_tiles}</dl>
-          <div class="audiobook-source-track" id="audiobook-source-track"><div class="audiobook-fact-label" id="audiobook-source-track-label">Source Track</div><div class="audiobook-source-row" id="audiobook-source-row"><span class="audiobook-source-path" id="audiobook-source-path">{source_track}</span><span class="audiobook-source-duration tabular-nums" id="audiobook-source-duration">{duration_label}</span></div></div>
-          <div class="audiobook-tracks" id="audiobook-tracks"><div class="audiobook-fact-label" id="audiobook-tracks-label">Tracks · {track_count}</div><ul id="audiobook-track-list">{track_items}</ul></div>
-        </div>
-      </section>
-      {related_markup}
-    </div>
-  </div>
-  <audio class="audiobook-audio" id="audiobook-audio" preload="metadata" src="{first_track}">Your browser does not support HTML audio.</audio>
-</article>"#,
-        book_title = html(&item.title),
-        subtitle_markup = subtitle_markup,
-        author_name = html(&item.author),
-        duration = duration,
-        saved_seconds = saved_seconds,
-        tracks = html(&track_json),
-        chapters = html(&chapter_json),
-        cover = cover,
-        active_number = active_number,
-        chapter_total = chapters_label,
-        play_icon = play_icon(),
-        prev_icon = prev_icon(),
-        back_icon = back_icon(),
-        forward_icon = forward_icon(),
-        next_icon = next_icon(),
-        bookmark_icon = bookmark_icon(),
-        volume_icon = volume_icon(),
-        initial_title = html(active_title),
-        narrator_line = narrator_line,
-        duration_label = html(&duration_label),
-        matched_markup = matched_markup,
-        format_label = html(&format_label),
-        item_id = html(&item_short_id),
-        progress_label = html(&progress_label),
-        byline = byline,
-        genre_markup = genre_markup,
-        description = description,
-        watched_attr = if watched { "true" } else { "false" },
-        finished_label = if watched { "Finished ✓" } else { "Mark finished" },
-        search_icon = search_icon(),
-        image_icon = image_icon(),
-        info_url = html(&web_info_url(&item.id)),
-        info_icon = crate::harbinger::info_button_icon(16),
-        chapter_rows = chapter_rows,
-        fact_tiles = fact_tiles,
-        source_track = html(&source_track),
-        track_count = track_count,
-        track_items = track_items,
-        related_markup = related_markup,
-        first_track = html(first_track),
-    )
-}
-
-fn play_icon() -> &'static str {
-    r#"<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>"#
-}
-
-fn prev_icon() -> &'static str {
-    r#"<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"></path></svg>"#
-}
-
-fn next_icon() -> &'static str {
-    r#"<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"></path></svg>"#
-}
-
-fn back_icon() -> &'static str {
-    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.066 11.2a1 1 0 000 1.6l5.334 4A1 1 0 0019 16V8a1 1 0 00-1.6-.8l-5.333 4zM4.066 11.2a1 1 0 000 1.6l5.334 4A1 1 0 0011 16V8a1 1 0 00-1.6-.8l-5.334 4z"></path></svg>"#
-}
-
-fn forward_icon() -> &'static str {
-    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.933 12.8a1 1 0 000-1.6L6.6 7.2A1 1 0 005 8v8a1 1 0 001.6.8l5.333-4zM19.933 12.8a1 1 0 000-1.6l-5.333-4A1 1 0 0013 8v8a1 1 0 001.6.8l5.333-4z"></path></svg>"#
-}
-
-fn bookmark_icon() -> &'static str {
-    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-3.5L5 21V5z"></path></svg>"#
-}
-
-fn volume_icon() -> &'static str {
-    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 010 7.07"></path><path d="M19.07 4.93a10 10 0 010 14.14"></path></svg>"#
-}
-
-fn search_icon() -> &'static str {
-    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>"#
-}
-
-fn image_icon() -> &'static str {
-    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>"#
-}
-
 fn clock_duration(seconds: f64) -> String {
     crate::harbinger::format_clock_seconds(seconds.max(0.0).round() as u64)
 }
@@ -15921,6 +14360,550 @@ pub(crate) async fn api_web_library(
         offset,
         timeline,
     )
+}
+
+/// `GET /api/web/photo?id=<mid>` — photo viewer data for web/views/photo.js:
+/// the card identity, EXIF rows, header chips, GPS position, the original
+/// photo URL, and prev/next links following the library's active sort order.
+/// An id that is not an image item (watch page, reader, audiobook detail)
+/// answers 404 so the client router falls back to those views; a missing
+/// file answers 404 the same way the photo artwork route does.
+pub(crate) async fn api_web_photo(
+    State(s): State<AppState>,
+    Query(query): Query<WebPath>,
+) -> Response {
+    let Some(id) = query.id.as_deref().filter(|id| !id.is_empty()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some((library_index, _folder_index, root, media)) = media_for_item_id(&s, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(library) = s
+        .config
+        .lock()
+        .ok()
+        .and_then(|config| config.libraries.get(library_index).cloned())
+        .filter(|library| library.enabled)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Only image items have a photo view: a video in an `images` library is
+    // a watch page, and books/audiobooks/movies have their own views.
+    if !crate::harbinger::images::is_image_library(&library.kind)
+        || !crate::harbinger::images::is_image_item(&media.path)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // The file may have disappeared since indexing; the viewer reports the
+    // same missing state as the photo artwork route (a broken <img> with no
+    // explanation is not a view).
+    if !tokio::fs::metadata(&media.path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    // The EXIF summary, chips, and map mirror the viewer's facts: labels and
+    // values are built here (one implementation) and rendered as data.
+    let info = s
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| crate::harbinger::images::image_info_read(&db, &media));
+    let exif = info.as_ref().map(|info| &info.exif);
+    let exif_str = |key: &str| -> Option<String> {
+        exif.and_then(|exif| exif.get(key)).and_then(serde_json::Value::as_str).map(str::to_owned)
+    };
+    let exif_num = |key: &str| -> Option<f64> {
+        exif.and_then(|exif| exif.get(key)).and_then(serde_json::Value::as_f64)
+    };
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    if let Some(info) = info.as_ref() {
+        if info.taken_at > 0 {
+            if let Some(date) = chrono::DateTime::from_timestamp(info.taken_at, 0) {
+                rows.push(("Taken", date.format("%Y-%m-%d %H:%M").to_string()));
+            }
+        }
+    }
+    if let Some(value) = exif_str("camera") {
+        rows.push(("Camera", value));
+    }
+    if let Some(value) = exif_str("lens") {
+        rows.push(("Lens", value));
+    }
+    if let Some(value) = exif_num("aperture") {
+        rows.push(("Aperture", format!("f/{value:.1}")));
+    }
+    if let Some(value) = exif_num("shutterSeconds") {
+        let label = photo_exif_label(value, "s", true);
+        if !label.is_empty() {
+            rows.push(("Shutter", label));
+        }
+    }
+    if let Some(value) = exif_num("iso") {
+        if value > 0.0 {
+            rows.push(("ISO", format!("{}", value.round())));
+        }
+    }
+    if let Some(value) = exif_num("focalLengthMm") {
+        rows.push(("Focal length", photo_exif_label(value, "mm", false)));
+    }
+    // The indexer stores the GPS position and altitude; the panel shows the
+    // position on the embedded map but carries the numeric facts as rows too.
+    if let (Some(latitude), Some(longitude)) = (exif_num("latitude"), exif_num("longitude")) {
+        if latitude.abs() <= 90.0 && longitude.abs() <= 180.0 {
+            rows.push(("Position", photo_exif_coordinates(latitude, longitude)));
+            if let Some(altitude) = exif_num("altitudeMeters") {
+                rows.push(("Altitude", photo_altitude_label(altitude)));
+            }
+        }
+    }
+    if let Some(info) = info.as_ref() {
+        if info.width > 0 && info.height > 0 {
+            rows.push(("Dimensions", format!("{} × {}", info.width, info.height)));
+        }
+    }
+    rows.push(("File size", format_file_size(media.size)));
+    if !media.container.is_empty() {
+        rows.push(("Format", media.container.to_ascii_uppercase()));
+    }
+
+    let exif_rows: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(label, value)| {
+            serde_json::json!({
+                "id": format!("photo-exif-{}", slugify_label(label)),
+                "label": label,
+                "value": value,
+            })
+        })
+        .collect();
+
+    // Header chips: the at-most-three summary facts, then the ID chip that
+    // ties the item to its id-keyed storage (the movie watch page's
+    // convention). Both are built here so the renderer is pure markup.
+    let mut chips: Vec<serde_json::Value> = rows
+        .iter()
+        .filter(|(label, _)| matches!(*label, "Taken" | "Dimensions" | "File size"))
+        .take(3)
+        .map(|(label, value)| {
+            serde_json::json!({
+                "id": format!("photo-chip-{}", slugify_label(label)),
+                "text": value,
+            })
+        })
+        .collect();
+    chips.push(serde_json::json!({
+        "id": "photo-id-chip",
+        "text": format!("ID: {}", crate::media_store::short_id(&media.id)),
+    }));
+
+    // Embedded map when the photo's EXIF carries a GPS position.
+    let map = match (exif_num("latitude"), exif_num("longitude")) {
+        (Some(latitude), Some(longitude))
+            if latitude.abs() <= 90.0 && longitude.abs() <= 180.0 =>
+        {
+            Some(serde_json::json!({ "latitude": latitude, "longitude": longitude }))
+        }
+        _ => None,
+    };
+
+    // Prev/next follow the grid's active sort order — the same items the
+    // neighboring cards show (DRY with the grid through
+    // sorted_image_library_media). The library is the URL's when it names a
+    // valid one, otherwise the item's own.
+    let sort_mode = crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref());
+    let neighbors_library = query
+        .library
+        .and_then(|index| {
+            s.config
+                .lock()
+                .ok()
+                .and_then(|config| config.libraries.get(index).cloned())
+        })
+        .or_else(|| media_library(&s, &media).map(|(_, library)| library));
+    let (prev_href, next_href) = match neighbors_library {
+        Some(library) => {
+            let media_index = media_snapshot(&s);
+            photo_view_neighbors(&s, &library, &media_index, sort_mode, &media.id)
+        }
+        None => (None, None),
+    };
+
+    let title = media
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| media.title.clone());
+    Json(serde_json::json!({
+        "item": media_card_json(&s, &media, &library, None, info.as_ref(), &root, library_index, false),
+        "library": { "id": library_index, "name": library.name, "kind": library.kind },
+        "photo": {
+            "title": title,
+            "photoUrl": item_artwork_url(&media.id, "photo"),
+            "infoUrl": web_info_url(&media.id),
+            "exif": exif_rows,
+            "chips": chips,
+            "map": map,
+        },
+        "navigation": { "prev": prev_href, "next": next_href },
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AudiobookBookmarkRequest {
+    /// The audiobook item's 7-char MID (a full stable id still resolves).
+    id: String,
+    /// Bookmark timestamp in seconds.
+    time: f64,
+    /// Bookmark label (the chapter or track title at the timestamp).
+    title: String,
+}
+
+/// `GET /api/web/audiobook` — audiobook detail/player data for
+/// web/views/audiobook.js: the card identity (the shared serializer), the
+/// metadata the detail view shows, tracks addressed by id + track index,
+/// chapters, saved progress, the persisted bookmarks, the cover, the
+/// cross-reference links (the card's `related`), and the library's other
+/// items ("More in Audiobooks").
+///
+/// The item resolves by its 7-char MID (`?id=`) or by a legacy
+/// `?library=&path=` link (@rules.harbinger.media_artwork_ids: new links stay
+/// id-only). A cold catalog answers the grid's preparing payload — the
+/// client shows the note and retries — instead of blocking on a cold build
+/// (@rules.harbinger.interactive_priority).
+pub(crate) async fn api_web_audiobook(
+    State(s): State<AppState>,
+    Query(query): Query<WebPath>,
+) -> Response {
+    let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(&s).await
+    else {
+        return Json(serde_json::json!({ "preparing": true })).into_response();
+    };
+    // Strictly MID-only: an item is addressed by its id. No legacy
+    // `library`+`path` resolution — Harbinger is in alpha.
+    let resolved: Option<(crate::audiobookshelf::catalog::Item, usize)> =
+        query.id.as_deref().filter(|id| !id.is_empty()).and_then(|id| {
+            catalog.find_item(id).and_then(|item| {
+                catalog
+                    .item_library(item)
+                    .map(|library| (item.clone(), library.source_index))
+            })
+        });
+    let Some((mut item, library_index)) = resolved else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(library) = s
+        .config
+        .lock()
+        .ok()
+        .and_then(|config| config.libraries.get(library_index).cloned())
+        .filter(|library| library.enabled)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !is_audiobook_library(&library.kind) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // Opening an item page re-reads its stored metadata.json so edits show
+    // up immediately, without a catalog rebuild or restart (the retired
+    // server page did the same).
+    crate::audiobookshelf::catalog::refresh_item_metadata(&s, library_index, &mut item);
+
+    let book = &item.metadata;
+    let chapters = item.chapters();
+    let chapter_end = chapters.last().map(|chapter| chapter.end).unwrap_or_default();
+    let duration = item.duration.max(chapter_end).max(0.0);
+    let saved_progress = audiobook_saved_progress(&s, &item.id);
+    let (saved_position, saved_duration, watched) = saved_progress;
+    let saved_seconds = if watched {
+        duration
+    } else {
+        let reported = if saved_duration.unwrap_or_default() > 0 {
+            saved_position as f64 / saved_duration.unwrap() as f64 * duration
+        } else {
+            saved_position as f64 / 1000.0
+        };
+        reported.clamp(0.0, duration)
+    };
+    let total_size = item.audio_files.iter().map(|file| file.size).sum::<u64>();
+    // Tracks are addressed by the audiobook's 7-char item id and the track
+    // index, never by a filesystem path
+    // (@rules.harbinger.media_artwork_ids).
+    let tracks: Vec<serde_json::Value> = item
+        .audio_files
+        .iter()
+        .map(|file| {
+            let estimated_duration = if file.duration > 0.0 {
+                file.duration
+            } else if total_size > 0 {
+                duration * file.size as f64 / total_size as f64
+            } else if !item.audio_files.is_empty() {
+                duration / item.audio_files.len() as f64
+            } else {
+                0.0
+            };
+            let mut meta = vec![clock_duration(file.duration)];
+            if file.size > 0 {
+                meta.push(format_file_size(file.size));
+            }
+            serde_json::json!({
+                "index": file.index,
+                "title": file.title,
+                "name": std::path::Path::new(&file.rel_path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&file.title),
+                "duration": estimated_duration,
+                "meta": meta.join(" · "),
+                "url": web_stream_url_for_track(&item.id, file.index),
+            })
+        })
+        .collect();
+    let chapters_json: Vec<serde_json::Value> = chapters
+        .iter()
+        .map(|chapter| {
+            serde_json::json!({
+                "id": chapter.id,
+                "title": chapter.title,
+                "start": chapter.start,
+                "end": chapter.end,
+            })
+        })
+        .collect();
+
+    // The facts panel: the same selection and ordering the detail page used,
+    // capped at six tiles. Labels and values are formatted here (one
+    // implementation) and rendered as data.
+    let published = if book.published_year.is_empty() {
+        book.published_date.as_str()
+    } else {
+        book.published_year.as_str()
+    };
+    let mut facts: Vec<serde_json::Value> = Vec::new();
+    if !book.publisher.is_empty() {
+        facts.push(serde_json::json!({ "label": "Publisher", "value": book.publisher }));
+    }
+    if !published.is_empty() {
+        facts.push(serde_json::json!({ "label": "Release Year", "value": published }));
+    }
+    if !book.language.is_empty() {
+        facts.push(serde_json::json!({ "label": "Language", "value": book.language }));
+    }
+    let identifier = if !book.asin.is_empty() {
+        Some(book.asin.as_str())
+    } else if !book.isbn.is_empty() {
+        Some(book.isbn.as_str())
+    } else {
+        None
+    };
+    if let Some(identifier) = identifier {
+        facts.push(serde_json::json!({ "label": "ASIN / ISBN", "value": identifier }));
+    }
+    let format_label = item
+        .audio_files
+        .first()
+        .map(|file| {
+            std::path::Path::new(&file.rel_path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(|extension| extension.to_ascii_uppercase())
+                .unwrap_or_else(|| "AUDIO".to_owned())
+        })
+        .unwrap_or_else(|| "AUDIO".to_owned());
+    let bitrate_label = if duration > 0.0 && item.size > 0 {
+        format!(
+            "{} · {} kbps",
+            format_label,
+            ((item.size as f64 * 8.0) / duration / 1000.0).round() as i64
+        )
+    } else {
+        format_label.clone()
+    };
+    facts.push(serde_json::json!({ "label": "Format & Bitrate", "value": bitrate_label }));
+    if item.size > 0 {
+        facts.push(serde_json::json!({ "label": "File Size", "value": format_file_size(item.size) }));
+    }
+    facts.truncate(6);
+
+    // The matched badge: provider, matched title, and the manual/automatic
+    // and cover-kept facts, as the detail page's details element showed them.
+    let match_info = book
+        .match_provider
+        .as_deref()
+        .filter(|provider| !provider.trim().is_empty())
+        .map(|provider| {
+            let provider_name = crate::audiobookshelf::providers::Provider::from_key(provider)
+                .map(|provider| provider.display_name())
+                .unwrap_or(provider);
+            serde_json::json!({
+                "providerName": provider_name,
+                "matchedTitle": book.title.as_deref().unwrap_or(&item.title),
+                "mode": if book.match_manual { "Manual match" } else { "Automatic match" },
+                "cover": if book.cover_kept { "Kept current cover" } else { "Replaced with matched cover" },
+                "providerId": book.match_provider_id.as_deref().filter(|id| !id.trim().is_empty()),
+            })
+        });
+
+    // Genre/tag chips: deduplicated, capped at six, in order.
+    let mut genre_tags: Vec<String> = Vec::new();
+    for genre in book.genres.iter().chain(book.tags.iter()) {
+        let genre = genre.trim();
+        if genre.is_empty() || genre_tags.iter().any(|existing| existing == genre) {
+            continue;
+        }
+        if genre_tags.len() >= 6 {
+            break;
+        }
+        genre_tags.push(genre.to_owned());
+    }
+
+    let description_source = if item.description.trim().is_empty() {
+        "No book description is available in metadata.json."
+    } else {
+        &item.description
+    };
+    // The rich description is one of the documented HTML fields; it is
+    // sanitized server-side.
+    let description = description_html(description_source);
+
+    // "More in Audiobooks": the library's other items, as the detail page's
+    // related section showed them.
+    let more_in_library: Vec<serde_json::Value> = catalog
+        .libraries
+        .iter()
+        .find(|candidate| candidate.id == item.library_id || candidate.source_index == library_index)
+        .map(|catalog_library| {
+            catalog_library
+                .items
+                .iter()
+                .filter(|other| other.id != item.id)
+                .take(3)
+                .map(|other| {
+                    let other_id = crate::media_store::short_id(&other.id);
+                    serde_json::json!({
+                        "key": other_id,
+                        "title": other.title,
+                        "author": other.author,
+                        "cover": item_artwork_url_with_version(&other.id, "cover", other.cover_version),
+                        "durationLabel": clock_duration(other.duration),
+                        "href": format!("/?id={}", url_encode(&other_id)),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // The bookmarks persisted for this item — the same storage the ABS
+    // surface reads and writes (@rules.dry).
+    let bookmarks: Vec<serde_json::Value> =
+        crate::audiobookshelf::api::read_bookmarks(&s, USER_ID, Some(&item.id))
+            .iter()
+            .map(crate::audiobookshelf::api::bookmark_json)
+            .collect();
+
+    let folder_index = library
+        .folders
+        .iter()
+        .position(|folder| item.path.starts_with(folder))
+        .unwrap_or(0);
+    let relative = std::path::PathBuf::from(&item.rel_path);
+    Json(serde_json::json!({
+        "item": audiobook_card_json(&s, &item, &relative, library_index, (folder_index > 0).then_some(folder_index), saved_progress),
+        "library": { "id": library_index, "name": library.name, "kind": library.kind },
+        "audiobook": {
+            "title": item.title,
+            "subtitle": (!book.subtitle.trim().is_empty()).then(|| book.subtitle.trim().to_owned()),
+            "author": if item.author.is_empty() {
+                (!book.authors.is_empty()).then(|| book.authors.join(", "))
+            } else {
+                Some(item.author.clone())
+            },
+            "narrators": book.narrators,
+            "series": book.series.first().cloned(),
+            "genres": genre_tags,
+            "descriptionHtml": description,
+            "published": (!published.is_empty()).then(|| published.to_owned()),
+            "match": match_info,
+            "duration": duration,
+            "position": saved_seconds,
+            "watched": watched,
+            "tracks": tracks,
+            "chapters": chapters_json,
+            "cover": item.cover_path.as_ref().map(|_| item_cover_full_url_with_version(&item.id, item.cover_version)),
+            "facts": facts,
+            "format": format_label,
+            "sourceTrack": item.audio_files.first().map(|file| file.rel_path.clone()).unwrap_or_default(),
+            "trackCount": item.audio_files.len(),
+            "bookmarks": bookmarks,
+            "infoUrl": web_info_url(&item.id),
+        },
+        "moreInLibrary": more_in_library,
+    }))
+    .into_response()
+}
+
+/// `POST /api/web/audiobook-bookmark` — save a bookmark at one timestamp of
+/// an audiobook. Shares the ABS surface's bookmark storage through the same
+/// upsert operation (@rules.dry); the web surface's per-item state uses the
+/// same user the progress endpoints use.
+pub(crate) async fn api_web_audiobook_bookmark_save(
+    State(s): State<AppState>,
+    Json(request): Json<AudiobookBookmarkRequest>,
+) -> Response {
+    let title = request.title.trim();
+    if !request.time.is_finite() || title.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(&s).await;
+    // The id may be the 7-char nav id; storage is keyed by the catalog's full
+    // item id, which is what the detail view reads back (@rules.dry).
+    let item_id = match catalog.find_item(&request.id) {
+        Some(item) => item.id.clone(),
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    match crate::audiobookshelf::api::upsert_bookmark_record(
+        &s,
+        USER_ID,
+        &item_id,
+        request.time,
+        title,
+    ) {
+        Some(bookmark) => {
+            Json(crate::audiobookshelf::api::bookmark_json(&bookmark)).into_response()
+        }
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// `POST /api/web/audiobook-bookmark/delete` — remove the bookmark at one
+/// timestamp. Shares the ABS surface's bookmark storage (@rules.dry).
+pub(crate) async fn api_web_audiobook_bookmark_delete(
+    State(s): State<AppState>,
+    Json(request): Json<AudiobookBookmarkRequest>,
+) -> Response {
+    if !request.time.is_finite() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(&s).await;
+    let item_id = match catalog.find_item(&request.id) {
+        Some(item) => item.id.clone(),
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if crate::audiobookshelf::api::read_bookmark(&s, USER_ID, &item_id, request.time).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match crate::audiobookshelf::api::delete_bookmark_record(
+        &s,
+        USER_ID,
+        &item_id,
+        request.time,
+    ) {
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Some(_) => StatusCode::NO_CONTENT.into_response(),
+    }
 }
 
 /// Shared JSON shape for every kind of /api/web/library grid answer.

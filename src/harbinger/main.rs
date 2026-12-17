@@ -18,21 +18,20 @@ pub(crate) mod subtitle_provider;
 pub(crate) mod update;
 
 pub(crate) use api::{
-    admin_password_valid, app_shell_script, app_shell_style, audiobook_item_cover,
-    audiobook_item_matches, book_cover_dialog_markup, clean_relative_path, description_html,
-    episode_artwork_url, fix_match_dialog_markup, global_topbar_markup, image_response,
-    is_hidden_path, item_artwork_url_with_version, library_page_bounds, media_card_action_script,
-    media_cover_url, media_progress_markup, settings_error, sidebar_nav_for, spa_navigation_script,
-    stream_for_id, web_auth_gate, web_title_sort_key, with_full_query,
+    admin_password_valid, audiobook_item_cover, audiobook_item_matches, clean_relative_path,
+    description_html, episode_artwork_url, image_response, is_hidden_path,
+    item_artwork_url_with_version, library_page_bounds, media_cover_url, media_progress_markup,
+    settings_error, stream_for_id, web_auth_gate, web_title_sort_key, with_full_query,
 };
 #[cfg(test)]
 pub(crate) use api::{
     contains_hidden_component, folder_card_json, folder_card_with_badge, item_artwork_url,
     item_cover_full_url, item_cover_full_url_with_version, manual_search_author, media_card,
-    ordered_continue_paths, render_metadata_info_panel, render_season_description_panel,
-    render_toml_details, render_tv_show_metadata_details, schedule_tv_show_recovery,
-    show_page_rematch_attempts, show_page_rematch_in_flight, sidebar_nav_with_library_links,
-    sidebar_nav_with_settings, unwatched_episode_count, SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
+    media_card_action_script, ordered_continue_paths, render_metadata_info_panel,
+    render_season_description_panel, render_toml_details, render_tv_show_metadata_details,
+    schedule_tv_show_recovery, show_page_rematch_attempts, show_page_rematch_in_flight,
+    sidebar_nav_with_library_links, sidebar_nav_with_settings, unwatched_episode_count,
+    SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
 };
 
 pub(crate) use crate::plex::api::{
@@ -913,9 +912,22 @@ const MAX_LOG_LINES: usize = 1000;
 /// a slow startup is still available after the live buffer has rolled over.
 const MAX_LOG_HISTORY_LINES: usize = 20_000;
 const MAX_LOG_LINE_BYTES: usize = 4096;
+/// The ring dies with the process, so lines before a crash or a restart would
+/// be lost. A log file beside the config keeps the retained history alive
+/// across restarts; startup seeds the ring from it, so a log query right
+/// after a crash still shows what killed the previous process. The cap bounds
+/// the file: past it the oldest lines are dropped, keeping the retained tail.
+const DEFAULT_LOG_FILE_CAP: u64 = 8 * 1024 * 1024;
 static LOG_BUFFER: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static LOG_HISTORY: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+static LOG_FILE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Bytes currently in the file, tracked in-process so rotation needs no stat.
+static LOG_FILE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Write failures since init; file persistence is disabled after the first.
+static LOG_FILE_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
+static LOG_FILE_CAP: AtomicU64 = AtomicU64::new(DEFAULT_LOG_FILE_CAP);
 static HTTP_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static LOG_BROADCAST: OnceLock<tokio::sync::broadcast::Sender<LogEvent>> = OnceLock::new();
 
@@ -1021,24 +1033,199 @@ pub(crate) fn push_log_line(line: String) {
         .chars()
         .take(MAX_LOG_LINE_BYTES)
         .collect::<String>();
-    let mut logs = LOG_BUFFER
-        .get_or_init(|| Mutex::new(VecDeque::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if logs.len() == MAX_LOG_LINES {
-        logs.pop_front();
+    {
+        let mut logs = LOG_BUFFER
+            .get_or_init(|| Mutex::new(VecDeque::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if logs.len() == MAX_LOG_LINES {
+            logs.pop_front();
+        }
+        logs.push_back(line.clone());
     }
-    logs.push_back(line.clone());
-    let mut history = LOG_HISTORY
-        .get_or_init(|| Mutex::new(VecDeque::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if history.len() == MAX_LOG_HISTORY_LINES {
-        history.pop_front();
+    {
+        let mut history = LOG_HISTORY
+            .get_or_init(|| Mutex::new(VecDeque::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if history.len() == MAX_LOG_HISTORY_LINES {
+            history.pop_front();
+        }
+        history.push_back(line.clone());
     }
-    history.push_back(line.clone());
     let sequence = LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
-    let _ = log_broadcast().send(LogEvent::Entry(sequence, line));
+    let _ = log_broadcast().send(LogEvent::Entry(sequence, line.clone()));
+    // No ring lock is held here: a failed append warns through tracing, and
+    // the nested line re-enters this function.
+    append_log_file(&line);
+}
+
+/// The log file path for a config path: beside config.toml.
+pub(crate) fn log_file_path_for(config_path: &std::path::Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("harbinger.log")
+}
+
+/// Start persisting log lines at `path` and seed the retained history from
+/// the file's tail, so a restart — or a crash followed by one — still answers
+/// log queries with what the previous process recorded. A failure disables
+/// file persistence; logging itself must never wedge the server.
+pub(crate) fn init_log_file(path: PathBuf) {
+    let seeded = read_log_tail(&path, MAX_LOG_HISTORY_LINES);
+    if !seeded.is_empty() {
+        seed_log_history(seeded);
+    }
+    match std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)
+    {
+        Ok(file) => {
+            let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            LOG_FILE_BYTES.store(bytes, Ordering::Relaxed);
+            if let Ok(mut slot) = LOG_FILE.lock() {
+                *slot = Some(file);
+            }
+            if let Ok(mut slot) = LOG_FILE_PATH.lock() {
+                *slot = Some(path);
+            }
+        }
+        Err(error) => {
+            LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "log file unavailable; keeping logs in memory only"
+            );
+        }
+    }
+}
+
+/// The last `limit` lines of a log file, oldest first. A missing or unreadable
+/// file is an empty tail.
+fn read_log_tail(path: &std::path::Path, limit: usize) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(limit);
+    lines[start..].iter().map(|line| (*line).to_owned()).collect()
+}
+
+/// Seed the retained history without broadcasting or re-appending: these
+/// lines already live in the file.
+fn seed_log_history(lines: Vec<String>) {
+    let history = LOG_HISTORY.get_or_init(|| Mutex::new(VecDeque::new()));
+    let Ok(mut history) = history.lock() else {
+        return;
+    };
+    for line in lines {
+        if history.len() == MAX_LOG_HISTORY_LINES {
+            history.pop_front();
+        }
+        history.push_back(line);
+    }
+}
+
+fn append_log_file(line: &str) {
+    let failed = {
+        let mut slot = match LOG_FILE.lock() {
+            Ok(slot) => slot,
+            Err(_) => return,
+        };
+        let Some(file) = slot.as_mut() else {
+            return;
+        };
+        let payload = format!("{line}\n");
+        match file.write_all(payload.as_bytes()) {
+            Ok(()) => {
+                let total = LOG_FILE_BYTES.fetch_add(payload.len() as u64, Ordering::Relaxed)
+                    + payload.len() as u64;
+                if total >= LOG_FILE_CAP.load(Ordering::Relaxed) {
+                    rotate_log_file();
+                }
+                false
+            }
+            Err(_) => {
+                // One failure is enough: keep logging in memory, report the
+                // file state through the log query.
+                *slot = None;
+                true
+            }
+        }
+    };
+    if failed {
+        LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!("log file write failed; keeping logs in memory only");
+    }
+}
+
+/// Bound the file by its byte tail: keep the last half of the cap, dropping
+/// the first partial line. The append handle keeps writing at the new end of
+/// file.
+fn rotate_log_file() {
+    let Some(path) = LOG_FILE_PATH.lock().ok().and_then(|slot| slot.clone()) else {
+        return;
+    };
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let keep = (LOG_FILE_CAP.load(Ordering::Relaxed) / 2) as usize;
+    let start = content.len().saturating_sub(keep);
+    let tail = &content[start..];
+    // Drop the first partial line so the file stays line-aligned.
+    let tail = match tail.find('\n') {
+        Some(index) => &tail[index + 1..],
+        None => tail,
+    };
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            let _ = file.write_all(tail.as_bytes());
+            LOG_FILE_BYTES.store(tail.len() as u64, Ordering::Relaxed);
+        }
+        Err(_) => {
+            LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The persisted log state for the log query: whether the file is live, where
+/// it is, and how many writes failed.
+pub(crate) fn log_file_state() -> (bool, Option<String>, u64) {
+    let enabled = LOG_FILE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|_| true))
+        .unwrap_or(false);
+    let path = LOG_FILE_PATH
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|path| path.display().to_string()));
+    (enabled, path, LOG_FILE_WRITE_ERRORS.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+pub(crate) fn set_log_file_cap_for_test(bytes: u64) {
+    LOG_FILE_CAP.store(bytes, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_log_file_for_test() {
+    if let Ok(mut slot) = LOG_FILE.lock() {
+        *slot = None;
+    }
+    if let Ok(mut slot) = LOG_FILE_PATH.lock() {
+        *slot = None;
+    }
+    LOG_FILE_BYTES.store(0, Ordering::Relaxed);
+    LOG_FILE_WRITE_ERRORS.store(0, Ordering::Relaxed);
+    LOG_FILE_CAP.store(DEFAULT_LOG_FILE_CAP, Ordering::Relaxed);
 }
 
 pub(crate) fn clear_log_lines() {
@@ -1052,6 +1239,15 @@ pub(crate) fn clear_log_lines() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+    // The file is the durable copy: a clear forgets the lines everywhere, so
+    // a restart does not re-seed what the operator cleared.
+    if let Ok(slot) = LOG_FILE_PATH.lock() {
+        if let Some(path) = slot.as_ref() {
+            if std::fs::File::create(path).is_ok() {
+                LOG_FILE_BYTES.store(0, Ordering::Relaxed);
+            }
+        }
     }
     let sequence = LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let _ = log_broadcast().send(LogEvent::Cleared(sequence));
@@ -1074,6 +1270,20 @@ pub(crate) struct LogQueryFilter<'a> {
     pub(crate) limit: usize,
 }
 
+/// The retained lines are display-formatted, so a level name matches its
+/// bracketed token (`info` → `[INF]`). An unrecognized token falls back to a
+/// raw substring match, so an explicitly passed token still filters.
+fn log_level_token(level: &str) -> String {
+    match level.trim().to_lowercase().as_str() {
+        "error" | "err" => "[ERR]".to_owned(),
+        "warn" | "warning" | "wrn" => "[WRN]".to_owned(),
+        "info" => "[INF]".to_owned(),
+        "debug" | "dbg" => "[DBG]".to_owned(),
+        "trace" | "trc" => "[TRC]".to_owned(),
+        other => other.trim().to_owned(),
+    }
+}
+
 /// Newest first. Returns the matching lines and how many were scanned.
 pub(crate) fn query_log_lines(filter: LogQueryFilter<'_>) -> (Vec<String>, usize) {
     let limit = filter.limit.clamp(1, 200);
@@ -1084,11 +1294,7 @@ pub(crate) fn query_log_lines(filter: LogQueryFilter<'_>) -> (Vec<String>, usize
         return (Vec::new(), 0);
     };
     let needle = filter.contains.map(|contains| contains.to_lowercase());
-    let levels: Vec<String> = filter
-        .levels
-        .iter()
-        .map(|level| format!("level={}", level.trim().to_lowercase()))
-        .collect();
+    let levels: Vec<String> = filter.levels.iter().map(|level| log_level_token(level)).collect();
     let mut matched = Vec::new();
     let mut scanned = 0usize;
     for line in history.iter().rev() {
@@ -1312,6 +1518,10 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         };
         config_path_in_dir(&config_dir)?
     };
+    // Persist log lines beside the config from the first line onward, and
+    // seed the ring from the previous process's tail so a crash survives its
+    // own restart in the log query.
+    init_log_file(log_file_path_for(&config_path));
     let mut config = load_config(&config_path)?;
     if let Some(bind) = args.bind {
         config.bind = bind.to_string();
@@ -14253,4 +14463,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/plex_endpoints.rs"]
-mod plex_endpoint_tests;
+pub(crate) mod plex_endpoint_tests;

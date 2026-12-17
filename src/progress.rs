@@ -50,6 +50,13 @@ pub(crate) fn read_sidecar(dir: &Path) -> HashMap<String, ItemProgress> {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
+/// Serializes sidecar read-modify-writes across threads: a reader that
+/// flushes several positions in one second must not interleave with itself
+/// or with another user's save.
+static SIDECAR_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SIDECAR_TEMP_SEQUENCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Atomically write one user's progress into the item's `progress.json`,
 /// preserving every other user's entry: a same-directory temporary file,
 /// then a rename, so a reader never observes a partial write.
@@ -58,10 +65,20 @@ pub(crate) fn write_sidecar(
     user_id: &str,
     progress: &ItemProgress,
 ) -> std::io::Result<()> {
+    let _guard = SIDECAR_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     std::fs::create_dir_all(dir)?;
     let mut all = read_sidecar(dir);
     all.insert(user_id.to_owned(), progress.clone());
-    let temp = dir.join(format!("{PROGRESS_FILE}.tmp"));
+    // A unique temp name per write: two processes sharing the directory (the
+    // upgrade path runs them briefly side by side) must not rename each
+    // other's temp file away mid-write — a lost rename was a 500 on save.
+    let temp = dir.join(format!(
+        "{PROGRESS_FILE}.tmp.{}.{}",
+        std::process::id(),
+        SIDECAR_TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let bytes = serde_json::to_vec_pretty(&all)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     std::fs::write(&temp, bytes)?;
@@ -263,6 +280,44 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn concurrent_sidecar_writes_never_lose_an_entry() {
+        // A reader flushing several positions in one second (or two users
+        // saving at once) must not race the temp-file rename or lose an
+        // entry: every writer succeeds and every user's entry survives.
+        let dir = std::env::temp_dir().join(format!(
+            "mplex-progress-concurrent-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let dir = dir.clone();
+                scope.spawn(move || {
+                    for round in 0..4 {
+                        let progress = ItemProgress {
+                            updated_at: round,
+                            percent: Some(index as f64 / 10.0),
+                            ..Default::default()
+                        };
+                        write_sidecar(&dir, &format!("user-{index}"), &progress).unwrap();
+                    }
+                });
+            }
+        });
+        let all = read_sidecar(&dir);
+        for index in 0..8 {
+            assert!(
+                all.contains_key(&format!("user-{index}")),
+                "lost user-{index}: {all:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

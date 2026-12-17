@@ -59,6 +59,7 @@ pub(crate) async fn server_logs(
         limit,
         ..Default::default()
     });
+    let (file_logging, file_logging_path, file_logging_errors) = crate::harbinger::log_file_state();
     section(
         json!({
             "lines": lines,
@@ -72,12 +73,18 @@ pub(crate) async fn server_logs(
             "uiErrors": super::super::uerrors::query(limit),
             "oldestRetainedId": oldest,
             "retained": retained,
-            "fileLogging": false,
+            // The ring dies with the process; the file keeps the history alive
+            // across restarts and is seeded into the query window at startup.
+            "fileLogging": {
+                "enabled": file_logging,
+                "path": file_logging_path,
+                "writeErrors": file_logging_errors,
+            },
         }),
         vec![
             omitted(
                 "structured levels",
-                "log lines are stored as formatted text, so level filtering matches the level token in the line",
+                "log lines are stored as display-formatted text, so level filtering matches the bracketed level token in the line",
             ),
             omitted(
                 "request and response bodies",

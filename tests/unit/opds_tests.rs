@@ -301,6 +301,11 @@ async fn book_feed_lists_works_with_epub_acquisition_links() {
 #[tokio::test]
 async fn audiobook_feed_lists_tracks_as_acquisition_links() {
     let _gate = CATALOG_GATE.lock().await;
+    // The audiobook catalog cache is one process-wide slot: a parallel web
+    // test's fixture can replace its entry mid-test, and the feed answers an
+    // empty page for a cold key. Serialize on the shared audiobook lock.
+    let _audiobook_gate =
+        crate::harbinger::plex_endpoint_tests::AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
     let (_, audiobook_mid) = seed_library_files(&fixture).await;
     let response = router(fixture.state.clone())

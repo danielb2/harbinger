@@ -91,7 +91,8 @@ static BOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 // The audiobook catalog is a process-wide cache too: serialize every test
 // that builds an audiobook fixture or reads through the catalog, or one
 // test's clear_cache()/load() races another test's in-flight requests.
-static AUDIOBOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Other surfaces' tests (e.g. the OPDS audiobook feed) share this lock.
+pub(crate) static AUDIOBOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Fixture {
     app: Router,
@@ -1506,6 +1507,22 @@ async fn library_refresh_rerenders_the_view_from_json() {
     assert!(app_js.contains(
         "window.__mplexRefresh = () => navigate(location.href, { push: false, keepScroll: true })"
     ));
+}
+
+#[tokio::test]
+async fn spa_navigation_inherits_the_library_context_once() {
+    // @rules.harbinger.library_context_nav — the inheritance lives in
+    // navigate() so link clicks and a view's internal navigation inherit
+    // alike; a second copy in the click handler would drift.
+    let fixture = fixture();
+    let app_js = body_string(
+        send(&fixture.app, Method::GET, "/web/app.js", Body::empty()).await,
+    )
+    .await;
+    assert!(app_js.contains("pageUrl.searchParams.set(\"library\", currentLibrary)"));
+    assert!(app_js.contains("window.__mplexNavigate = (url) => navigate(url, { push: true })"));
+    // The click handler carries no duplicate: only navigate() sets it.
+    assert!(!app_js.contains("url.searchParams.set(\"library\""));
 }
 
 #[tokio::test]
@@ -3727,20 +3744,25 @@ async fn web_audiobook_card_shows_series_instead_of_track_count() {
     assert!(!body.contains("Stormbound #2"));
     assert!(!body.contains("1 track"));
 
-    let response = send(
+    // The detail view answers the series as data; the renderer formats it
+    // as the "#2 · Stormbound" series link. MID-only: addressed by id.
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
+    let (status, payload) = web_audiobook_json(
         &fixture.app,
-        Method::GET,
-        "/?library=0&path=Author%20One%2FBook%20One",
-        Body::empty(),
+        &format!("/api/web/audiobook?id={}", crate::media_store::short_id(&item_id)),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains("id=\"audiobook-detail\""));
-    assert!(body.contains("id=\"audiobook-current-title\""));
-    assert!(body.contains("id=\"page-title\""));
-    assert!(body.contains("series=Stormbound"));
-    assert!(body.contains(">Stormbound #2</a>"));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["audiobook"]["series"], "Stormbound #2");
+    // The card identity carries the series label, not a track count.
+    assert_eq!(
+        payload["item"]["details"],
+        "#2 · Stormbound · Narrated by Iris Quinn"
+    );
 }
 
 #[tokio::test]
@@ -3888,27 +3910,62 @@ async fn audiobook_unread_and_remove_both_clear_continue_listening() {
 }
 
 #[tokio::test]
-async fn web_library_book_folder_renders_audiobook_player() {
+async fn web_library_book_folder_answers_the_audiobook_json_view() {
     let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-player");
-    // @rules.harbinger.media_artwork_ids — the detail page is id-addressed.
+    // @rules.harbinger.media_artwork_ids — the detail view is id-addressed.
     let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
         .libraries[0]
         .items[0]
         .id
         .clone();
-    // The library context is an audiobook library, so the page resolves from
-    // the audiobook catalog without touching the ebook catalog.
-    let uri = format!("/?id={item_id}&library=0");
-    let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
+    let nav_id = crate::media_store::short_id(&item_id);
+    // The audiobook detail view is answered as JSON from /api/web/audiobook
+    // (web/views/audiobook.js); the server no longer builds a player page.
+    let (status, payload) = web_audiobook_json(
+        &fixture.app,
+        &format!("/api/web/audiobook?id={nav_id}&library=0"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // The card identity is the shared serializer's.
+    assert_eq!(payload["item"]["itemId"], nav_id);
+    assert_eq!(payload["item"]["title"], "Book One");
+    // The player data: tracks addressed by the item id + track index, never
+    // a filesystem path (@rules.harbinger.media_artwork_ids).
+    let tracks = payload["audiobook"]["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0]["url"], format!("/web/stream?id={nav_id}&track=1"));
+    assert_eq!(tracks[0]["name"], "Chapter 01.m4b");
+    assert_eq!(payload["audiobook"]["author"], "Author One");
+    assert_eq!(payload["audiobook"]["trackCount"], 1);
+    let payload_text = payload.to_string();
+    assert!(!payload_text.contains("Chapter%2001"));
+    assert!(!payload_text.contains("Author%20One"));
+
+    // MID-only: the legacy `?library=&path=` form no longer resolves —
+    // Harbinger is in alpha, so a path link 404s and the item is reached by id.
+    let (path_status, _) = web_audiobook_json(
+        &fixture.app,
+        &format!(
+            "/api/web/audiobook?library=0&path={}",
+            super::url_encode("Author One/Book One")
+        ),
+    )
+    .await;
+    assert_eq!(path_status, StatusCode::NOT_FOUND);
+
+    // The server-rendered shell (still assembled for the legacy HTML path)
+    // keeps the sidebar chrome and its styles.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/?id={item_id}&library=0"),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
-    assert!(body.contains("data-audiobook-player"));
-    assert!(body.contains("class=\"audiobook-detail\""));
-    assert!(body.contains("class=\"audiobook-player-shell\""));
-    assert!(body.contains("class=\"audiobook-audio\""));
-    assert!(body.contains("<h1 id=\"page-title\" class=\"page-title\">Book One</h1>"));
-    assert!(!body.contains(r#"class="breadcrumb""#));
     assert!(body.contains(".sidebar-collapsed .sidebar-brand { font-size: 1.25rem; }"));
     assert!(body.contains(".sidebar-nav { display: flex; flex-wrap: wrap;"));
     assert!(body.contains(
@@ -3931,29 +3988,21 @@ async fn web_library_book_folder_renders_audiobook_player() {
     assert!(body.contains("translateX(102%)"));
     assert!(body.contains("sidebar-mobile-toggle"));
     assert!(body.contains("app-sidebar-panel"));
-    assert!(body
-        .contains(".audiobook-player-options { display: flex; align-items: center; justify-content: space-between;"));
-    assert!(body.contains(".audiobook-stage { position: relative; z-index: 1; display: grid; grid-template-columns: minmax(0, 380px)"));
-    assert!(body.contains(".audiobook-transport .audiobook-transport-play { width: 48px;"));
     assert!(body.contains("input, select, textarea { font-size: 16px; }"));
-    assert!(body.contains("class=\"audiobook-title\""));
-    assert!(body.contains("data-author=\"Author One\""));
-    assert!(body.contains("Chapter 01"));
-    assert!(body.contains("Tracks · 1"));
-    assert!(body.contains(r#"<span class="audiobook-track-name">Chapter 01.m4b</span>"#));
-    assert!(body.contains("16 B"));
-    // Tracks are id-addressed: the item's 7-char id plus its track index,
-    // never a filesystem path (@rules.harbinger.media_artwork_ids).
-    assert!(body.contains(&format!(
-        "/web/stream?id={}&amp;track=1",
-        crate::media_store::short_id(&item_id)
-    )));
-    assert!(!body.contains("Chapter%2001.m4b"));
-    assert!(!body.contains("No supported media or subfolders here."));
+
+    // The audiobook player styles live in the shared stylesheet now (the
+    // retired server page carried them inline).
+    let css = body_string(
+        send(&fixture.app, Method::GET, "/web/styles.css", Body::empty()).await,
+    )
+    .await;
+    assert!(css.contains(".audiobook-player-options { display: flex; align-items: center; justify-content: space-between;"));
+    assert!(css.contains(".audiobook-stage { position: relative; z-index: 1; display: grid; grid-template-columns: minmax(0, 380px)"));
+    assert!(css.contains(".audiobook-transport .audiobook-transport-play { width: 48px;"));
 }
 
 #[tokio::test]
-async fn web_single_file_audiobook_renders_player() {
+async fn web_single_file_audiobook_answers_the_json_view() {
     let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-single-file");
     let root = fixture.root.join("audiobooks-web-single-file");
@@ -3981,22 +4030,23 @@ async fn web_single_file_audiobook_renders_player() {
     )));
     assert!(!home.contains(&format!("path={}", super::url_encode("Ender's Game.m4b"))));
 
-    // The nav id (the one stored in the object directory) addresses the page.
-    let uri = format!("/?id={}", crate::media_store::short_id(&item_id));
-    let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains("data-audiobook-player"));
-    assert!(body.contains("class=\"audiobook-detail\""));
-    assert!(body.contains("Ender&#39;s Game"));
-    assert!(body.contains(&format!(
-        "/web/stream?id={}&amp;track=1",
-        crate::media_store::short_id(&item_id)
-    )));
-    assert!(!body.contains("path=Ender"));
-    // Long descriptions truncate with the shared More/Less toggle
-    // (@rules.harbinger.visual_element_ids), like movie synopses.
-    assert!(body.contains("id=\"audiobook-description\" data-expandable"));
+    // The nav id (the one stored in the object directory) addresses the JSON
+    // detail view.
+    let (status, payload) = web_audiobook_json(
+        &fixture.app,
+        &format!("/api/web/audiobook?id={}", crate::media_store::short_id(&item_id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["item"]["title"], "Ender's Game");
+    assert_eq!(
+        payload["audiobook"]["tracks"][0]["url"],
+        format!(
+            "/web/stream?id={}&track=1",
+            crate::media_store::short_id(&item_id)
+        )
+    );
+    assert!(!payload.to_string().contains("path=Ender"));
 }
 
 #[tokio::test]
@@ -4010,95 +4060,50 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
         [0]
     .id
     .clone();
-    // @rules.harbinger.media_artwork_ids — the detail page is id-addressed.
-    let uri = format!("/?id={item_id}");
-    let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains("data-audiobook-player"));
-    // The progress pill label stays compact ("X% · Yh Zm left"); the longer
-    // "X% complete · ..." wording pushed the pill out of the chip row.
-    assert!(body.contains("audiobook-progress-pill"));
-    assert!(!body.contains("% complete"));
-    let detail_markup = &body[body
-        .find(r#"<article class="audiobook-detail""#)
-        .expect("audiobook detail is rendered")..];
-    let cover_index = detail_markup
-        .find(r#"<div class="audiobook-player-cover""#)
-        .expect("cover is rendered");
-    let toggle_index = detail_markup
-        .find("audiobook-toggle-button")
-        .expect("play button is rendered");
-    let heading_index = detail_markup
-        .find(r#"<div class="audiobook-player-heading""#)
-        .expect("player heading is rendered");
-    let controls_index = detail_markup
-        .find(r#"<div class="audiobook-player-controls""#)
-        .expect("player controls are rendered");
-    let transport_start = detail_markup
-        .find(r#"<div class="audiobook-transport""#)
-        .expect("navigation buttons are rendered");
-    let seek_index = detail_markup
-        .find(r#"class="audiobook-seek""#)
-        .expect("progress bar is rendered");
-    let transport_end = transport_start
-        + detail_markup[transport_start..]
-            .find("</div>")
-            .expect("navigation buttons are contained");
-    let transport_markup = &detail_markup[transport_start..transport_end];
-    assert!(cover_index < toggle_index);
-    assert!(toggle_index < heading_index);
-    assert!(heading_index < controls_index);
-    assert!(controls_index < seek_index);
-    assert!(seek_index < transport_start);
-    assert!(detail_markup[cover_index..heading_index].contains("audiobook-toggle-button"));
-    assert!(transport_markup.contains("audiobook-previous-chapter"));
-    assert!(transport_markup.contains("audiobook-next-chapter"));
-    assert!(transport_markup.contains("audiobook-transport-play"));
-    assert!(transport_markup.contains(">15s</span>"));
-    assert!(transport_markup.contains(">30s</span>"));
-    assert!(body.contains(r#"<option value="0.5">0.50×</option>"#));
-    assert!(body.contains(r#"<option value="3">3.00×</option>"#));
-    assert!(body.contains(".audiobook-player-options { display: flex; align-items: center; justify-content: space-between;"));
-    assert!(body
-        .contains(r#"<h1 id="page-title" class="page-title">Nora Vale - The Silent Harbor</h1>"#));
-    // The page heading combines author and title; the fix match dialog must
-    // prefill the clean title from the article's data-title (both the embedded
-    // page script and the SPA module prefer it over the combined h1).
-    assert!(body.contains(r#"data-title="The Silent Harbor""#));
-    assert!(body.contains("detail?.dataset.title?.trim()"));
-    assert!(!body.contains(r#"class="breadcrumb""#));
-    assert!(body.contains("The Silent Harbor"));
-    assert!(body.contains("A Stormbound Mystery"));
-    assert!(body.contains("Nora Vale"));
-    assert!(body.contains("Iris Quinn"));
-    assert!(!body.contains("audiobook-detail-hero"));
-    assert!(!body.contains("audiobook-listen-button"));
-    assert!(!body.contains("audiobook-restart-button"));
-    assert!(body.contains("Stormbound #2"));
-    assert!(body.contains("Northwind Audio"));
-    assert!(body.contains("Mystery"));
-    assert!(body.contains("A harbor town keeps a dangerous secret."));
-    assert!(body.contains("The Arrival"));
-    assert!(body.contains("The Lighthouse"));
-    assert!(body.contains(
-        r#"<label class="audiobook-chapter-control sr-only" id="audiobook-chapter-control">Chapter <select class="audiobook-chapter-select" id="audiobook-chapter-select" aria-label="Select chapter">"#
-    ));
-    assert!(
-        body.contains(r#"<option value="0" data-audiobook-seek="0">The Arrival · 0:13</option>"#)
+    let nav_id = crate::media_store::short_id(&item_id);
+    // @rules.harbinger.media_artwork_ids — the detail view is id-addressed.
+    let (status, payload) = web_audiobook_json(
+        &fixture.app,
+        &format!("/api/web/audiobook?id={nav_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // The stored metadata drives the detail view: title, subtitle, author,
+    // narrator, series, publisher, genres, and the description.
+    assert_eq!(payload["audiobook"]["title"], "The Silent Harbor");
+    assert_eq!(payload["audiobook"]["subtitle"], "A Stormbound Mystery");
+    assert_eq!(payload["audiobook"]["author"], "Nora Vale");
+    assert_eq!(payload["audiobook"]["narrators"][0], "Iris Quinn");
+    assert_eq!(payload["audiobook"]["series"], "Stormbound #2");
+    assert!(payload["audiobook"]["genres"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("Mystery")));
+    let facts = payload["audiobook"]["facts"].as_array().unwrap();
+    assert!(facts
+        .iter()
+        .any(|fact| fact["label"] == "Publisher" && fact["value"] == "Northwind Audio"));
+    assert!(payload["audiobook"]["descriptionHtml"]
+        .as_str()
+        .unwrap()
+        .contains("A harbor town keeps a dangerous secret."));
+    // The chapters come from the stored metadata, in order.
+    let chapters = payload["audiobook"]["chapters"].as_array().unwrap();
+    assert_eq!(chapters.len(), 2);
+    assert_eq!(chapters[0]["title"], "The Arrival");
+    assert_eq!(chapters[0]["start"], 0.0);
+    assert_eq!(chapters[0]["end"], 12.5);
+    assert_eq!(chapters[1]["title"], "The Lighthouse");
+    assert_eq!(chapters[1]["start"], 12.5);
+    assert_eq!(chapters[1]["end"], 25.0);
+    assert_eq!(payload["audiobook"]["duration"], 25.0);
+    assert_eq!(payload["audiobook"]["watched"], false);
+    // Tracks are id-addressed: the item's 7-char id plus its track index,
+    // never a filesystem path (@rules.harbinger.media_artwork_ids).
+    assert_eq!(
+        payload["audiobook"]["tracks"][0]["url"],
+        format!("/web/stream?id={nav_id}&track=1")
     );
-    assert!(body.contains(
-        r#"<option value="1" data-audiobook-seek="12.5">The Lighthouse · 0:13</option>"#
-    ));
-    assert!(!body.contains("audiobook-chapter-index"));
-    assert!(!body.contains(r#"<aside class="audiobook-chapters""#));
-    assert!(body.contains("&quot;title&quot;:&quot;The Arrival&quot;"));
-    assert!(body.contains("data-duration=\"25\""));
-    assert!(body.contains("data-start=\"0\""));
-    assert!(body.contains(&format!(
-        "/web/stream?id={}&amp;track=1",
-        crate::media_store::short_id(&item_id)
-    )));
 
     let update = fixture
         .app
@@ -4159,13 +4164,31 @@ async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
     assert_eq!(progress["positionMs"], 12500);
     assert_eq!(progress["durationMs"], 25000);
 
-    let resumed = body_string(send(&fixture.app, Method::GET, &uri, Body::empty()).await).await;
-    assert!(resumed.contains("data-start=\"12.5\""));
-    assert!(!resumed.contains("audiobook-resume-button"));
-    assert!(!resumed.contains("↪ Resume"));
-    assert!(resumed.contains(r#"window.addEventListener("pagehide", flushProgress)"#));
-    assert!(resumed.contains("keepalive: true"));
-    assert!(resumed.contains("if (hasStarted && !pageClosing) save(false)"));
+    // Reopening the item resumes at the saved position: the detail view's
+    // `position` is the saved seconds.
+    let (_, resumed) = web_audiobook_json(
+        &fixture.app,
+        &format!("/api/web/audiobook?id={nav_id}"),
+    )
+    .await;
+    assert_eq!(resumed["audiobook"]["position"], 12.5);
+
+    // The player script keeps the progress-flush behavior: it saves on a
+    // throttle, flushes on pagehide, and uses a keepalive request so a
+    // closing tab still reports the last position.
+    let module = body_string(
+        send(
+            &fixture.app,
+            Method::GET,
+            "/web/views/audiobook.js",
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    assert!(module.contains(r#"window.addEventListener("pagehide""#));
+    assert!(module.contains("keepalive: true"));
+    assert!(module.contains("if (hasStarted && !pageClosing) save(false)"));
 }
 
 #[tokio::test]
@@ -4191,47 +4214,44 @@ async fn web_audiobook_detail_shows_provider_match_indicator() {
     )
     .unwrap();
     crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
 
-    let response = send(
+    let (status, payload) = web_audiobook_json(
         &fixture.app,
-        Method::GET,
-        &format!(
-            "/?library=0&path={}",
-            super::url_encode("Author One/Book One")
-        ),
-        Body::empty(),
+        &format!("/api/web/audiobook?id={}", crate::media_store::short_id(&item_id)),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains(r#"<details class="audiobook-matched" id="audiobook-matched">"#));
-    assert!(body.contains(r#"class="audiobook-matched-check""#));
-    assert!(body.contains(">✓</span>"));
-    assert!(body.contains("Matched from Audible"));
-    assert!(body.contains("B002V0QK4C"));
-    assert!(body.contains("<dt>Matched title</dt><dd>The Silent Harbor</dd>"));
-    assert!(body.contains("<dt>Match</dt><dd>Manual match</dd>"));
-    assert!(body.contains("<dt>Cover</dt><dd>Kept current cover</dd>"));
+    assert_eq!(status, StatusCode::OK);
+    // The matched badge carries the provider, the matched title, and the
+    // manual/automatic and cover-kept facts.
+    let matched = &payload["audiobook"]["match"];
+    assert_eq!(matched["providerName"], "Audible");
+    assert_eq!(matched["providerId"], "B002V0QK4C");
+    assert_eq!(matched["matchedTitle"], "The Silent Harbor");
+    assert_eq!(matched["mode"], "Manual match");
+    assert_eq!(matched["cover"], "Kept current cover");
 }
 
 #[tokio::test]
 async fn web_audiobook_detail_hides_match_indicator_without_provider() {
     let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-no-match-indicator");
-    let response = send(
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
+    let (status, payload) = web_audiobook_json(
         &fixture.app,
-        Method::GET,
-        &format!(
-            "/?library=0&path={}",
-            super::url_encode("Author One/Book One")
-        ),
-        Body::empty(),
+        &format!("/api/web/audiobook?id={}", crate::media_store::short_id(&item_id)),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(!body.contains(r#"<details class="audiobook-matched">"#));
-    assert!(!body.contains("Matched from"));
+    assert_eq!(status, StatusCode::OK);
+    assert!(payload["audiobook"]["match"].is_null());
 }
 
 #[tokio::test]
@@ -4240,43 +4260,142 @@ async fn web_audiobook_description_renders_sanitized_html() {
     let description = r#"<p><strong>Safe</strong> harbor <em>secret</em>.</p><ul><li>One</li><li>Two</li></ul><script>alert('xss')</script><a href="javascript:alert(1)" onclick="alert(2)">bad link</a><a href="https://example.com" title="safe">good link</a><img src="https://example.com/cover.png"><div onclick="alert(3)">Trick <span>text</span></div><p>unclosed"#;
     let fixture =
         audiobook_web_fixture_with_metadata("audiobooks-web-html-description", description);
-    let response = send(
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
+    let (status, payload) = web_audiobook_json(
         &fixture.app,
-        Method::GET,
-        &format!(
-            "/?library=0&path={}",
-            super::url_encode("Author One/Book One")
-        ),
-        Body::empty(),
+        &format!("/api/web/audiobook?id={}", crate::media_store::short_id(&item_id)),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
+    assert_eq!(status, StatusCode::OK);
+    // The sanitized description is a documented HTML field: the safe markup
+    // survives, the active content is stripped.
+    let sanitized = payload["audiobook"]["descriptionHtml"]
+        .as_str()
+        .expect("description is rendered");
+    assert!(sanitized.contains("<p><strong>Safe</strong> harbor <em>secret</em>.</p>"));
+    assert!(sanitized.contains("<ul><li>One</li><li>Two</li></ul>"));
+    assert!(sanitized.contains("good link"));
+    assert!(sanitized.contains("href=\"https://example.com\""));
+    assert!(sanitized.contains("rel=\"noopener noreferrer\""));
+    assert!(sanitized.contains("Trick <span>text</span>"));
+    assert!(sanitized.contains("unclosed</p>"));
+    assert!(!sanitized.contains("<script"));
+    assert!(!sanitized.contains("alert("));
+    assert!(!sanitized.contains("javascript:"));
+    assert!(!sanitized.contains("onclick="));
+    assert!(!sanitized.contains("<img"));
+}
 
-    assert!(body.contains("data-audiobook-player"));
-    assert!(body.contains("audiobook-player-shell"));
-    assert!(body.contains("</article>"));
-    let description_start = body
-        .find("<div class=\"audiobook-description\" id=\"audiobook-description\" data-expandable")
-        .expect("audiobook description is rendered");
-    let description_end = description_start
-        + body[description_start..]
-            .find("</article>")
-            .expect("audiobook article closes");
-    let description_markup = &body[description_start..description_end];
-    assert!(description_markup.contains(
-        r#"<div class="audiobook-description" id="audiobook-description" data-expandable><p><strong>Safe</strong> harbor <em>secret</em>.</p><ul><li>One</li><li>Two</li></ul>"#
-    ));
-    assert!(description_markup.contains("good link"));
-    assert!(description_markup.contains("href=\"https://example.com\""));
-    assert!(description_markup.contains("rel=\"noopener noreferrer\""));
-    assert!(description_markup.contains("Trick <span>text</span>"));
-    assert!(description_markup.contains("unclosed</p>"));
-    assert!(!description_markup.contains("<script"));
-    assert!(!description_markup.contains("alert("));
-    assert!(!description_markup.contains("javascript:"));
-    assert!(!description_markup.contains("onclick="));
-    assert!(!description_markup.contains("<img"));
+#[tokio::test]
+async fn web_audiobook_unknown_or_non_audiobook_id_is_not_found() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let audiobook_fixture = audiobook_web_fixture("audiobooks-web-unknown-id");
+    // An unknown id answers a JSON 404 (the client router then falls through
+    // to the other item views and the not-found view).
+    let (status, _) = web_audiobook_json(
+        &audiobook_fixture.app,
+        "/api/web/audiobook?id=zzzzzzz",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // An id that resolves to a different media kind (the default fixture's
+    // movie) is not an audiobook: 404 as well. The audiobook catalog for
+    // that config starts cold, so this also exercises the warming retry.
+    let movie_fixture = fixture();
+    let (status, _) = web_audiobook_json(
+        &movie_fixture.app,
+        &format!(
+            "/api/web/audiobook?id={}",
+            crate::media_store::short_id("1-1")
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn web_audiobook_bookmarks_persist_through_the_shared_storage() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("audiobooks-web-bookmarks");
+    let item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
+    let nav_id = crate::media_store::short_id(&item_id);
+
+    // A fresh audiobook has no bookmarks.
+    let (_, payload) = web_audiobook_json(
+        &fixture.app,
+        &format!("/api/web/audiobook?id={nav_id}"),
+    )
+    .await;
+    assert_eq!(payload["audiobook"]["bookmarks"].as_array().unwrap().len(), 0);
+
+    // Saving a bookmark persists it, and the detail view reports it.
+    let save = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/web/audiobook-bookmark")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": nav_id,
+                        "time": 12.5,
+                        "title": "The Arrival",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save.status(), StatusCode::OK);
+    let saved: serde_json::Value = response_json(save).await;
+    assert_eq!(saved["time"], 12.5);
+    assert_eq!(saved["title"], "The Arrival");
+
+    let (_, payload) = web_audiobook_json(
+        &fixture.app,
+        &format!("/api/web/audiobook?id={nav_id}"),
+    )
+    .await;
+    let bookmarks = payload["audiobook"]["bookmarks"].as_array().unwrap();
+    assert_eq!(bookmarks.len(), 1);
+    assert_eq!(bookmarks[0]["time"], 12.5);
+    assert_eq!(bookmarks[0]["title"], "The Arrival");
+
+    // Deleting it removes it from the shared storage.
+    let delete = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/web/audiobook-bookmark/delete")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "id": nav_id, "time": 12.5, "title": "" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+
+    let (_, payload) = web_audiobook_json(
+        &fixture.app,
+        &format!("/api/web/audiobook?id={nav_id}"),
+    )
+    .await;
+    assert_eq!(payload["audiobook"]["bookmarks"].as_array().unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -14092,6 +14211,53 @@ fn write_test_epub_with_series(
     zip.finish().unwrap();
 }
 
+/// A single-chapter EPUB whose body carries the markup the chapter sanitizer
+/// must defuse: an executable script, an embedded frame, an event handler, a
+/// live link, and a data: image that must survive.
+fn write_test_epub_unsafe(path: &Path) {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    zip.start_file("mimetype", stored).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+    let container = r#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+    zip.start_file("META-INF/container.xml", deflated).unwrap();
+    zip.write_all(container.as_bytes()).unwrap();
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:test:unsafe</dc:identifier>
+    <dc:title>Unsafe Chapter</dc:title>
+    <dc:creator>Test Author</dc:creator>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#;
+    zip.start_file("OEBPS/content.opf", deflated).unwrap();
+    zip.write_all(opf.as_bytes()).unwrap();
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Unsafe</title></head><body><p onclick="evil()">Safe <strong>text</strong> end.</p><script>steal()</script><iframe src="https://evil.example/frame"></iframe><a href="https://example.com/chapter">good link</a><img src="data:image/png;base64,iVBORw0KGgo=" alt="pic"></body></html>"#;
+    zip.start_file("OEBPS/c1.xhtml", deflated).unwrap();
+    zip.write_all(body.as_bytes()).unwrap();
+    zip.finish().unwrap();
+}
+
 fn write_test_pdf(path: &Path, title: &str, author: &str) {
     let source = path.with_extension("source.epub");
     write_test_epub_named(&source, title, author);
@@ -14424,28 +14590,37 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
             .as_str()
             .is_some_and(|path| path.ends_with("Author/Book.epub")))));
 
-    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
+    // The library grid is client-rendered; its data comes from the JSON
+    // contract. The card dialogs and the sidebar ship with the shell and
+    // cards.js, asserted by their own tests.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=1",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Cross Reference Test"));
-    assert!(body.contains("Test Author"));
-    assert!(body.contains("data-ebook-match"));
-    assert!(body.contains("tv-fix-match-dialog"));
-    assert!(body.contains("book-cover-dialog"));
-    assert!(body.contains("app-shell"));
-    assert!(body.contains("sidebar-link"));
-    // The server-rendered sidebar carries the same Discord contact link.
-    assert!(body.contains("id=\"sidebar-discord-link\""));
-    assert!(body.contains("https://discord.gg/mHaPetPB5"));
-    assert!(body.contains("media-card-ebook"));
-    assert!(body.contains(".media-card-ebook .media-card-cover"));
-    assert!(body.contains("2 editions"));
-    assert!(body.contains("view=overview"));
-    assert!(body.contains("?id="));
-    assert!(body.contains("data-item-id=\""));
-    assert!(body.contains("Notes"));
-    assert!(body.contains("CBR · This format is not supported yet."));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    let items = payload["items"].as_array().unwrap();
+    let cross_reference = items
+        .iter()
+        .find(|item| item["title"] == "Cross Reference Test")
+        .expect("Cross Reference Test work");
+    assert_eq!(cross_reference["subtitle"], "Test Author");
+    assert_eq!(cross_reference["watchScope"], "ebook");
+    assert!(cross_reference["details"]
+        .as_str()
+        .is_some_and(|details| details.contains("2 editions")));
+    // Work links are MID-addressed overview links.
+    let href = cross_reference["href"].as_str().unwrap();
+    assert!(href.contains("view=overview"), "{href}");
+    assert!(href.contains("?id="), "{href}");
+    assert!(items.iter().any(|item| item["title"] == "Notes"));
+    assert!(items.iter().any(|item| item["details"]
+        .as_str()
+        .is_some_and(|details| details.contains("CBR · This format is not supported yet."))));
 
     write_test_epub_named(
         &books_dir.join("Author/Late Arrival.epub"),
@@ -14465,10 +14640,21 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=1",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("Late Arrival"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    assert!(payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["title"] == "Late Arrival"));
 
     let response = send(
         &fixture.app,
@@ -14491,34 +14677,101 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let payload: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
     assert!(payload["search"]["results"].to_string().contains("Cross Reference Test"));
+    // The home shelf reads the book catalog fresh-only, and a catalog build
+    // that owes metadata extraction spawns a detached sweep that expires the
+    // entry once its records land
+    // (@rules.bookorbit.book_metadata_extraction). Wait for a settled
+    // catalog — fresh with nothing owed extraction, read stable twice in a
+    // row — so no straggler sweep can expire the entry between the wait and
+    // the shelf read.
+    let mut settled_reads = 0;
+    for _ in 0..400 {
+        let _ = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+        let settled = crate::books::catalog::Catalog::cached(&fixture.state)
+            .is_some_and(|catalog| !catalog.books.iter().any(|book| book.needs_extraction));
+        settled_reads = if settled { settled_reads + 1 } else { 0 };
+        if settled_reads >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let response = send(&fixture.app, Method::GET, "/api/web/home", Body::empty()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let payload: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
     assert!(payload["recentlyAdded"].to_string().contains("Cross Reference Test"));
 
-    let unsupported_uri = format!(
-        "/?library=1&path={}",
-        super::url_encode("Author/Broken.cbr")
-    );
-    let response = send(&fixture.app, Method::GET, &unsupported_uri, Body::empty()).await;
+    // An unsupported format is flagged in the reader metadata and fails the
+    // chapter request with 422.
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let broken = catalog.find(1, "Author/Broken.cbr").expect("cbr catalog entry");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read?id={}", broken.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert_eq!(payload["readable"], false);
+    assert!(payload["error"]
+        .as_str()
+        .is_some_and(|error| error.contains("not supported")));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read/auto/{}/chapter/0", broken.id),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    let pdf_uri = format!("/?library=1&path={}", super::url_encode("Author/Notes.pdf"));
-    let response = send(&fixture.app, Method::GET, &pdf_uri, Body::empty()).await;
+    // The PDF opens through the reader JSON contract: the TOC titles the
+    // pages and the chapter carries the text.
+    let pdf = catalog.find(1, "Author/Notes.pdf").expect("pdf catalog entry");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read?id={}", pdf.id),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Hello world."));
-    assert!(body.contains("Page 1"));
-    let pdf_overview_uri = format!("{pdf_uri}&view=overview");
-    let response = send(&fixture.app, Method::GET, &pdf_overview_uri, Body::empty()).await;
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert_eq!(payload["readable"], true);
+    assert!(payload["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|chapter| chapter["title"] == "Page 1"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read/auto/{}/chapter/0", pdf.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let chapter: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    assert!(chapter["html"].as_str().unwrap().contains("Hello world."));
+
+    // Legacy path links no longer resolve (MID-only addressing). The
+    // overview data ships through the books JSON contract.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/?library=1&path={}&view=overview",
+            super::url_encode("Author/Notes.pdf")
+        ),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    // The overview data ships through the books JSON contract.
-    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
-    let pdf = catalog
-        .find(1, "Author/Notes.pdf")
-        .expect("pdf catalog entry");
     let response = send(
         &fixture.app,
         Method::GET,
@@ -14535,47 +14788,77 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         .iter()
         .any(|edition| edition["format"] == "PDF" && edition["detail"] == "1 page"));
 
-    let reader_uri = format!("/?library=1&path={}", super::url_encode("Author/Book.epub"));
-    let response = send(&fixture.app, Method::GET, &reader_uri, Body::empty()).await;
+    // The reader is client-rendered; its metadata comes from the JSON
+    // contract. The TOC arrives in order, the locator starts at the top, and
+    // the links are MID-addressed.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read?id={book_id}"),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Hello world."));
-    assert!(body.contains("Chapter One"));
-    assert!(body.contains("data-chapter=\"0\""));
-    // The back arrow returns to this book's overview (an in-page SPA link),
-    // not the library grid.
-    assert!(body.contains(&format!(
-        r#"class="reader-back" data-spa-link href="/?id={book_id}&amp;view=overview""#
-    )));
-    assert!(!body.contains("Back to library"));
-    assert!(body.contains("data-book-font-smaller"));
-    assert!(body.contains("data-book-font-larger"));
-    assert!(body.contains("data-book-line-height-smaller"));
-    assert!(body.contains("data-book-line-height-larger"));
-    assert!(body.contains("data-book-paragraph-spacing-smaller"));
-    assert!(body.contains("data-book-paragraph-spacing-larger"));
-    assert!(body.contains("data-line-height-value"));
-    assert!(body.contains("data-paragraph-spacing-value"));
-    assert!(body.contains("--reader-line-height"));
-    assert!(body.contains("--reader-paragraph-spacing"));
-    assert!(body.contains("harbingerReaderLineHeight"));
-    assert!(body.contains("harbingerReaderParagraphSpacing"));
-    assert!(body.contains("data-reader-font"));
-    assert!(body.contains("reader-font-dialog"));
-    assert!(body.contains("reader-chapter-dialog"));
-    assert!(body.contains("reader-bookmark-dialog"));
-    assert!(body.contains("data-reader-bookmarks"));
-    assert!(body.contains("Add bookmark at this page"));
-    assert!(body.contains("data-font-key=\"bookerly\""));
-    assert!(body.contains("Bookerly"));
-    assert!(body.contains("data-reader-chapters"));
-    assert!(body.contains("data-reader-prev"));
-    assert!(body.contains("data-reader-next"));
-    assert!(body.contains(r#"event.key === "ArrowLeft""#));
-    assert!(body.contains(r#"event.key === "ArrowRight""#));
-    assert!(body.contains("data-reader-viewport"));
-    assert!(body.contains("data-page-label"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    let chapters = payload["chapters"].as_array().unwrap();
+    assert_eq!(chapters.len(), 2);
+    assert_eq!(chapters[0]["title"], "Chapter One");
+    assert_eq!(chapters[1]["title"], "Chapter Two");
+    assert_eq!(payload["locator"]["chapter"], 0);
+    assert_eq!(payload["locator"]["offset"], 0.0);
+    assert!(payload["href"].as_str().unwrap().contains("?id="));
+    // The back link returns to this book's overview, not the library grid.
+    let overview_href = payload["overviewHref"].as_str().unwrap();
+    assert!(overview_href.contains("view=overview"), "{overview_href}");
+    assert!(overview_href.contains(&format!("id={book_id}")), "{overview_href}");
+    assert!(payload["bookmarks"].as_array().unwrap().is_empty());
+    assert!(payload["nextChapterHref"].is_string());
+    assert!(payload["prevChapterHref"].is_null());
+
+    // The first chapter's sanitized content ships from the chapter endpoint.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read/auto/{book_id}/chapter/0"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let chapter: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    assert!(chapter["html"].as_str().unwrap().contains("Hello world."));
+    assert_eq!(chapter["chapterCount"], 2);
+
+    // An unknown book id 404s; an out-of-range chapter clamps to the last
+    // chapter instead of failing.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/read?id=does-not-exear",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read/auto/{book_id}/chapter/0"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read/auto/{book_id}/chapter/99"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let chapter: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    assert_eq!(chapter["chapter"], 1);
 
     let response = send_json(
         &fixture.app,
@@ -14615,24 +14898,50 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert_eq!(entry["chapter"], 1);
     assert!((entry["offset_ratio"].as_f64().unwrap() - 0.25).abs() < 0.0001);
 
-    let response = send(&fixture.app, Method::GET, &reader_uri, Body::empty()).await;
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Second chapter."));
-    assert!(body.contains("data-chapter=\"1\""));
-    assert!(body.contains("data-offset=\"0.25\""));
+    // The saved locator comes back from the reader metadata; the saved
+    // chapter's content ships from the chapter endpoint.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read?id={book_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert_eq!(payload["locator"]["chapter"], 1);
+    assert!((payload["locator"]["offset"].as_f64().unwrap() - 0.25).abs() < 0.0001);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read/auto/{book_id}/chapter/1"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let chapter: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    assert!(chapter["html"].as_str().unwrap().contains("Second chapter."));
 
-    let jump_uri = format!("{reader_uri}&at=0.5");
-    let response = send(&fixture.app, Method::GET, &jump_uri, Body::empty()).await;
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("data-offset=\"0.5\""));
+    // An explicit `at` in the URL wins over the saved offset.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read?id={book_id}&at=0.5"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert!((payload["locator"]["offset"].as_f64().unwrap() - 0.5).abs() < 0.0001);
 
     let response = send_json(
         &fixture.app,
         "/web/book-bookmarks",
         serde_json::json!({
-            "library": 1,
-            "path": "Author/Book.epub",
+            "item_id": book_id,
             "chapter": 1,
             "offset": 0.5,
             "label": "Halfway"
@@ -14644,38 +14953,50 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let bookmark: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let bookmark_id = bookmark["id"].as_str().unwrap().to_owned();
 
-    let bookmarks_uri = format!(
-        "/web/book-bookmarks?library=1&path={}",
-        super::url_encode("Author/Book.epub")
-    );
-    let response = send(&fixture.app, Method::GET, &bookmarks_uri, Body::empty()).await;
+    // The bookmark list is JSON, in the shared bookmark shape.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/book-bookmarks?id={book_id}"),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Halfway"));
-    assert!(body.contains("at=0.5000"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    let bookmarks = payload["bookmarks"].as_array().unwrap();
+    assert_eq!(bookmarks.len(), 1);
+    assert_eq!(bookmarks[0]["label"], "Halfway");
+    assert_eq!(bookmarks[0]["chapter"], 1);
+    assert!((bookmarks[0]["offset"].as_f64().unwrap() - 0.5).abs() < 0.0001);
+    assert!(bookmarks[0]["href"].as_str().unwrap().contains("at=0.5000"));
 
     let response = send_json(
         &fixture.app,
         "/web/book-bookmarks/delete",
         serde_json::json!({
-            "library": 1,
-            "path": "Author/Book.epub",
+            "item_id": book_id,
             "id": bookmark_id
         }),
     )
     .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let response = send(&fixture.app, Method::GET, &bookmarks_uri, Body::empty()).await;
-    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
-    assert!(!String::from_utf8_lossy(&body).contains("Halfway"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/book-bookmarks?id={book_id}"),
+        Body::empty(),
+    )
+    .await;
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert!(payload["bookmarks"].as_array().unwrap().is_empty());
 
     let response = send_json(
         &fixture.app,
         "/web/book-progress",
         serde_json::json!({
-            "library": 1,
-            "path": "Author/Book.epub",
+            "item_id": book_id,
             "chapter": 1,
             "offset": 1.0
         }),
@@ -14693,16 +15014,29 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         )
         .unwrap();
     assert!(finished);
-    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("aria-label=\"Read\""));
+    // The grid shows the book as read.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=1",
+        Body::empty(),
+    )
+    .await;
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    let cross_reference = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["title"] == "Cross Reference Test")
+        .expect("Cross Reference Test work");
+    assert_eq!(cross_reference["finished"], true);
 
     let response = send_json(
         &fixture.app,
         "/web/book-progress",
         serde_json::json!({
-            "library": 1,
-            "path": "Author/Book.epub",
+            "item_id": book_id,
             "chapter": 1,
             "char_offset": 42,
             "offset": 0.5,
@@ -14723,20 +15057,36 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
         .unwrap();
     assert_eq!(char_offset, 42);
     assert!((percent - 0.75).abs() < 0.0001);
-    let response = send(&fixture.app, Method::GET, &reader_uri, Body::empty()).await;
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("data-char-offset=\"42\""));
-    let locator_uri = format!("{reader_uri}&char=42");
-    let response = send(&fixture.app, Method::GET, &locator_uri, Body::empty()).await;
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("data-char-offset=\"42\""));
+    // The saved character locator comes back from the reader metadata…
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read?id={book_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert_eq!(payload["locator"]["charOffset"], 42);
+    // …and an explicit `char` in the URL resolves to it too.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read?id={book_id}&char=42"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert_eq!(payload["locator"]["charOffset"], 42);
 
     let response = send_json(
         &fixture.app,
         "/web/book-bookmarks",
         serde_json::json!({
-            "library": 1,
-            "path": "Author/Book.epub",
+            "item_id": book_id,
             "chapter": 1,
             "char_offset": 64,
             "offset": 0.5,
@@ -14745,9 +15095,19 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let response = send(&fixture.app, Method::GET, &bookmarks_uri, Body::empty()).await;
-    let body = to_bytes(response.into_body(), 200_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("char=64"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/book-bookmarks?id={book_id}"),
+        Body::empty(),
+    )
+    .await;
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    let bookmarks = payload["bookmarks"].as_array().unwrap();
+    assert_eq!(bookmarks.len(), 1);
+    assert_eq!(bookmarks[0]["charOffset"], 64);
+    assert!(bookmarks[0]["href"].as_str().unwrap().contains("char=64"));
 
     let mut matched = crate::audiobookshelf::providers::MatchedBook::default();
     matched.provider = "google".to_owned();
@@ -14795,49 +15155,61 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, &book);
     assert!(crate::books::metadata::cover(&sidecar).is_some());
     crate::books::catalog::clear_cache();
-    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Cross Reference Test"));
-    assert!(body.contains("Test Author"));
-    assert!(body.contains("data-ebook-match"));
-    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("#2 · Matched Series"));
-    assert!(!body.contains("2 chapters"));
+    // The grid endpoint never waits on a cold catalog build; warm the catalog
+    // (the way the retired server page did through its loader) before
+    // asserting the matched metadata on the grid.
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    assert!(catalog
+        .books
+        .iter()
+        .any(|book| book.title == "Cross Reference Test"));
+    // The grid is client-rendered; the matched metadata comes from the JSON
+    // contract. The series label replaces the old chapter-count line.
     let response = send(
         &fixture.app,
         Method::GET,
-        "/?library=1&series=Matched%20Series",
+        "/api/web/library?library=1",
         Body::empty(),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
-    let response = send(
-        &fixture.app,
-        Method::GET,
-        "/?library=1&author=Test%20Author",
-        Body::empty(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
-    let response = send(
-        &fixture.app,
-        Method::GET,
-        "/?library=1&genre=Science%20Fiction",
-        Body::empty(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("Cross Reference Test"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    let items = payload["items"].as_array().unwrap();
+    let cross_reference = items
+        .iter()
+        .find(|item| item["title"] == "Cross Reference Test")
+        .expect("Cross Reference Test work");
+    assert_eq!(cross_reference["subtitle"], "Test Author");
+    let details = cross_reference["details"].as_str().unwrap_or_default();
+    assert!(details.contains("#2 · Matched Series"), "{details}");
+    assert!(!details.contains("chapters"), "{details}");
+    // The grid filters resolve against the matched metadata.
+    for filter in [
+        "series=Matched%20Series",
+        "author=Test%20Author",
+        "genre=Science%20Fiction",
+    ] {
+        let response = send(
+            &fixture.app,
+            Method::GET,
+            &format!("/api/web/library?library=1&{filter}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{filter}");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap())
+                .unwrap();
+        assert!(
+            payload["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["title"] == "Cross Reference Test"),
+            "{filter} lost the matched work"
+        );
+    }
     // The overview now ships as JSON; the client renders the matched metadata.
     let response = send(
         &fixture.app,
@@ -14945,6 +15317,66 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
     assert!(!String::from_utf8_lossy(&body).contains("Ebooks"));
+}
+
+#[tokio::test]
+async fn web_reader_chapter_content_is_sanitized() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("media/books/unsafe");
+    write_test_epub_unsafe(&books_dir.join("Author/Unsafe.epub"));
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(1, "Author/Unsafe.epub")
+        .expect("unsafe catalog entry");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read/auto/{}/chapter/0", book.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    let html = payload["html"].as_str().unwrap();
+    // Executable markup and event handlers do not survive the sanitizer.
+    assert!(!html.contains("<script"), "{html}");
+    assert!(!html.contains("<iframe"), "{html}");
+    assert!(!html.contains("onclick"), "{html}");
+    // Safe formatting survives; the link keeps its text but loses its dead
+    // route; the data: image survives.
+    assert!(html.contains("<strong>text</strong>"), "{html}");
+    assert!(html.contains("good link"), "{html}");
+    assert!(!html.contains("href=\"https://example.com"), "{html}");
+    assert!(html.contains("data:image/png"), "{html}");
+}
+
+#[tokio::test]
+async fn reader_js_owns_the_reader_ui() {
+    // The reader page is retired; the client renderer owns the UI the server
+    // page used to embed. Assert the ported hooks stay in place.
+    let fixture = fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/web/views/reader.js",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let js = body_string(response).await;
+    assert!(js.contains(r#"event.key === "ArrowLeft""#));
+    assert!(js.contains(r#"event.key === "ArrowRight""#));
+    assert!(js.contains("reader-font-dialog"));
+    assert!(js.contains("reader-chapter-dialog"));
+    assert!(js.contains("reader-bookmark-dialog"));
+    assert!(js.contains("Add bookmark at this page"));
+    assert!(js.contains("data-reader-viewport"));
+    assert!(js.contains("harbingerReaderLineHeight"));
+    assert!(js.contains("harbingerReaderParagraphSpacing"));
+    assert!(js.contains("bookerly"));
 }
 
 #[tokio::test]
@@ -15254,27 +15686,73 @@ async fn web_book_library_reads_mobi_azw3_and_pdf() {
         assert!(!book.chapters.is_empty());
     }
 
-    let response = send(&fixture.app, Method::GET, "/?library=1", Body::empty()).await;
+    // The library grid is client-rendered; its data comes from the JSON
+    // contract.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=1",
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Formats Test"));
-    assert!(body.contains("4 editions"));
-    assert!(!body.contains("This format is not supported yet."));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    let items = payload["items"].as_array().unwrap();
+    let work = items
+        .iter()
+        .find(|item| item["title"] == "Formats Test")
+        .expect("Formats Test work");
+    assert_eq!(work["subtitle"], "Format Author");
+    assert!(work["details"]
+        .as_str()
+        .is_some_and(|details| details.contains("4 editions")));
+    assert!(items.iter().all(|item| item["details"]
+        .as_str()
+        .is_none_or(|details| !details.contains("not supported"))));
 
+    // Every format opens through the reader JSON contract: the metadata
+    // carries the TOC, the chapter endpoint carries the sanitized content.
     for (path, chapter_title) in [
         ("Author/Formats Test.mobi", "Chapter 1"),
         ("Author/Formats Test.azw3", "Chapter 1"),
         ("Author/Formats Test.pdf", "Page 1"),
     ] {
-        let uri = format!("/?library=1&path={}", super::url_encode(path));
-        let response = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
+        let book = catalog.find(1, path).unwrap();
+        let id = book.id.clone();
+        let response = send(
+            &fixture.app,
+            Method::GET,
+            &format!("/api/web/read?id={id}"),
+            Body::empty(),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
-        let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-        let body = String::from_utf8_lossy(&body);
-        assert!(body.contains("Hello world."), "{path}");
-        assert!(body.contains(chapter_title), "{path}");
-        assert!(body.contains("data-reader-viewport"), "{path}");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+        assert_eq!(payload["readable"], true, "{path}");
+        assert!(
+            payload["chapters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|chapter| chapter["title"] == chapter_title),
+            "{path}"
+        );
+        let response = send(
+            &fixture.app,
+            Method::GET,
+            &format!("/api/web/read/auto/{id}/chapter/0"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let chapter: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+        assert!(
+            chapter["html"].as_str().unwrap().contains("Hello world."),
+            "{path}"
+        );
     }
 
     let pdf_id = catalog
@@ -15319,28 +15797,68 @@ async fn web_book_library_reads_cbz_and_fb2() {
     assert_eq!(broken.format, "CBR");
     assert!(!broken.can_read());
 
-    let cbz_uri = format!("/?library=1&path={}", super::url_encode("Comic.cbz"));
-    let response = send(&fixture.app, Method::GET, &cbz_uri, Body::empty()).await;
+    // The reader is client-rendered; chapters arrive through the JSON
+    // contract addressed by the item id.
+    let comic = catalog.find(1, "Comic.cbz").unwrap();
+    let comic_id = comic.id.clone();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read?id={comic_id}"),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Page 1"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
     assert!(
-        body.contains("data:image/png"),
+        payload["chapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chapter| chapter["title"] == "Page 1"),
+        "CBZ pages are titled Page N"
+    );
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read/auto/{comic_id}/chapter/0"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let chapter: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    assert!(
+        chapter["html"].as_str().unwrap().contains("data:image/png"),
         "CBZ page images should be inlined"
     );
-    assert!(body.contains("data-reader-viewport"));
 
-    let fb2_uri = format!("/?library=1&path={}", super::url_encode("Story.fb2"));
-    let response = send(&fixture.app, Method::GET, &fb2_uri, Body::empty()).await;
+    let story = catalog.find(1, "Story.fb2").unwrap();
+    let story_id = story.id.clone();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read/auto/{story_id}/chapter/0"),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 2_000_000).await.unwrap();
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("Hello FB2 world."));
-    assert!(body.contains("data-reader-viewport"));
+    let chapter: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    assert!(chapter["html"].as_str().unwrap().contains("Hello FB2 world."));
 
-    let broken_uri = format!("/?library=1&path={}", super::url_encode("Broken.cbr"));
-    let response = send(&fixture.app, Method::GET, &broken_uri, Body::empty()).await;
+    // An unsupported format fails the chapter request with 422, not a silent
+    // empty page.
+    let broken = catalog.find(1, "Broken.cbr").unwrap();
+    let broken_id = broken.id.clone();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/read/auto/{broken_id}/chapter/0"),
+        Body::empty(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
@@ -15702,7 +16220,11 @@ async fn cross_reference_links_every_medium_in_both_directions() {
     assert!(catalog
         .find(book_library, "Nora Vale/The Silent Harbor.epub")
         .is_some());
-    let _ = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let audiobook_item_id = crate::audiobookshelf::catalog::Catalog::load(&fixture.state)
+        .libraries[0]
+        .items[0]
+        .id
+        .clone();
 
     let get = |uri: String| {
         let app = fixture.app.clone();
@@ -15713,16 +16235,27 @@ async fn cross_reference_links_every_medium_in_both_directions() {
         }
     };
 
-    let audiobook_page = get(format!(
-        "/?library=0&path={}",
-        super::url_encode("Author One/Book One")
-    ))
+    // The audiobook detail view is client-rendered; its cross-reference
+    // links come from the JSON contract (the retired server page rendered
+    // them inline).
+    let (audiobook_status, audiobook_payload) = web_audiobook_json(
+        &fixture.app,
+        &format!("/api/web/audiobook?id={}", crate::media_store::short_id(&audiobook_item_id)),
+    )
     .await;
-    assert!(audiobook_page.contains("Also available as"));
-    assert!(audiobook_page.contains("Book · Ebooks"));
-    assert!(audiobook_page.contains("Movie · Films"));
-    assert!(audiobook_page.contains("TV · Shows"));
-    assert!(audiobook_page.contains("media-card-related"));
+    assert_eq!(audiobook_status, StatusCode::OK);
+    let audiobook_related = audiobook_payload["item"]["related"]
+        .as_array()
+        .unwrap();
+    assert!(audiobook_related
+        .iter()
+        .any(|link| link["kind"] == "book"));
+    assert!(audiobook_related
+        .iter()
+        .any(|link| link["kind"] == "movie"));
+    assert!(audiobook_related
+        .iter()
+        .any(|link| link["kind"] == "tv"));
 
     // The book overview is client-rendered; its related links come from the
     // books JSON contract.
@@ -15746,6 +16279,24 @@ async fn cross_reference_links_every_medium_in_both_directions() {
     assert!(related.iter().any(|link| link["kind"] == "audiobook"));
     assert!(related.iter().any(|link| link["kind"] == "movie"));
     assert!(related.iter().any(|link| link["kind"] == "tv"));
+
+    // The movie page's related links are built from the cached book catalog.
+    // The catalog build that owes metadata extraction spawns a detached sweep
+    // that expires the entry once its records land
+    // (@rules.bookorbit.book_metadata_extraction). Wait for a settled catalog
+    // — fresh with nothing owed extraction, read stable twice in a row — so
+    // the index built for the page requests sees the book.
+    let mut settled_reads = 0;
+    for _ in 0..400 {
+        let _ = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+        let settled = crate::books::catalog::Catalog::cached(&fixture.state)
+            .is_some_and(|catalog| !catalog.books.iter().any(|book| book.needs_extraction));
+        settled_reads = if settled { settled_reads + 1 } else { 0 };
+        if settled_reads >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 
     let movie_page = get(format!(
         "/?library={movie_library}&play={}",
@@ -15935,15 +16486,19 @@ async fn book_rename_keeps_content_identity_and_sidecar_metadata() {
     assert_eq!(renamed.author.as_deref(), Some("Manual Author"));
     assert!(hashed_sidecar.is_dir());
 
+    // The reader is client-rendered; the saved locator comes from the reader
+    // metadata JSON, still addressed by the (unchanged) book id.
     let response = send(
         &fixture.app,
         Method::GET,
-        &format!("/?id={book_id}"),
+        &format!("/api/web/read?id={book_id}"),
         Body::empty(),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(body_string(response).await.contains("data-offset=\"0.5\""));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert!((payload["locator"]["offset"].as_f64().unwrap() - 0.5).abs() < 0.0001);
 }
 
 #[tokio::test]
@@ -16421,6 +16976,9 @@ async fn tv_episode_title_falls_back_to_series_and_episode() {
 
 #[tokio::test]
 async fn book_overview_renders_from_the_id_link() {
+    // The book catalog cache is one process-wide slot: hold the lock so a
+    // parallel book test's fixture cannot replace this entry mid-test.
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
     let books_dir = fixture.root.join("books");
     let book_path = books_dir.join("Author/Overview.epub");
@@ -17046,6 +17604,31 @@ async fn web_json_response(
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     (status, payload)
+}
+
+/// `web_json_response` with the client's retry for the audiobook detail
+/// endpoint's warming answer. The catalog cache is one process-wide slot: a
+/// parallel test's fixture can replace its entry mid-test, and the endpoint
+/// answers `{"preparing": true}` (HTTP 200) for a cold key while a background
+/// build runs (@rules.harbinger.interactive_priority). The client retries a
+/// warming answer, so the test retries the same way instead of treating
+/// "warming" as a failure.
+async fn web_audiobook_json(app: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
+    for _ in 0..100 {
+        let response = send(app, Method::GET, uri, Body::empty()).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        if status != StatusCode::OK {
+            // 404 and friends carry no JSON body.
+            return (status, serde_json::Value::Null);
+        }
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if payload.get("preparing").is_none() {
+            return (status, payload);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    web_json_response(app, uri).await
 }
 
 #[tokio::test]
@@ -17811,39 +18394,33 @@ async fn audiobook_detail_page_is_addressed_by_item_id() {
         .libraries[0]
         .items[0]
         .clone();
-    // @rules.harbinger.media_artwork_ids — the item page is id-addressed.
-    let response = send(
+    // @rules.harbinger.media_artwork_ids — the item view is id-addressed.
+    let (status, payload) = web_audiobook_json(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}", super::url_encode(&item.id)),
-        Body::empty(),
+        &format!("/api/web/audiobook?id={}", super::url_encode(&item.id)),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains("Book One"));
-    assert!(body.contains("Author One"));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["item"]["title"], "Book One");
+    assert_eq!(payload["audiobook"]["author"], "Author One");
 
     // The nav id — the same id that names the stored object directory —
-    // addresses the same page.
-    let nav_response = send(
+    // addresses the same view.
+    let (nav_status, _) = web_audiobook_json(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}", crate::media_store::short_id(&item.id)),
-        Body::empty(),
+        &format!("/api/web/audiobook?id={}", crate::media_store::short_id(&item.id)),
     )
     .await;
-    assert_eq!(nav_response.status(), StatusCode::OK);
+    assert_eq!(nav_status, StatusCode::OK);
 
-    // The legacy path form still resolves for deep links.
-    let path_response = send(
+    // MID-only: the legacy path form no longer resolves — Harbinger is in
+    // alpha, so a `?library=&path=` link 404s.
+    let (path_status, _) = web_audiobook_json(
         &fixture.app,
-        Method::GET,
-        "/?library=0&path=Author%20One%2FBook%20One",
-        Body::empty(),
+        "/api/web/audiobook?library=0&path=Author%20One%2FBook%20One",
     )
     .await;
-    assert_eq!(path_response.status(), StatusCode::OK);
+    assert_eq!(path_status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -17872,19 +18449,19 @@ async fn audiobook_detail_page_rereads_stored_metadata_on_open() {
         .id
         .clone();
 
-    // Opening the item page by its nav id re-reads the stored metadata: the
-    // edit is visible without a catalog rebuild or a server restart.
-    let response = send(
+    // Opening the item by its nav id re-reads the stored metadata: the edit
+    // is visible without a catalog rebuild or a server restart.
+    let (status, payload) = web_audiobook_json(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}", crate::media_store::short_id(&item_id)),
-        Body::empty(),
+        &format!("/api/web/audiobook?id={}", crate::media_store::short_id(&item_id)),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains("The Silent Harbor"));
-    assert!(body.contains("A freshly edited description."));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["audiobook"]["title"], "The Silent Harbor");
+    assert!(payload["audiobook"]["descriptionHtml"]
+        .as_str()
+        .unwrap()
+        .contains("A freshly edited description."));
 }
 
 // ---------------------------------------------------------------------------
@@ -18008,74 +18585,69 @@ async fn photo_view_prev_next_follows_the_grid_sort_order() {
         &[1_704_067_200, 1_709_251_200, 1_714_521_600], // Jan/Mar/May 2024
     );
     // Title order (the default): alpha → beta → gamma.
-    let response = send(
+    let (status, payload) = web_json_response(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}", crate::media_store::short_id("1-2")),
-        Body::empty(),
+        &format!("/api/web/photo?id={}", crate::media_store::short_id("1-2")),
     )
     .await;
-    let body = body_string(response).await;
-    assert!(body.contains(r#"id="photo-view""#));
+    assert_eq!(status, StatusCode::OK);
     // The arrows are id-only SPA links: the shared link navigation keeps the
     // library context on the URL (@rules.harbinger.library_context_nav).
-    let prev_href = format!(
-        r#"<a class="photo-view-arrow" id="photo-view-prev" data-spa-link href="/?id={}""#,
-        crate::media_store::short_id("1-1")
+    assert_eq!(
+        payload["navigation"]["prev"],
+        format!("/?id={}", crate::media_store::short_id("1-1")),
+        "prev is not the title-order neighbor: {payload}"
     );
-    let next_href = format!(
-        r#"<a class="photo-view-arrow" id="photo-view-next" data-spa-link href="/?id={}""#,
-        crate::media_store::short_id("1-3")
+    assert_eq!(
+        payload["navigation"]["next"],
+        format!("/?id={}", crate::media_store::short_id("1-3")),
+        "next is not the title-order neighbor: {payload}"
     );
-    assert!(body.contains(&prev_href), "prev is not the title-order neighbor: {body}");
-    assert!(body.contains(&next_href), "next is not the title-order neighbor: {body}");
-    assert!(body.contains("requestFullscreen"), "f-key fullscreen binding missing");
 
     // Same photo, date sort (newest first): gamma → beta → alpha — the
-    // neighbors must swap, so the buttons track the active sort, not file order.
-    let response = send(
+    // neighbors must swap, so the buttons track the active sort, not file
+    // order.
+    let (_, payload) = web_json_response(
         &fixture.app,
-        Method::GET,
         &format!(
-            "/?id={}&sort=published",
+            "/api/web/photo?id={}&sort=published",
             crate::media_store::short_id("1-2")
         ),
-        Body::empty(),
     )
     .await;
-    let body = body_string(response).await;
-    let prev_href = format!(
-        r#"<a class="photo-view-arrow" id="photo-view-prev" data-spa-link href="/?id={}""#,
-        crate::media_store::short_id("1-3")
+    assert_eq!(
+        payload["navigation"]["prev"],
+        format!("/?id={}", crate::media_store::short_id("1-3")),
+        "date-sort prev neighbor missing: {payload}"
     );
-    let next_href = format!(
-        r#"<a class="photo-view-arrow" id="photo-view-next" data-spa-link href="/?id={}""#,
-        crate::media_store::short_id("1-1")
+    assert_eq!(
+        payload["navigation"]["next"],
+        format!("/?id={}", crate::media_store::short_id("1-1")),
+        "date-sort next neighbor missing: {payload}"
     );
-    assert!(body.contains(&prev_href), "date-sort prev neighbor missing: {body}");
-    assert!(body.contains(&next_href), "date-sort next neighbor missing: {body}");
 
-    // At the start of the sorted list the previous arrow is absent entirely.
-    let response = send(
+    // At the start of the sorted list there is no previous link; at the end
+    // there is no next link.
+    let (_, payload) = web_json_response(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}", crate::media_store::short_id("1-1")),
-        Body::empty(),
+        &format!("/api/web/photo?id={}", crate::media_store::short_id("1-1")),
     )
     .await;
-    let body = body_string(response).await;
-    assert!(!body.contains(r#"id="photo-view-prev""#), "first item must have no prev arrow");
-    assert!(body.contains(r#"id="photo-view-next""#));
-    let response = send(
+    assert!(
+        payload["navigation"]["prev"].is_null(),
+        "first item must have no prev link: {payload}"
+    );
+    assert!(!payload["navigation"]["next"].is_null());
+    let (_, payload) = web_json_response(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}", crate::media_store::short_id("1-3")),
-        Body::empty(),
+        &format!("/api/web/photo?id={}", crate::media_store::short_id("1-3")),
     )
     .await;
-    let body = body_string(response).await;
-    assert!(body.contains(r#"id="photo-view-prev""#));
-    assert!(!body.contains(r#"id="photo-view-next""#), "last item must have no next arrow");
+    assert!(!payload["navigation"]["prev"].is_null());
+    assert!(
+        payload["navigation"]["next"].is_null(),
+        "last item must have no next link: {payload}"
+    );
 }
 
 #[tokio::test]
@@ -18232,16 +18804,13 @@ async fn photo_grid_serves_image_cards_without_progress() {
 async fn photos_are_addressed_by_item_id_not_url_path() {
     let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
     // @rules.harbinger.media_artwork_ids — the photo view opens by item id.
-    let response = send(
+    let (status, payload) = web_json_response(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}", crate::media_store::short_id(&media.id)),
-        Body::empty(),
+        &format!("/api/web/photo?id={}", crate::media_store::short_id(&media.id)),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains(r#"id="photo-view""#));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["item"]["mediaId"], crate::media_store::short_id(&media.id));
 
     // A URL play/episode path selecting a photo directly is a legacy
     // path-based item address and must be rejected.
@@ -18272,6 +18841,52 @@ async fn photos_are_addressed_by_item_id_not_url_path() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn photo_view_json_unknown_id_is_not_found() {
+    let fixture = fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/photo?id=zzzzzzz",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn photo_view_json_non_image_item_is_not_found() {
+    // The default fixture's item is a movie: its id belongs to the watch
+    // page, so the photo endpoint answers 404 and the client falls back to
+    // that view.
+    let fixture = fixture();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/photo?id={}", crate::media_store::short_id("1-1")),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn photo_view_json_missing_file_is_not_found() {
+    // The photo's file disappeared since indexing: the viewer reports the
+    // same missing state as the photo artwork route instead of rendering a
+    // broken image.
+    let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    std::fs::remove_file(&media.path).unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/photo?id={}", crate::media_store::short_id(&media.id)),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -18522,7 +19137,7 @@ async fn movie_folder_browse_keeps_breadcrumbs_for_up_navigation() {
 }
 
 #[tokio::test]
-async fn photo_view_page_renders_image_exif_and_map() {
+async fn photo_view_json_renders_image_exif_and_map() {
     let (fixture, media) = photo_fixture_with_exif(
         serde_json::json!({
             "camera": "Canon EOS R5",
@@ -18536,28 +19151,51 @@ async fn photo_view_page_renders_image_exif_and_map() {
         }),
         1_718_000_000,
     );
-    let response = send(
+    let (status, payload) = web_json_response(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}", crate::media_store::short_id(&media.id)),
-        Body::empty(),
+        &format!("/api/web/photo?id={}", crate::media_store::short_id(&media.id)),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains(r#"id="photo-view""#), "photo view section missing");
-    assert!(body.contains(r#"id="photo-view-photo""#));
-    assert!(body.contains("/api/artwork/media/"));
-    assert!(body.contains("Canon EOS R5"));
-    assert!(body.contains("f/1.8"));
-    assert!(body.contains(r#"id="photo-exif-iso""#));
-    assert!(body.contains(">200</dd>"));
-    assert!(body.contains("45.4642"));
-    assert!(body.contains("https://www.google.com/maps?q=45.4642,12.3558"));
-    // The ID chip shows the 7-char navigation id the URL and object dirs use.
+    assert_eq!(status, StatusCode::OK);
+    // The card identity is the shared serializer's: the 7-char MID and the
+    // id-addressed original artwork URL.
     let nav_id = crate::media_store::short_id(&media.id);
-    assert!(body.contains(r#"id="photo-id-chip""#));
-    assert!(body.contains(&format!("ID: {nav_id}")));
+    assert_eq!(payload["item"]["mediaId"], nav_id);
+    assert_eq!(payload["item"]["kind"], "image");
+    assert_eq!(payload["photo"]["photoUrl"], format!("/api/artwork/media/{nav_id}/photo"));
+    // The EXIF rows carry stable ids and formatted values.
+    let exif = payload["photo"]["exif"].as_array().unwrap();
+    let row = |label: &str| {
+        exif.iter()
+            .find(|row| row["label"] == label)
+            .unwrap_or_else(|| panic!("EXIF row {label} missing: {payload}"))
+    };
+    assert_eq!(row("Camera")["value"], "Canon EOS R5");
+    assert_eq!(row("Lens")["value"], "RF 35mm f/1.8");
+    assert_eq!(row("Aperture")["value"], "f/1.8");
+    assert_eq!(row("Shutter")["value"], "1/60 s");
+    assert_eq!(row("ISO")["id"], "photo-exif-iso");
+    assert_eq!(row("ISO")["value"], "200");
+    assert_eq!(row("Focal length")["value"], "35 mm");
+    assert_eq!(row("Dimensions")["value"], "4000 × 3000");
+    assert_eq!(row("File size")["value"], "15 B");
+    // The GPS position renders as readable coordinates.
+    assert_eq!(row("Position")["id"], "photo-exif-position");
+    assert_eq!(row("Position")["value"], "45.4642° N, 12.3558° E");
+    // The embedded map carries the GPS position for the client's iframe.
+    assert_eq!(payload["photo"]["map"]["latitude"], 45.4642);
+    assert_eq!(payload["photo"]["map"]["longitude"], 12.3558);
+    // The header chips summarize the facts, and the ID chip shows the 7-char
+    // navigation id the URL and object dirs use.
+    let chips = payload["photo"]["chips"].as_array().unwrap();
+    assert!(chips.len() <= 4, "summary chips plus the ID chip: {payload}");
+    let id_chip = chips
+        .iter()
+        .find(|chip| chip["id"] == "photo-id-chip")
+        .expect("photo id chip");
+    assert_eq!(id_chip["text"], format!("ID: {nav_id}"));
+    // The info button addresses the shared media-info endpoint by id.
+    assert_eq!(payload["photo"]["infoUrl"], format!("/web/info?id={nav_id}"));
 }
 
 #[tokio::test]
@@ -18848,7 +19486,7 @@ async fn background_status_feeds_the_topbar_indicator() {
 }
 
 #[tokio::test]
-async fn photo_view_page_omits_map_without_gps() {
+async fn photo_view_json_omits_map_without_gps() {
     let (fixture, media) = photo_fixture_with_exif(
         serde_json::json!({
             "camera": "Nikon Z6",
@@ -18856,26 +19494,30 @@ async fn photo_view_page_omits_map_without_gps() {
         }),
         1_718_000_000,
     );
-    let response = send(
+    let (status, payload) = web_json_response(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}", crate::media_store::short_id(&media.id)),
-        Body::empty(),
+        &format!("/api/web/photo?id={}", crate::media_store::short_id(&media.id)),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains(r#"id="photo-view""#));
-    assert!(body.contains("Nikon Z6"));
-    assert!(!body.contains("google.com/maps"), "no map without GPS EXIF");
+    assert_eq!(status, StatusCode::OK);
+    let exif = payload["photo"]["exif"].as_array().unwrap();
+    assert!(
+        exif.iter().any(|row| row["value"] == "Nikon Z6"),
+        "camera row missing: {payload}"
+    );
+    assert!(
+        payload["photo"]["map"].is_null(),
+        "no map without GPS EXIF: {payload}"
+    );
 }
 
 #[tokio::test]
-async fn photo_view_page_omits_the_folder_breadcrumb() {
-    // A photo inside a subfolder: the page must not render a folder
+async fn photo_view_json_omits_the_folder_breadcrumb() {
+    // A photo inside a subfolder: the viewer must not carry a folder
     // breadcrumb (a path-based `?library=&path=` link) above the photo, and
     // no back link either — the page shell's sidebar and the browser's own
-    // back button handle navigation.
+    // back button handle navigation. The JSON answer carries neither, so the
+    // renderer has nothing to draw them from.
     let fixture = fixture();
     {
         let mut config = fixture.config.lock().unwrap();
@@ -18922,55 +19564,46 @@ async fn photo_view_page_omits_the_folder_breadcrumb() {
     )
     .unwrap();
 
-    let response = send(
+    let (status, payload) = web_json_response(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}&library=0", crate::media_store::short_id(&media.id)),
-        Body::empty(),
+        &format!(
+            "/api/web/photo?id={}&library=0",
+            crate::media_store::short_id(&media.id)
+        ),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains(r#"id="photo-view""#), "photo view section missing");
+    assert_eq!(status, StatusCode::OK);
     assert!(
-        !body.contains(r#"class="breadcrumb""#),
-        "the photo view must not render a folder breadcrumb above the photo"
+        payload.get("breadcrumbs").is_none(),
+        "the photo view must not carry a folder breadcrumb: {payload}"
     );
     assert!(
-        !body.contains(r#"id="photo-view-back""#),
-        "the photo view must not render a back link: the sidebar and browser back navigate"
+        payload["navigation"].get("back").is_none(),
+        "the photo view must not carry a back link: the sidebar and browser back navigate"
     );
 }
 
 #[tokio::test]
-async fn photo_view_info_button_uses_the_shared_info_icon() {
-    // Every "file information" button on every surface carries the shared
-    // info glyph (info_button_icon); the photo view must match.
+async fn photo_view_info_button_addresses_the_shared_info_endpoint() {
+    // The viewer's "file information" button opens the shared media-info
+    // dialog; it addresses the item through the same id-keyed /web/info URL
+    // every other surface uses. The glyph itself is the client's shared
+    // infoIconSvg (the counterpart of the server's info_button_icon).
     let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
-    let response = send(
+    let (status, payload) = web_json_response(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}", crate::media_store::short_id(&media.id)),
-        Body::empty(),
+        &format!("/api/web/photo?id={}", crate::media_store::short_id(&media.id)),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    let start = body
-        .find(r#"id="photo-view-info""#)
-        .expect("photo view info button");
-    let button = &body[start..];
-    let end = button.find("</button>").expect("info button close");
-    let button = &button[..end];
-    assert!(
-        button.contains("<svg"),
-        "the file information button must carry the shared info icon: {button}"
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        payload["photo"]["infoUrl"],
+        format!("/web/info?id={}", crate::media_store::short_id(&media.id))
     );
-    assert!(button.contains("File information"));
 }
 
 #[tokio::test]
-async fn photo_view_page_shows_gps_position_and_altitude() {
+async fn photo_view_json_shows_gps_position_and_altitude() {
     // The indexer stores the GPS position and altitude; the EXIF panel shows
     // them as facts (the map alone carried no numeric position or altitude).
     let (fixture, media) = photo_fixture_with_exif(
@@ -18982,19 +19615,22 @@ async fn photo_view_page_shows_gps_position_and_altitude() {
         }),
         1_718_000_000,
     );
-    let response = send(
+    let (status, payload) = web_json_response(
         &fixture.app,
-        Method::GET,
-        &format!("/?id={}", crate::media_store::short_id(&media.id)),
-        Body::empty(),
+        &format!("/api/web/photo?id={}", crate::media_store::short_id(&media.id)),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_string(response).await;
-    assert!(body.contains(r#"id="photo-exif-position""#));
-    assert!(body.contains("13.7276° N, 100.5323° E"));
-    assert!(body.contains(r#"id="photo-exif-altitude""#));
-    assert!(body.contains(">-23 m</dd>"));
+    assert_eq!(status, StatusCode::OK);
+    let exif = payload["photo"]["exif"].as_array().unwrap();
+    let row = |label: &str| {
+        exif.iter()
+            .find(|row| row["label"] == label)
+            .unwrap_or_else(|| panic!("EXIF row {label} missing: {payload}"))
+    };
+    assert_eq!(row("Position")["id"], "photo-exif-position");
+    assert_eq!(row("Position")["value"], "13.7276° N, 100.5323° E");
+    assert_eq!(row("Altitude")["id"], "photo-exif-altitude");
+    assert_eq!(row("Altitude")["value"], "-23 m");
 }
 
 #[tokio::test]
@@ -21397,7 +22033,7 @@ async fn plex_owner_features_report_the_named_defaults_and_account_uuids() {
         .as_str()
         .unwrap()
         .to_owned();
-    let mut values: Vec<&str> = features.split(',').collect();
+    let values: Vec<&str> = features.split(',').collect();
     assert!(
         values.contains(&"session_kick")
             && values.contains(&"collections")
@@ -21429,7 +22065,7 @@ async fn plex_owner_features_report_the_named_defaults_and_account_uuids() {
         .as_str()
         .unwrap()
         .to_owned();
-    let mut values: Vec<&str> = features.split(',').collect();
+    let values: Vec<&str> = features.split(',').collect();
     assert!(
         values.contains(&"aaa-uuid") && values.contains(&"zzz-uuid"),
         "{features}"
