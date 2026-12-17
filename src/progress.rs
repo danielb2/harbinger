@@ -68,21 +68,45 @@ pub(crate) fn write_sidecar(
     let _guard = SIDECAR_WRITE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    std::fs::create_dir_all(dir)?;
     let mut all = read_sidecar(dir);
     all.insert(user_id.to_owned(), progress.clone());
-    // A unique temp name per write: two processes sharing the directory (the
-    // upgrade path runs them briefly side by side) must not rename each
-    // other's temp file away mid-write — a lost rename was a 500 on save.
+    write_sidecar_map(dir, &all)
+}
+
+/// Remove one user's progress record from the item's `progress.json`,
+/// preserving every other user's entry. The reset ("mark unread") paths
+/// call this alongside the index-row delete: the durable home must lose
+/// the record too, or the next catalog rebuild re-seeds the index row
+/// from it and silently undoes the reset
+/// (@rules.harbinger.media_progress_portable).
+pub(crate) fn remove_sidecar_entry(dir: &Path, user_id: &str) -> std::io::Result<()> {
+    let _guard = SIDECAR_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut all = read_sidecar(dir);
+    if all.remove(user_id).is_none() {
+        // Nothing to remove; leave the file untouched.
+        return Ok(());
+    }
+    write_sidecar_map(dir, &all)
+}
+
+/// The atomic write mechanism shared by [`write_sidecar`] and
+/// [`remove_sidecar_entry`]: a unique temp name per write — two processes
+/// sharing the directory (the upgrade path runs them briefly side by side)
+/// must not rename each other's temp file away mid-write; a lost rename
+/// was a 500 on save. A failed write or rename leaves no stray temp file
+/// behind: the directory only ever holds progress.json plus this write's
+/// temp.
+fn write_sidecar_map(dir: &Path, all: &HashMap<String, ItemProgress>) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
     let temp = dir.join(format!(
         "{PROGRESS_FILE}.tmp.{}.{}",
         std::process::id(),
         SIDECAR_TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let bytes = serde_json::to_vec_pretty(&all)
+    let bytes = serde_json::to_vec_pretty(all)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    // A failed write or rename leaves no stray temp file behind: the
-    // directory only ever holds progress.json plus this write's temp.
     if let Err(error) = std::fs::write(&temp, bytes) {
         let _ = std::fs::remove_file(&temp);
         return Err(error);
@@ -396,5 +420,50 @@ mod tests {
         let map = index_map(&db, "admin");
         assert_eq!(map.len(), 1);
         assert!(index_get(&db, "other", "1-1").is_none());
+    }
+
+    #[test]
+    fn remove_sidecar_entry_clears_one_user_and_preserves_the_rest() {
+        let dir = std::env::temp_dir().join(format!(
+            "mplex-progress-remove-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_sidecar(
+            &dir,
+            "first",
+            &ItemProgress {
+                position_ms: 100,
+                updated_at: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_sidecar(
+            &dir,
+            "second",
+            &ItemProgress {
+                position_ms: 200,
+                updated_at: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        remove_sidecar_entry(&dir, "first").unwrap();
+        let all = read_sidecar(&dir);
+        assert!(
+            !all.contains_key("first"),
+            "removed user's record survived: {all:?}"
+        );
+        assert_eq!(all.get("second").unwrap().position_ms, 200);
+        // Removing again is a no-op, and removing the last user leaves an
+        // empty map that a rebuild seeds nothing from.
+        remove_sidecar_entry(&dir, "first").unwrap();
+        remove_sidecar_entry(&dir, "second").unwrap();
+        assert!(read_sidecar(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

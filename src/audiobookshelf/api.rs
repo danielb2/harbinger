@@ -1373,6 +1373,11 @@ async fn update_progress_impl(
 /// DELETE /api/me/progress/:id — reset progress ("mark as unread"). The ABS
 /// client deletes the media-progress row, so the item leaves Continue
 /// Listening and its card reads 0%.
+///
+/// The reset clears both progress homes: the index row and the user's
+/// `progress.json` record. Leaving the durable record would let the next
+/// catalog rebuild re-seed the row from it and silently undo the reset
+/// (@rules.harbinger.media_progress_portable).
 async fn remove_progress(
     State(state): State<crate::harbinger::AppState>,
     Path(id): Path<String>,
@@ -1383,6 +1388,16 @@ async fn remove_progress(
         Ok(identity) => identity,
         Err(response) => return response,
     };
+    // Resolve the item's sidecar directory BEFORE deleting the row. A cold
+    // catalog is built to completion here, and a build re-seeds index rows
+    // from surviving sidecar records: resolving after the row delete would
+    // let the build re-seed the just-deleted row from the not-yet-cleaned
+    // record, orphaning it (the next build backfills the record from it).
+    // The same catalog read the GET progress path makes.
+    let sidecar_dir = Catalog::load_async(&state)
+        .await
+        .find_item(&id)
+        .map(|item| crate::audiobookshelf::catalog::item_sidecar_dir(&state, 0, item));
     let deleted = state
         .db
         .lock()
@@ -1396,7 +1411,15 @@ async fn remove_progress(
         });
     match deleted {
         Ok(0) => StatusCode::NOT_FOUND.into_response(),
-        Ok(_) => StatusCode::OK.into_response(),
+        Ok(_) => match sidecar_dir.as_ref() {
+            Some(dir) => match crate::progress::remove_sidecar_entry(dir, &identity.id) {
+                Ok(()) => StatusCode::OK.into_response(),
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            },
+            // The item no longer resolves (removed from the library),
+            // so no future rebuild can re-seed its row either.
+            None => StatusCode::OK.into_response(),
+        },
         Err(status) => status.into_response(),
     }
 }

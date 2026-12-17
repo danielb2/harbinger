@@ -921,7 +921,20 @@ function wireWatchPlayer(json, root) {
             );
             translatedOption.dataset.bilingual = "true";
             translatedOption.textContent = `${track.label} (Translated)`;
-            subtitleSelect.append(translatedOption);
+            // Bilingual entries lead the subtitle list — the shared order the
+            // server applies to both the web track list and the Plex stream
+            // list — so the live translation joins them at the front instead
+            // of being appended last. The <track> element stays appended: its
+            // position defines the textTracks index the option value points
+            // at.
+            const firstSingleLanguage = Array.from(subtitleSelect.options).find(
+              (option) =>
+                option.value !== "-1" &&
+                option.dataset.bilingual !== "true" &&
+                option.dataset.pendingBilingual !== "true" &&
+                option.dataset.generatingBilingual !== "true",
+            );
+            subtitleSelect.insertBefore(translatedOption, firstSingleLanguage ?? null);
             subtitleSelect.value = translatedOption.value;
             subtitleSelect.dataset.selectedStreamId = translatedOption.dataset.streamId;
             lastSubtitleValue = translatedOption.value;

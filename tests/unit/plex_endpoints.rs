@@ -1546,6 +1546,21 @@ async fn spa_navigation_inherits_the_library_context_once() {
 }
 
 #[tokio::test]
+async fn watch_view_inserts_the_translated_subtitle_option_first() {
+    // Bilingual entries lead the subtitle list — the shared order the server
+    // applies to both the web track list and the Plex stream list — so the
+    // client-created live translation joins them at the front instead of
+    // being appended last.
+    let fixture = fixture();
+    let watch_js = body_string(
+        send(&fixture.app, Method::GET, "/web/views/watch.js", Body::empty()).await,
+    )
+    .await;
+    assert!(watch_js.contains("subtitleSelect.insertBefore(translatedOption"));
+    assert!(!watch_js.contains("subtitleSelect.append(translatedOption)"));
+}
+
+#[tokio::test]
 async fn settings_log_download_keeps_history_beyond_the_live_buffer() {
     let _log_guard = LOG_TEST_LOCK.lock().await;
     let fixture = fixture();

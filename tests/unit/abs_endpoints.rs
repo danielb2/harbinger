@@ -670,6 +670,55 @@ async fn resetting_progress_persists_and_leaves_items_in_progress() {
 }
 
 #[tokio::test]
+async fn reset_progress_clears_the_sidecar_so_a_rebuild_cannot_resurrect() {
+    // Regression: DELETE removed the index row but left the user's
+    // progress.json record, so the next catalog rebuild re-seeded the row
+    // from it and the item returned to Continue Listening — a reset that
+    // landed between DELETE and GET made the row flaky in this suite.
+    let fixture = fixture();
+    let token = login(&fixture).await;
+    let progress_path = format!("/api/me/progress/{}", fixture.item_id);
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::PATCH,
+        &progress_path,
+        Some(&token),
+        Some(json!({"currentTime": 30.0, "duration": 100.0})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::DELETE,
+        &progress_path,
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Force the rebuild that used to resurrect the row: a catalog build
+    // re-seeds index rows from any surviving sidecar record.
+    Catalog::clear_cache();
+    let _ = Catalog::load(&fixture.state);
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::GET,
+        &progress_path,
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a reset must survive a catalog rebuild"
+    );
+}
+
+#[tokio::test]
 async fn series_can_be_hidden_and_readded_to_continue_listening() {
     let fixture = fixture();
     let token = login(&fixture).await;
