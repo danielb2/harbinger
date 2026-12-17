@@ -12,295 +12,12 @@ const VIEWS_SHOW_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/w
 const VIEWS_PHOTO_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
 const VIEWS_AUDIOBOOK_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/audiobook.js"));
 const VIEWS_READER_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/reader.js"));
+const VIEWS_WATCH_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
 const SHELL_HTML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/index.html"));
 const SHELL_CSS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
-const SIDEBAR_MOBILE_CSS: &str = r#"
-.sidebar-mobile-toggle { display: none; }
-.sidebar { display: flex; flex-direction: column; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-.sidebar-panel { display: flex; min-width: 0; min-height: 0; flex: 1 1 auto; flex-direction: column; }
-.sidebar-scroll { min-height: 0; flex: 1 1 auto; overflow-y: auto; }
-.sidebar-footer { display: grid; gap: .2rem; margin-top: .75rem; padding-top: .75rem; border-top: 1px solid #263449; }
-.sidebar-signout { width: 100%; border: 0; background: transparent; text-align: left; cursor: pointer; }
-.sidebar-version { padding: .1rem .7rem 0; overflow: hidden; color: #64748b; font: 500 .68rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
-.sidebar-collapsed .sidebar-version { display: none; }
-.sidebar-version-commit { color: #94a3b8; }
-.sidebar-icon { display: inline-flex; align-items: center; justify-content: center; }
-.sidebar-icon svg { display: block; width: 1rem; height: 1rem; }
-.sidebar-settings-group > summary::before { content: none; }
-.harbinger-build-info { display: none !important; }
-.sidebar-chevron { margin-left: auto; color: #7f8ea3; transition: transform .15s ease; }
-.sidebar-settings-group[open] > summary .sidebar-chevron { transform: rotate(90deg); }
-.sidebar-subnav { display: grid; gap: .15rem; margin: .2rem 0 .35rem 1.15rem; padding-left: .65rem; border-left: 1px solid #263244; }
-.sidebar-sublink { display: flex; align-items: center; min-height: 2rem; padding: .4rem .55rem; border-radius: .4rem; color: #94a3b8; text-decoration: none; font-size: .86rem; }
-.sidebar-sublink:hover, .sidebar-sublink.active { color: #fff; background: #17243a; }
-@media (max-width: 700px) {
-  .sidebar-subnav { margin-left: 0; padding-left: 0; border-left: 0; }
-  html.nav-js .sidebar { position: sticky; top: 0; z-index: 60; }
-  html.nav-js .sidebar-mobile-toggle { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; margin-left: auto; border: 1px solid #263244; border-radius: .6rem; color: #e5e7eb; background: #111c2e; font-size: 0; cursor: pointer; }
-  html.nav-js .sidebar-mobile-toggle::before { content: "☰"; font-size: 1.25rem; }
-  html.nav-js.nav-open .sidebar-mobile-toggle::before { content: "×"; }
-  html.nav-js .sidebar-panel { position: fixed; top: 4.5rem; right: 0; bottom: 0; z-index: 50; width: min(20rem, 85vw); max-height: calc(100vh - 4.5rem); overflow-y: auto; box-sizing: border-box; padding: .85rem; border-top: 1px solid #263244; border-left: 1px solid #263244; background: #0d1421; box-shadow: -18px 0 40px rgba(0,0,0,.45); transform: translateX(102%); transition: transform .2s ease; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
-  html.nav-js.nav-open .sidebar-panel { transform: translateX(0); }
-  html.nav-js.nav-open body { overflow: hidden; }
-  html.nav-js.nav-open .app-shell::before { content: ""; position: fixed; inset: 4.5rem 0 0; z-index: 45; background: rgba(2,6,23,.62); }
-  html.nav-js .sidebar-label { display: block; }
-  html.nav-js .sidebar-nav { display: grid; gap: .25rem; padding-bottom: 0; }
-  html.nav-js .sidebar-link { white-space: normal; }
-}
-"#;
-const SIDEBAR_HOME_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>"#;
-const SIDEBAR_SETTINGS_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"#;
-const SIDEBAR_SIGNOUT_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>"#;
-/// The community Discord from README.md, linked beside sign out. The glyph is
-/// the CC0 simple-icons Discord mark (fill-based, unlike the stroke sidebar
-/// icons).
-const SIDEBAR_DISCORD_URL: &str = "https://discord.gg/mHaPetPB5";
-// One chevron convention for every shell: a right-pointing glyph that rotates
-// a quarter turn when its group opens, matching web/styles.css.
-const SIDEBAR_CHEVRON_ICON: &str = r#"<svg class="hb-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 6l6 6-6 6"/></svg>"#;
-const SIDEBAR_DISCORD_ICON: &str = r#"<svg class="sidebar-icon-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></svg>"#;
-const UNIVERSAL_UI_CSS: &str = r#"
-:root {
-  color-scheme: dark;
-  --hb-bg-canvas: #090b10;
-  --hb-bg-surface: #0f131c;
-  --hb-bg-elevated: #151b28;
-  --hb-bg-hover: #1d2638;
-  --hb-bg-glass: rgba(10, 14, 22, .86);
-  --hb-border: rgba(148, 163, 184, .14);
-  --hb-border-strong: rgba(148, 163, 184, .28);
-  --hb-text: #f1f5f9;
-  --hb-text-secondary: #94a3b8;
-  --hb-text-muted: #64748b;
-  --hb-accent: #3b82f6;
-  --hb-accent-hover: #60a5fa;
-  --hb-accent-active: #1d4ed8;
-  --hb-accent-soft: rgba(59, 130, 246, .14);
-  --hb-accent-ring: rgba(59, 130, 246, .35);
-  --hb-sidebar-width: 224px;
-  --hb-sidebar-collapsed-width: 68px;
-  --hb-topbar-height: 56px;
-  --hb-radius-sm: 8px;
-  --hb-radius-md: 12px;
-  --hb-font-sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-}
-*, *::before, *::after { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; scrollbar-gutter: stable; }
-body { margin: 0; min-height: 100vh; background: var(--hb-bg-canvas); color: var(--hb-text); font-family: var(--hb-font-sans); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; overflow-x: hidden; }
-:focus-visible { outline: 2px solid var(--hb-accent); outline-offset: 2px; }
-.tabular-nums { font-variant-numeric: tabular-nums; }
-.sr-only { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0, 0, 0, 0) !important; white-space: nowrap !important; border: 0 !important; }
-
-.app-shell { display: grid; grid-template-columns: var(--hb-sidebar-width) minmax(0, 1fr); min-height: 100vh; padding-top: var(--hb-topbar-height); background: var(--hb-bg-canvas); }
-.app-shell.sidebar-collapsed { grid-template-columns: var(--hb-sidebar-collapsed-width) minmax(0, 1fr); }
-.app-shell > main { grid-column: 2; min-width: 0; width: 100%; max-width: none; margin: 0; padding: 1.15rem 1.35rem 3rem; }
-.app-shell > main.with-global-topbar { padding-top: 1.15rem !important; }
-.app-shell.theater-mode > main { padding-top: .75rem; }
-
-.global-topbar { position: fixed; top: 0; left: 0; right: 0; z-index: 60; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: var(--hb-topbar-height); padding: 0 14px; border-bottom: 1px solid var(--hb-border); background: var(--hb-bg-glass); backdrop-filter: blur(14px); }
-.topbar-left, .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-sm); color: var(--hb-text); background: var(--hb-bg-elevated); cursor: pointer; }
-.icon-btn:hover { background: var(--hb-bg-hover); border-color: var(--hb-border-strong); }
-.icon-btn svg { display: block; width: 17px; height: 17px; }
-.brand-link { display: inline-flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: var(--hb-radius-sm); color: var(--hb-text); text-decoration: none; font-size: 16px; font-weight: 700; letter-spacing: -.02em; }
-.brand-link:hover { background: var(--hb-bg-hover); }
-.brand-logo { display: block; width: 24px; height: 24px; border-radius: 6px; object-fit: contain; }
-#sidebar-collapse-desktop .collapse-icon { transform: rotate(180deg); }
-.sidebar-collapsed #sidebar-collapse-desktop .collapse-icon { transform: rotate(0deg); }
-
-.global-topbar-form { position: relative; flex: 1 1 auto; width: 100%; max-width: 520px; }
-.search-input-wrap { position: relative; display: flex; align-items: center; }
-.search-icon { position: absolute; left: 12px; width: 15px; height: 15px; color: var(--hb-text-muted); pointer-events: none; }
-#global-media-search { box-sizing: border-box; width: 100%; min-height: 36px; padding: 0 32px 0 36px; border: 1px solid var(--hb-border); border-radius: 999px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 13px; }
-#global-media-search::placeholder { color: var(--hb-text-muted); }
-#global-media-search:focus { outline: none; background: var(--hb-bg-hover); border-color: var(--hb-accent); box-shadow: 0 0 0 3px var(--hb-accent-ring); }
-.search-clear-btn { position: absolute; right: 8px; display: none; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 999px; color: var(--hb-text-muted); background: transparent; cursor: pointer; }
-.search-clear-btn.is-visible { display: inline-flex; }
-.search-clear-btn:hover { color: var(--hb-text); background: rgba(148, 163, 184, .16); }
-#global-media-search-results { position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 70; max-height: 320px; padding: 4px; overflow-y: auto; border: 1px solid var(--hb-border-strong); border-radius: var(--hb-radius-md); background: #121722; box-shadow: 0 18px 40px rgba(0, 0, 0, .7); }
-#global-media-search-results[hidden] { display: none; }
-.search-result-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: var(--hb-radius-sm); color: var(--hb-text); background: transparent; text-align: left; cursor: pointer; }
-.search-result-row:hover { background: var(--hb-bg-hover); }
-.search-result-title { font-size: 13px; font-weight: 600; }
-.search-result-meta { color: var(--hb-text-secondary); font-size: 11.5px; }
-.search-result-badge { padding: 2px 7px; border-radius: 999px; color: #bfdbfe; background: var(--hb-accent-soft); font-size: 10.5px; font-weight: 600; white-space: nowrap; }
-.btn-pill { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 12px; border: 1px solid var(--hb-border); border-radius: 999px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 12.5px; font-weight: 600; white-space: nowrap; cursor: pointer; }
-.btn-pill:hover { background: var(--hb-bg-hover); border-color: var(--hb-border-strong); }
-.btn-pill[aria-pressed="true"], .action-chip-btn[aria-pressed="true"], .ctrl-btn[aria-pressed="true"] { border-color: rgba(59, 130, 246, .5); color: #bfdbfe; background: var(--hb-accent-soft); }
-.kbd-hint { padding: 1px 5px; border-radius: 5px; color: var(--hb-text-secondary); background: rgba(148, 163, 184, .14); font-size: 10.5px; font-weight: 600; }
-
-.mobile-drawer-backdrop { display: none; position: fixed; inset: 0; z-index: 55; background: rgba(2, 6, 15, .72); }
-.mobile-drawer-backdrop.is-open { display: block; }
-.sidebar { position: fixed; top: var(--hb-topbar-height); left: 0; bottom: 0; z-index: 56; display: flex; flex-direction: column; width: var(--hb-sidebar-width); height: calc(100vh - var(--hb-topbar-height)); padding: 12px 10px; border-right: 1px solid var(--hb-border); background: linear-gradient(180deg, #0c1018, #080b11); transition: width .2s ease, transform .24s ease; }
-.sidebar-top { display: none !important; }
-.app-shell.sidebar-collapsed .sidebar { width: var(--hb-sidebar-collapsed-width); padding: 12px 8px; }
-.sidebar-panel { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; flex-direction: column; }
-.sidebar-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
-.section-label, .sidebar-label { padding: 4px 10px 6px; color: var(--hb-text-muted); font-size: .68rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }
-.sidebar-nav { display: grid; gap: 2px; padding: 0; }
-.sidebar-link { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 1px solid transparent; border-radius: var(--hb-radius-sm); color: var(--hb-text-secondary); background: transparent; font: inherit; font-size: 13px; font-weight: 500; text-align: left; text-decoration: none; cursor: pointer; }
-.sidebar-link:hover { color: var(--hb-text); background: var(--hb-bg-hover); }
-.sidebar-link.active, .sidebar-sublink.active { color: var(--hb-accent-hover); background: var(--hb-accent-soft); border: 1px solid var(--hb-accent-ring); font-weight: 600; }
-.sidebar-library { overflow-wrap: anywhere; }
-.sidebar-icon { display: inline-flex; align-items: center; justify-content: center; width: 17px; height: 17px; flex-shrink: 0; font-size: 1.1rem; text-align: center; }
-.sidebar-icon svg { display: block; width: 1rem; height: 1rem; }
-.sidebar-collapsed .section-label, .sidebar-collapsed .sidebar-label, .sidebar-collapsed .sidebar-link span:not(.sidebar-icon), .sidebar-collapsed .sidebar-chevron, .sidebar-collapsed .sidebar-subnav { display: none; }
-.sidebar-collapsed .sidebar-link { justify-content: center; padding: 9px; }
-.sidebar-settings-group { margin-top: 4px; }
-.sidebar-settings-group > summary { list-style: none; cursor: pointer; }
-.sidebar-settings-group > summary::before, .sidebar-settings-group > summary::-webkit-details-marker { content: none; display: none; }
-.sidebar-settings-group[open] > summary .sidebar-chevron { transform: rotate(90deg); }
-.sidebar-chevron { margin-left: auto; color: #7f8ea3; transition: transform .15s ease; }
-.sidebar-chevron .hb-icon { width: .9rem; height: .9rem; }
-.sidebar-subnav { display: grid; gap: 2px; margin: .2rem 0 .35rem 1.15rem; padding-left: .65rem; border-left: 1px solid #263244; }
-.sidebar-sublink { display: flex; align-items: center; min-height: 2rem; padding: 6px 10px; border-radius: var(--hb-radius-sm); color: var(--hb-text-secondary); font-size: 12.5px; font-weight: 500; text-decoration: none; }
-.sidebar-sublink:hover { color: var(--hb-text); background: var(--hb-bg-hover); }
-.sidebar-footer { display: grid; flex-shrink: 0; gap: .25rem; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--hb-border); }
-.sidebar-signout { width: 100%; border: 0; background: transparent; text-align: left; cursor: pointer; }
-.sidebar-footer-row { display: flex; align-items: center; gap: .3rem; }
-.sidebar-footer-row > form { flex: 1 1 auto; min-width: 0; }
-.sidebar-discord { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 2.25rem; min-height: 2.25rem; border-radius: var(--hb-radius-sm); color: var(--hb-text-secondary); text-decoration: none; }
-.sidebar-discord:hover { color: var(--hb-text); background: var(--hb-bg-hover); }
-.sidebar-collapsed .sidebar-footer-row { flex-direction: column; gap: .1rem; }
-.sidebar-collapsed .sidebar-footer-row > form { width: 100%; }
-.sidebar-version { padding: .1rem .7rem 0; overflow: hidden; color: #64748b; font: 500 .68rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
-.sidebar-version-commit { color: #94a3b8; }
-.sidebar-version-compact { display: none; }
-.app-shell.sidebar-collapsed .sidebar-version { display: block; padding: .1rem 0 0; font-size: 0; text-align: center; }
-.app-shell.sidebar-collapsed .sidebar-version-compact { display: inline; font-size: .68rem; }
-.harbinger-build-info { display: none !important; }
-
-.watch-grid { display: grid; grid-template-columns: minmax(0, 2.25fr) minmax(300px, 1fr); gap: 20px; max-width: 1440px; margin: 0 auto; align-items: start; }
-.primary-column { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.below-theater-row { min-width: 0; }
-.secondary-rail { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.app-shell.theater-mode .watch-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
-.app-shell.theater-mode .primary-column { display: contents; }
-.app-shell.theater-mode .player-card { order: 1; max-width: 100%; box-shadow: 0 24px 60px rgba(0, 0, 0, .85); }
-.app-shell.theater-mode .player-stage { max-height: 76vh; }
-.app-shell.theater-mode .below-theater-row { order: 2; display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr); gap: 18px; align-items: start; }
-.app-shell.theater-mode .watch-grid > section.library { order: 3; }
-.app-shell.theater-mode .secondary-rail { order: 4; }
-.standard-layout { max-width: 1440px; margin: 0 auto; }
-.sidebar .sidebar-top { display: none; }
-.app-shell.theater-mode article:not(.theatre-card), .app-shell.theater-mode .breadcrumb, .app-shell.theater-mode .folder-card { display: revert; }
-
-.player-card { overflow: hidden; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: var(--hb-bg-surface); box-shadow: 0 12px 32px rgba(0, 0, 0, .45); }
-.player-stage { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; background: #06080d; }
-.player-stage video { position: relative; z-index: 1; display: block; width: 100%; height: 100%; object-fit: contain; }
-.skip-controls { position: absolute; right: 1rem; bottom: 1rem; z-index: 3; display: flex; gap: .5rem; }
-/* Desktop: the whole player-card enters Web Fullscreen so the custom control
-   bar stays available. Constrain the stage so the controls remain visible. */
-.player-card:fullscreen { border: 0; border-radius: 0; box-shadow: none; background: #06080d; }
-.player-card:fullscreen .player-stage { max-height: calc(100vh - 72px); }
-/* Mobile: only a <video> can enter fullscreen (iOS media-fullscreen / Android
-   element-fullscreen), and the OS rotates the screen to the video's aspect.
-   Fill the viewport and letterbox. */
-video:fullscreen, video:-webkit-full-screen { width: 100vw; height: 100vh; max-width: none; max-height: none; object-fit: contain; background: #000; }
-.player-controls { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px 10px; border-top: 1px solid var(--hb-border); background: var(--hb-bg-surface); }
-.seek-row, .controls-bar { display: flex; align-items: center; gap: 10px; }
-.controls-bar { justify-content: space-between; flex-wrap: wrap; }
-.controls-left, .controls-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-input[type="range"].seek-slider, input[type="range"].volume-slider { -webkit-appearance: none; appearance: none; background: transparent; cursor: pointer; }
-input[type="range"].seek-slider { flex: 1; height: 18px; }
-input[type="range"].seek-slider::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: linear-gradient(90deg, var(--hb-accent) var(--seek-pct, 0%), rgba(148, 163, 184, .24) var(--seek-pct, 0%)); }
-input[type="range"].seek-slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 12px; height: 12px; margin-top: -4px; border-radius: 999px; background: var(--hb-accent-hover); box-shadow: 0 0 0 2px #090b10; }
-input[type="range"].volume-slider { width: 68px; height: 16px; }
-input[type="range"].volume-slider::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: rgba(148, 163, 184, .28); }
-input[type="range"].volume-slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 11px; height: 11px; margin-top: -3.5px; border-radius: 999px; background: var(--hb-text); }
-.ctrl-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 30px; padding: 0 9px; border: 1px solid transparent; border-radius: 6px; color: var(--hb-text); background: transparent; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
-.ctrl-btn:hover { border-color: var(--hb-border); background: var(--hb-bg-hover); }
-.ctrl-btn.primary { color: #fff; background: #2563eb; }
-.ctrl-btn.primary:hover { background: #3b82f6; }
-.volume-group { display: inline-flex; align-items: center; gap: 4px; }
-.time-readout { padding: 0 4px; color: var(--hb-text-secondary); font-size: 12px; }
-.compact-select { min-width: 0; width: auto; max-width: 100%; min-height: 28px; padding: 4px 24px 4px 8px; border: 1px solid var(--hb-border); border-radius: 6px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 12px; cursor: pointer; }
-.subtitle-translation { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.subtitle-translation label { display: inline-flex; align-items: center; gap: 4px; color: var(--hb-text-secondary); font-size: 11px; }
-.subtitle-translation select { min-width: 0; width: auto; max-width: 100%; min-height: 28px; padding: 4px 24px 4px 8px; border: 1px solid var(--hb-border); border-radius: 6px; color: var(--hb-text); background: var(--hb-bg-elevated); font-size: 12px; }
-.subtitle-translation button { min-height: 28px; }
-.translation-strip { display: none; align-items: center; gap: 10px; padding: 6px 10px; border: 1px solid var(--hb-border); border-radius: 6px; color: var(--hb-text-secondary); background: rgba(21, 27, 40, .9); font-size: 11.5px; }
-.translation-strip.is-active { display: flex; }
-.progress-mini-track { flex: 1; max-width: 160px; height: 5px; overflow: hidden; border-radius: 999px; background: rgba(148, 163, 184, .2); }
-.progress-mini-fill { width: 0; height: 100%; background: var(--hb-accent); transition: width .22s ease; }
-
-.movie-info-strip, .rail-card { padding: 12px 14px; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: var(--hb-bg-surface); }
-.info-header-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.movie-title { margin: 0; color: var(--hb-text); font-size: 18px; font-weight: 700; letter-spacing: -.02em; line-height: 1.25; }
-.meta-badges-row, .quick-actions-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
-.meta-chip { display: inline-flex; align-items: center; padding: 2px 7px; border: 1px solid var(--hb-border); border-radius: 5px; color: var(--hb-text-secondary); background: var(--hb-bg-elevated); font-size: 11.5px; font-weight: 500; }
-.meta-chip.accent { border-color: rgba(59, 130, 246, .4); color: #bfdbfe; background: var(--hb-accent-soft); font-weight: 600; }
-.action-chip-btn { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 1px solid var(--hb-border); border-radius: 999px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
-.action-chip-btn:hover { border-color: var(--hb-border-strong); background: var(--hb-bg-hover); }
-.compact-synopsis { margin: 0; padding: 8px 10px; border: 1px solid rgba(148, 163, 184, .08); border-radius: var(--hb-radius-sm); color: #cbd5e1; background: rgba(15, 20, 31, .7); font-size: 13px; line-height: 1.5; }
-/* Bulk text marked [data-expandable] is truncated by web/app.js to a few
-   hundred characters; the toggle button it inserts is styled in
-   web/styles.css (.read-more-btn) so every surface shares one look. */
-.collapsible-drawer { display: none; padding-top: 8px; gap: 12px; flex-wrap: wrap; align-items: flex-end; border-top: 1px solid var(--hb-border); }
-.collapsible-drawer.is-open { display: flex; }
-.drawer-field { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 180px; }
-.drawer-field label { color: var(--hb-text-secondary); font-size: 11px; font-weight: 600; }
-.compact-input { width: 100%; height: 30px; padding: 0 9px; border: 1px solid var(--hb-border); border-radius: 6px; color: var(--hb-text); background: var(--hb-bg-elevated); font: inherit; font-size: 12px; }
-.compact-input:focus { outline: none; border-color: var(--hb-accent); }
-.status-note { min-height: 16px; color: #bfdbfe; font-size: 11.5px; }
-.post-summary-box, .poster-summary-box { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 12px; align-items: start; }
-.poster-thumb-wrap { width: 78px; aspect-ratio: 2 / 3; overflow: hidden; border: 1px solid var(--hb-border-strong); border-radius: 6px; background: var(--hb-bg-elevated); }
-.poster-thumb-wrap img { display: block; width: 100%; height: 100%; object-fit: cover; }
-.poster-meta-list { display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
-.poster-meta-title { color: var(--hb-text); font-size: 13px; font-weight: 700; line-height: 1.3; }
-.poster-meta-row { display: flex; gap: 5px; line-height: 1.35; }
-.poster-meta-key { color: var(--hb-text-muted); flex-shrink: 0; }
-.poster-meta-val { color: #cbd5e1; font-weight: 500; }
-.rail-section-title { display: flex; align-items: center; justify-content: space-between; margin: 0 0 10px; color: var(--hb-text-secondary); font-size: 12.5px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
-.up-next-list { display: flex; flex-direction: column; gap: 8px; }
-.up-next-item { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 10px; align-items: center; width: 100%; padding: 6px; border: 1px solid transparent; border-radius: var(--hb-radius-sm); color: var(--hb-text); background: rgba(15, 20, 31, .65); text-align: left; cursor: pointer; }
-.up-next-item:hover { border-color: var(--hb-border); background: var(--hb-bg-hover); }
-.up-next-item.is-selected { border-color: rgba(59, 130, 246, .45); background: var(--hb-accent-soft); }
-.up-next-thumb { position: relative; width: 104px; aspect-ratio: 16 / 9; overflow: hidden; border: 1px solid var(--hb-border); border-radius: 5px; background: var(--hb-bg-elevated); }
-.up-next-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
-.up-next-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.up-next-title { display: -webkit-box; overflow: hidden; color: var(--hb-text); font-size: 12.5px; font-weight: 600; line-height: 1.3; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
-.up-next-sub { color: var(--hb-text-secondary); font-size: 11px; }
-
-.dialog-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--hb-border); }
-.dialog-title { margin: 0; font-size: 14px; font-weight: 700; }
-.dialog-body { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; color: #cbd5e1; font-size: 12.5px; }
-.dialog-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.dialog-cell { padding: 8px 10px; border: 1px solid var(--hb-border); border-radius: 6px; background: rgba(15, 20, 31, .85); }
-.dialog-cell span { display: block; color: var(--hb-text-muted); font-size: 10.5px; text-transform: uppercase; }
-.dialog-cell strong { color: var(--hb-text); font-size: 12.5px; }
-.media-card:hover, .media-card:focus-within { z-index: 70; transform: none; }
-dialog, #book-cover-dialog, #tv-fix-match-dialog { z-index: 200; }
-.dialog-footer { display: flex; justify-content: flex-end; padding: 0 16px 14px; }
-
-@media (max-width: 1024px) {
-  .watch-grid, .app-shell.theater-mode .watch-grid, .app-shell.theater-mode .below-theater-row { grid-template-columns: minmax(0, 1fr); }
-  .app-shell.theater-mode .primary-column { display: flex; }
-}
-@media (max-width: 820px) {
-  .global-topbar { padding: 0 10px; gap: 8px; }
-  #sidebar-collapse-desktop { display: none; }
-  .brand-link span:last-child { display: none; }
-  .app-shell { display: block; }
-  .sidebar, html.nav-js .sidebar { position: fixed; top: var(--hb-topbar-height); left: 0; bottom: 0; width: var(--hb-sidebar-width); height: calc(100vh - var(--hb-topbar-height)); transform: translateX(-100%); z-index: 56; padding: 12px 10px; border-right: 1px solid var(--hb-border); border-bottom: 0; }
-  html.nav-js .sidebar-panel { position: static; top: auto; right: auto; bottom: auto; width: auto; max-height: none; padding: 0; border: 0; background: transparent; box-shadow: none; transform: none; }
-  .app-shell.mobile-drawer-open .sidebar { transform: translateX(0); }
-  .app-shell > main, .app-shell.sidebar-collapsed > main { grid-column: 1; padding: 1rem .9rem max(2rem, calc(1.25rem + env(safe-area-inset-bottom, 0px))); }
-  .kbd-hint { display: none; }
-  input, select, textarea { font-size: 16px; }
-}
-@media (min-width: 821px) { #mobile-menu-btn { display: none; } }
-@media (max-width: 560px) { .meta-badges-row, .quick-actions-row { align-items: flex-start; } .poster-summary-box { grid-template-columns: 64px minmax(0, 1fr); } .poster-thumb-wrap { width: 64px; } .up-next-item { grid-template-columns: 80px minmax(0, 1fr); } .up-next-thumb { width: 80px; } }
-"#;
-
-pub(crate) fn universal_ui_style() -> String {
-    // data-shell-style: the SPA already owns these rules in web/styles.css.
-    // The SPA imports a legacy view's <main> and styles, so this duplicate
-    // shell copy must not be re-injected and override the live shell.
-    format!("<style data-shell-style>{UNIVERSAL_UI_CSS}</style>")
-}
-
-
+const AUTH_HTML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/auth.html"));
+const AUTH_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/auth.js"));
+const AUTH_CSS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/auth.css"));
 async fn web_app_js() -> Response {
     js_module_response(APP_JS).await
 }
@@ -341,6 +58,10 @@ async fn web_views_reader_js() -> Response {
     js_module_response(VIEWS_READER_JS).await
 }
 
+async fn web_views_watch_js() -> Response {
+    js_module_response(VIEWS_WATCH_JS).await
+}
+
 async fn js_module_response(source: &'static str) -> Response {
     (
         [
@@ -350,18 +71,6 @@ async fn js_module_response(source: &'static str) -> Response {
         source,
     )
         .into_response()
-}
-
-fn spa_view_request(headers: &HeaderMap) -> bool {
-    headers.contains_key("x-harbinger-view")
-}
-
-fn spa_shell_available(headers: &HeaderMap) -> bool {
-    !spa_view_request(headers)
-        && headers
-            .get(header::ACCEPT)
-            .and_then(|value| value.to_str().ok())
-            .is_none_or(|value| value.contains("text/html") || value.contains("*/*"))
 }
 
 /// The one static document every UI route serves. The client app (web/app.js)
@@ -386,37 +95,21 @@ async fn web_styles_css() -> Response {
         .into_response()
 }
 
-const SIDEBAR_MOBILE_SCRIPT: &str = r#"<script>
-(() => {
-  const root = document.documentElement;
-  const toggle = document.querySelector(".sidebar-mobile-toggle");
-  const panel = document.querySelector(".sidebar-panel");
-  if (!toggle || !panel) return;
-  root.classList.add("nav-js");
-  const setOpen = open => {
-    root.classList.toggle("nav-open", open);
-    toggle.setAttribute("aria-expanded", String(open));
-    toggle.setAttribute("aria-label", open ? "Close navigation" : "Open navigation");
-    toggle.title = open ? "Close navigation" : "Open navigation";
-  };
-  toggle.addEventListener("click", event => {
-    event.stopPropagation();
-    setOpen(!root.classList.contains("nav-open"));
-  });
-  panel.querySelectorAll("a").forEach(link => link.addEventListener("click", () => setOpen(false)));
-  document.addEventListener("click", event => {
-    if (!root.classList.contains("nav-open")) return;
-    if (panel.contains(event.target) || toggle.contains(event.target)) return;
-    setOpen(false);
-  });
-  document.addEventListener("keydown", event => {
-    if (event.key === "Escape") setOpen(false);
-  });
-  window.addEventListener("resize", () => {
-    if (window.matchMedia("(min-width: 701px)").matches) setOpen(false);
-  });
-})();
-</script>"#;
+async fn web_auth_js() -> Response {
+    js_module_response(AUTH_JS).await
+}
+
+async fn web_auth_css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        AUTH_CSS,
+    )
+        .into_response()
+}
+
 /// Routes owned by the Harbinger web UI and its 4826 listener surface.
 pub(crate) fn web_routes() -> Router<AppState> {
     Router::new()
@@ -424,6 +117,8 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/favicon.ico", get(favicon_handler))
         .route("/web/app.js", get(web_app_js))
         .route("/web/styles.css", get(web_styles_css))
+        .route("/web/auth.js", get(web_auth_js))
+        .route("/web/auth.css", get(web_auth_css))
         .route("/web/views/cards.js", get(web_views_cards_js))
         .route("/web/views/home.js", get(web_views_home_js))
         .route("/web/views/library.js", get(web_views_library_js))
@@ -433,6 +128,8 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/web/views/photo.js", get(web_views_photo_js))
         .route("/web/views/audiobook.js", get(web_views_audiobook_js))
         .route("/web/views/reader.js", get(web_views_reader_js))
+        .route("/web/views/watch.js", get(web_views_watch_js))
+        .route("/api/web/watch", get(api_web_watch))
         .route("/api/web/home", get(api_web_home))
         .route("/api/web/library", get(api_web_library))
         .route("/api/web/photo", get(api_web_photo))
@@ -451,12 +148,13 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .merge(crate::mcp::web::routes())
         .merge(crate::opds::web::routes())
         .route("/auth", get(auth_page))
+        .route("/auth/state", get(auth_state))
         .route("/auth/setup", post(auth_setup))
         .route("/auth/login", post(auth_login))
         .route("/auth/logout", post(auth_logout))
         .route("/web/dashboard/stats", get(dashboard_stats))
         .route("/web/background", get(background_status))
-        .route("/web/search", get(web_search))
+        .route("/api/web/search", get(api_web_search))
         .route("/web/stream", any(web_stream))
         .route("/web/index.html", get(web_index_redirect))
         .route("/web/", get(web_index_redirect))
@@ -513,10 +211,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
             "/settings",
             get(settings_page).post(save_translation_settings),
         )
-        .route(
-            "/settings/translation",
-            get(translation_settings_page).post(save_translation_settings),
-        )
+        .route("/settings/translation", post(save_translation_settings))
         .route("/settings/skipping", post(save_skip_settings))
         .route("/settings/subtitles", post(save_subtitle_settings))
         .route("/settings/logs/socket", get(settings_logs_socket))
@@ -539,10 +234,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/settings/libraries/:id/rematch", post(rematch_library_handler))
         .route("/settings/preferences", post(update_preferences))
         .route("/settings/server-name", post(update_server_name))
-        .route(
-            "/settings/users",
-            get(users_settings_page).post(create_user),
-        )
+        .route("/settings/users", post(create_user))
         .route("/settings/users/:id/update", post(update_user))
         .route("/settings/users/:id/password", post(update_user_password))
         .route("/settings/plex/start", get(start_plex_auth))
@@ -556,13 +248,8 @@ pub(crate) fn web_routes() -> Router<AppState> {
             post(scan_library_inventory_handler),
         )
         .route("/settings/media/scan", post(scan_media_metadata))
-        .route("/settings/browse", get(settings_browse))
         .merge(crate::books::routes())
         .merge(crate::harbinger::hb_api::router())
-}
-
-pub(crate) async fn users_settings_page() -> Response {
-    Redirect::to("/settings?tab=users").into_response()
 }
 
 fn users_redirect(status: Option<&str>, error: Option<&str>) -> Response {
@@ -2578,10 +2265,6 @@ pub(crate) async fn claim_plex_with_code(
     settings_action_response(&headers, "/settings")
 }
 
-pub(crate) async fn translation_settings_page() -> Response {
-    Redirect::to("/settings#language-settings").into_response()
-}
-
 pub(crate) async fn save_translation_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3793,62 +3476,6 @@ async fn browse_listing(
     Ok((directory, folders))
 }
 
-pub(crate) async fn settings_browse(Query(query): Query<BrowseQuery>) -> Response {
-    let at_root = query.path.is_none();
-    let (directory, folders) = match browse_listing(query.path.as_deref()).await {
-        Ok(listing) => listing,
-        Err(error) => return browse_error_response(error),
-    };
-    let parent = directory.parent().unwrap_or(&directory);
-    let items = folders
-        .iter()
-        .map(|folder| {
-            let encoded = url_encode(&folder.path.to_string_lossy());
-            format!(
-                "<li class=\"folder\"><span class=\"folder-name\">📁 {}</span><span><a class=\"open\" href=\"/settings/browse?path={}\">Open</a><a class=\"choose\" href=\"/settings?folder={}\">Choose</a></span></li>",
-                html(&folder.name), encoded, encoded
-            )
-        })
-        .collect::<String>();
-    let shortcuts = if at_root {
-        let candidates = [
-            std::env::current_dir().ok(),
-            Some(PathBuf::from("/Users")),
-            Some(PathBuf::from("/Volumes")),
-            Some(PathBuf::from("/home")),
-            Some(PathBuf::from("/mnt")),
-            Some(PathBuf::from("/media")),
-        ];
-        candidates
-            .into_iter()
-            .flatten()
-            .filter(|path| path.is_dir())
-            .map(|path| {
-                format!(
-                    "<a class=\"shortcut\" href=\"/settings/browse?path={}\">📂 {}</a>",
-                    url_encode(&path.to_string_lossy()),
-                    html(&path.to_string_lossy())
-                )
-            })
-            .collect::<String>()
-    } else {
-        String::new()
-    };
-    let page = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>Choose folder · harbinger</title><style>body {{ margin: 0; padding: 2rem; color: #f9fafb; background: #111827; font-family: system-ui, sans-serif; }} main {{ max-width: 820px; margin: auto; }} a {{ color: #93c5fd; }} .toolbar {{ display: flex; flex-wrap: wrap; gap: .6rem; margin: 1.2rem 0; }} .shortcut, .action {{ display: inline-block; padding: .6rem .8rem; border: 1px solid #374151; border-radius: .5rem; text-decoration: none; background: #1f2937; }} .folder-list {{ padding: 0; list-style: none; border: 1px solid #374151; border-radius: .6rem; overflow: hidden; }} .folder {{ display: flex; justify-content: space-between; gap: 1rem; padding: .8rem 1rem; border-bottom: 1px solid #374151; }} .folder:last-child {{ border-bottom: 0; }} .open {{ margin-right: 1rem; }} code, .note {{ color: #9ca3af; overflow-wrap: anywhere; }} </style></head><body><main><p><a href="/settings">← Back to Settings</a></p><h1>Choose a media folder</h1><p class="note">Pick a folder on the harbinger server. You can add more folders to the same library after this.</p><p><strong>Current folder:</strong> <code>{}</code></p><div class="toolbar"><a class="action" href="/settings/browse?path={}">⬆ Parent</a><a class="action" href="/settings?folder={}">Choose this folder</a></div>{}<ul class="folder-list">{}</ul></main></body></html>"#,
-        html(&directory.to_string_lossy()),
-        url_encode(&parent.to_string_lossy()),
-        url_encode(&directory.to_string_lossy()),
-        shortcuts,
-        items
-    );
-    let page = page.replace(
-        "</body>",
-        "<script>document.addEventListener('click',event=>{const link=event.target.closest?.('a.choose, .toolbar a.action[href*=\\\"/settings?folder=\\\"]');if(!link||window.parent===window)return;event.preventDefault();const path=new URL(link.href,location.origin).searchParams.get('folder');window.parent.postMessage({type:'mplex-folder-selected',path},location.origin);});document.addEventListener('keydown',event=>{if(event.key!=='Escape'||window.parent===window)return;event.preventDefault();window.parent.postMessage({type:'mplex-folder-picker-close'},location.origin);});</script></body>",
-    );
-    Html(add_build_info_footer(page)).into_response()
-}
-
 pub(crate) async fn create_library(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4694,15 +4321,6 @@ async fn home_shelves_data(
     (continue_items, recent_items)
 }
 
-pub(crate) async fn home_client(
-    State(_state): State<AppState>,
-    _search: Option<String>,
-) -> Response {
-    // Home renders client-side from /api/web/home; the SPA shell is all
-    // this route serves now (the legacy HTML home builder was retired in Phase 4).
-    spa_shell_response()
-}
-
 pub(crate) fn ordered_continue_paths(mut candidates: Vec<(String, i64)>) -> Vec<String> {
     candidates.sort_by(|(left_path, left_time), (right_path, right_time)| {
         right_time
@@ -4893,7 +4511,9 @@ pub(crate) fn web_title_sort_key(title: &str) -> String {
     sortable.to_lowercase()
 }
 
-pub(crate) async fn web_search(
+/// `GET /api/web/search?query=` — the navbar's live search results as JSON
+/// cards (movies, TV episodes, books, audiobooks) for the SPA renderer.
+pub(crate) async fn api_web_search(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<WebSearchQuery>,
@@ -4901,32 +4521,29 @@ pub(crate) async fn web_search(
     let Ok(config) = state.config.lock().map(|config| config.clone()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let metadata = config
+    let metadata_by_library = config
         .libraries
         .iter()
         .enumerate()
         .map(|(index, _)| plex_section_metadata(&state, index + 1))
         .collect::<Vec<_>>();
     let media = media_snapshot(&state);
-    let query_text = query.query.as_deref().unwrap_or_default().trim();
     let user_id = crate::books::progress::web_user_id(&state, &headers);
-    let book_cards = all_book_search_cards(&state, &user_id, query_text).await;
-    Html(web_search_results_markup(
-        &state,
-        query_text,
-        &config.libraries,
-        &metadata,
-        &media,
-        &book_cards,
-    ))
-    .into_response()
-}
-
-async fn all_book_search_cards(state: &AppState, user_id: &str, query: &str) -> String {
-    let catalog = crate::books::catalog::Catalog::load_async(state).await;
-    let mut cards = crate::books::api::search_cards(state, &catalog, user_id, query);
-    cards.push_str(&audiobook_search_cards(state, query).await);
-    cards
+    let query_text = query.query.as_deref().unwrap_or_default().trim();
+    let results = if query_text.is_empty() {
+        Vec::new()
+    } else {
+        web_api_search_results(
+            &state,
+            &config,
+            &media[..],
+            &metadata_by_library,
+            &user_id,
+            query_text,
+        )
+        .await
+    };
+    Json(serde_json::json!({ "query": query_text, "results": results })).into_response()
 }
 
 /// One audiobook item matches a lowercase search needle. Shared by the web
@@ -4943,64 +4560,7 @@ pub(crate) fn audiobook_item_matches(item: &crate::audiobookshelf::catalog::Item
         || item.metadata.series.iter().any(|value| contains(value))
 }
 
-async fn audiobook_search_cards(state: &AppState, query: &str) -> String {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return String::new();
-    }
-    let catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
-    let progress = audiobook_progress_map(state);
-    let mut matches = Vec::new();
-    for library in &catalog.libraries {
-        for item in &library.items {
-            if audiobook_item_matches(item, &needle) {
-                matches.push((library, item));
-            }
-        }
-    }
-    matches.sort_by(|(_, left), (_, right)| {
-        let left_title = left.metadata.title.as_deref().unwrap_or(&left.title);
-        let right_title = right.metadata.title.as_deref().unwrap_or(&right.title);
-        crate::harbinger::web_title_sort_key(left_title)
-            .cmp(&crate::harbinger::web_title_sort_key(right_title))
-            .then_with(|| left.path.cmp(&right.path))
-    });
-    let mut cards = String::new();
-    let mut seen = std::collections::HashSet::new();
-    for (library, item) in matches {
-        let canonical = std::fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
-        if !seen.insert(canonical) {
-            continue;
-        }
-        let relative = library
-            .folders
-            .iter()
-            .find_map(|folder| {
-                item.path
-                    .strip_prefix(std::path::Path::new(&folder.full_path))
-                    .ok()
-                    .map(std::path::PathBuf::from)
-            })
-            .unwrap_or_else(|| std::path::PathBuf::from(&item.rel_path));
-        let saved_progress = progress.get(&item.id).copied().unwrap_or((0, None, false));
-        let related = crate::harbinger::cross_reference::card_links(
-            &crate::harbinger::cross_reference::links_for(
-                state,
-                &crate::harbinger::cross_reference::audiobook_identity(library.source_index, item),
-            ),
-        );
-        cards.push_str(&audiobook_media_card(
-            item,
-            &relative,
-            library.source_index,
-            saved_progress,
-            &related,
-        ));
-    }
-    cards
-}
-
-/// One video media hit of a library search: the item, its owning library
+/// The number of thumbnails a home library card layers "like a hand of
 /// index and configuration, the library folder root that contains it, and
 /// its section metadata.
 struct SearchMatch<'a> {
@@ -5086,54 +4646,6 @@ fn search_media_matches<'a>(
         });
     }
     matches
-}
-
-fn web_search_results_markup(
-    state: &AppState,
-    query: &str,
-    libraries: &[ConfigLibrary],
-    metadata_by_library: &[HashMap<String, serde_json::Value>],
-    media_index: &[Media],
-    book_cards: &str,
-) -> String {
-    if query.is_empty() {
-        return String::new();
-    }
-    let needle = query.to_lowercase();
-    let mut cards = String::new();
-    let mut seen_paths = std::collections::HashSet::new();
-    for hit in search_media_matches(
-        libraries,
-        metadata_by_library,
-        media_index,
-        &needle,
-        &mut seen_paths,
-    ) {
-        let Some(relative_media) = hit.media.path.strip_prefix(hit.root).ok() else {
-            continue;
-        };
-        let relative_folder = relative_media.parent().unwrap_or(std::path::Path::new(""));
-        cards.push_str(&media_card_with_state(
-            state,
-            hit.media,
-            hit.library,
-            hit.metadata,
-            hit.root,
-            relative_folder,
-            relative_media,
-            hit.library_index,
-            false,
-        ));
-    }
-    cards.push_str(book_cards);
-    if cards.is_empty() {
-        format!(
-            "<p class=\"note empty-state\" role=\"status\">No matching media found for “{}”.</p>",
-            html(query)
-        )
-    } else {
-        format!("<div class=\"global-search-results-list\" style=\"display:grid;grid-template-columns:repeat(auto-fill,minmax(8rem,1fr));gap:.5rem\">{cards}</div>")
-    }
 }
 
 /// The number of thumbnails a home library card layers "like a hand of
@@ -5430,18 +4942,6 @@ pub(crate) async fn progress_target(state: &AppState, id: &str) -> Option<(PathB
     None
 }
 
-/// Resolve an audiobook item id (7-char nav id or full stable id) to the web
-/// path query that renders its detail page.
-async fn resolve_audiobook_item(state: &AppState, id: &str) -> Option<WebPath> {
-    let (item, library, folder_index, _) = audiobook_item_for_id(state, id).await?;
-    Some(WebPath {
-        library: Some(library),
-        folder: (folder_index > 0).then_some(folder_index),
-        path: Some(item.rel_path.clone()),
-        ..WebPath::default()
-    })
-}
-
 /// Schedules the gated library metadata scan when a media item is opened
 /// without stored metadata, so a visit alone recovers it (@rules.harbinger
 /// .interactive_priority: the visit never waits on the scan).
@@ -5474,2626 +4974,6 @@ fn schedule_missing_metadata_scan(
         "item opened without stored metadata; scheduling a metadata scan"
     );
     crate::plex::api::schedule_artwork_metadata_scan(state, library_index);
-}
-
-async fn web_client(
-    State(s): State<AppState>,
-    Query(mut query): Query<WebPath>,
-    headers: HeaderMap,
-) -> Response {
-    let library_offset = query.offset.unwrap_or(0);
-    let sort_mode = crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref());
-    let mut library_has_more = false;
-    let (
-        _,
-        audio_language_primary,
-        audio_language_secondary,
-        subtitle_language_primary,
-        subtitle_language_secondary,
-    ) = effective_plex_language_settings(&s);
-    let (bilingual_enabled, language_primary, language_secondary) =
-        configured_bilingual_languages(&s);
-    let (skip_intro_mode, skip_credits_mode) = s
-        .config
-        .lock()
-        .ok()
-        .map(|config| {
-            (
-                config.skip_intro_mode.as_str().to_owned(),
-                config.skip_credits_mode.as_str().to_owned(),
-            )
-        })
-        .unwrap_or((
-            default_skip_mode().as_str().to_owned(),
-            default_skip_mode().as_str().to_owned(),
-        ));
-    let mut missing_media_id = false;
-    // True when the item selection came from an `?id=` rewrite. Photos are
-    // addressed by item id only; a URL `play`/`episode` path that selects an
-    // image file directly is a legacy path-based item address and is rejected
-    // (@rules.harbinger.media_artwork_ids).
-    let mut id_resolved_selection = false;
-    if let Some(id) = query.id.clone() {
-        if let Some((library_index, folder_index, root, media)) = media_for_item_id(&s, &id) {
-            let Ok(relative) = media.path.strip_prefix(&root) else {
-                return StatusCode::NOT_FOUND.into_response();
-            };
-            let is_tv = s.config.lock().is_ok_and(|config| {
-                config
-                    .libraries
-                    .get(library_index)
-                    .is_some_and(|library| library.kind == "tv")
-            });
-            let show_view = is_tv && query.view.as_deref() == Some("show");
-            let season_view = is_tv && query.season.is_some();
-            // Opening an item that has no stored metadata is the user's
-            // explicit signal to fetch it now: schedule the same gated
-            // metadata scan an artwork miss schedules. Without this a routine
-            // pass is assets-only and would skip the item forever (for
-            // example after an accidental metadata wipe).
-            schedule_missing_metadata_scan(&s, library_index, &root, &media);
-            query.library = Some(library_index);
-            query.folder = (folder_index > 0).then_some(folder_index);
-            if show_view || season_view {
-                let show = relative
-                    .components()
-                    .next()
-                    .map(|component| component.as_os_str().to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                query.path = Some(show);
-                query.play = None;
-                query.episode = None;
-                if show_view {
-                    query.season = None;
-                }
-            } else {
-                let play = relative.to_string_lossy().replace('\\', "/");
-                let parent = relative
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new(""))
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                query.path = Some(parent);
-                query.play = Some(play);
-                id_resolved_selection = true;
-            }
-            query.id = None;
-            query.view = None;
-        } else {
-            let user_id = crate::books::progress::web_user_id(&s, &headers);
-            // The `library` parameter is the item's navigation context. Use it
-            // to pick the catalog to resolve first: opening an audiobook in an
-            // audiobook library must not warm or wait on the ebook catalog
-            // (and vice versa). Only one catalog is loaded in the normal case
-            // (@rules.harbinger.interactive_priority).
-            let audiobook_hint = query.library.is_some_and(|index| {
-                s.config.lock().is_ok_and(|config| {
-                    config
-                        .libraries
-                        .get(index)
-                        .is_some_and(|library| is_audiobook_library(&library.kind))
-                })
-            });
-            if !audiobook_hint {
-                let response = crate::books::api::books_web_client(
-                    s.clone(),
-                    query.clone(),
-                    user_id.clone(),
-                )
-                .await;
-                if response.status() != StatusCode::NOT_FOUND {
-                    return response;
-                }
-            }
-            // A book id was not it (or the context was an audiobook library):
-            // an audiobook item id addresses its detail page, the same way a
-            // book id or media id does (@rules.harbinger.media_artwork_ids).
-            let resolved = resolve_audiobook_item(&s, &id).await;
-            if let Some(resolved) = resolved {
-                query = resolved;
-            } else {
-                // The hint may be stale (a cross-library deep link, or an id
-                // pasted from another library); fall back to the ebook catalog
-                // before declaring the id unknown.
-                if audiobook_hint {
-                    let response = crate::books::api::books_web_client(
-                        s.clone(),
-                        query.clone(),
-                        user_id,
-                    )
-                    .await;
-                    if response.status() != StatusCode::NOT_FOUND {
-                        return response;
-                    }
-                }
-                missing_media_id = true;
-                query = WebPath {
-                    library: query.library,
-                    ..WebPath::default()
-                };
-            }
-        }
-    }
-    if query.library.is_none() {
-        query.library = s
-            .config
-            .lock()
-            .ok()
-            .and_then(|config| (!config.libraries.is_empty()).then_some(0));
-    }
-    let media_index = media_snapshot(&s);
-    let relative = match clean_relative_path(query.path.as_deref().unwrap_or("")) {
-        Some(path) => path,
-        None => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    if contains_hidden_component(&relative) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let library_root = selected_library_folder_root(&s, query.library, query.folder);
-    let library_kind = query.library.and_then(|index| {
-        s.config.lock().ok().and_then(|config| {
-            config
-                .libraries
-                .get(index)
-                .map(|library| library.kind.clone())
-        })
-    });
-    if library_kind
-        .as_deref()
-        .is_some_and(crate::harbinger::is_book_library)
-        && (query.path.is_some() || query.view.is_some())
-    {
-        let user_id = crate::books::progress::web_user_id(&s, &headers);
-        return crate::books::api::books_web_client(s, query, user_id).await;
-    }
-    let sidecar_mode = s
-        .config
-        .lock()
-        .is_ok_and(|config| config.metadata_storage == "media");
-    let library_config = query.library.and_then(|index| {
-        s.config
-            .lock()
-            .ok()
-            .and_then(|config| config.libraries.get(index).cloned())
-    });
-    let library_top_level =
-        relative.as_os_str().is_empty() && query.play.is_none() && query.episode.is_none();
-    let requested_path = match web_path(&s, &library_root, &relative).await {
-        Ok(path) => path,
-        Err(status) => return status.into_response(),
-    };
-    let requested_relative = relative.clone();
-    let direct_media_selection = query.play.is_none()
-        && query.episode.is_none()
-        && library_kind
-            .as_deref()
-            .is_some_and(|kind| kind == "movie" || kind == "tv")
-        && requested_path.is_file()
-        && web_media_type(&requested_path).is_some();
-    let relative = if direct_media_selection {
-        relative
-            .parent()
-            .unwrap_or(std::path::Path::new(""))
-            .to_path_buf()
-    } else {
-        relative
-    };
-    let audiobook_request = query.play.is_none()
-        && query.episode.is_none()
-        && library_kind.as_deref().is_some_and(is_audiobook_library);
-    let directory = if requested_path.is_dir() {
-        requested_path.clone()
-    } else if requested_path.is_file() && (audiobook_request || direct_media_selection) {
-        requested_path
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| library_root.clone())
-    } else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let selected_relative = query
-        .episode
-        .as_deref()
-        .or(query.play.as_deref())
-        .and_then(clean_relative_path)
-        .or_else(|| direct_media_selection.then_some(requested_relative));
-    if let Some(selected_relative) = selected_relative.as_deref() {
-        match web_path(&s, &library_root, selected_relative).await {
-            Ok(path)
-                if path.is_file()
-                    && (web_media_type(&path).is_some()
-                        || (library_kind.as_deref() == Some("images")
-                            && crate::harbinger::images::image_media_type(&path).is_some())) =>
-            {
-                // A photo is addressed by its item id, never by a URL path
-                // (@rules.harbinger.media_artwork_ids). Only the `?id=`
-                // rewrite may select an image file in an images library.
-                if !id_resolved_selection
-                    && library_kind.as_deref() == Some("images")
-                    && crate::harbinger::images::image_media_type(&path).is_some()
-                {
-                    return StatusCode::NOT_FOUND.into_response();
-                }
-            }
-            _ => return StatusCode::NOT_FOUND.into_response(),
-        }
-    }
-    let selected_media = selected_relative
-        .as_ref()
-        .and_then(|selected| {
-            let path = library_root.join(selected);
-            media_index.iter().find(|media| media.path == path)
-        })
-        .cloned();
-    let selected_is_video = selected_media
-        .as_ref()
-        .is_some_and(|media| crate::harbinger::media_type(&media.path).is_some());
-    // A movie/tv item always gets the watch page; so does a video that happens
-    // to live in an `images` library (handled per-item as a video). Photos
-    // get their own client-rendered view from /api/web/photo (web/views/
-    // photo.js), so this handler never builds a photo page.
-    let watch_page = !audiobook_request
-        && selected_relative.is_some()
-        && (library_kind
-            .as_deref()
-            .is_some_and(|kind| kind == "movie" || kind == "tv")
-            || selected_is_video);
-    let mut player_article = String::new();
-    let mut watch_audio_summary = TrackSummary::default();
-    let mut watch_subtitle_summary = TrackSummary::default();
-    let mut watch_marker_json = "[]".to_owned();
-    let episode_banner_directory = selected_relative.as_deref().and_then(|selected| {
-        let selected_path = library_root.join(selected);
-        tv_episode_show_directory(&library_root, &selected_path)
-    });
-    let banner_directory = episode_banner_directory.unwrap_or_else(|| directory.clone());
-    // A banner is a video-library decoration; audiobook, ebook, and photo
-    // libraries never have one. Scanning every media file (and canonicalizing
-    // each group directory) for them made opening one audiobook page walk the
-    // whole audio library (@rules.harbinger.no_request_storms,
-    // @rules.harbinger.interactive_priority).
-    let banner_library = library_kind
-        .as_deref()
-        .is_some_and(|kind| kind == "movie" || kind == "tv");
-    let banner_media = if banner_library {
-        let in_library = |media: &Media| {
-            library_config
-                .as_ref()
-                .is_some_and(|library| media_in_library(media, library))
-        };
-        let group_directory = |media: &Media| {
-            tv_episode_show_directory(&library_root, &media.path).unwrap_or_else(|| {
-                let group_path = metadata_group_path(
-                    &library_root,
-                    &media.path,
-                    library_kind.as_deref().unwrap_or("movie"),
-                );
-                if group_path.is_file() {
-                    group_path.parent().unwrap_or(&group_path).to_path_buf()
-                } else {
-                    group_path
-                }
-            })
-        };
-        // The lexical comparison is the common case and needs no filesystem
-        // I/O. Canonicalize only when it misses, so a symlinked library still
-        // resolves without one canonicalize call per media file.
-        media_index
-            .iter()
-            .filter(|media| in_library(media))
-            .find(|media| group_directory(media) == banner_directory)
-            .or_else(|| {
-                let canonical_banner = std::fs::canonicalize(&banner_directory).ok()?;
-                media_index
-                    .iter()
-                    .filter(|media| in_library(media))
-                    .find(|media| {
-                        std::fs::canonicalize(group_directory(media))
-                            .is_ok_and(|canonical| canonical == canonical_banner)
-                    })
-            })
-    } else {
-        None
-    };
-    // The banner is addressed by a stable media id in the banner group
-    // (@rules.harbinger.media_artwork_ids).
-    let banner_media_id = banner_media.map(|media| media.id.clone());
-    // Match the artwork route, which accepts a banner stored under any media
-    // key in the same group (plex_artwork). Restrict the check to the group's
-    // own files instead of stat-ing every file in the library.
-    let config_banner_exists = banner_media.is_some_and(|media| {
-        let library_index = query.library.unwrap_or_default();
-        let group_path = metadata_group_path(
-            &library_root,
-            &media.path,
-            library_kind.as_deref().unwrap_or("movie"),
-        );
-        media_index
-            .iter()
-            .filter(|candidate| {
-                library_config
-                    .as_ref()
-                    .is_some_and(|library| media_in_library(candidate, library))
-                    && metadata_group_path(
-                        &library_root,
-                        &candidate.path,
-                        library_kind.as_deref().unwrap_or("movie"),
-                    ) == group_path
-            })
-            .any(|candidate| {
-                let key = database_media_key(library_index + 1, &candidate.id);
-                config_metadata_sidecar_path(&s, &key)
-                    .parent()
-                    .is_some_and(|path| path.join("banner.jpg").is_file())
-            })
-    });
-    let pane_banner = if banner_media_id.is_some()
-        && (banner_directory.join(".hbgr/banner.jpg").is_file() || config_banner_exists)
-    {
-        format!(
-            r#" style="background-size:cover;background-position:center;background-attachment:fixed;background-image:linear-gradient(180deg,rgba(17,24,39,.72),rgba(17,24,39,.96)),url('{}')""#,
-            item_artwork_url(&banner_media_id.unwrap(), "banner")
-        )
-    } else {
-        String::new()
-    };
-    let tv_season_view = library_kind.as_deref() == Some("tv")
-        && (query.season.is_some()
-            || relative
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(parse_tv_season_directory)
-                .is_some());
-    // A show view is a browsing view, not a watch page: with a specific
-    // episode selected (a flat-layout show opened by `?id=`), the watch page
-    // needs the directory listing to find its file and render the player.
-    let tv_show_view = library_kind.as_deref() == Some("tv")
-        && relative.components().count() == 1
-        && !tv_season_view
-        && selected_relative.is_none();
-
-    let info_panel = if let Some(selected_relative) = selected_relative.as_deref() {
-        if tv_episode_info(&library_root, &library_root.join(selected_relative)).is_some() {
-            episode_info_panel(&s, &library_root, selected_relative).await
-        } else {
-            let selected_path = library_root.join(selected_relative);
-            let selected_metadata = media_index
-                .iter()
-                .find(|media| media.path == selected_path)
-                .and_then(|media| {
-                    let (library_id, library) = media_library(&s, media)?;
-                    let root = library
-                        .folders
-                        .iter()
-                        .find(|folder| media.path.starts_with(folder))?;
-                    let media_key = database_media_key(library_id, &media.id);
-                    let group_path = metadata_group_path(root, &media.path, &library.kind);
-                    read_metadata_sidecar(&s, &media_key, &group_path)
-                });
-            let cover_artwork = media_index
-                .iter()
-                .find(|media| media.path == selected_path)
-                .map(|media| media_cover_url(&media.id));
-            media_info_panel(
-                selected_path.parent().unwrap_or(&library_root),
-                selected_metadata.as_ref(),
-                !sidecar_mode,
-                false,
-                cover_artwork.as_deref(),
-            )
-            .await
-        }
-    } else if sidecar_mode || tv_season_view || tv_show_view {
-        let show_metadata_directory = library_root.join(&relative);
-        let show_metadata = (tv_show_view || query.season.is_some())
-            .then(|| matched_tv_show_metadata(&s, &media_index, &show_metadata_directory))
-            .flatten();
-        let selected_metadata = tv_show_view.then_some(show_metadata.as_ref()).flatten();
-        let cover_url = if tv_show_view {
-            // The opened show's hero poster is full-size
-            // (@rules.harbinger.grid_artwork_small_avif); show cards in grids
-            // keep the small thumbnail URL. The URL is emitted unconditionally
-            // whenever the show has media: a missing cover must trigger the
-            // artwork endpoint's fetch chain (poster -> frame grab ->
-            // background generate) instead of silently suppressing the
-            // request, so a reload lands on the artwork once it exists.
-            representative_media_id(&media_index, &show_metadata_directory)
-                .map(|id| group_cover_full_url(&id))
-        } else if tv_season_view {
-            let season = query
-                .season
-                .or_else(|| {
-                    relative
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .and_then(parse_tv_season_directory)
-                })
-                .unwrap_or(1);
-            let directory_is_season = directory
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(parse_tv_season_directory)
-                .is_some();
-            let season_directory = if directory_is_season {
-                directory.clone()
-            } else {
-                tv_season_directory(&directory, season, &directory)
-            };
-            let show_relative = relative
-                .components()
-                .next()
-                .map(|component| PathBuf::from(component.as_os_str()))
-                .unwrap_or_default();
-            let show_directory = library_root.join(&show_relative);
-            // Season/show covers are addressed by a media id in the group
-            // (@rules.harbinger.media_artwork_ids). The URL is emitted
-            // unconditionally (season first, then show): a missing cover
-            // triggers the artwork endpoint's fetch chain instead of
-            // suppressing the request.
-            representative_media_id(&media_index, &season_directory)
-                .or_else(|| representative_media_id(&media_index, &show_directory))
-                .map(|id| item_artwork_url(&id, "cover"))
-        } else {
-            media_index
-                .iter()
-                .filter(|media| {
-                    library_config
-                        .as_ref()
-                        .is_some_and(|library| media_in_library(media, library))
-                })
-                .find(|media| {
-                    let group_path = metadata_group_path(
-                        &library_root,
-                        &media.path,
-                        library_kind.as_deref().unwrap_or("movie"),
-                    );
-                    let group_directory = if group_path.is_file() {
-                        group_path.parent().unwrap_or(&library_root)
-                    } else {
-                        group_path.as_path()
-                    };
-                    group_directory == directory
-                        || std::fs::canonicalize(group_directory)
-                            .is_ok_and(|canonical| canonical == directory)
-                })
-                .map(|media| media_cover_url(&media.id))
-        };
-        let panel_directory = query
-            .season
-            .map(|season| tv_season_directory(&directory, season, &directory))
-            .unwrap_or_else(|| directory.clone());
-        let mut panel = media_info_panel(
-            &panel_directory,
-            selected_metadata,
-            !sidecar_mode,
-            tv_show_view,
-            cover_url.as_deref(),
-        )
-        .await;
-        if tv_season_view && !panel.contains("class=\"metadata-description\"") {
-            let season = query.season.or_else(|| {
-                relative
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(parse_tv_season_directory)
-            });
-            let show_directory = if query.season.is_some() {
-                Some(directory.as_path())
-            } else {
-                directory.parent()
-            };
-            if let (Some(season), Some(_show_directory)) = (season, show_directory) {
-                let show_metadata_directory = library_root.join(if query.season.is_some() {
-                    relative.as_path()
-                } else {
-                    relative.parent().unwrap_or(std::path::Path::new(""))
-                });
-                let show_metadata =
-                    matched_tv_show_metadata(&s, &media_index, &show_metadata_directory);
-                // Season info lives in the show record — one read, no
-                // per-season sidecar (@rules.dry).
-                let season_metadata = media_index
-                    .iter()
-                    .filter(|media| {
-                        media
-                            .path
-                            .strip_prefix(&library_root)
-                            .is_ok_and(|path| path.starts_with(&relative))
-                            && tv_season_number(&library_root, &media.path) == Some(season)
-                    })
-                    .find_map(|media| {
-                        let (library_id, library) = media_library(&s, media)?;
-                        let root = library
-                            .folders
-                            .iter()
-                            .find(|folder| media.path.starts_with(folder))?;
-                        let record =
-                            metadata_records::read_show_record(&s, library_id, root, &show_metadata_directory)?;
-                        let season_record = record.season_record(season)?;
-                        Some(serde_json::json!({
-                            "name": format!("Season {season}"),
-                            "overview": season_record.overview,
-                        }))
-                    })
-                    .unwrap_or_else(|| serde_json::json!({"name": format!("Season {season}")}));
-                let season_panel = render_season_description_panel(
-                    &season_metadata,
-                    season,
-                    show_metadata.as_ref(),
-                );
-                panel = if season_panel.is_empty() {
-                    metadata_cover_only(cover_url.as_deref())
-                } else {
-                    metadata_panel_with_cover(season_panel, cover_url.as_deref())
-                };
-            }
-        }
-        panel
-    } else {
-        String::new()
-    };
-    let mut directories = Vec::new();
-    let mut files = Vec::new();
-    let virtual_tv_view =
-        library_kind.as_deref() == Some("tv") && (tv_show_view || query.season.is_some());
-    // Top-level movie/TV library grids and folder browsing now render
-    // client-side from /api/web/library (Phase 4d). The in-page HTML grid
-    // remains only for the kinds that endpoint answers 404 for (books,
-    // audiobooks); watch pages and TV show/season views stay on the HTML path.
-    if library_kind
-        .as_deref()
-        .is_some_and(|kind| kind == "movie" || kind == "tv")
-        && !watch_page
-        && !tv_show_view
-        && !tv_season_view
-    {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    if !library_top_level && !virtual_tv_view {
-        let mut entries = match tokio::fs::read_dir(&directory).await {
-            Ok(entries) => entries,
-            Err(_) => return StatusCode::NOT_FOUND.into_response(),
-        };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type().await else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let child_relative = relative.join(&name);
-            if file_type.is_dir() {
-                directories.push((name, child_relative));
-            } else if file_type.is_file()
-                && web_media_type(&path).is_some()
-                && selected_relative
-                    .as_deref()
-                    .is_none_or(|selected| selected == child_relative)
-            {
-                files.push((name, child_relative, path));
-            }
-        }
-    }
-    directories.sort_by_key(|(name, _)| name.to_ascii_lowercase());
-    files.sort_by_key(|(name, _, _)| name.to_ascii_lowercase());
-
-    let mut items = String::new();
-    let breadcrumb_markup = if library_kind.as_deref() == Some("movie") {
-        // Movies have no breadcrumb chain: the page's own title and
-        // info strip already carry the context.
-        String::new()
-    } else {
-        breadcrumb_nav(
-            &relative,
-            &query,
-            selected_relative.as_deref(),
-            library_kind.as_deref(),
-        )
-    };
-    if !watch_page {
-        items.push_str(&breadcrumb_markup);
-    }
-    let sidebar_library = query.library.or_else(|| {
-        s.config
-            .lock()
-            .ok()
-            .and_then(|config| (!config.libraries.is_empty()).then_some(0))
-    });
-    let sidebar = sidebar_nav_for(&s, &relative, sidebar_library);
-    let mut folder_cards = String::new();
-    let mut season_sections = String::new();
-    let mut has_content = false;
-    let section_metadata = query
-        .library
-        .map(|index| plex_section_metadata(&s, index + 1))
-        .unwrap_or_default();
-    let mut virtual_seasons = BTreeMap::<u32, Vec<&Media>>::new();
-    if virtual_tv_view {
-        let mut seen_episodes = std::collections::HashSet::new();
-        for media in media_index.iter() {
-            if !media
-                .path
-                .strip_prefix(&library_root)
-                .is_ok_and(|path| path.starts_with(&relative))
-            {
-                continue;
-            }
-            if let Some(season) = tv_season_number(&library_root, &media.path) {
-                let episode_key = tv_episode_info(&library_root, &media.path)
-                    .map(|episode| format!("{season}:{}", episode.episode))
-                    .unwrap_or_else(|| format!("{season}:{}", media.id));
-                if !seen_episodes.insert(episode_key) {
-                    continue;
-                }
-                virtual_seasons.entry(season).or_default().push(media);
-            }
-        }
-        for episodes in virtual_seasons.values_mut() {
-            episodes.sort_by_key(|media| {
-                tv_episode_info(&library_root, &media.path)
-                    .map(|episode| episode.episode)
-                    .unwrap_or(u32::MAX)
-            });
-        }
-    }
-    if tv_show_view {
-        for (season, episodes) in &virtual_seasons {
-            let Some(representative) = episodes.first() else {
-                continue;
-            };
-            let href = format!(
-                "/?id={}&view=season&season={season}",
-                url_encode(&crate::media_store::short_id(&representative.id))
-            );
-            let representative_path = representative
-                .path
-                .strip_prefix(&library_root)
-                .unwrap_or(std::path::Path::new(""));
-            folder_cards.push_str(&media_cover_card(
-                Some(&s),
-                Some(&representative.id),
-                &href,
-                &format!("Season {season:02}"),
-                Some(&format!("{} episodes", episodes.len())),
-                None,
-                average_media_progress(episodes, &section_metadata),
-                None,
-                representative_path,
-                query.library.unwrap_or_default(),
-                false,
-                false,
-                "item",
-                false,
-                true,
-                false,
-            ));
-        }
-        has_content = !folder_cards.is_empty();
-    }
-    if query.season.is_some() && selected_relative.is_none() {
-        for episode in virtual_seasons
-            .get(&query.season.unwrap_or_default())
-            .into_iter()
-            .flatten()
-        {
-            let Some(episode_path) = episode.path.strip_prefix(&library_root).ok() else {
-                continue;
-            };
-            let item_metadata = section_metadata.get(&episode.id);
-            let (episode_title, episode_number) =
-                tv_episode_card_labels(&library_root, &episode.path, item_metadata);
-            let title = episode_title.unwrap_or_else(|| episode.title.clone());
-            let href = format!(
-                "/?id={}",
-                url_encode(&crate::media_store::short_id(&episode.id))
-            );
-            items.push_str(&media_cover_card(
-                Some(&s),
-                Some(&episode.id),
-                &href,
-                &title,
-                episode_number.as_deref(),
-                relative.file_name().and_then(|name| name.to_str()),
-                item_metadata.map(media_card_progress).unwrap_or_default(),
-                None,
-                episode_path,
-                query.library.unwrap_or_default(),
-                true,
-                true,
-                "item",
-                false,
-                true,
-                true,
-            ));
-        }
-        has_content = virtual_seasons.contains_key(&query.season.unwrap_or_default());
-    } else if query.season.is_some() {
-        if let Some(selected_relative) = selected_relative.as_ref() {
-            if let Some(media) = media_index
-                .iter()
-                .find(|media| media.path == library_root.join(selected_relative))
-            {
-                if let (Some(name), Some(path)) = (media.path.file_name(), Some(media.path.clone()))
-                {
-                    files.push((
-                        name.to_string_lossy().into_owned(),
-                        selected_relative.clone(),
-                        path,
-                    ));
-                }
-            }
-        }
-    }
-    if library_top_level {
-        if let (Some(library_index), Some(library)) = (query.library, library_config.as_ref()) {
-            let mut media = media_index
-                .iter()
-                .filter(|item| media_in_library(item, library))
-                .collect::<Vec<_>>();
-            let mut seen_paths = std::collections::HashSet::new();
-            media.retain(|item| seen_paths.insert(item.path.clone()));
-            crate::harbinger::library_sort::sort_items(&mut media, sort_mode, |item| {
-                media_library_sort_key(item, &section_metadata)
-            });
-            if is_audiobook_library(&library.kind) {
-                // Same non-blocking read as the SPA JSON grid
-                // (@rules.harbinger.interactive_priority): the last built
-                // catalog answers immediately, or the server-rendered grid
-                // shows its preparing note while the build runs.
-                let catalog = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(&s).await;
-                if let Some(catalog) = catalog {
-                    if let Some(abs_library) = catalog
-                        .libraries
-                        .iter()
-                        .find(|entry| entry.source_index == library_index)
-                    {
-                        let saved_progress = audiobook_progress_map(&s);
-                        let mut items = abs_library.items.iter().collect::<Vec<_>>();
-                        items.retain(|item| {
-                            let author_ok = query.author.as_deref().is_none_or(|author| {
-                                author.trim().is_empty()
-                                    || crate::books::catalog::authors_compatible(
-                                        Some(&item.author),
-                                        Some(author),
-                                    )
-                            });
-                            let series_ok = query.series.as_deref().is_none_or(|series| {
-                                series.trim().is_empty()
-                                    || item.metadata.series.iter().any(|value| {
-                                        crate::harbinger::library_sort::series_base(value)
-                                            .to_lowercase()
-                                            .contains(
-                                                &crate::harbinger::library_sort::series_base(series)
-                                                    .to_lowercase(),
-                                            )
-                                    })
-                            });
-                            let genre_ok = query.genre.as_deref().is_none_or(|genre| {
-                                let genre = genre.trim().to_lowercase();
-                                genre.is_empty()
-                                    || item
-                                        .metadata
-                                        .genres
-                                        .iter()
-                                        .chain(item.metadata.tags.iter())
-                                        .any(|tag| tag.to_lowercase().contains(&genre))
-                            });
-                            author_ok && series_ok && genre_ok
-                        });
-                        crate::harbinger::library_sort::sort_series_grid(
-                            &mut items,
-                            query.series.as_deref(),
-                            sort_mode,
-                            |item, series| audiobook_series_sequence(item, series),
-                            |item| {
-                                crate::harbinger::library_sort::LibrarySortKey::new(
-                                    &item.title,
-                                    Some(&item.author),
-                                    item.added_ms,
-                                    Some(item.metadata.published_year.as_str()),
-                                    saved_progress
-                                        .get(&item.id)
-                                        .is_some_and(|progress| progress.2),
-                                )
-                            },
-                        );
-                        let (range, more) = library_page_bounds(items.len(), library_offset);
-                        library_has_more = more;
-                        for item in &items[range] {
-                            let Some(item_relative) = abs_library
-                                .folders
-                                .iter()
-                                .find_map(|folder| {
-                                    item.path
-                                        .strip_prefix(std::path::Path::new(&folder.full_path))
-                                        .ok()
-                                        .map(std::path::PathBuf::from)
-                                })
-                            else {
-                                continue;
-                            };
-                            let progress = saved_progress
-                                .get(&item.id)
-                                .copied()
-                                .unwrap_or((0, None, false));
-                            let related = crate::harbinger::cross_reference::card_links(
-                                &crate::harbinger::cross_reference::links_for(
-                                    &s,
-                                    &crate::harbinger::cross_reference::audiobook_identity(
-                                        library_index,
-                                        item,
-                                    ),
-                                ),
-                            );
-                            folder_cards.push_str(&audiobook_media_card(
-                                item,
-                                &item_relative,
-                                library_index,
-                                progress,
-                                &related,
-                            ));
-                        }
-                    }
-                } else {
-                    folder_cards.push_str(
-                        "<p class=\"note\">Preparing the audiobook catalog. This page will refresh automatically.</p>",
-                    );
-                }
-            } else if crate::harbinger::is_book_library(&library.kind) {
-                let catalog = crate::books::catalog::Catalog::load_async(&s).await;
-                let user_id = crate::books::progress::web_user_id(&s, &headers);
-                let (cards, more) = crate::books::api::library_cards(
-                    &catalog,
-                    &s,
-                    &user_id,
-                    library_index,
-                    library_offset,
-                    sort_mode,
-                    query.author.as_deref(),
-                    query.series.as_deref(),
-                    query.genre.as_deref(),
-                );
-                library_has_more = more;
-                folder_cards.push_str(&cards);
-            } else if library.kind == "tv" {
-                let mut shows =
-                    plex_tv_show_groups(library_index + 1, &library.folders, media.iter().copied());
-                crate::harbinger::library_sort::sort_items(&mut shows, sort_mode, |show| {
-                    show_library_sort_key(show, &library.folders, &section_metadata)
-                });
-                let (range, more) = library_page_bounds(shows.len(), library_offset);
-                library_has_more = more;
-                for show in &shows[range] {
-                    let Some(representative) = show.episodes.iter().max_by_key(|episode| {
-                        section_metadata
-                            .get(&episode.id)
-                            .and_then(|metadata| metadata.get("mplex_last_viewed_at"))
-                            .and_then(serde_json::Value::as_i64)
-                            .unwrap_or_default()
-                    }) else {
-                        continue;
-                    };
-                    let Some((folder_index, source_root)) = library
-                        .folders
-                        .iter()
-                        .enumerate()
-                        .find(|(_, root)| representative.path.starts_with(*root))
-                    else {
-                        continue;
-                    };
-                    let show_path = representative
-                        .path
-                        .strip_prefix(source_root)
-                        .ok()
-                        .and_then(|path| path.components().next())
-                        .map(|component| PathBuf::from(component.as_os_str()));
-                    let Some(show_path) = show_path else {
-                        continue;
-                    };
-
-                    let progress = average_media_progress(&show.episodes, &section_metadata);
-                    let unwatched = unwatched_episode_count(
-                        &show.episodes,
-                        &library.folders,
-                        &section_metadata,
-                    );
-                    let season_count = show
-                        .episodes
-                        .iter()
-                        .filter_map(|episode| {
-                            library
-                                .folders
-                                .iter()
-                                .find(|root| episode.path.starts_with(*root))
-                                .and_then(|root| tv_season_number(root, &episode.path))
-                        })
-                        .collect::<BTreeSet<_>>()
-                        .len();
-                    let season_label = format!(
-                        "{season_count} season{}",
-                        if season_count == 1 { "" } else { "s" }
-                    );
-
-                    let Some(representative_path) =
-                        representative.path.strip_prefix(source_root).ok()
-                    else {
-                        continue;
-                    };
-                    let folder_query = (folder_index > 0)
-                        .then(|| format!("folder={folder_index}&"))
-                        .unwrap_or_default();
-                    let href = tv_show_href(&folder_query, library_index + 1, source_root, representative);
-                    let show_year =
-                        identity_year(&section_metadata, &representative.id, &show.title);
-                    let related = crate::harbinger::cross_reference::card_links(
-                        &crate::harbinger::cross_reference::links_for(
-                            &s,
-                            &crate::harbinger::cross_reference::tv_identity(
-                                library_index,
-                                &show_path.to_string_lossy(),
-                                &show.title,
-                                show_year,
-                            ),
-                        ),
-                    );
-                    folder_cards.push_str(&media_cover_card_with_related(
-                        Some(&s),
-                        Some(&representative.id),
-                        &href,
-                        &show.title,
-                        Some(&season_label),
-                        None,
-                        progress,
-                        Some(unwatched),
-                        representative_path,
-                        library_index,
-                        true,
-                        true,
-                        "show",
-                        false,
-                        true,
-                        &related,
-                        false,
-                    ));
-                }
-            } else {
-                let (range, more) = library_page_bounds(media.len(), library_offset);
-                library_has_more = more;
-                for media_item in &media[range] {
-                    let Some(source_root) = library
-                        .folders
-                        .iter()
-                        .find(|root| media_item.path.starts_with(*root))
-                    else {
-                        continue;
-                    };
-                    let Some(media_path) = media_item.path.strip_prefix(source_root).ok() else {
-                        continue;
-                    };
-                    let folder = media_path.parent().unwrap_or(std::path::Path::new(""));
-                    let item_metadata = section_metadata.get(&media_item.id);
-                    folder_cards.push_str(&media_card_with_state(
-                        &s,
-                        media_item,
-                        library,
-                        item_metadata,
-                        source_root,
-                        folder,
-                        media_path,
-                        library_index,
-                        false,
-                    ));
-                }
-            }
-            has_content = !folder_cards.is_empty();
-        }
-    }
-    for (name, child_relative) in directories {
-        if library_kind.as_deref() == Some("tv") {
-            continue;
-        }
-        has_content = true;
-        let directory = directory.join(&name);
-        if library_kind.as_deref() == Some("tv") && parse_tv_season_directory(&name).is_some() {
-            let season_number = parse_tv_season_directory(&name).unwrap_or_default();
-            let mut season_entries = match tokio::fs::read_dir(&directory).await {
-                Ok(entries) => entries,
-                Err(_) => continue,
-            };
-            let mut episode_count = 0;
-            while let Ok(Some(entry)) = season_entries.next_entry().await {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.')
-                    || !entry.file_type().await.is_ok_and(|kind| kind.is_file())
-                    || media_type(&path).is_none()
-                {
-                    continue;
-                }
-                episode_count += 1;
-            }
-            if episode_count > 0 {
-                let season_path = directory.clone();
-                let season_media = media_index
-                    .iter()
-                    .filter(|media| media.path.starts_with(&season_path))
-                    .collect::<Vec<_>>();
-                let progress = average_media_progress(&season_media, &section_metadata);
-                let season_card = season_media
-                    .first()
-                    .map(|representative| {
-                        media_cover_card(
-                            Some(&s),
-                            Some(&representative.id),
-                            &format!(
-                                "/?library={}&path={}",
-                                query.library.unwrap_or_default(),
-                                url_encode(&child_relative.to_string_lossy())
-                            ),
-                            &format!("Season {season_number:02}"),
-                            Some(&format!("{episode_count} episodes")),
-                            None,
-                            progress,
-                            None,
-                            representative
-                                .path
-                                .strip_prefix(&library_root)
-                                .unwrap_or(std::path::Path::new("")),
-                            query.library.unwrap_or_default(),
-                            false,
-                            false,
-                            "item",
-                            false,
-                            true,
-                            false,
-                        )
-                    })
-                    .unwrap_or_default();
-                season_sections.push_str(&format!(
-                    r#"<section class="tv-season"><div class="tv-season-card">{season_card}</div></section>"#
-                ));
-                continue;
-            }
-        }
-        let include_audio = library_kind.as_deref() == Some("audiobooks");
-        let media_count = media_file_count(&directory, include_audio, library_kind.as_deref())
-            .await;
-        if media_count > 0 {
-            let preview = first_media_file(&directory, include_audio, library_kind.as_deref())
-                .await
-                .and_then(|path| path.strip_prefix(&library_root).ok().map(PathBuf::from));
-            let preview_id = preview_media_id(&media_index, &library_root, preview.as_deref());
-            let cover_id = (sidecar_mode
-                && tokio::fs::metadata(directory.join(".hbgr/cover.jpg"))
-                    .await
-                    .is_ok())
-            .then(|| representative_media_id(&media_index, &directory))
-            .flatten();
-            let banner_id = (sidecar_mode
-                && tokio::fs::metadata(directory.join(".hbgr/banner.jpg"))
-                    .await
-                    .is_ok())
-            .then(|| representative_media_id(&media_index, &directory))
-            .flatten();
-            folder_cards.push_str(&folder_card(
-                &name,
-                &child_relative,
-                query.library,
-                query.folder,
-                preview_id.as_deref(),
-                cover_id.as_deref(),
-                banner_id.as_deref(),
-                None,
-            ));
-        }
-    }
-    for (name, child_relative, path) in files {
-        has_content = true;
-        if let Some((_, mime)) = web_media_type(&path) {
-            let matched_media = web_media_for_relative(&s, &library_root, &child_relative).await;
-            if tv_season_view && selected_relative.is_none() {
-                let item_metadata = matched_media
-                    .as_ref()
-                    .and_then(|media| section_metadata.get(&media.id));
-                let media_path = library_root.join(&child_relative);
-                let (episode_title, episode_number) =
-                    tv_episode_card_labels(&library_root, &media_path, item_metadata);
-                let title = episode_title.unwrap_or_else(|| tv_episode_display_name(&name));
-                let show_title = child_relative
-                    .components()
-                    .next()
-                    .map(|component| component.as_os_str().to_string_lossy().into_owned());
-                let folder = child_relative.parent().unwrap_or(std::path::Path::new(""));
-                let library = query.library.unwrap_or_default();
-                let href = matched_media
-                    .as_ref()
-                    .map(|media| {
-                        format!(
-                            "/?id={}",
-                            url_encode(&crate::media_store::short_id(&media.id))
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        format!(
-                            "/?library={library}&path={}&episode={}",
-                            url_encode(&folder.to_string_lossy()),
-                            url_encode(&child_relative.to_string_lossy())
-                        )
-                    });
-                let progress = item_metadata.map(media_card_progress).unwrap_or_default();
-                items.push_str(&media_cover_card(
-                    Some(&s),
-                    matched_media.as_ref().map(|media| media.id.as_str()),
-                    &href,
-                    &title,
-                    episode_number.as_deref(),
-                    show_title.as_deref(),
-                    progress,
-                    None,
-                    &child_relative,
-                    library,
-                    true,
-                    true,
-                    "item",
-                    false,
-                    true,
-                    true,
-                ));
-                continue;
-            }
-            // The opened item's own cover is full-size; grids and shelves
-            // serve the small AVIF (@rules.harbinger.grid_artwork_small_avif).
-            let artwork = matched_media
-                .as_ref()
-                .map(|media| item_cover_full_url(&media.id));
-            let artwork = if artwork.is_some() {
-                artwork
-            } else if sidecar_mode
-                && tokio::fs::metadata(
-                    path.parent()
-                        .unwrap_or(std::path::Path::new("."))
-                        .join(".hbgr/cover.jpg"),
-                )
-                .await
-                .is_ok()
-            {
-                // The folder cover is addressed by a media id inside the folder
-                // (@rules.harbinger.media_artwork_ids).
-                path.parent().and_then(|parent| {
-                    representative_media_id(&media_index, parent)
-                        .map(|id| item_cover_full_url(&id))
-                })
-            } else {
-                None
-            };
-            let subtitles = if let Some(media) = matched_media.as_ref() {
-                subtitle_tracks(&s, media).await
-            } else {
-                Vec::new()
-            };
-            let audio_tracks = if let Some(media) = matched_media.as_ref() {
-                web_audio_tracks(&s, media).await
-            } else {
-                Vec::new()
-            };
-            let stream_selection = matched_media.as_ref().and_then(|media| {
-                s.plex_stream_selections
-                    .lock()
-                    .ok()
-                    .and_then(|selections| selections.get(&plex_part_id(media)).copied())
-            });
-            let selected_audio = stream_selection.and_then(|selection| selection.audio_stream_id);
-            let selected_subtitle = matched_media
-                .as_ref()
-                .map(|media| selected_web_subtitle_stream_id(&s, media, &subtitles));
-            let bilingual_stream_id = matched_media
-                .as_ref()
-                .filter(|_| bilingual_enabled)
-                .map(|media| {
-                    plex_translated_subtitle_id(media, &language_primary, &language_secondary)
-                })
-                .unwrap_or_default();
-            let player_title = matched_media
-                .as_ref()
-                .and_then(|media| section_metadata.get(&media.id))
-                .and_then(|metadata| metadata.get("mplex_episode_metadata"))
-                .and_then(|metadata| metadata.get("name"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(&name);
-            let marker_json = matched_media
-                .as_ref()
-                .and_then(|media| {
-                    s.db.lock()
-                        .ok()
-                        .and_then(|db| markers::markers_for_media(&db, &media.id).ok())
-                })
-                .map(|markers| markers::web_markers_json(&markers))
-                .unwrap_or_else(|| "[]".to_owned());
-            let player_markup = web_client_item(
-                player_title,
-                matched_media.as_ref().map(|media| media.id.as_str()),
-                mime,
-                &subtitles,
-                &audio_tracks,
-                artwork,
-                selected_audio,
-                selected_subtitle,
-                bilingual_enabled,
-                bilingual_stream_id,
-                &audio_language_primary,
-                audio_language_secondary.as_deref(),
-                &language_primary,
-                &language_secondary,
-                &marker_json,
-                &skip_intro_mode,
-                &skip_credits_mode,
-            );
-            if watch_page {
-                player_article = player_markup;
-                watch_marker_json = marker_json;
-                watch_audio_summary = audio_track_summary(
-                    &audio_tracks,
-                    &audio_language_primary,
-                    audio_language_secondary.as_deref(),
-                );
-                watch_subtitle_summary = subtitle_track_summary(
-                    &subtitles,
-                    &subtitle_language_primary,
-                    &subtitle_language_secondary,
-                );
-            } else {
-                items.push_str(&player_markup);
-            }
-        }
-    }
-    if tv_show_view {
-        if let Some(title) = relative.file_name().and_then(|name| name.to_str()) {
-            let show_path = relative.to_string_lossy();
-            items.push_str(&crate::harbinger::cross_reference::detail_section(
-                &crate::harbinger::cross_reference::links_for(
-                    &s,
-                    &crate::harbinger::cross_reference::tv_identity(
-                        query.library.unwrap_or_default(),
-                        &show_path,
-                        title,
-                        title_year(title),
-                    ),
-                ),
-            ));
-        }
-    } else if library_kind.as_deref() == Some("movie") {
-        let selected_movie = selected_relative
-            .as_deref()
-            .map(std::path::PathBuf::from)
-            .or_else(|| requested_path.is_file().then(|| relative.clone()));
-        if let Some(selected) = selected_movie {
-            let selected_path = library_root.join(&selected);
-            if let Some(media_item) = media_index.iter().find(|item| item.path == selected_path) {
-                let metadata = section_metadata.get(&media_item.id);
-                let title = metadata
-                    .and_then(|metadata| metadata.get("title"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(&media_item.title);
-                let year = identity_year(&section_metadata, &media_item.id, title)
-                    .or_else(|| title_year(&media_item.title));
-                items.push_str(&crate::harbinger::cross_reference::detail_section(
-                    &crate::harbinger::cross_reference::links_for(
-                        &s,
-                        &crate::harbinger::cross_reference::movie_identity(
-                            query.library.unwrap_or_default(),
-                            &selected.to_string_lossy(),
-                            title,
-                            year,
-                        ),
-                    ),
-                ));
-            }
-        }
-    }
-    items.push_str(&folder_cards);
-    if library_has_more {
-        items.push_str(&format!(
-            "<div id=\"library-sentinel\" data-next-offset=\"{}\" data-page-size=\"{}\" style=\"grid-column:1/-1;height:1px\"></div>",
-            library_offset + WEB_LIBRARY_PAGE_SIZE,
-            WEB_LIBRARY_PAGE_SIZE
-        ));
-    }
-    items.push_str(&season_sections);
-    if !has_content {
-        items.push_str(r#"<p class="note">No supported media or subfolders here.</p>"#);
-    }
-    let watch_media = watch_page
-        .then(|| {
-            media_index.iter().find(|media| {
-                media.path
-                    == library_root.join(
-                        selected_relative
-                            .as_deref()
-                            .unwrap_or(std::path::Path::new("")),
-                    )
-            })
-        })
-        .flatten();
-    let watch_info = match watch_media {
-        Some(media) => media_info_for(&s, media).await,
-        None => None,
-    };
-    let watch_detail = watch_media.map(|media| {
-        let metadata = section_metadata.get(&media.id);
-        let root = library_config
-            .as_ref()
-            .and_then(|library| {
-                library
-                    .folders
-                    .iter()
-                    .find(|root| media.path.starts_with(*root))
-            })
-            .cloned()
-            .unwrap_or_else(|| library_root.clone());
-        watch_detail(
-            library_kind.as_deref().unwrap_or("movie"),
-            &root,
-            media,
-            metadata,
-            watch_info.as_ref(),
-            &watch_audio_summary,
-            &watch_subtitle_summary,
-        )
-    });
-    let secondary_rail_markup =
-        if let (Some(media), Some(detail)) = (watch_media, watch_detail.as_ref()) {
-            let artwork = media_cover_url(&media.id);
-            watch_rail_markup(
-                media_index.as_slice(),
-                &section_metadata,
-                library_config.as_ref(),
-                Some(media),
-                Some(&artwork),
-                detail,
-            )
-        } else {
-            String::new()
-        };
-    let movie_info_strip_markup = if watch_page {
-        let detail = watch_detail.as_ref();
-        let title = detail
-            .map(|detail| detail.title.as_str())
-            .unwrap_or("Untitled");
-        // The chip shows the item's navigation id — the same 7-char id the
-        // URLs, artwork, and playback routes use — not the internal
-        // section-index key.
-        let media_id = watch_media
-            .as_ref()
-            .map(|m| crate::media_store::short_id(&m.id))
-            .unwrap_or_else(|| "—".to_owned());
-        let year = detail.map(|detail| detail.year.as_str()).unwrap_or("—");
-        let duration = detail.map(|detail| detail.runtime.as_str()).unwrap_or("—");
-        let resolution = detail
-            .map(|detail| detail.resolution.as_str())
-            .unwrap_or("—");
-        let codec_label = detail.map(|detail| detail.codec.as_str()).unwrap_or("—");
-        let watch_metadata = watch_media.and_then(|media| section_metadata.get(&media.id));
-        let episode_overview = if library_kind.as_deref() == Some("tv") {
-            match selected_relative.as_deref() {
-                Some(relative) => tv_episode_overview(&s, &library_root, relative).await,
-                None => None,
-            }
-        } else {
-            None
-        };
-        let synopsis = if library_kind.as_deref() == Some("tv") {
-            episode_overview.or_else(|| {
-                metadata_text(
-                    watch_metadata.and_then(|metadata| metadata.get("mplex_episode_metadata")),
-                    &["overview", "description", "summary"],
-                )
-            })
-        } else {
-            metadata_text(
-                watch_metadata,
-                &["summary", "Summary", "overview", "description"],
-            )
-        }
-        .unwrap_or_else(|| "No synopsis available yet.".to_owned());
-        let rel_str = selected_relative
-            .as_deref()
-            .and_then(|p| p.to_str())
-            .unwrap_or("");
-        let lib_str = query.library.map(|i| i.to_string()).unwrap_or_default();
-        let info_url = selected_relative
-            .as_deref()
-            .and_then(|relative| preview_media_id(&media_index, &library_root, Some(relative)))
-            .map(|id| web_info_url(&id))
-            .unwrap_or_default();
-        let episode_chip = detail
-            .and_then(|detail| detail.episode.as_deref())
-            .map(|episode| {
-                format!(
-                    r#"<span id="meta-episode" class="meta-chip tabular-nums">{}</span>"#,
-                    html(episode)
-                )
-            })
-            .unwrap_or_default();
-        let rating_chip = detail
-            .and_then(|detail| detail.rating.as_deref())
-            .map(|rating| {
-                format!(
-                    r#"<span id="meta-rating" class="meta-chip tabular-nums" title="Rating">★ {}</span>"#,
-                    html(rating)
-                )
-            })
-            .unwrap_or_default();
-        format!(
-            r##"<section class="movie-info-strip" aria-label="Movie details and actions">
-  <div class="info-header-row">
-    <div>
-      <h1 id="movie-title" class="movie-title">{title}</h1>
-      <div class="meta-badges-row">
-        <span id="meta-year" class="meta-chip tabular-nums">{year}</span>
-        {rating_chip}
-        <span id="meta-runtime" class="meta-chip tabular-nums">{duration}</span>
-        <span id="meta-res" class="meta-chip accent tabular-nums">{resolution}</span>
-        <span id="meta-codec" class="meta-chip">{codec_label}</span>
-        {episode_chip}
-        <span id="meta-id" class="meta-chip tabular-nums">ID: {media_id}</span>
-      </div>
-    </div>
-    <div class="quick-actions-row">
-      <button type="button" id="btn-watched" class="action-chip-btn" aria-pressed="false">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
-        <span id="label-watched">Watched</span>
-      </button>
-      <button type="button" id="btn-favorite" class="action-chip-btn" aria-pressed="false">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path></svg>
-        <span id="label-favorite">Favorite</span>
-      </button>
-      <button type="button" id="btn-fix-match" class="action-chip-btn" data-fix-match data-library="{lib_str}" data-folder="{folder_str}" data-path="{rel_escaped}"><span>Match Metadata</span></button>
-      <button type="button" id="btn-open-info" class="action-chip-btn" data-media-info data-info-url="{info_url}" data-skip-markers="{marker_json}" aria-label="Stream info" title="Stream info"><span>Stream Info</span></button>
-    </div>
-  </div>
-  <p id="movie-synopsis" class="compact-synopsis" data-expandable>{synopsis}</p>
-</section>"##,
-            title = html(title),
-            year = html(&year),
-            duration = html(&duration),
-            resolution = html(&resolution),
-            codec_label = html(&codec_label),
-            episode_chip = episode_chip,
-            rating_chip = rating_chip,
-            media_id = html(&media_id),
-            info_url = html(&info_url),
-            marker_json = html(&watch_marker_json),
-            synopsis = html(&synopsis),
-            rel_escaped = html(rel_str),
-            lib_str = html(&lib_str),
-            folder_str = query
-                .folder
-                .map(|folder| folder.to_string())
-                .unwrap_or_default(),
-        )
-    } else {
-        String::new()
-    };
-    let content_markup = if missing_media_id {
-        r#"<div class="standard-layout"><section class="library" id="mplex-not-found"><h1 id="mplex-not-found-title">Not found</h1><p class="note" id="mplex-not-found-message">That media is no longer available. It may have been moved or deleted.</p><p><a class="ctrl-btn" id="mplex-not-found-home" data-spa-link href="/">Back to home</a></p></section></div>"#.to_owned()
-    } else if watch_page {
-        format!(
-            r#"<div class="watch-grid">
-  <div class="primary-column">
-    {breadcrumb}
-    {player}
-    {movie_info_strip}
-    <section class="library">{items}</section>
-  </div>
-  {rail}
-</div>"#,
-            breadcrumb = breadcrumb_markup,
-            player = player_article,
-            movie_info_strip = movie_info_strip_markup,
-            items = items,
-            rail = secondary_rail_markup
-        )
-    } else {
-        format!(
-            r#"<div class="standard-layout">
-  {info}
-  <section class="library">{items}</section>
-</div>"#,
-            info = info_panel,
-            items = items
-        )
-    };
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Html(add_build_info_footer(format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="icon" href="/favicon.ico" sizes="any">
-  <title>harbinger</title>
-  <style>
-    {}
-    :root {{ color-scheme: dark; font-family: system-ui, sans-serif; }}
-    html {{ -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }}
-    body {{ margin: 0; background: #111827; color: #f9fafb; }}
-    a, button, summary, select {{ touch-action: manipulation; }}
-    img, video {{ max-width: 100%; }}
-    .app-shell {{ display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; transition: grid-template-columns .2s ease; }}
-    .app-shell.sidebar-collapsed {{ grid-template-columns: 68px minmax(0, 1fr); }}
-    .sidebar {{ position: sticky; top: 0; height: 100vh; box-sizing: border-box; padding: 1.25rem .9rem; border-right: 1px solid #263244; background: #0d1421; }}
-    .sidebar-brand {{ display: block; padding: .5rem .7rem 1.5rem; color: #f9fafb; font-size: 1.25rem; font-weight: 700; text-decoration: none; letter-spacing: .02em; }}
-    .sidebar-top {{ display: flex; align-items: center; justify-content: space-between; gap: .4rem; padding-bottom: 1rem; }}
-    .sidebar-top .sidebar-brand {{ padding-bottom: 0; }}
-    .sidebar-toggle {{ display: grid; place-items: center; width: 2rem; height: 2rem; border: 0; border-radius: .4rem; color: #cbd5e1; background: transparent; cursor: pointer; font-size: 1.15rem; }}
-    .sidebar-toggle:hover {{ background: #17243a; color: #fff; }}
-    .sidebar-label {{ padding: 0 .7rem .45rem; color: #6b7280; font-size: .7rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; }}
-    .sidebar-nav {{ display: grid; gap: .25rem; }}
-    .sidebar-link {{ display: flex; align-items: center; gap: .7rem; padding: .65rem .7rem; border-radius: .5rem; color: #cbd5e1; text-decoration: none; }}
-    .sidebar-link:hover {{ background: #17243a; color: #fff; }}
-    .sidebar-link.active {{ background: #1d4ed8; color: #fff; }}
-    .sidebar-icon {{ width: 1.3rem; text-align: center; font-size: 1.1rem; }}
-    .sidebar-library {{ overflow-wrap: anywhere; }}
-    .sidebar-collapsed .sidebar-top {{ justify-content: center; }}
-    .sidebar-collapsed .sidebar-brand, .sidebar-collapsed .sidebar-label, .sidebar-collapsed .sidebar-link {{ font-size: 0; }}
-    .sidebar-collapsed .sidebar-toggle {{ transform: rotate(180deg); }}
-    .sidebar-collapsed .sidebar-link {{ justify-content: center; padding-left: 0; padding-right: 0; }}
-    .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }}
-    .sidebar-settings-group {{ margin: 0; }}
-    .sidebar-settings-group > summary {{ list-style: none; cursor: pointer; }}
-    .sidebar-settings-group > summary::-webkit-details-marker {{ display: none; }}
-    .sidebar-settings-group > summary::marker {{ content: ""; }}
-    .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: none; }}
-    .sidebar-collapsed .sidebar-chevron {{ display: none; }}
-    main {{ min-width: 0; max-width: 1100px; width: 100%; box-sizing: border-box; margin: 0 auto; padding: 2rem 1rem; position: relative; z-index: 1; }}
-    h1 {{ margin-top: 0; overflow-wrap: anywhere; }}
-    .brand {{ color: inherit; text-decoration: none; }}
-    .library {{ display: grid; grid-template-columns: repeat(auto-fill, minmax({}px, 1fr)); align-items: start; gap: 1rem; }}
-    .library-sort-bar {{ display: flex; align-items: center; gap: .5rem; margin: 0 0 .9rem; color: #9ca3af; }}
-    .library-sort-bar select {{ padding: .45rem .65rem; border: 1px solid #374151; border-radius: .4rem; color: #f9fafb; background: #111827; font: inherit; }}
-    .library-sort-bar label {{ font-size: .8rem; }}
-    .media-card {{ position: relative; min-width: 0; padding: .7rem; border: 1px solid transparent; border-radius: .6rem; background: #1f2937; transition: border-color .15s, transform .15s; }}
-    .media-card:hover {{ border-color: #374151; transform: translateY(-2px); }}
-    .media-card-artwork {{ position: relative; }}
-    .media-card-episode .media-card-cover, .media-card-episode .media-card-cover img {{ aspect-ratio: 16 / 9; }}
-        .media-card-info {{ display: grid; gap: .12rem; padding: .55rem 0 0; color: inherit; text-align: center; text-decoration: none; }}
-    .media-card-title {{ display: block; height: 2.4em; overflow: hidden; margin: .25rem 0 .15rem; font-size: .8rem; font-weight: 500; line-height: 1.2; }}
-    .media-card-tv .media-card-title {{ height: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
-    .media-card-subtitle, .media-card-details {{ overflow: hidden; color: #9ca3af; font-size: .75rem; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }}
-    .media-card-progress-row {{ display: flex; align-items: center; gap: .45rem; margin: .3rem 0 0; }}
-    .media-card-progress {{ flex: 1 1 auto; min-width: 0; height: .3rem; border-radius: 999px; background: #374151; overflow: hidden; }}
-    .media-card-progress span {{ display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2563eb, #22c55e); }}
-    .media-card-percent {{ flex: 0 0 auto; color: #93c5fd; font-size: .68rem; line-height: 1; }}
-    .media-card-menu {{ position: absolute; right: 0; bottom: 0; z-index: 80; }}
-    .media-card-menu summary {{ display: grid; min-width: 1.5rem; padding: .2rem .4rem; place-items: center; border: 0; border-radius: .35rem 0 0 0; color: #fff; background: rgba(17,24,39,.8); font-size: .85rem; font-weight: 700; line-height: 1; list-style: none; cursor: pointer; }}
-    .media-card-menu summary::-webkit-details-marker {{ display: none; }}
-    .media-card-menu-items {{ position: absolute; right: 0; bottom: calc(100% + .35rem); z-index: 81; display: grid; min-width: 12.5rem; gap: .2rem; padding: .35rem; border: 1px solid #374151; border-radius: .5rem; background: #111827; box-shadow: 0 8px 24px #0008; }}
-    .media-card-menu-items button {{ padding: .55rem .65rem; border: 0; border-radius: .3rem; color: #e5e7eb; background: transparent; font: inherit; font-size: .78rem; text-align: left; cursor: pointer; }}
-    .media-card-menu-items button:hover {{ background: #263244; }}
-    .tv-season {{ min-width: 0; }}
-    .tv-season h2 {{ margin: .75rem 0 .6rem; }}
-    .tv-season-card {{ width: 100%; max-width: 100%; }}
-    .breadcrumb {{ grid-column: 1 / -1; }}
-    article, .folder-card {{ width: 100%; box-sizing: border-box; }}
-    article {{ grid-column: span 4; min-width: 0; }}
-    article {{ overflow: hidden; border: 1px solid #374151; border-radius: .75rem; background: #1f2937; }}
-    .player-stage {{ position: relative; }}
-    video {{ display: block; width: 100%; aspect-ratio: 16 / 9; margin: 0 auto; background: #000; }}
-    .skip-controls {{ position: absolute; right: .9rem; bottom: 4.2rem; z-index: 3; display: flex; gap: .5rem; }}
-    .skip-controls button[hidden] {{ display: none; }}
-    .skip-controls button {{ padding: .55rem .8rem; border: 1px solid rgba(255,255,255,.3); border-radius: .45rem; color: #f9fafb; background: rgba(17,24,39,.88); font: inherit; font-weight: 700; cursor: pointer; }}
-    .skip-controls button:hover, .skip-controls button:focus-visible {{ border-color: #93c5fd; background: #1d4ed8; }}
-    body.theatre-mode .theatre-card .skip-controls {{ bottom: 5rem; }}
-    .details {{ padding: .9rem 1rem 1rem; }}
-    h2 {{ font-size: 1rem; margin: 0 0 .4rem; overflow-wrap: anywhere; }}
-    .play-actions {{ display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .7rem 0; }}
-    .play-actions button, .subtitle-picker select, .audio-picker select {{ padding: .45rem .65rem; }}
-    .match-form {{ display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .6rem; }} .match-form input {{ min-width: 0; flex: 1 1 12rem; padding: .45rem .6rem; border: 1px solid #4b5563; border-radius: .35rem; color: #fff; background: #111827; }} .match-form button {{ padding: .45rem .65rem; }}
-    dialog {{ position: relative; max-width: min(760px, calc(100vw - 2rem)); width: 100%; color: #f9fafb; border: 1px solid #4b5563; border-radius: .75rem; background: #111827; }} dialog::backdrop {{ background: rgba(0,0,0,.7); }} dialog form {{ position: absolute; top: .75rem; right: .75rem; margin: 0; }} dialog form button {{ padding: .35rem .6rem; }}
-    .theatre-button {{ background: #4b5563; }}
-    body.theatre-mode main {{ max-width: none; padding: 0; }}
-    body.theatre-mode .library {{ display: block; }}
-    body.theatre-mode article:not(.theatre-card), body.theatre-mode .breadcrumb, body.theatre-mode .folder-card {{ display: none; }}
-    body.theatre-mode .theatre-card {{ width: 100%; min-height: 100vh; border: 0; border-radius: 0; }}
-    body.theatre-mode .theatre-card video {{ width: 100%; max-height: calc(100vh - 8rem); aspect-ratio: 16 / 9; object-fit: contain; }}
-    .subtitle-picker, .audio-picker {{ display: inline-flex; align-items: center; gap: .35rem; color: #cbd5e1; font-size: .9rem; }}
-    .subtitle-picker select, .audio-picker select {{ border: 1px solid #4b5563; border-radius: .35rem; color: #fff; background: #111827; }}
-    .subtitle-note, .audio-note {{ color: #9ca3af; font-size: .8rem; }}
-    .subtitle-translation {{ display: flex; flex-wrap: wrap; align-items: end; gap: .45rem; margin-top: .55rem; }}
-    .subtitle-translation label {{ display: grid; gap: .2rem; color: #cbd5e1; font-size: .75rem; }}
-    .subtitle-translation select, .subtitle-translation button {{ padding: .4rem .55rem; border: 1px solid #4b5563; border-radius: .35rem; color: #fff; background: #111827; }}
-    .subtitle-search-dialog {{ position: fixed; max-width: 34rem; width: calc(100% - 3rem); padding: 1.4rem; border: 1px solid #374151; border-radius: .6rem; color: #fff; background: #111827; }}
-    .subtitle-search-dialog::backdrop {{ background: rgba(0, 0, 0, .6); }}
-    .subtitle-search-dialog-close {{ position: absolute; top: .65rem; right: .65rem; min-width: 2.4rem; padding: .3rem .55rem; }}
-    .subtitle-search-row {{ display: flex; flex-wrap: wrap; gap: .5rem; align-items: end; margin: .9rem 0; }}
-    .subtitle-search-row select {{ padding: .4rem .55rem; border: 1px solid #4b5563; border-radius: .35rem; color: #fff; background: #0b1220; }}
-    .subtitle-search-status {{ min-height: 1.2rem; color: #cbd5e1; font-size: .8rem; }}
-    .subtitle-search-results {{ display: grid; gap: .5rem; max-height: 40vh; overflow-y: auto; }}
-    .subtitle-search-result {{ display: flex; align-items: center; justify-content: space-between; gap: .9rem; padding: .6rem .75rem; border: 1px solid #374151; border-radius: .5rem; background: #1f2937; }}
-    .subtitle-search-result-copy {{ display: grid; gap: .15rem; min-width: 0; }}
-    .subtitle-search-result-copy strong {{ overflow-wrap: anywhere; }}
-    .subtitle-search-result-copy span {{ color: #9ca3af; font-size: .75rem; }}
-    .translation-status {{ flex-basis: 100%; min-height: 1.2rem; color: #9ca3af; font-size: .8rem; }}
-    .translation-status[role="alert"] {{ color: #fca5a5; font-weight: 600; }}
-    .translation-source-label {{ flex-basis: 100%; color: #9ca3af; font-size: .75rem; }}
-    .translation-progress {{ flex-basis: 100%; width: 100%; height: .65rem; accent-color: #22c55e; }}
-    .translation-progress-label {{ flex-basis: 100%; color: #9ca3af; font-size: .75rem; }}
-    .breadcrumb {{ display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; box-sizing: border-box; color: #9ca3af; }}
-    .breadcrumb a {{ padding: .35rem .55rem; border-radius: .35rem; text-decoration: none; }}
-    .breadcrumb a:hover {{ background: #24344d; }}
-    .breadcrumb-separator {{ color: #6b7280; }}
-    .metadata-panel {{ grid-column: 1 / -1; min-width: 0; padding: 1.15rem 1.3rem; border: 1px solid rgba(55,65,81,.9); border-radius: .85rem; background: linear-gradient(145deg, rgba(31,41,55,.92), rgba(17,24,39,.9)); box-shadow: 0 16px 38px rgba(0,0,0,.28); backdrop-filter: blur(10px); }}
-    .metadata-panel h2 {{ margin: 0 0 .55rem; font-size: clamp(1.15rem, 2vw, 1.45rem); letter-spacing: -.02em; }}
-    .metadata-description {{ max-width: 75ch; color: #d7dde7; line-height: 1.6; }} .metadata-details {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: .7rem 1.2rem; }} .metadata-details:not(:empty) {{ margin-top: .9rem; padding-top: .85rem; border-top: 1px solid rgba(55,65,81,.65); }} .metadata-detail strong {{ display: block; margin-bottom: .15rem; color: #9ca3af; font-size: .72rem; letter-spacing: .04em; text-transform: uppercase; }}
-    .metadata-panel-layout {{ grid-column: 1 / -1; display: grid; grid-template-columns: minmax(120px, 170px) minmax(0, 1fr); align-items: start; gap: 1.2rem; }}
-    .metadata-panel-layout > .metadata-panel {{ grid-column: 2; }}
-    .metadata-panel-layout.metadata-panel-layout-no-cover {{ grid-template-columns: minmax(0, 1fr); }}
-    .metadata-panel-layout.metadata-panel-layout-no-cover > .metadata-panel {{ grid-column: 1; }}
-    .metadata-panel-cover {{ display: block; width: 100%; aspect-ratio: 2 / 3; object-fit: cover; border: 1px solid rgba(148,163,184,.28); border-radius: .8rem; background: linear-gradient(135deg, #1e3a8a, #312e81); box-shadow: 0 18px 36px rgba(2,6,23,.55); }}
-    .folder-card {{ display: block; width: 100%; overflow: hidden; color: inherit; text-decoration: none; border: 1px solid #374151; border-radius: .75rem; background: #1f2937; transition: border-color .15s, transform .15s; }}
-    .folder-card:hover {{ border-color: #60a5fa; transform: translateY(-2px); }}
-    .folder-preview {{ position: relative; display: grid; place-items: center; overflow: hidden; aspect-ratio: 2 / 3; color: #bfdbfe; font-size: 3rem; background: linear-gradient(135deg, #1e3a8a, #312e81 55%, #111827); }}
-    .folder-preview-video {{ width: 100%; height: 100%; object-fit: cover; opacity: .85; }}
-    .folder-preview-icon {{ position: absolute; inset: 0; display: grid; place-items: center; text-shadow: 0 2px 8px #000; pointer-events: none; }}
-    .folder-cover {{ position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; object-fit: cover; }}
-    .folder-info {{ padding: .9rem 1rem 1rem; }}
-    .folder-info h2 {{ margin: 0 0 .25rem; }}
-    a {{ color: #93c5fd; }}
-    .note {{ color: #9ca3af; }}
-    @media (max-width: 700px) {{
-      .app-shell {{ display: block; }}
-      .sidebar {{ position: static; height: auto; padding: .7rem; border-right: 0; border-bottom: 1px solid #263244; }}
-      .sidebar-top {{ justify-content: flex-start; padding-bottom: .35rem; }}
-      .sidebar-brand {{ display: inline-block; padding: .35rem .55rem; }}
-      .sidebar-toggle {{ display: none; }}
-      .sidebar-label {{ display: none; }}
-      .sidebar-collapsed .sidebar-top {{ justify-content: flex-start; }}
-      .sidebar-collapsed .sidebar-brand {{ font-size: 1.25rem; }}
-      .sidebar-collapsed .sidebar-link {{ justify-content: flex-start; padding-left: .7rem; padding-right: .7rem; font-size: 1rem; }}
-      .sidebar-collapsed .sidebar-icon {{ font-size: 1.1rem; }}
-      .sidebar-nav {{ display: flex; flex-wrap: wrap; gap: .35rem; padding-bottom: .2rem; }}
-      .sidebar-link {{ min-height: 2.75rem; white-space: nowrap; }}
-      .sidebar-collapsed .sidebar-settings-group[open] .sidebar-subnav {{ display: grid; }}
-      main {{ padding: 1rem .9rem max(2rem, calc(1.25rem + env(safe-area-inset-bottom, 0px))); }}
-      h1 {{ font-size: clamp(1.65rem, 7vw, 2rem); line-height: 1.15; }}
-      .library {{ gap: .7rem; }}
-      .breadcrumb a {{ display: inline-flex; min-height: 2.5rem; align-items: center; padding: .45rem .6rem; }}
-      .media-card {{ padding: .55rem; }}
-      .media-card-menu summary {{ min-width: 2.5rem; min-height: 2.5rem; padding: .45rem; border-radius: .45rem 0 0 0; }}
-      .media-card-menu-items {{ right: 0; min-width: 9rem; max-width: calc(100vw - 2rem); }}
-      .media-card-menu-items button {{ min-height: 2.5rem; }}
-      dialog {{ max-height: calc(100vh - 2rem); overflow: auto; }}
-      dialog form button {{ min-width: 2.75rem; min-height: 2.75rem; }}
-      .play-actions button, .subtitle-picker select, .audio-picker select, .match-form button, .skip-controls button {{ min-height: 2.75rem; }}
-      input, select, textarea {{ font-size: 16px; }}
-      article {{ grid-column: 1 / -1; }}
-    }}
-  </style>
-  <style data-shell-style>{SIDEBAR_MOBILE_CSS}</style>
-  {universal_style}
-</head>
-<body>
-  <div class="app-shell">
-    {global_topbar}
-    {}
-    <main{}>
-      {content_markup}
-    {}
-    </main>
-  </div>
-  {shell_script}
-  <script>
-    // File/stream information opens the shared #media-info-dialog
-    // (media_card_action_script), which handles data-info-url buttons,
-    // chapter sections, and skip markers.
-    // Videos never seek to fabricate a poster: the player video carries the
-    // server-side cover URL (poster or generated frame grab) and folder
-    // previews do the same, so opening a movie starts at 0:00 or its saved
-    // resume position.
-    document.querySelectorAll("video").forEach(video => {{
-      const itemId = video.dataset.itemId;
-      let skipMarkers = [];
-      try {{ skipMarkers = JSON.parse(video.dataset.skipMarkers || "[]"); }} catch (_) {{ skipMarkers = []; }}
-      if (!Array.isArray(skipMarkers)) skipMarkers = [];
-      const skipModes = {{ intro: video.dataset.skipIntroMode || "manual", credits: video.dataset.skipCreditsMode || "manual" }};
-      const skipHandled = new Set();
-      const skipButtons = [...(video.closest("article")?.querySelectorAll(".skip-controls button") || [])];
-      const markerKind = marker => marker && (marker.type === "credits" || marker.type === "credit") ? "credits" : "intro";
-      const markerTarget = marker => Math.max(0, (Number(marker.endTimeOffset) / 1000) - 2);
-      const setSkipButton = (kind, visible) => {{
-        const button = skipButtons.find(candidate => candidate.dataset.skipKind === kind);
-        if (button) button.hidden = !visible;
-      }};
-      const syncSkipMarkers = (allowAutomatic = !video.paused) => {{
-        const current = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-        let visibleIntro = false;
-        let visibleCredits = false;
-        skipMarkers.forEach((marker, index) => {{
-          const kind = markerKind(marker);
-          const start = Number(marker.startTimeOffset) / 1000;
-          const end = Number(marker.endTimeOffset) / 1000;
-          if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
-          const key = String(marker.id ?? index);
-          const inside = current >= start && current < end;
-          const mode = skipModes[kind];
-          if (inside && mode === "automatic" && allowAutomatic && !skipHandled.has(key)) {{
-            skipHandled.add(key);
-            const target = Math.max(start, markerTarget(marker));
-            if (Math.abs(video.currentTime - target) > 0.1) video.currentTime = target;
-            return;
-          }}
-          if (inside && mode === "manual" && !skipHandled.has(key)) {{
-            if (kind === "intro") visibleIntro = true;
-            else visibleCredits = true;
-          }}
-        }});
-        setSkipButton("intro", visibleIntro);
-        setSkipButton("credits", visibleCredits);
-      }};
-      skipButtons.forEach(button => button.addEventListener("click", () => {{
-        const kind = button.dataset.skipKind;
-        const marker = skipMarkers.find(candidate => markerKind(candidate) === kind
-          && Number(candidate.startTimeOffset) / 1000 <= video.currentTime
-          && Number(candidate.endTimeOffset) / 1000 >= video.currentTime);
-        if (!marker) return;
-        skipHandled.add(String(marker.id ?? skipMarkers.indexOf(marker)));
-        video.currentTime = Math.max(Number(marker.startTimeOffset) / 1000, markerTarget(marker));
-        button.hidden = true;
-      }}));
-      video.addEventListener("loadedmetadata", () => syncSkipMarkers(false));
-      video.addEventListener("play", () => syncSkipMarkers(true));
-      const audioSelect = video.closest("article")?.querySelector(".audio-select");
-      const audioNote = video.closest("article")?.querySelector(".audio-note");
-      const applyAudioTrack = trackIndex => {{
-        if (!video.audioTracks) {{
-          if (audioNote) audioNote.textContent = "This browser cannot switch embedded voice tracks.";
-          return;
-        }}
-        [...video.audioTracks].forEach((track, index) => {{
-          track.enabled = index === trackIndex;
-        }});
-        if (audioNote) audioNote.textContent = "";
-      }};
-      if (audioSelect) {{
-        const applyServerAudio = streamId => {{
-          const option = [...audioSelect.options].find(candidate => Number(candidate.dataset.streamId || 0) === streamId);
-          if (!option) return;
-          audioSelect.value = option.value;
-          audioSelect.dataset.selectedStreamId = String(streamId);
-          applyAudioTrack(Number(option.dataset.trackIndex ?? -1));
-        }};
-        applyServerAudio(Number(audioSelect.dataset.selectedStreamId || 0));
-        audioSelect.addEventListener("change", event => {{
-          const select = event.currentTarget;
-          const option = select.selectedOptions[0];
-          const streamId = Number(option?.dataset.streamId || 0);
-          select.dataset.selectedStreamId = String(streamId);
-          applyAudioTrack(Number(option?.dataset.trackIndex ?? -1));
-          fetch("/web/audio-selection", {{
-            method: "POST", headers: {{ "content-type": "application/json" }},
-            body: JSON.stringify({{ id: itemId, stream_id: streamId }})
-          }}).catch(() => {{
-            if (audioNote) audioNote.textContent = "Could not save the voice selection.";
-          }});
-        }});
-        video.addEventListener("loadedmetadata", () => applyAudioTrack(Number(audioSelect.selectedOptions[0]?.dataset.trackIndex ?? -1)), {{ once: true }});
-      }}
-      const subtitleSelect = video.closest("article")?.querySelector(".subtitle-select");
-      let pendingBilingualNoticeVisible = false;
-      let lastSubtitleValue = subtitleSelect?.value ?? "-1";
-      let startPendingBilingual = null;
-      let activeStreamingSourceKey = null;
-      let activeStreamingSourceName = null;
-      let updateTranslationSourceLabel = () => {{}};
-      const applySubtitle = selected => {{
-        [...video.textTracks].forEach((track, index) => {{
-          track.mode = index === selected ? "showing" : "disabled";
-        }});
-        if (subtitleSelect) subtitleSelect.value = String(selected);
-      }};
-      const subtitleOptionForStream = streamId => [...(subtitleSelect?.options || [])]
-        .find(option => Number(option.dataset.streamId || 0) === streamId);
-      const applyServerSubtitle = streamId => {{
-        const option = subtitleOptionForStream(streamId);
-        if (!option) {{
-          applySubtitle(-1);
-          subtitleSelect.dataset.selectedStreamId = String(streamId);
-          return;
-        }}
-        applySubtitle(Number(option.value));
-        subtitleSelect.dataset.selectedStreamId = String(streamId);
-      }};
-      if (subtitleSelect) {{
-        applyServerSubtitle(Number(subtitleSelect.dataset.selectedStreamId || 0));
-        lastSubtitleValue = subtitleSelect.value;
-        const subtitleQuery = new URLSearchParams({{ id: itemId }});
-        subtitleSelect.addEventListener("change", event => {{
-          const select = event.currentTarget;
-          const option = select.selectedOptions[0];
-          if (option?.dataset.pendingBilingual === "true") {{
-            if (startPendingBilingual) startPendingBilingual(select, option);
-            return;
-          }}
-          lastSubtitleValue = String(select.value);
-          const streamId = Number(option?.dataset.streamId || 0);
-          applySubtitle(Number(select.value));
-          select.dataset.selectedStreamId = String(streamId);
-          fetch("/web/subtitle-selection", {{
-            method: "POST", headers: {{ "content-type": "application/json" }},
-            body: JSON.stringify({{ id: itemId, stream_id: streamId }})
-          }}).catch(() => {{}});
-        }});
-        const subtitleSocketUrl = new URL("/web/subtitle-selection/socket", window.location.href);
-        subtitleSocketUrl.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-        subtitleSocketUrl.search = subtitleQuery.toString();
-        let subtitleSelectionSocket = null;
-        let subtitleSelectionReconnectTimer = null;
-        let subtitleSelectionSocketActive = true;
-        const connectSubtitleSelectionSocket = () => {{
-          if (!subtitleSelectionSocketActive || !subtitleSelect.isConnected) return;
-          const socket = new WebSocket(subtitleSocketUrl);
-          subtitleSelectionSocket = socket;
-          socket.addEventListener("message", event => {{
-            try {{
-              const selection = JSON.parse(event.data);
-              const streamId = Number(selection.streamId || 0);
-              if (streamId !== Number(subtitleSelect.dataset.selectedStreamId || 0)) {{
-                applyServerSubtitle(streamId);
-              }}
-            }} catch (_) {{}}
-          }});
-          socket.addEventListener("close", () => {{
-            if (!subtitleSelectionSocketActive || subtitleSelectionSocket !== socket || !subtitleSelect.isConnected) return;
-            subtitleSelectionReconnectTimer = window.setTimeout(connectSubtitleSelectionSocket, 3000);
-          }});
-        }};
-        const stopSubtitleSelectionSocket = () => {{
-          subtitleSelectionSocketActive = false;
-          if (subtitleSelectionReconnectTimer) clearTimeout(subtitleSelectionReconnectTimer);
-          subtitleSelectionSocket?.close();
-          subtitleSelectionObserver.disconnect();
-        }};
-        const subtitleSelectionObserver = new MutationObserver(() => {{
-          if (!subtitleSelect.isConnected) stopSubtitleSelectionSocket();
-        }});
-        subtitleSelectionObserver.observe(document.body, {{ childList: true, subtree: true }});
-        connectSubtitleSelectionSocket();
-        window.addEventListener("pagehide", stopSubtitleSelectionSocket, {{ once: true }});
-        const addBrowserEmbeddedTracks = () => {{
-          const servedTracks = new Set([...video.querySelectorAll("track")].map(element => element.track).filter(Boolean));
-          [...video.textTracks].forEach((track, index) => {{
-            if (servedTracks.has(track) || !["subtitles", "captions"].includes(track.kind)) return;
-            if (subtitleSelect.querySelector(`option[data-browser-track="${{index}}"]`)) return;
-            const option = document.createElement("option");
-            option.value = String(index); option.dataset.streamId = "0"; option.dataset.browserTrack = String(index);
-            option.textContent = `Embedded: ${{track.label || track.language || `Track ${{index + 1}}`}}`;
-            subtitleSelect.append(option);
-          }});
-        }};
-        video.addEventListener("loadedmetadata", addBrowserEmbeddedTracks, {{ once: true }});
-        setTimeout(addBrowserEmbeddedTracks, 0);
-      }}
-      // Subtitle search: the same shared provider service the Plex routes
-      // use (@rules.subtitles.search_sources, @rules.harbinger.dry).
-      const subtitleSearchDialog = video.closest("article")?.querySelector(".subtitle-search-dialog");
-      const subtitleSearchButton = video.closest("article")?.querySelector(".subtitle-search-button");
-      if (subtitleSearchDialog && subtitleSearchButton) {{
-        const searchLanguageSelect = subtitleSearchDialog.querySelector(".subtitle-search-language-select");
-        const searchGoButton = subtitleSearchDialog.querySelector(".subtitle-search-go");
-        const searchStatus = subtitleSearchDialog.querySelector(".subtitle-search-status");
-        const searchResults = subtitleSearchDialog.querySelector(".subtitle-search-results");
-        subtitleSearchDialog.querySelector(".subtitle-search-dialog-close")?.addEventListener("click", () => subtitleSearchDialog.close());
-        subtitleSearchButton.addEventListener("click", () => {{
-          subtitleSearchDialog.showModal();
-          searchLanguageSelect?.focus();
-        }});
-        const addDownloadedTrack = (trackInfo) => {{
-          if (!subtitleSelect || subtitleSelect.querySelector(`option[data-stream-id="${{trackInfo.streamId}}"]`)) return;
-          const track = document.createElement("track");
-          track.kind = "subtitles";
-          track.label = trackInfo.label;
-          track.src = trackInfo.url;
-          video.append(track);
-          const option = document.createElement("option");
-          option.value = String(Math.max(0, video.textTracks.length - 1));
-          option.dataset.streamId = String(trackInfo.streamId);
-          option.textContent = trackInfo.label;
-          subtitleSelect.append(option);
-          subtitleSelect.value = option.value;
-          subtitleSelect.dataset.selectedStreamId = String(trackInfo.streamId);
-          lastSubtitleValue = option.value;
-          fetch("/web/subtitle-selection", {{
-            method: "POST", headers: {{ "content-type": "application/json" }},
-            body: JSON.stringify({{ id: itemId, stream_id: trackInfo.streamId }})
-          }}).catch(() => {{}});
-        }};
-        const runSubtitleSearch = async () => {{
-          if (!searchGoButton || !searchLanguageSelect || !searchStatus || !searchResults) return;
-          searchStatus.textContent = "Searching…";
-          searchResults.innerHTML = "";
-          searchGoButton.disabled = true;
-          try {{
-            const params = new URLSearchParams({{ id: itemId, language: searchLanguageSelect.value }});
-            const response = await fetch(`/web/subtitle-search?${{params}}`, {{ cache: "no-store" }});
-            const data = await response.json();
-            if (!response.ok || !data.available) {{
-              searchStatus.textContent = data.message || `Search failed (${{response.status}}).`;
-              return;
-            }}
-            searchStatus.textContent = data.results.length ? "" : "No subtitles found for this item.";
-            if (Array.isArray(data.warnings) && data.warnings.length) {{
-              searchStatus.textContent = `${{searchStatus.textContent}} ${{data.warnings.join(" ")}}`;
-            }}
-            for (const result of data.results) {{
-              const row = document.createElement("div");
-              row.className = "subtitle-search-result";
-              const copy = document.createElement("div");
-              copy.className = "subtitle-search-result-copy";
-              const title = document.createElement("strong");
-              title.textContent = result.release || result.label;
-              const meta = document.createElement("span");
-              const badges = [];
-              if (result.perfectMatch) badges.push("hash match");
-              if (result.hearingImpaired) badges.push("HI");
-              if (typeof result.score === "number") badges.push(`${{result.score}}%`);
-              meta.textContent = badges.join(" · ");
-              copy.append(title, meta);
-              const button = document.createElement("button");
-              button.type = "button";
-              button.className = "ctrl-btn subtitle-search-download";
-              button.textContent = "Download";
-              button.addEventListener("click", () => {{
-                searchStatus.textContent = "Downloading…";
-                fetch("/web/subtitle-download", {{
-                  method: "POST", headers: {{ "content-type": "application/json" }},
-                  body: JSON.stringify({{ id: itemId, token: result.token }})
-                }}).then(async (response) => {{
-                  if (!response.ok) throw new Error("download failed");
-                  const started = await response.json();
-                  let attempts = 0;
-                  const poll = async () => {{
-                    attempts += 1;
-                    if (attempts > 80) {{
-                      searchStatus.textContent = "Download is taking longer than expected.";
-                      return;
-                    }}
-                    try {{
-                      const statusParams = new URLSearchParams({{ id: itemId, stream: started.streamId }});
-                      const statusResponse = await fetch(`/web/subtitle-download-status?${{statusParams}}`, {{ cache: "no-store" }});
-                      const statusData = await statusResponse.json();
-                      if (statusData.done && statusData.track) {{
-                        addDownloadedTrack(statusData.track);
-                        searchStatus.textContent = "Subtitle added.";
-                        return;
-                      }}
-                    }} catch (_) {{}}
-                    window.setTimeout(poll, 1500);
-                  }};
-                  poll();
-                }}).catch(() => {{
-                  searchStatus.textContent = "Download failed.";
-                }});
-              }});
-              row.append(copy, button);
-              searchResults.append(row);
-            }}
-          }} catch (_) {{
-            searchStatus.textContent = "Search failed.";
-          }} finally {{
-            searchGoButton.disabled = false;
-          }}
-        }};
-        searchGoButton?.addEventListener("click", runSubtitleSearch);
-        searchLanguageSelect?.addEventListener("keydown", (event) => {{
-          if (event.key === "Enter") {{
-            event.preventDefault();
-            runSubtitleSearch();
-          }}
-        }});
-      }}
-      const translationControls = video.closest("article")?.querySelector(".subtitle-translation");
-      if (translationControls) {{
-        let translatedTrackUrl = null;
-        let translatedTrack = null;
-        let translatedOption = null;
-        let translatedCueKeys = new Set();
-        let translationPollTimer = null;
-        let generationProgressTimer = null;
-        let generationProgressPending = false;
-        let latestTranslationRequest = null;
-        const sourceLabel = translationControls.querySelector(".translation-source-label");
-        const status = translationControls.querySelector(".translation-status");
-        const clearPendingBilingualNotice = () => {{
-          if (!pendingBilingualNoticeVisible || !status) return;
-          pendingBilingualNoticeVisible = false;
-          status.textContent = "";
-          status.removeAttribute("role");
-          status.setAttribute("aria-live", "polite");
-        }};
-        updateTranslationSourceLabel = () => {{
-          const option = subtitleSelect?.selectedOptions[0];
-          const selectedName = option?.textContent.trim() || "No subtitle selected";
-          const selectedKey = option?.dataset.browserTrack !== undefined
-            ? `embedded:${{option.dataset.browserTrack}}`
-            : `stream:${{Number(option?.dataset.streamId || 0)}}`;
-          if (activeStreamingSourceKey && activeStreamingSourceKey !== selectedKey) {{
-            sourceLabel.textContent = `Selected: ${{selectedName}} · current translation still uses ${{activeStreamingSourceName}}`;
-          }} else if (activeStreamingSourceKey) {{
-            sourceLabel.textContent = `Live translation source: ${{activeStreamingSourceName}}`;
-          }} else {{
-            sourceLabel.textContent = `Selected translation source: ${{selectedName}}`;
-          }}
-        }};
-        subtitleSelect?.addEventListener("change", clearPendingBilingualNotice);
-        subtitleSelect?.addEventListener("change", updateTranslationSourceLabel);
-        updateTranslationSourceLabel();
-        const addTranslatedCues = (contents, track) => {{
-          if (!track?.track) return;
-          for (const block of contents.split(/\n\s*\n/)) {{
-            const lines = block.split("\n").map(line => line.trim()).filter(Boolean);
-            const timingIndex = lines.findIndex(line => line.includes("-->"));
-            if (timingIndex < 0) continue;
-            const [startText, endText] = lines[timingIndex].split("-->").map(value => value.trim().split(/\\s+/)[0]);
-            const toSeconds = value => {{
-              const parts = value.replace(",", ".").split(":");
-              const seconds = Number(parts.pop());
-              const minutes = Number(parts.pop() || 0);
-              const hours = Number(parts.pop() || 0);
-              return hours * 3600 + minutes * 60 + seconds;
-            }};
-            const text = lines.slice(timingIndex + 1).join("\n");
-            const key = `${{startText}}|${{endText}}|${{text}}`;
-            if (!text || translatedCueKeys.has(key)) continue;
-            try {{
-              track.track.addCue(new VTTCue(toSeconds(startText), toSeconds(endText), text));
-              translatedCueKeys.add(key);
-            }} catch (_) {{}}
-          }}
-        }};
-        let pendingResumeStarted = false;
-        const translate = async (prepared, sourceOptionOverride = null, waitingForBilingual = false, pendingOption = null, silentConflict = false) => {{
-          const pendingOriginalText = pendingOption?.textContent;
-          let ready = false;
-          let bilingualReady = false;
-          const status = translationControls.querySelector(".translation-status");
-          const showTranslationError = message => {{
-            status.setAttribute("role", "alert");
-            status.setAttribute("aria-live", "assertive");
-            status.textContent = message;
-          }};
-          if (waitingForBilingual) pendingBilingualNoticeVisible = true;
-          status.setAttribute("role", "status");
-          status.setAttribute("aria-live", "polite");
-          const generationProgress = translationControls.querySelector(".translation-progress");
-          const generationProgressLabel = translationControls.querySelector(".translation-progress-label");
-          const selectedOption = sourceOptionOverride || subtitleSelect?.selectedOptions[0];
-          if (selectedOption?.dataset.bilingual === "true") {{
-            showTranslationError("This subtitle is already bilingual.");
-            return;
-          }}
-          const sourceId = Number(selectedOption?.dataset.streamId || 0);
-          const browserTrackIndex = selectedOption?.dataset.browserTrack;
-          const sourceKey = browserTrackIndex !== undefined ? `embedded:${{browserTrackIndex}}` : `stream:${{sourceId}}`;
-          const selectedSourceName = selectedOption?.textContent.trim() || "selected subtitle";
-          let browserCues = [];
-          let sourceLanguage = selectedOption?.dataset.language || "und";
-          if (browserTrackIndex !== undefined) {{
-            const embeddedTrack = video.textTracks[Number(browserTrackIndex)];
-            if (!embeddedTrack?.cues || embeddedTrack.cues.length === 0) {{
-              showTranslationError("This browser has not loaded subtitle cues yet. Start playback or choose a listed server subtitle track, then try again.");
-              return;
-            }}
-            sourceLanguage = embeddedTrack.language || sourceLanguage;
-            browserCues = [...embeddedTrack.cues].map(cue => ({{ start_ms: cue.startTime * 1000, end_ms: cue.endTime * 1000, text: cue.text }}));
-          }} else if (!sourceId) {{ showTranslationError("Select a text subtitle track first."); return; }}
-          if (activeStreamingSourceKey && (prepared || activeStreamingSourceKey !== sourceKey)) {{
-            await fetch("/web/translation-stop", {{ method: "POST", headers: {{ "content-type": "application/json" }},
-              body: JSON.stringify({{ id: itemId }}) }}).catch(() => {{}});
-            activeStreamingSourceKey = null;
-            activeStreamingSourceName = null;
-          }}
-          if (!prepared) {{
-            activeStreamingSourceKey = sourceKey;
-            activeStreamingSourceName = selectedSourceName;
-          }} else if (subtitleSelect) {{
-            subtitleSelect.disabled = true;
-          }}
-          updateTranslationSourceLabel();
-          status.textContent = waitingForBilingual
-            ? `Generating bilingual subtitles… showing ${{selectedSourceName}} until ready. Reload the bilingual subtitles if generation was interrupted.`
-            : prepared ? `Generating from ${{selectedSourceName}}…` : `Translating from ${{selectedSourceName}}…`;
-          translationControls.querySelectorAll("button").forEach(button => button.disabled = true);
-          try {{
-            latestTranslationRequest = {{ id: itemId,
-                stream_id: sourceId, first_language: translationControls.querySelector(".translation-first").value,
-                second_language: translationControls.querySelector(".translation-second").value,
-                source_language: sourceLanguage, source_cues: browserCues, source_key: sourceKey, prepared }};
-            if (prepared) {{
-              if (generationProgressTimer) clearInterval(generationProgressTimer);
-              generationProgressTimer = null;
-              generationProgress.hidden = false;
-              generationProgress.value = 0;
-              generationProgressLabel.textContent = "Starting bilingual subtitle generation…";
-              const progressRequest = {{ id: itemId, stream_id: sourceId,
-                first_language: latestTranslationRequest.first_language, second_language: latestTranslationRequest.second_language,
-                source_key: sourceKey, total_cues: browserCues.length || null }};
-              const refreshProgress = async () => {{
-                if (generationProgressPending) return;
-                generationProgressPending = true;
-                try {{
-                  const progressResponse = await fetch("/web/translation-progress", {{ method: "POST", headers: {{ "content-type": "application/json" }},
-                    body: JSON.stringify(progressRequest), cache: "no-store" }});
-                  if (!progressResponse.ok) return;
-                  const progress = await progressResponse.json();
-                  generationProgress.value = progress.percent;
-                  generationProgressLabel.textContent = `${{progress.completed}} / ${{progress.total}} cues (${{progress.percent}}%)`;
-                }} catch (_) {{}} finally {{ generationProgressPending = false; }}
-              }};
-              refreshProgress();
-              generationProgressTimer = setInterval(refreshProgress, 750);
-            }}
-            const response = await fetch("/web/translated-subtitle", {{ method: "POST", headers: {{ "content-type": "application/json" }},
-              body: JSON.stringify(latestTranslationRequest) }});
-            if (!response.ok) {{
-              const message = await response.text();
-              const error = new Error(message || `Request failed with HTTP ${{response.status}}`);
-              error.status = response.status;
-              throw error;
-            }}
-            const initialContents = await response.text();
-            if (translatedOption) translatedOption.remove();
-            if (translatedTrack) translatedTrack.remove();
-            if (translatedTrackUrl) URL.revokeObjectURL(translatedTrackUrl);
-            translatedCueKeys = new Set();
-            translatedTrackUrl = URL.createObjectURL(new Blob([prepared ? initialContents : "WEBVTT\n\n"], {{ type: "text/vtt" }}));
-            const track = document.createElement("track"); track.kind = "subtitles";
-            track.label = `${{translationControls.querySelector(".translation-first").selectedOptions[0].text}} + ${{translationControls.querySelector(".translation-second").selectedOptions[0].text}}`;
-            track.src = translatedTrackUrl; track.default = true; video.append(track);
-            translatedTrack = track;
-            if (subtitleSelect) {{
-              translatedOption = document.createElement("option");
-              translatedOption.value = String(video.textTracks.length - 1);
-              translatedOption.dataset.streamId = String(Number(subtitleSelect?.dataset.bilingualStreamId || 0));
-              translatedOption.dataset.bilingual = "true";
-              translatedOption.textContent = `${{track.label}} (Translated)`;
-              subtitleSelect.append(translatedOption);
-              subtitleSelect.value = translatedOption.value;
-              subtitleSelect.dataset.selectedStreamId = translatedOption.dataset.streamId;
-              lastSubtitleValue = translatedOption.value;
-              if (waitingForBilingual) {{
-                fetch("/web/subtitle-selection", {{
-                  method: "POST", headers: {{ "content-type": "application/json" }},
-                  body: JSON.stringify({{ id: itemId, stream_id: Number(translatedOption.dataset.streamId) }})
-                }}).catch(() => {{}});
-              }}
-            }}
-            track.addEventListener("load", () => {{
-              const wasPlaying = !video.paused && !video.ended;
-              const resumeAt = video.currentTime;
-              track.track.mode = "showing";
-              if (!prepared) {{
-                addTranslatedCues(initialContents, track);
-                if (translationPollTimer) clearInterval(translationPollTimer);
-                translationPollTimer = setInterval(async () => {{
-                  if (video.paused || video.ended || !latestTranslationRequest) return;
-                  try {{
-                    const update = await fetch("/web/translated-subtitle", {{ method: "POST", headers: {{ "content-type": "application/json" }}, body: JSON.stringify(latestTranslationRequest) }});
-                    if (update.ok) addTranslatedCues(await update.text(), track);
-                  }} catch (_) {{}}
-                }}, 2500);
-              }}
-              if (prepared) {{
-                video.pause();
-                video.currentTime = resumeAt;
-                if (wasPlaying) video.play().catch(() => {{}});
-              }}
-            }}, {{ once: true }});
-            ready = true;
-            if (waitingForBilingual) bilingualReady = true;
-            status.textContent = waitingForBilingual
-              ? "Bilingual subtitle ready and selected."
-              : prepared ? "Bilingual subtitle generated and saved as SRT." : "Bilingual subtitles ready.";
-            if (prepared) {{ generationProgress.value = 100; generationProgressLabel.textContent = "Complete · saved as .srt"; }}
-          }} catch (error) {{
-            if (error.status === 429) showTranslationError("Google Translate rate limit reached. Wait a while and try again.");
-            else if (!(silentConflict && error.status === 409)) {{
-              showTranslationError(`Translation unavailable: ${{error.message || "request failed"}}`);
-            }}
-            if (prepared) generationProgressLabel.textContent = "Generation stopped; completed cues remain staged for resume. Reload the bilingual subtitles to try again.";
-          }} finally {{
-            if (generationProgressTimer) clearInterval(generationProgressTimer);
-            generationProgressTimer = null;
-            generationProgressPending = false;
-            if (pendingOption && pendingOriginalText) {{
-              pendingOption.textContent = pendingOriginalText;
-            }}
-            if (!ready) pendingResumeStarted = false;
-            if (ready) pendingBilingualNoticeVisible = false;
-            if (prepared && subtitleSelect) subtitleSelect.disabled = false;
-            translationControls.querySelectorAll("button").forEach(button => button.disabled = false);
-          }}
-        }};
-        const resumePartialTranslation = async () => {{
-          if (!subtitleSelect || pendingResumeStarted) return;
-          const pendingOption = [...subtitleSelect.options].find(option => option.dataset.pendingBilingual === "true");
-          const sourceOption = subtitleSelect.selectedOptions[0];
-          if (!pendingOption || !sourceOption || sourceOption === pendingOption) return;
-          if (sourceOption.dataset.bilingual === "true" || Number(sourceOption.dataset.streamId || 0) === 0) return;
-          const sourceId = Number(sourceOption.dataset.streamId || 0);
-          const sourceKey = sourceOption.dataset.browserTrack !== undefined
-            ? `embedded:${{sourceOption.dataset.browserTrack}}`
-            : `stream:${{sourceId}}`;
-          const firstLanguage = translationControls.querySelector(".translation-first").value;
-          const secondLanguage = translationControls.querySelector(".translation-second").value;
-          const progressResponse = await fetch("/web/translation-progress", {{
-            method: "POST", headers: {{ "content-type": "application/json" }}, cache: "no-store",
-            body: JSON.stringify({{ id: itemId,
-              stream_id: sourceId, first_language: firstLanguage, second_language: secondLanguage, source_key: sourceKey }})
-          }}).catch(() => null);
-          if (!progressResponse?.ok) return;
-          const progress = await progressResponse.json().catch(() => null);
-          if (!progress || progress.complete || progress.completed === 0 || progress.completed >= progress.total) return;
-          pendingResumeStarted = true;
-          await translate(true, sourceOption, true, pendingOption, true);
-        }};
-        const showGeneratingProgress = async () => {{
-          if (!subtitleSelect) return;
-          const option = [...subtitleSelect.options].find(candidate => candidate.dataset.generatingBilingual === "true");
-          if (!option) return;
-          const generationProgress = translationControls.querySelector(".translation-progress");
-          const generationProgressLabel = translationControls.querySelector(".translation-progress-label");
-          if (!generationProgress || !generationProgressLabel) return;
-          const streamId = Number(option.dataset.streamId || 0);
-          const firstLanguage = translationControls.querySelector(".translation-first").value;
-          const secondLanguage = translationControls.querySelector(".translation-second").value;
-          if (generationProgressTimer) clearInterval(generationProgressTimer);
-          generationProgress.hidden = false;
-          const refresh = async () => {{
-            if (generationProgressPending) return;
-            generationProgressPending = true;
-            try {{
-              const response = await fetch("/web/translation-progress", {{
-                method: "POST", headers: {{ "content-type": "application/json" }}, cache: "no-store",
-                body: JSON.stringify({{ id: itemId,
-                  stream_id: streamId, first_language: firstLanguage, second_language: secondLanguage }})
-              }});
-              if (!response.ok) return;
-              const progress = await response.json();
-              generationProgress.value = progress.percent;
-              generationProgressLabel.textContent = `${{progress.completed}} / ${{progress.total}} cues (${{progress.percent}}%)`;
-              if (progress.complete && generationProgressTimer) {{
-                clearInterval(generationProgressTimer);
-                generationProgressTimer = null;
-              }}
-            }} catch (_) {{}} finally {{ generationProgressPending = false; }}
-          }};
-          await refresh();
-          if (!generationProgressTimer) generationProgressTimer = setInterval(refresh, 750);
-        }};
-        video.addEventListener("play", showGeneratingProgress);
-        video.addEventListener("play", resumePartialTranslation);
-        subtitleSelect?.addEventListener("change", () => {{
-          if (subtitleSelect.selectedOptions[0]?.dataset.generatingBilingual === "true") showGeneratingProgress();
-        }});
-        showGeneratingProgress();
-        startPendingBilingual = (select, pendingOption) => {{
-          const status = translationControls.querySelector(".translation-status");
-          const sourceOption = (() => {{
-            const previousIndex = Number(lastSubtitleValue);
-            const previous = previousIndex >= 0 ? select.options[previousIndex] : null;
-            if (previous && previous !== pendingOption && previous.dataset.pendingBilingual !== "true") return previous;
-            return [...select.options].find(option =>
-              option !== pendingOption &&
-              option.dataset.pendingBilingual !== "true" &&
-              option.dataset.bilingual !== "true" &&
-              Number(option.dataset.streamId || 0) !== 0
-            );
-          }})();
-          if (!sourceOption) {{
-            status.setAttribute("role", "alert");
-            status.textContent = "Select a single-language subtitle first, then choose the bilingual option.";
-            select.value = lastSubtitleValue;
-            return;
-          }}
-          if (!pendingOption.dataset.originalLabel) pendingOption.dataset.originalLabel = pendingOption.textContent;
-          pendingOption.textContent = pendingOption.dataset.originalLabel.replace(/\s*\(generate\)\s*$/, "") + " (generating…)";
-          select.value = String(pendingOption.value);
-          applySubtitle(Number(pendingOption.value));
-          const bilingualTrack = video.querySelector(`track[src*="bilingual="]`);
-          if (bilingualTrack) {{
-            const src = new URL(bilingualTrack.getAttribute("src"), window.location.href);
-            src.searchParams.set("_ts", Date.now().toString());
-            bilingualTrack.src = src.pathname + src.search;
-            bilingualTrack.track.mode = "showing";
-          }}
-          select.dataset.selectedStreamId = pendingOption.dataset.streamId || "0";
-          lastSubtitleValue = String(pendingOption.value);
-          fetch("/web/subtitle-selection", {{
-            method: "POST", headers: {{ "content-type": "application/json" }},
-            body: JSON.stringify({{ id: itemId, stream_id: Number(pendingOption.dataset.streamId || 0) }})
-          }}).catch(() => {{}});
-          status.setAttribute("role", "status");
-          status.setAttribute("aria-live", "polite");
-          status.textContent = "Generating bilingual subtitles… Reload subtitles for updates.";
-          const sourceId = Number(sourceOption.dataset.streamId || 0);
-          const browserTrackIndex = sourceOption.dataset.browserTrack;
-          const sourceKey = browserTrackIndex !== undefined ? `embedded:${{browserTrackIndex}}` : `stream:${{sourceId}}`;
-          let browserCues = [];
-          let sourceLanguage = sourceOption?.dataset.language || "und";
-          if (browserTrackIndex !== undefined) {{
-            const embeddedTrack = video.textTracks[Number(browserTrackIndex)];
-            sourceLanguage = embeddedTrack?.language || sourceLanguage;
-            browserCues = embeddedTrack?.cues ? [...embeddedTrack.cues].map(cue => ({{ start_ms: cue.startTime * 1000, end_ms: cue.endTime * 1000, text: cue.text }})) : [];
-          }}
-          const showTranslationError = message => {{
-            status.setAttribute("role", "alert");
-            status.setAttribute("aria-live", "assertive");
-            status.textContent = message;
-          }};
-          fetch("/web/translated-subtitle", {{
-            method: "POST", headers: {{ "content-type": "application/json" }},
-            body: JSON.stringify({{
-              id: itemId,
-              stream_id: sourceId, first_language: translationControls.querySelector(".translation-first").value,
-              second_language: translationControls.querySelector(".translation-second").value,
-              source_language: sourceLanguage, source_cues: browserCues, source_key: sourceKey, prepared: true
-            }})
-          }}).then(async response => {{
-            if (response.ok) {{
-              status.textContent = "Generating bilingual subtitles…";
-              return;
-            }}
-            const message = await response.text();
-            if (response.status === 429) showTranslationError("Google Translate rate limit reached. Wait a while and try again.");
-            else showTranslationError(message || "Translation unavailable.");
-          }}).catch(() => showTranslationError("Translation unavailable."));
-        }};
-        translationControls.querySelector(".translate-prepare").addEventListener("click", () => translate(true));
-      }}
-      if (!itemId) return;
-      const article = video.closest("article");
-      const resumeButton = article?.querySelector(".resume-button");
-      const startButton = article?.querySelector(".start-button");
-      const playAt = position => {{
-        const start = () => {{
-          video.currentTime = position;
-          video.play().catch(() => {{}});
-        }};
-        if (video.readyState >= 1) start();
-        else video.addEventListener("loadedmetadata", start, {{ once: true }});
-      }};
-      startButton?.addEventListener("click", () => playAt(0));
-      resumeButton?.addEventListener("click", () => playAt(Number(resumeButton.dataset.position || 0)));
-      const seekBar = article?.querySelector('#seek-bar');
-      const playPauseButton = article?.querySelector("[data-player-control='play-pause']");
-      const playButtonText = article?.querySelector('#play-btn-text');
-      const muteButton = article?.querySelector("[data-player-control='mute']");
-      const volumeSlider = article?.querySelector('#volume-slider');
-      const timeReadout = article?.querySelector('#time-readout');
-      const formatTime = seconds => {{
-        const total = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
-        const hours = Math.floor(total / 3600);
-        const minutes = Math.floor((total % 3600) / 60);
-        const secs = total % 60;
-        const pad = value => String(value).padStart(2, "0");
-        return hours > 0 ? `${{pad(hours)}}:${{pad(minutes)}}:${{pad(secs)}}` : `${{pad(minutes)}}:${{pad(secs)}}`;
-      }};
-      const syncPlaybackControls = () => {{
-        const duration = Number.isFinite(video.duration) ? video.duration : 0;
-        const current = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-        const percent = duration > 0 ? Math.min(100, Math.max(0, (current / duration) * 100)) : 0;
-        if (seekBar) {{
-          seekBar.max = "1000";
-          seekBar.value = String(Math.round(percent * 10));
-          seekBar.style.setProperty("--seek-pct", `${{percent.toFixed(2)}}%`);
-        }}
-        if (timeReadout) timeReadout.textContent = `${{formatTime(current)}} / ${{formatTime(duration)}}`;
-        const playing = !video.paused && !video.ended;
-        playPauseButton?.setAttribute("aria-pressed", String(playing));
-        playPauseButton?.setAttribute("aria-label", playing ? "Pause" : "Play");
-        if (playButtonText) playButtonText.textContent = playing ? "Pause" : "Play";
-        if (muteButton) {{
-          muteButton.setAttribute("aria-pressed", String(video.muted));
-          muteButton.textContent = video.muted ? "🔇" : "🔊";
-        }}
-        if (volumeSlider) volumeSlider.value = String(Math.round((video.muted ? 0 : video.volume) * 100));
-      }};
-      ["loadedmetadata", "timeupdate", "play", "pause", "ended", "volumechange"].forEach(type => video.addEventListener(type, syncPlaybackControls));
-      syncPlaybackControls();
-      seekBar?.addEventListener("input", event => {{
-        if (!Number.isFinite(video.duration) || video.duration <= 0) return;
-        video.currentTime = (Number(event.currentTarget.value) / 1000) * video.duration;
-      }});
-      playPauseButton?.addEventListener("click", () => {{
-        if (video.paused || video.ended) video.play().catch(() => {{}});
-        else video.pause();
-      }});
-      article?.querySelector("[data-player-control='back-10']")?.addEventListener("click", () => {{ video.currentTime = Math.max(0, video.currentTime - 10); }});
-      article?.querySelector("[data-player-control='forward-10']")?.addEventListener("click", () => {{ if (Number.isFinite(video.duration)) video.currentTime = Math.min(video.duration, video.currentTime + 10); }});
-      muteButton?.addEventListener("click", () => {{ video.muted = !video.muted; }});
-      volumeSlider?.addEventListener("input", event => {{ video.volume = Number(event.currentTarget.value) / 100; video.muted = false; }});
-      const translationProgress = article?.querySelector(".translation-progress");
-      const translationStrip = article?.querySelector(".translation-strip");
-      if (translationProgress && translationStrip) {{
-        const syncTranslationStrip = () => {{
-          const active = !translationProgress.hidden;
-          translationStrip.classList.toggle("is-active", active);
-          const fill = translationStrip.querySelector("[data-translation-fill]");
-          if (fill) fill.style.width = `${{Number(translationProgress.value || 0)}}%`;
-          const label = translationStrip.querySelector(".translation-progress-label");
-          if (label) label.textContent = `${{Number(translationProgress.value || 0)}}%`;
-        }};
-        new MutationObserver(syncTranslationStrip).observe(translationProgress, {{ attributes: true, attributeFilter: ["hidden", "value"] }});
-        syncTranslationStrip();
-      }}
-      const progressQuery = new URLSearchParams({{ id: itemId }});
-      fetch(`/web/progress?${{progressQuery.toString()}}`, {{ cache: "no-store" }})
-        .then(response => response.ok ? response.json() : null)
-        .then(progress => {{
-          if (!progress || progress.watched || !Number.isFinite(progress.positionMs) || progress.positionMs <= 2) return;
-          const position = progress.positionMs / 1000;
-          if (resumeButton) {{
-            resumeButton.hidden = false;
-            resumeButton.dataset.position = String(position);
-          }}
-          const resume = () => {{ if (position < video.duration - 5) video.currentTime = position; }};
-          if (video.readyState >= 1) resume();
-          else video.addEventListener("loadedmetadata", resume, {{ once: true }});
-        }}).catch(() => {{}});
-      let saveTimer = null;
-      let lastProgressSave = 0;
-      const sendProgress = watched => {{
-        lastProgressSave = Date.now();
-        fetch("/web/progress", {{
-          method: "POST", headers: {{ "content-type": "application/json" }},
-          body: JSON.stringify({{ id: itemId, position_ms: Math.round(video.currentTime * 1000), duration_ms: Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : null, watched }})
-        }}).catch(() => {{}});
-        if (resumeButton && video.currentTime > 2) {{
-          resumeButton.hidden = false;
-          resumeButton.dataset.position = String(video.currentTime);
-        }}
-      }};
-      const save = watched => {{
-        if (watched || video.paused) {{
-          clearTimeout(saveTimer);
-          saveTimer = null;
-          sendProgress(watched);
-          return;
-        }}
-        if (saveTimer !== null) return;
-        const delay = Math.max(0, 5000 - (Date.now() - lastProgressSave));
-        saveTimer = setTimeout(() => {{
-          saveTimer = null;
-          if (!video.paused) sendProgress(false);
-        }}, delay);
-      }};
-      video.addEventListener("timeupdate", () => {{ syncSkipMarkers(); if (!video.paused) save(false); }});
-      video.addEventListener("pause", () => save(false));
-      const translationStopRequest = JSON.stringify({{ id: itemId }});
-      const cancelStreamingTranslation = () => fetch("/web/translation-stop", {{
-        method: "POST", headers: {{ "content-type": "application/json" }}, body: translationStopRequest
-      }}).catch(() => {{}});
-      video.addEventListener("ended", () => {{ save(true); if (translationPollTimer) clearInterval(translationPollTimer); activeStreamingSourceKey = null; activeStreamingSourceName = null; updateTranslationSourceLabel(); cancelStreamingTranslation(); }});
-      window.addEventListener("pagehide", () => {{
-        if (translationPollTimer) clearInterval(translationPollTimer);
-        activeStreamingSourceKey = null;
-        activeStreamingSourceName = null;
-        if (video.currentTime > 0 && navigator.sendBeacon) {{
-          navigator.sendBeacon("/web/translation-stop", new Blob([
-            translationStopRequest
-          ], {{ type: "application/json" }}));
-        }}
-      }}, {{ once: true }});
-    }});
-    if (!window.__mplexMediaHotkeysBound) {{
-      window.__mplexMediaHotkeysBound = true;
-      window.__mplexSelectedVideo = null;
-      document.addEventListener("pointerover", event => {{
-        if (event.target instanceof HTMLVideoElement) window.__mplexSelectedVideo = event.target;
-      }});
-      document.addEventListener("focusin", event => {{
-        if (event.target instanceof HTMLVideoElement) window.__mplexSelectedVideo = event.target;
-      }});
-      document.addEventListener("keydown", event => {{
-      if (event.key === "Escape" && window.document.fullscreenElement) {{
-        event.preventDefault();
-        window.document.exitFullscreen().catch(() => {{}});
-        return;
-      }}
-      if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true']")) return;
-      const fullscreen = event.key.toLowerCase() === "f";
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.code !== "Space" && !fullscreen) return;
-      const video = window.__mplexSelectedVideo || window.document.querySelector("video");
-      if (!video) return;
-      event.preventDefault();
-      if (fullscreen) {{
-        if (window.document.fullscreenElement) window.document.exitFullscreen();
-        else video.requestFullscreen().catch(() => {{}});
-        return;
-      }}
-      if (event.code === "Space") {{
-        if (video.paused) video.play().catch(() => {{}});
-        else video.pause();
-        return;
-      }}
-      if (!Number.isFinite(video.duration)) return;
-      const offset = event.key === "ArrowLeft" ? -5 : 5;
-      video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + offset));
-      }});
-    }}
-    // No automatic grid refresh here: the SPA owns live grid updates, and a
-    // refresh timer started by a swapped-in page (photo view, item pages)
-    // outlives that page and re-renders the live grid from server HTML on its
-    // next tick — the orphan-timer snap regression.
-    const infiniteSentinel = window.document.querySelector('#library-sentinel');
-    if (infiniteSentinel) {{
-      let infiniteLoading = false;
-      const loadMoreLibrary = async () => {{
-        if (infiniteLoading) return;
-        const nextOffset = infiniteSentinel.dataset.nextOffset;
-        if (!nextOffset) return;
-        infiniteLoading = true;
-        try {{
-          const url = new URL(window.location.href);
-          url.searchParams.set("offset", nextOffset);
-          const response = await fetch(url, {{ cache: "no-store", headers: {{ "X-Harbinger-View": "1" }} }});
-          if (!response.ok) {{
-            window.__mplexShowConnectionLost?.("Could not load more items.");
-            return;
-          }}
-          const document = new DOMParser().parseFromString(await response.text(), "text/html");
-          const nextLibrary = document.querySelector(".library");
-          const nextSentinel = document.querySelector('#library-sentinel');
-          const currentLibrary = window.document.querySelector(".library");
-          if (!nextLibrary || !currentLibrary) return;
-          const cards = [...nextLibrary.children].filter(element =>
-            element.id !== "library-sentinel" && !element.matches("nav.breadcrumb"));
-          cards.forEach(card => currentLibrary.insertBefore(card, infiniteSentinel));
-          if (nextSentinel && nextSentinel.dataset.nextOffset) {{
-            infiniteSentinel.dataset.nextOffset = nextSentinel.dataset.nextOffset;
-            // Re-evaluate the intersection: a page that does not push the
-            // sentinel out of the pre-fetch margin leaves the observer in
-            // its "still intersecting" state, so it would never fire again
-            // until a manual scroll. Unobserve + observe forces a fresh
-            // evaluation and keeps the load chain going.
-            observer.unobserve(infiniteSentinel);
-            observer.observe(infiniteSentinel);
-          }} else {{
-            infiniteSentinel.remove();
-            observer.disconnect();
-          }}
-        }} catch (_) {{
-          window.__mplexShowConnectionLost?.("Could not load more items.");
-        }} finally {{
-          infiniteLoading = false;
-        }}
-      }};
-      const observer = new IntersectionObserver(entries => {{
-        if (entries.some(entry => entry.isIntersecting)) loadMoreLibrary();
-      }}, {{ rootMargin: "800px 0px" }});
-      observer.observe(infiniteSentinel);
-    }}
-  </script>
-  {}{}
-</body>
-</html>"#,
-        crate::harbinger::cross_reference::style(),
-        POSTER_CARD_MIN_WIDTH,
-        sidebar,
-        pane_banner,
-        format!("{}{}", fix_match_dialog_markup(), book_cover_dialog_markup()),
-        media_card_action_script(),
-        spa_navigation_script(),
-        universal_style = universal_ui_style(),
-        global_topbar = global_topbar_markup(),
-        shell_script = app_shell_script(),
-        content_markup = content_markup
-        ))),
-    )
-        .into_response()
 }
 
 pub(crate) async fn web_subtitle(
@@ -8428,266 +5308,6 @@ pub(crate) async fn web_subtitle_download_status(
     }
 }
 
-pub(crate) async fn media_info_panel(
-    directory: &std::path::Path,
-    stored_metadata: Option<&serde_json::Value>,
-    prefer_config_metadata: bool,
-    hide_episode_fields: bool,
-    cover_artwork: Option<&str>,
-) -> String {    if prefer_config_metadata {
-        if let Some(metadata) = stored_metadata {
-            return metadata_panel_with_cover(
-                render_metadata_info_panel(metadata, None),
-                cover_artwork,
-            );
-        }
-    }
-    if let Some(value) = read_sidecar_info(directory).await {
-        let title = value
-            .get("title")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("Media information");
-        let description = value
-            .get("description")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                value
-                    .get("metadata_json")
-                    .and_then(|metadata| metadata.get("overview"))
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|value| !value.is_empty())
-            })
-            .map(|value| format!(r#"<p class="metadata-description">{}</p>"#, html(value)))
-            .unwrap_or_default();
-        let mut details = render_sidecar_details(&value, hide_episode_fields);
-        if hide_episode_fields {
-            if let Some(metadata) = value.get("metadata_json") {
-                details.push_str(&render_tv_show_metadata_details(metadata));
-            }
-        }
-        return metadata_panel_with_cover(
-            format!(
-                r#"<section id="metadata-panel-info" class="metadata-panel"><h2>{}</h2>{}<div class="metadata-details">{}</div></section>"#,
-                html(title),
-                description,
-                details
-            ),
-            cover_artwork,
-        );
-    }
-    stored_metadata
-        .map(|metadata| {
-            metadata_panel_with_cover(render_metadata_info_panel(metadata, None), cover_artwork)
-        })
-        .unwrap_or_default()
-}
-
-pub(crate) fn metadata_panel_with_cover(panel: String, cover_artwork: Option<&str>) -> String {
-    let Some(cover_artwork) = cover_artwork.filter(|_| !panel.is_empty()) else {
-        return panel;
-    };
-    format!(
-        r#"<div id="metadata-panel-layout" class="metadata-panel-layout"><img id="metadata-panel-cover" class="metadata-panel-cover" src="{}" alt="Cover artwork" onerror="this.parentElement.classList.add('metadata-panel-layout-no-cover');this.remove()">{}</div>"#,
-        html(cover_artwork),
-        panel
-    )
-}
-
-pub(crate) fn metadata_cover_only(cover_artwork: Option<&str>) -> String {
-    cover_artwork
-        .map(|cover_artwork| {
-            format!(
-                r#"<div id="metadata-panel-layout" class="metadata-panel-layout"><img id="metadata-panel-cover" class="metadata-panel-cover" src="{}" alt="Cover artwork" onerror="this.parentElement.classList.add('metadata-panel-layout-no-cover');this.remove()"></div>"#,
-                html(cover_artwork)
-            )
-        })
-        .unwrap_or_default()
-}
-
-pub(crate) fn render_tv_show_metadata_details(metadata: &serde_json::Value) -> String {
-    let mut details = Vec::new();
-    if let Some(genres) = metadata
-        .get("genres")
-        .and_then(serde_json::Value::as_array)
-        .map(|genres| {
-            genres
-                .iter()
-                .filter_map(|genre| {
-                    genre
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .or_else(|| genre.as_str())
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .filter(|genres| !genres.is_empty())
-    {
-        details.push(("genres", genres));
-    }
-    let content_rating = metadata
-        .get("content_ratings")
-        .and_then(|ratings| ratings.get("results"))
-        .and_then(serde_json::Value::as_array)
-        .and_then(|ratings| {
-            ratings
-                .iter()
-                .find(|rating| {
-                    rating.get("iso_3166_1").and_then(serde_json::Value::as_str) == Some("US")
-                })
-                .or_else(|| ratings.first())
-        })
-        .and_then(|rating| rating.get("rating"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|rating| !rating.is_empty());
-    if let Some(rating) = content_rating {
-        details.push(("rating", rating.to_owned()));
-    }
-    details
-        .into_iter()
-        .map(|(key, value)| {
-            format!(
-                r#"<div class="metadata-detail"><strong>{}</strong><span>{}</span></div>"#,
-                html(key),
-                html(&value)
-            )
-        })
-        .collect()
-}
-
-pub(crate) fn render_metadata_info_panel(
-    metadata: &serde_json::Value,
-    episode: Option<&TvEpisodeInfo>,
-) -> String {
-    let episode_metadata = episode.and_then(|episode| {
-        metadata.get("mplex_episode_metadata").or_else(|| {
-            metadata
-                .get("episodes")
-                .and_then(serde_json::Value::as_array)
-                .and_then(|episodes| {
-                    episodes.iter().find(|item| {
-                        item.get("episode_number")
-                            .and_then(serde_json::Value::as_u64)
-                            == Some(episode.episode as u64)
-                    })
-                })
-        })
-    });
-    let title = episode_metadata
-        .and_then(|value| value.get("name").and_then(serde_json::Value::as_str))
-        .or_else(|| {
-            episode.and_then(|_| {
-                metadata
-                    .get("mplex_episode_title")
-                    .and_then(serde_json::Value::as_str)
-            })
-        })
-        .or_else(|| metadata.get("title").and_then(serde_json::Value::as_str))
-        .or_else(|| metadata.get("name").and_then(serde_json::Value::as_str))
-        .unwrap_or("Media information");
-    let episode_description = episode_metadata
-        .and_then(|value| value.get("overview").and_then(serde_json::Value::as_str))
-        .filter(|value| !value.is_empty());
-    let season_description = metadata
-        .get("mplex_season_description")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty());
-    let show_description = metadata
-        .get("mplex_show_description")
-        .or_else(|| metadata.get("overview"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty());
-    let description = if episode.is_some() {
-        episode_description
-            .or(season_description)
-            .or(show_description)
-    } else {
-        show_description
-    };
-    let description = description
-        .map(|value| format!(r#"<p class="metadata-description">{}</p>"#, html(value)))
-        .unwrap_or_default();
-    let mut details = Vec::new();
-    if let Some(episode) = episode {
-        details.push(("season", episode.season.to_string()));
-        details.push(("episode", episode.episode.to_string()));
-        if let Some(end) = episode.episode_end {
-            details.push(("episode end", end.to_string()));
-        }
-    }
-    for (key, label) in [
-        ("release_date", "release date"),
-        ("first_air_date", "first air date"),
-        ("air_date", "air date"),
-        ("runtime", "runtime"),
-        ("vote_average", "rating"),
-    ] {
-        let value = episode_metadata
-            .and_then(|episode| episode.get(key))
-            .or_else(|| metadata.get(key));
-        if let Some(value) = value {
-            let rendered = match value {
-                serde_json::Value::String(value) => value.clone(),
-                serde_json::Value::Number(value) => value.to_string(),
-                _ => String::new(),
-            };
-            if !rendered.is_empty() {
-                details.push((label, rendered));
-            }
-        }
-    }
-    let details = details
-        .into_iter()
-        .map(|(key, value)| {
-            format!(
-                r#"<div class="metadata-detail"><strong>{}</strong><span>{}</span></div>"#,
-                html(key),
-                html(&value)
-            )
-        })
-        .collect::<String>();
-    format!(
-        r#"<section id="metadata-panel-details" class="metadata-panel"><h2>{}</h2>{}<div class="metadata-details">{}</div></section>"#,
-        html(title),
-        description,
-        details
-    )
-}
-
-pub(crate) fn render_season_description_panel(
-    metadata: &serde_json::Value,
-    season: u32,
-    show_metadata: Option<&serde_json::Value>,
-) -> String {
-    let season_description = metadata
-        .get("overview")
-        .and_then(serde_json::Value::as_str)
-        .filter(|description| !description.is_empty());
-    let show_description = show_metadata
-        .and_then(|metadata| metadata.get("overview"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|description| !description.is_empty());
-    let Some(description) = season_description.or(show_description) else {
-        return String::new();
-    };
-    let title = metadata
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .filter(|title| !title.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("Season {season}"));
-    let details = format!(
-        r#"<div class="metadata-detail"><strong>season</strong><span>{season}</span></div>"#
-    );
-    format!(
-        r#"<section id="metadata-panel-season" class="metadata-panel"><h2>{}</h2><p class="metadata-description">{}</p><div class="metadata-details">{}</div></section>"#,
-        html(&title),
-        html(description),
-        details
-    )
-}
-
 /// First media id inside a group directory. Show, season, and folder
 /// artwork is addressed through this stable id rather than the directory
 /// path (@rules.harbinger.media_artwork_ids).
@@ -8718,22 +5338,13 @@ fn preview_media_id(
 }
 
 
-/// The panel inputs for one episode file, derived entirely from the
-/// normalized records: the show's TMDB-shaped view, the effective episode
-/// facts (canonical fact with the file's user overrides applied), and the
-/// season description. One implementation for the overview and the panel
-/// (@rules.dry).
-struct TvEpisodePanelData {
-    show: serde_json::Value,
-    episode: Option<serde_json::Value>,
-    season_description: Option<String>,
-}
-
-fn tv_episode_panel_data(
+/// The episode metadata record's effective facts (canonical facts with the
+/// file's user overrides applied) for one episode file.
+fn tv_episode_metadata(
     state: &AppState,
     path: &std::path::Path,
     episode_info: &TvEpisodeInfo,
-) -> Option<TvEpisodePanelData> {
+) -> Option<serde_json::Value> {
     let media_index = media_snapshot(state);
     let Some(media) = media_index.iter().find(|media| media.path == path) else {
         return None;
@@ -8743,12 +5354,15 @@ fn tv_episode_panel_data(
         .folders
         .iter()
         .find(|folder| path.starts_with(folder))?;
-    let show_directory = metadata_records::show_directory_for_media(library_root, path)?;
-    let record =
-        metadata_records::read_show_record(state, section, library_root, &show_directory)?;
+    let record = metadata_records::read_show_record(
+        state,
+        section,
+        library_root,
+        &metadata_records::show_directory_for_media(library_root, path)?,
+    )?;
     let episode_record =
         metadata_records::read_episode_record(state, section, library_root, media);
-    let episode = record
+    record
         .episode(episode_info.season, episode_info.episode)
         .map(|fact| {
             metadata_records::episode_metadata_json(
@@ -8757,16 +5371,7 @@ fn tv_episode_panel_data(
                     .as_ref()
                     .and_then(|record| record.overrides.as_ref()),
             )
-        });
-    let season_description = record
-        .season_record(episode_info.season)
-        .map(|season| season.overview.clone())
-        .filter(|overview| !overview.is_empty());
-    Some(TvEpisodePanelData {
-        show: record.to_metadata_json(),
-        episode,
-        season_description,
-    })
+        })
 }
 
 async fn tv_episode_overview(
@@ -8776,8 +5381,7 @@ async fn tv_episode_overview(
 ) -> Option<String> {
     let path = root.join(relative);
     let episode = tv_episode_info(&root.to_path_buf(), &path)?;
-    tv_episode_panel_data(state, &path, &episode)
-        .and_then(|data| data.episode)
+    tv_episode_metadata(state, &path, &episode)
         .and_then(|details| {
             details
                 .get("overview")
@@ -8785,97 +5389,6 @@ async fn tv_episode_overview(
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
         })
-}
-
-pub(crate) async fn episode_info_panel(
-    state: &AppState,
-    root: &std::path::Path,
-    relative: &std::path::Path,
-) -> String {
-    let path = root.join(relative);
-    let Some(episode_info) = tv_episode_info(&root.to_path_buf(), &path) else {
-        return String::new();
-    };
-    let Some(data) = tv_episode_panel_data(state, &path, &episode_info) else {
-        return String::new();
-    };
-    let mut panel_metadata = data.show;
-    if let Some(object) = panel_metadata.as_object_mut() {
-        if let Some(description) = &data.season_description {
-            object.insert(
-                "mplex_season_description".to_owned(),
-                serde_json::json!(description),
-            );
-        }
-        if let Some(episode_metadata) = data.episode {
-            object.insert("mplex_episode_metadata".to_owned(), episode_metadata);
-        }
-    }
-    render_metadata_info_panel(&panel_metadata, Some(&episode_info))
-}
-
-pub(crate) fn render_sidecar_details(
-    value: &serde_json::Value,
-    hide_episode_fields: bool,
-) -> String {
-    let mut display_value = value.clone();
-    if let Some(object) = display_value.as_object_mut() {
-        object.remove("technical");
-    }
-    toml::Value::try_from(display_value)
-        .ok()
-        .and_then(|value| {
-            value
-                .as_table()
-                .map(|table| render_toml_details(table, hide_episode_fields))
-        })
-        .unwrap_or_default()
-}
-
-pub(crate) fn render_toml_details(
-    table: &toml::map::Map<String, toml::Value>,
-    hide_episode_fields: bool,
-) -> String {
-    table
-        .iter()
-        .filter(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "metadata_json" | "description" | "technical" | "path" | "media_path"
-            ) && !(hide_episode_fields
-                && matches!(
-                    key.as_str(),
-                    "season" | "episode" | "episode_end" | "episode_title"
-                ))
-        })
-        .map(|(key, value)| {
-            let rendered = match value {
-                toml::Value::Table(table) => render_toml_details(table, hide_episode_fields),
-                toml::Value::Array(values) => values
-                    .iter()
-                    .map(render_toml_value)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                _ => render_toml_value(value),
-            };
-            format!(
-                r#"<div class="metadata-detail"><strong>{}</strong><span>{}</span></div>"#,
-                html(&key.replace('_', " ")),
-                rendered
-            )
-        })
-        .collect()
-}
-
-pub(crate) fn render_toml_value(value: &toml::Value) -> String {
-    match value {
-        toml::Value::String(value) => html(value),
-        toml::Value::Integer(value) => value.to_string(),
-        toml::Value::Float(value) => value.to_string(),
-        toml::Value::Boolean(value) => value.to_string(),
-        toml::Value::Datetime(value) => html(&value.to_string()),
-        toml::Value::Array(_) | toml::Value::Table(_) => html(&value.to_string()),
-    }
 }
 
 #[derive(Deserialize)]
@@ -9767,224 +6280,6 @@ pub(crate) fn with_full_query(url: &str) -> String {
     }
 }
 
-pub(crate) fn web_client_item(
-    name: &str,
-    stream_id: Option<&str>,
-    mime: &str,
-    subtitles: &[SubtitleTrack],
-    audio_tracks: &[AudioTrack],
-    artwork: Option<String>,
-    selected_audio_stream_id: Option<u64>,
-    selected_subtitle_stream_id: Option<u64>,
-    bilingual_enabled: bool,
-    bilingual_stream_id: u64,
-    audio_language_primary: &str,
-    audio_language_secondary: Option<&str>,
-    language_primary: &str,
-    language_secondary: &str,
-    marker_json: &str,
-    skip_intro_mode: &str,
-    skip_credits_mode: &str,
-) -> String {
-    // A stream always addresses the media item by id; a file that the
-    // inventory has not indexed yet cannot be streamed
-    // (@rules.harbinger.media_artwork_ids).
-    let Some(stream_id) = stream_id else {
-        return format!(
-            r#"<article>
-  <div class="details">
-    <h2>{}</h2>
-    <p class="note">This file is still being indexed. Reload in a moment.</p>
-  </div>
-</article>"#,
-            html(name)
-        );
-    };
-    let item_id = crate::media_store::short_id(stream_id);
-    let stream_url = web_stream_url(stream_id);
-    if mime.starts_with("audio/") {
-        return format!(
-            r#"<article>
-  <div class="player-stage"><audio controls preload="auto" data-item-id="{}" src="{}">Your browser does not support HTML audio. <a href="{}">Open the stream</a>.</audio></div>
-  <div class="details">
-    <h2>{}</h2>
-    <div class="play-actions"><a href="{}">Open stream</a></div>
-  </div>
-</article>"#,
-            html(&item_id),
-            html(&stream_url),
-            html(&stream_url),
-            html(name),
-            html(&stream_url),
-        );
-    }
-    let tracks = subtitles
-        .iter()
-        .map(|track| {
-            format!(
-                "<track kind=\"subtitles\" label=\"{}\" src=\"{}\" />",
-                html(&track.label),
-                html(&track.url)
-            )
-        })
-        .collect::<String>();
-    let selected_audio_stream_id = selected_audio_stream_id.unwrap_or_default();
-    let selected_subtitle_stream_id = selected_subtitle_stream_id.unwrap_or_default();
-    let preferred_audio_stream_id = [Some(audio_language_primary), audio_language_secondary]
-        .into_iter()
-        .flatten()
-        .find_map(|language| {
-            audio_tracks
-                .iter()
-                .find(|track| track.language == language)
-                .map(|track| track.stream_id)
-        });
-    let effective_audio_stream_id = if selected_audio_stream_id != 0 {
-        selected_audio_stream_id
-    } else {
-        preferred_audio_stream_id
-            .or_else(|| audio_tracks.first().map(|track| track.stream_id))
-            .unwrap_or_default()
-    };
-    let audio_options = audio_tracks
-        .iter()
-        .map(|track| {
-            format!(
-                r#"<option value="{}" data-stream-id="{}" data-track-index="{}" data-language="{}"{}>{}</option>"#,
-                track.index,
-                track.stream_id,
-                track.index,
-                html(&track.language),
-                if track.stream_id == effective_audio_stream_id {
-                    " selected"
-                } else {
-                    ""
-                },
-                html(&track.label)
-            )
-        })
-        .collect::<String>();
-    let audio_selector = if audio_tracks.is_empty() {
-        r#"<span class="audio-note">No embedded audio tracks detected.</span>"#.to_owned()
-    } else {
-        format!(
-            r#"<label class="audio-picker">Voice <select id="audio-switcher" class="compact-select audio-select" data-selected-stream-id="{}" aria-label="Voice track"><option value="-1" data-stream-id="0" data-track-index="-1"{}>Default</option>{}</select></label><span class="audio-note" role="status" aria-live="polite"></span>"#,
-            effective_audio_stream_id,
-            if effective_audio_stream_id == 0 {
-                " selected"
-            } else {
-                ""
-            },
-            audio_options
-        )
-    };
-    let subtitle_options = subtitles
-        .iter()
-        .enumerate()
-        .map(|(index, track)| {
-            format!(
-                r#"<option value="{}" data-language="{}" data-generating-bilingual="{}" data-stream-id="{}" data-bilingual="{}"{} data-pending-bilingual="{}">{}</option>"#,
-                index,
-                html(track.language.as_deref().unwrap_or("und")),
-                track.generating,
-                track.stream_id,
-                track.bilingual,
-                if track.stream_id == selected_subtitle_stream_id {
-                    " selected"
-                } else {
-                    ""
-                },
-                track.pending_bilingual,
-                html(&track.label)
-            )
-        })
-        .collect::<String>();
-    let subtitle_picker = if subtitles.is_empty() {
-        r#"<span class="subtitle-note">No external or embedded subtitles detected.</span>"#
-            .to_owned()
-    } else {
-        format!(
-            r#"<label class="subtitle-picker">Subtitles <select id="subtitle-switcher" class="compact-select subtitle-select" data-selected-stream-id="{}" data-bilingual-stream-id="{}" aria-label="Subtitle track switcher"><option value="-1" data-stream-id="0"{}>Off</option>{}</select></label><span class="subtitle-note sr-only" role="status" aria-live="polite">External subtitle selection syncs with Plex clients.</span>"#,
-            selected_subtitle_stream_id,
-            bilingual_stream_id,
-            if selected_subtitle_stream_id == 0 {
-                " selected"
-            } else {
-                ""
-            },
-            subtitle_options
-        )
-    };
-    let subtitle_search_button =
-        r#"<button type="button" class="ctrl-btn subtitle-search-button" id="subtitle-search-button" aria-label="Search subtitles online" title="Search subtitles online">Search</button>"#;
-    let track_selectors = format!(
-        "{}{}{}",
-        audio_selector, subtitle_picker, subtitle_search_button
-    );
-    let subtitle_search_dialog = format!(
-        r#"<dialog class="subtitle-search-dialog" id="subtitle-search-dialog" aria-labelledby="subtitle-search-dialog-heading"><button class="subtitle-search-dialog-close" type="button" aria-label="Close subtitle search" title="Close">×</button><h2 id="subtitle-search-dialog-heading">Search subtitles</h2><div class="subtitle-search-row"><label>Language <select class="subtitle-search-language-select" aria-label="Subtitle search language">{}</select></label><button type="button" class="ctrl-btn subtitle-search-go">Search</button></div><p class="subtitle-search-status" role="status" aria-live="polite"></p><div class="subtitle-search-results"></div></dialog>"#,
-        translation_language_options(language_primary)
-    );
-    let translation_controls = if bilingual_enabled {
-        format!(
-            r#"<div class="subtitle-translation"><label>From <select class="translation-first">{}</select></label><label>To <select id="translate-lang-select" class="translation-second">{}</select></label><button type="button" class="translate-prepare ctrl-btn" aria-label="Generate bilingual subtitle" title="Generate bilingual subtitle">Translate</button><span class="translation-source-label sr-only" role="status" aria-live="polite"></span><div class="translation-strip" role="status" aria-live="polite"><span>Translating…</span><div class="progress-mini-track"><div class="progress-mini-fill" data-translation-fill></div></div><span class="translation-progress-label">0%</span></div><progress class="translation-progress sr-only" max="100" value="0" hidden aria-label="Bilingual subtitle generation progress"></progress><span class="translation-status" role="status" aria-live="polite"></span></div>"#,
-            translation_language_options(language_primary),
-            translation_language_options(language_secondary)
-        )
-    } else {
-        String::new()
-    };
-    let poster = artwork
-        .map(|url| format!(r#" poster="{}""#, html(&url)))
-        .unwrap_or_default();
-    format!(
-        r##"<article class="theatre-card">
-  <section class="player-card" id="player-card" aria-label="Video player">
-    <div class="player-stage" id="player-stage">
-      <video preload="auto" playsinline data-item-id="{}" data-skip-markers="{}" data-skip-intro-mode="{}" data-skip-credits-mode="{}"{} src="{}" type="{}">
-      {}
-      Your browser does not support HTML video. <a href="{}">Open the stream</a>.
-      </video>
-      <div class="skip-controls" role="group" aria-label="Skip controls"><button type="button" class="skip-intro-button" data-skip-kind="intro" title="Skip to two seconds before the intro ends" aria-label="Skip intro" hidden>Skip Intro</button><button type="button" class="skip-credits-button" data-skip-kind="credits" title="Skip to two seconds before the credits end" aria-label="Skip credits" hidden>Skip Credits</button></div>
-    </div>
-    <div class="player-controls">
-      <div class="seek-row"><input type="range" id="seek-bar" class="seek-slider" min="0" max="1000" value="0" aria-label="Seek timeline"></div>
-      <div class="controls-bar">
-        <div class="controls-left">
-          <button type="button" id="btn-play-pause" class="ctrl-btn primary" data-player-control="play-pause" aria-pressed="false" aria-label="Play" title="Play / Pause"><span id="play-btn-text">Play</span></button>
-          <button type="button" class="ctrl-btn" data-player-control="back-10" title="Back 10 seconds">-10s</button>
-          <button type="button" class="ctrl-btn" data-player-control="forward-10" title="Forward 10 seconds">+10s</button>
-          <div class="volume-group"><button type="button" id="btn-mute" class="ctrl-btn" data-player-control="mute" aria-pressed="false" aria-label="Mute or unmute" title="Mute / Unmute">🔊</button><input type="range" id="volume-slider" class="volume-slider" min="0" max="100" value="100" aria-label="Volume"></div>
-          <span id="time-readout" class="time-readout tabular-nums">00:00 / 00:00</span>
-        </div>
-        <div class="controls-right">
-          {}
-          <button type="button" id="btn-player-theater" class="ctrl-btn" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)" aria-label="Theatrical view (T)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/></svg></button>
-          <button type="button" id="btn-fullscreen" class="ctrl-btn" data-fullscreen="true" aria-label="Toggle fullscreen" title="Fullscreen">⛶</button>
-        </div>
-      </div>
-      {}
-      {}
-    </div>
-  </section>
-  <a class="sr-only" href="{}">Open stream</a>
-</article>"##,
-        html(&item_id),
-        html(marker_json),
-        html(skip_intro_mode),
-        html(skip_credits_mode),
-        poster,
-        html(&stream_url),
-        mime,
-        tracks,
-        html(&stream_url),
-        track_selectors,
-        translation_controls,
-        subtitle_search_dialog,
-        html(&stream_url)
-    )
-}
-
 /// The fixed 639-1 language table shared by the HTML option builders and the
 /// settings JSON data layer.
 pub(crate) const TRANSLATION_LANGUAGES: &[(&str, &str)] = &[
@@ -10017,457 +6312,6 @@ pub(crate) const TRANSLATION_LANGUAGES: &[(&str, &str)] = &[
     ("uk", "Ukrainian"),
     ("vi", "Vietnamese"),
 ];
-
-pub(crate) fn translation_language_options(selected: &str) -> String {
-    TRANSLATION_LANGUAGES
-    .iter()
-    .map(|(code, name)| {
-        format!(
-            "<option value=\"{code}\" {}>{name}</option>",
-            if *code == selected { "selected" } else { "" }
-        )
-    })
-    .collect()
-}
-
-
-pub(crate) fn app_shell_script() -> &'static str {
-    r##"<script>
-if (!window.__mplexShellBound) {
-  window.__mplexShellBound = true;
-  const shellState = { drawer: false };
-  const isTyping = target => target instanceof Element && !!target.closest("input, textarea, select, [contenteditable='true']");
-  const shell = () => window.document.querySelector(".app-shell");
-  const setTheater = active => {
-    const root = shell();
-    if (!root || !root.querySelector(".player-card, video, audio")) return;
-    root.classList.toggle("theater-mode", active);
-    window.document.body.classList.toggle("theatre-mode", active);
-    window.document.querySelectorAll("article").forEach(article => {
-      article.classList.toggle("theatre-card", active && !!article.querySelector(".player-card"));
-    });
-    window.document.querySelectorAll("[data-theater-toggle], .theatre-button").forEach(button => {
-      button.setAttribute("aria-pressed", String(active));
-      const label = button.querySelector(".theater-label");
-      if (label) label.textContent = active ? "Exit Theater" : button.id === "btn-topbar-theater" ? "Theatrical" : "Theater";
-    });
-    const badge = window.document.querySelector("#stage-mode-badge");
-    if (badge) badge.textContent = active ? "Theatrical View" : "Standard View";
-  };
-  const setDrawer = open => {
-    shellState.drawer = open;
-    shell()?.classList.toggle("mobile-drawer-open", open);
-    window.document.querySelector("#mobile-drawer-backdrop")?.classList.toggle("is-open", open);
-    window.document.querySelector("#mobile-menu-btn")?.setAttribute("aria-expanded", String(open));
-  };
-  const setCollapsed = collapsed => {
-    const root = shell();
-    if (!root) return;
-    root.classList.toggle("sidebar-collapsed", collapsed);
-    try { window.localStorage.setItem("mplex-sidebar-collapsed", collapsed ? "true" : "false"); } catch (_) {}
-    window.document.querySelectorAll(".sidebar-toggle, [data-sidebar-collapse]").forEach(button => button.setAttribute("aria-expanded", String(!collapsed)));
-  };
-  const initShell = () => {
-    const root = shell();
-    if (!root) return;
-    let collapsed = false;
-    try { collapsed = window.localStorage.getItem("mplex-sidebar-collapsed") === "true"; } catch (_) {}
-    root.classList.toggle("sidebar-collapsed", collapsed);
-    window.document.querySelectorAll(".sidebar-toggle, [data-sidebar-collapse]").forEach(button => button.setAttribute("aria-expanded", String(!collapsed)));
-    setDrawer(false);
-    const active = root.classList.contains("theater-mode");
-    window.document.querySelectorAll("[data-theater-toggle], .theatre-button").forEach(button => button.setAttribute("aria-pressed", String(active)));
-  };
-  window.__mplexShellInit = initShell;
-  window.__mplexSetTheater = setTheater;
-  window.__mplexToggleTheater = () => setTheater(!shell()?.classList.contains("theater-mode"));
-  window.document.addEventListener("click", event => {
-    if (event.target.closest?.(".sidebar-toggle, [data-sidebar-collapse]")) {
-      event.preventDefault();
-      setCollapsed(!shell()?.classList.contains("sidebar-collapsed"));
-      return;
-    }
-    if (event.target.closest?.("#mobile-menu-btn")) {
-      event.preventDefault();
-      setDrawer(!shellState.drawer);
-      return;
-    }
-    if (event.target.closest?.("#mobile-drawer-backdrop")) {
-      setDrawer(false);
-      return;
-    }
-    if (event.target.closest?.("[data-theater-toggle]")) {
-      event.preventDefault();
-      window.__mplexToggleTheater();
-      return;
-    }
-    if (event.target.closest?.("[data-fullscreen]")) {
-      event.preventDefault();
-      const card = event.target.closest("[data-fullscreen]").closest(".player-card") || window.document.querySelector(".player-card");
-      // Mobile: the <video> element itself must enter fullscreen so the OS
-      // rotates to the video's orientation (a container can't). iOS uses
-      // webkitEnterFullscreen; other touch devices use requestFullscreen with
-      // a temporary `controls` attribute for playback controls.
-      const video = card?.querySelector("video");
-      if (window.document.fullscreenElement || video?.webkitDisplayingFullscreen) {
-        if (video?.webkitExitFullscreen) video.webkitExitFullscreen();
-        else window.document.exitFullscreen?.();
-        return;
-      }
-      if (video?.webkitEnterFullscreen) {
-        video.webkitEnterFullscreen();
-        return;
-      }
-      const coarsePointer = !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
-      if (coarsePointer && video?.requestFullscreen) {
-        if (!video.hasAttribute("controls")) {
-          video.setAttribute("controls", "");
-          video.setAttribute("data-hb-controls", "");
-        }
-        video.requestFullscreen().catch(() => {});
-        return;
-      }
-      card?.requestFullscreen?.().catch(() => video?.requestFullscreen?.());
-      return;
-    }
-    if (event.target.closest?.("[data-toggle-match]")) {
-      event.preventDefault();
-      const button = event.target.closest("[data-toggle-match]");
-      const drawer = window.document.querySelector(button.dataset.toggleMatch);
-      if (drawer) {
-        const open = drawer.classList.toggle("is-open");
-        button.setAttribute("aria-expanded", String(open));
-        if (open) drawer.querySelector("input")?.focus();
-      }
-    }
-  });
-  // Leaving fullscreen: drop the temporary `controls` added for Android
-  // video-fullscreen so the custom control bar returns.
-  window.document.addEventListener("fullscreenchange", () => {
-    window.document
-      .querySelectorAll(".player-card video[data-hb-controls]")
-      .forEach((video) => {
-        video.removeAttribute("data-hb-controls");
-        video.removeAttribute("controls");
-      });
-  });
-  window.document.addEventListener("keydown", event => {
-    if (event.key === "Escape") {
-      setDrawer(false);
-      return;
-    }
-    if (isTyping(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
-    if (String(event.key).toLowerCase() === "t") {
-      event.preventDefault();
-      window.__mplexToggleTheater();
-    }
-  });
-  initShell();
-}
-</script>"##
-}
-
-pub(crate) fn sidebar_nav_for(
-    state: &AppState,
-    relative: &std::path::Path,
-    selected_library: Option<usize>,
-) -> String {
-    let library_links = sidebar_library_links(state, selected_library);
-    sidebar_nav_with_library_links(
-        selected_library.is_none() && relative.as_os_str().is_empty(),
-        false,
-        &library_links,
-    )
-}
-
-pub(crate) fn sidebar_library_links(state: &AppState, selected_library: Option<usize>) -> String {
-    state
-        .config
-        .lock()
-        .ok()
-        .map(|config| {
-            config
-                .libraries
-                .iter()
-                .enumerate()
-                .filter(|(_, library)| library.enabled)
-                .map(|(index, library)| {
-                    format!(
-                        "<a class=\"sidebar-link sidebar-library {}\" data-spa-link href=\"/?library={}\"><span class=\"sidebar-icon\">{}</span><span>{}</span></a>",
-                        if selected_library == Some(index) {
-                            "active"
-                        } else {
-                            ""
-                        },
-                        index,
-                        library_kind_glyph(&library.kind),
-                        html(&library.name)
-                    )
-                })
-                .collect::<String>()
-        })
-        .unwrap_or_default()
-}
-
-#[cfg(test)]
-pub(crate) fn sidebar_nav_with_settings(settings_active: bool) -> String {
-    sidebar_nav_with_library_links(!settings_active, settings_active, "")
-}
-
-pub(crate) fn sidebar_nav_with_library_links(
-    home_active: bool,
-    settings_active: bool,
-    library_links: &str,
-) -> String {
-    sidebar_nav_markup(home_active, settings_active, library_links, None)
-}
-
-fn sidebar_nav_markup(
-    home_active: bool,
-    settings_active: bool,
-    library_links: &str,
-    settings_tab: Option<&str>,
-) -> String {
-    let settings_tab = settings_tab.unwrap_or("general");
-    let version = env!("CARGO_PKG_VERSION");
-    let commit = env!("HARBINGER_GIT_COMMIT");
-    let settings_group = format!(
-        r#"<details class="sidebar-settings-group"{}>
-  <summary class="sidebar-link sidebar-settings {}" id="sidebar-settings-summary" aria-label="Settings" title="Settings"><span class="sidebar-icon" id="sidebar-settings-icon">{SIDEBAR_SETTINGS_ICON}</span><span class="sidebar-settings-label" id="sidebar-settings-label">Settings</span><span class="sidebar-chevron" id="sidebar-settings-chevron" aria-hidden="true">{SIDEBAR_CHEVRON_ICON}</span></summary>
-  <div class="sidebar-subnav">
-    <a class="sidebar-sublink{}" href="/settings">General</a>
-    <a class="sidebar-sublink{}" href="/settings?tab=dashboard">Dashboard</a>
-    <a class="sidebar-sublink{}" href="/settings?tab=users">Users</a>
-    <a class="sidebar-sublink{}" href="/settings?tab=integrations">Integrations</a>
-    <a class="sidebar-sublink{}" href="/settings?tab=logs">Logs</a>
-  </div>
-</details>"#,
-        if settings_active { " open" } else { "" },
-        if settings_active { "active" } else { "" },
-        if settings_tab == "general" {
-            " active"
-        } else {
-            ""
-        },
-        if settings_tab == "dashboard" {
-            " active"
-        } else {
-            ""
-        },
-        if settings_tab == "users" {
-            " active"
-        } else {
-            ""
-        },
-        if settings_tab == "integrations" {
-            " active"
-        } else {
-            ""
-        },
-        if settings_tab == "logs" {
-            " active"
-        } else {
-            ""
-        },
-    );
-    let markup = format!(
-        r#"<aside class="sidebar">
-  <div class="sidebar-top">
-    <a class="sidebar-brand" data-spa-link href="/">harbinger</a>
-    <button class="sidebar-mobile-toggle" type="button" aria-label="Open navigation" aria-expanded="false" aria-controls="app-sidebar-panel" title="Open navigation"></button>
-    <button class="sidebar-toggle" type="button" aria-label="Collapse sidebar" aria-expanded="true" title="Collapse sidebar">‹</button>
-  </div>
-  <div class="sidebar-panel" id="app-sidebar-panel">
-    <div class="sidebar-scroll" id="sidebar-scroll">
-      <div class="sidebar-label" id="sidebar-browse-label">Browse</div>
-      <nav class="sidebar-nav" id="sidebar-main-nav" aria-label="Main navigation">
-        <a class="sidebar-link {}" id="sidebar-home-link" data-spa-link href="/"><span class="sidebar-icon" id="sidebar-home-icon">{SIDEBAR_HOME_ICON}</span><span>Home</span></a>
-        {}
-        {}
-      </nav>
-    </div>
-    <div class="sidebar-footer" id="sidebar-footer">
-      <div class="sidebar-footer-row">
-        <form method="post" action="/auth/logout" id="sidebar-signout-form"><button type="submit" class="sidebar-link sidebar-signout" id="sidebar-signout-button"><span class="sidebar-icon" id="sidebar-signout-icon">{SIDEBAR_SIGNOUT_ICON}</span><span>Sign out</span></button></form>
-        <a class="sidebar-discord" id="sidebar-discord-link" href="{SIDEBAR_DISCORD_URL}" target="_blank" rel="noopener noreferrer" aria-label="Join the Harbinger Discord" title="Join the Harbinger Discord"><span class="sidebar-icon" id="sidebar-discord-icon">{SIDEBAR_DISCORD_ICON}</span></a>
-      </div>
-      <div class="sidebar-version" id="sidebar-version">Harbinger v{version} · <span class="sidebar-version-commit" id="sidebar-version-commit">{commit}</span><span class="sidebar-version-compact" aria-hidden="true">v{version}</span></div>
-    </div>
-  </div>
-</aside>{script}"#,
-        if home_active && !settings_active {
-            "active"
-        } else {
-            ""
-        },
-        library_links,
-        settings_group,
-        script = SIDEBAR_MOBILE_SCRIPT,
-    );
-    markup
-}
-
-pub(crate) fn global_topbar_markup() -> String {
-    global_topbar_for(false)
-}
-
-pub(crate) fn global_topbar_for(show_theater: bool) -> String {
-    let theater_button = if show_theater {
-        r##"<button type="button" id="btn-topbar-theater" class="btn-pill" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M7 5v14M17 5v14"/></svg><span class="theater-label">Theatrical</span><span class="kbd-hint">T</span></button>"##
-    } else {
-        ""
-    };
-    format!(
-        r##"<header class="global-topbar" aria-label="Global navigation">
-  <div class="topbar-left">
-    <button type="button" id="sidebar-collapse-desktop" class="icon-btn sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true" title="Collapse sidebar"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button>
-    <button type="button" id="mobile-menu-btn" class="icon-btn" aria-label="Open navigation" aria-expanded="false" aria-controls="app-sidebar-panel" title="Open navigation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
-    <a class="brand-link" data-spa-link href="/" aria-label="harbinger home"><img src="/favicon.ico" alt="" class="brand-logo" width="24" height="24"><span>harbinger</span></a>
-  </div>
-  <form class="global-topbar-form" id="global-media-search-form" role="search" action="/" method="get">
-    <div class="search-input-wrap">
-      <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
-      <input id="global-media-search" name="search" type="search" value="" placeholder="Search movies, shows, books…" aria-label="Search all media" autocomplete="off">
-      <button type="button" id="global-search-clear" class="search-clear-btn" aria-label="Clear search" title="Clear search">×</button>
-      <div id="global-media-search-results" role="status" aria-live="polite" hidden></div>
-    </div>
-  </form>
-  <div class="topbar-right">{theater_button}</div>
-</header><div id="mobile-drawer-backdrop" class="mobile-drawer-backdrop" aria-hidden="true"></div>"##
-    ) + r##"<script>
-if (!window.__mplexGlobalSearchBound) {
-  window.__mplexGlobalSearchBound = true;
-  let searchTimer;
-  let searchRequest = 0;
-  const hideResults = () => {
-    const results = document.querySelector("#global-media-search-results");
-    if (!results) return;
-    results.hidden = true;
-    results.replaceChildren();
-    document.querySelector("#global-media-search")?.setAttribute("aria-expanded", "false");
-  };
-  document.addEventListener("input", event => {
-    const input = event.target.closest?.("#global-media-search");
-    if (!input) return;
-    const results = document.querySelector("#global-media-search-results");
-    if (!results) return;
-    const query = input.value.trim();
-    document.querySelector("#global-search-clear")?.classList.toggle("is-visible", query.length > 0);
-    clearTimeout(searchTimer);
-    if (!query) { hideResults(); return; }
-    searchTimer = setTimeout(async () => {
-      const request = ++searchRequest;
-      results.hidden = false;
-      results.textContent = "Searching…";
-      input.setAttribute("aria-expanded", "true");
-      try {
-        const response = await fetch(`/web/search?query=${encodeURIComponent(query)}`, { cache: "no-store" });
-        if (!response.ok) throw new Error("Search failed.");
-        const markup = await response.text();
-        if (request !== searchRequest) return;
-        results.innerHTML = markup || '<p class="note">No matching media found.</p>';
-      } catch (_) {
-        if (request === searchRequest) results.textContent = "Search failed. Try again.";
-      }
-    }, 180);
-  });
-  document.addEventListener("click", event => {
-    if (event.target.closest?.("#global-search-clear")) {
-      const input = document.querySelector("#global-media-search");
-      if (input) { input.value = ""; input.focus(); }
-      document.querySelector("#global-search-clear")?.classList.remove("is-visible");
-      hideResults();
-      return;
-    }
-    if (!event.target.closest?.("#global-media-search-form")) hideResults();
-  });
-  document.addEventListener("focusout", event => {
-    if (event.target.closest?.("#global-media-search-form")) return;
-    hideResults();
-  });
-  document.addEventListener("keydown", event => {
-    if (event.key === "Escape") hideResults();
-  });
-}
-</script>"##
-}
-
-pub(crate) fn breadcrumb_nav(
-    relative: &std::path::Path,
-    query: &WebPath,
-    selected_relative: Option<&std::path::Path>,
-    library_kind: Option<&str>,
-) -> String {
-    if relative.as_os_str().is_empty() && query.season.is_none() && selected_relative.is_none() {
-        return String::new();
-    }
-    let mut prefix = String::new();
-    if let Some(library) = query.library {
-        prefix.push_str(&format!("library={library}&"));
-    }
-    if let Some(folder) = query.folder {
-        prefix.push_str(&format!("folder={folder}&"));
-    }
-    let href = |path: &std::path::Path, extra: &str| {
-        format!(
-            "/?{}path={}{}",
-            prefix,
-            url_encode(&path.to_string_lossy()),
-            extra
-        )
-    };
-    let mut crumbs = Vec::new();
-    let mut current = PathBuf::new();
-    for component in relative.components() {
-        let Component::Normal(name) = component else {
-            continue;
-        };
-        current.push(name);
-        crumbs.push((name.to_string_lossy().into_owned(), href(&current, "")));
-    }
-
-    if library_kind == Some("tv") {
-        let season_from_episode = selected_relative.and_then(|selected| {
-            selected
-                .components()
-                .filter_map(|component| component.as_os_str().to_str())
-                .find_map(parse_tv_season_directory)
-                .or_else(|| {
-                    selected
-                        .file_stem()
-                        .and_then(|stem| stem.to_str())
-                        .and_then(|stem| tv_episode_marker(stem))
-                        .and_then(|(season, _, _)| season)
-                })
-        });
-        let season = query.season.or(season_from_episode);
-        let directory_is_season = relative
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(parse_tv_season_directory)
-            .is_some();
-        if let (Some(season), false) = (season, directory_is_season) {
-            crumbs.push((
-                format!("Season {season:02}"),
-                href(relative, &format!("&season={season}")),
-            ));
-        }
-    }
-
-    let mut nav = String::from(r#"<nav class="breadcrumb" aria-label="Breadcrumb">"#);
-    for (index, (label, link)) in crumbs.iter().enumerate() {
-        if index > 0 {
-            nav.push_str(r#"<span class="breadcrumb-separator">/</span>"#);
-        }
-        nav.push_str(&format!(
-            r#"<a data-spa-link href="{}">{}</a>"#,
-            link,
-            html(label)
-        ));
-    }
-    nav.push_str("</nav>");
-    nav
-}
 
 fn metadata_text(metadata: Option<&serde_json::Value>, keys: &[&str]) -> Option<String> {
     for key in keys {
@@ -10811,19 +6655,6 @@ fn tv_next_episode_title(media: &Media, metadata: Option<&serde_json::Value>) ->
         .unwrap_or_else(|| media.title.clone())
 }
 
-fn up_next_item(media: &Media, href: &str, title: &str, sub: &str) -> String {
-    format!(
-        r#"<a id="up-next-item-{}" class="up-next-item" role="listitem" data-spa-link href="{}"><span class="up-next-thumb"><img src="{}" alt="" loading="lazy"></span><span class="up-next-info"><span id="up-next-title-{}" class="up-next-title">{}</span><span id="up-next-sub-{}" class="up-next-sub tabular-nums">{}</span></span></a>"#,
-        html(&media.id),
-        html(href),
-        html(&media_cover_url(&media.id)),
-        html(&media.id),
-        html(title),
-        html(&media.id),
-        html(sub)
-    )
-}
-
 fn meaningful_episode_title(title: &str) -> Option<String> {
     let title = title.trim();
     if title.is_empty() {
@@ -10947,209 +6778,6 @@ fn watch_detail(
     }
 }
 
-fn watch_rail_markup(
-    media_index: &[Media],
-    section_metadata: &HashMap<String, serde_json::Value>,
-    library_config: Option<&ConfigLibrary>,
-    selected: Option<&Media>,
-    artwork: Option<&str>,
-    detail: &WatchDetail,
-) -> String {
-    let Some(library) = library_config else {
-        return String::new();
-    };
-    let poster = if let Some(url) = artwork {
-        format!(
-            r#"<img src="{}" alt="{} poster" loading="lazy">"#,
-            html(url),
-            html(&detail.title)
-        )
-    } else {
-        format!(
-            r#"<div class="poster-thumb-placeholder" aria-hidden="true">{}</div>"#,
-            html(&detail.title.chars().next().unwrap_or('H').to_string())
-        )
-    };
-    let selected_root = selected.and_then(|media| {
-        library
-            .folders
-            .iter()
-            .find(|root| media.path.starts_with(*root))
-    });
-    let selected_show = selected_root
-        .and_then(|root| selected.and_then(|media| media.path.strip_prefix(root).ok()))
-        .and_then(|relative| relative.components().next())
-        .and_then(|component| component.as_os_str().to_str())
-        .map(str::to_owned);
-    let mut up_next = String::new();
-    let mut count = 0usize;
-    if library.kind == "tv" {
-        let current_end = selected_root
-            .zip(selected)
-            .and_then(|(root, media)| tv_episode_info(root, &media.path))
-            .map(|episode| {
-                (
-                    episode.season,
-                    episode.episode_end.unwrap_or(episode.episode),
-                )
-            });
-        let mut seen_episodes = std::collections::HashSet::new();
-        let mut candidates = Vec::new();
-        for media in media_index {
-            if !media_in_library(media, library) {
-                continue;
-            }
-            if selected.is_some_and(|selected| selected.id == media.id) {
-                continue;
-            }
-            let Some(root) = library
-                .folders
-                .iter()
-                .find(|root| media.path.starts_with(*root))
-            else {
-                continue;
-            };
-            if selected_root.is_some_and(|selected_root| selected_root != root) {
-                continue;
-            }
-            let Ok(relative) = media.path.strip_prefix(root) else {
-                continue;
-            };
-            let media_show = relative
-                .components()
-                .next()
-                .and_then(|component| component.as_os_str().to_str());
-            if let Some(show) = selected_show.as_deref() {
-                if media_show != Some(show) {
-                    continue;
-                }
-            }
-            let Some(info) = tv_episode_info(root, &media.path) else {
-                continue;
-            };
-            if !seen_episodes.insert((info.season, info.episode)) {
-                continue;
-            }
-            candidates.push((media, info));
-        }
-        candidates.sort_by_key(|(_, info)| (info.season, info.episode));
-        for (media, info) in candidates {
-            if let Some((season, episode)) = current_end {
-                if (info.season, info.episode) <= (season, episode) {
-                    continue;
-                }
-            }
-            let item_metadata = section_metadata.get(&media.id);
-            let title = tv_next_episode_title(media, item_metadata);
-            let sub = match info.episode_end.filter(|end| *end > info.episode) {
-                Some(end) => format!("S{:02}E{:02}-E{:02}", info.season, info.episode, end),
-                None => format!("S{:02}E{:02}", info.season, info.episode),
-            };
-            let href = format!(
-                "/?id={}",
-                url_encode(&crate::media_store::short_id(&media.id))
-            );
-            up_next.push_str(&up_next_item(media, &href, &title, &sub));
-            count += 1;
-            if count == 4 {
-                break;
-            }
-        }
-    } else {
-        let selected_genres =
-            genres_from_metadata(selected.and_then(|media| section_metadata.get(&media.id)));
-        let mut candidates = Vec::new();
-        let mut seen_titles = std::collections::HashSet::new();
-        for media in media_index {
-            if !media_in_library(media, library) {
-                continue;
-            }
-            if selected.is_some_and(|selected| selected.id == media.id) {
-                continue;
-            }
-            let item_metadata = section_metadata.get(&media.id);
-            let title = metadata_text(item_metadata, &["title", "name"])
-                .unwrap_or_else(|| media.title.clone());
-            let score = genres_from_metadata(item_metadata)
-                .intersection(&selected_genres)
-                .count();
-            let year = metadata_year(item_metadata)
-                .or_else(|| title_year(&title))
-                .or_else(|| title_year(&media.title));
-            let title_key = format!("{}:{}", title.to_lowercase(), year.unwrap_or_default());
-            if !seen_titles.insert(title_key) {
-                continue;
-            }
-            candidates.push((score, title.to_lowercase(), media, title, year));
-        }
-        candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-        for (_, _, media, title, year) in candidates {
-            let href = format!(
-                "/?id={}",
-                url_encode(&crate::media_store::short_id(&media.id))
-            );
-            let sub = year
-                .map(|year| year.to_string())
-                .unwrap_or_else(|| "Movie".to_owned());
-            up_next.push_str(&up_next_item(media, &href, &title, &sub));
-            count += 1;
-            if count == 4 {
-                break;
-            }
-        }
-    }
-    if up_next.is_empty() {
-        up_next.push_str(if library.kind == "tv" {
-            r#"<p class="note">No later episodes in this show yet.</p>"#
-        } else {
-            r#"<p class="note">No other movies in this library yet.</p>"#
-        });
-    }
-    let rail_title = if library.kind == "tv" {
-        "Up Next"
-    } else {
-        "Related Movies"
-    };
-    format!(
-        r#"<aside id="secondary-rail" class="secondary-rail" aria-label="Poster summary and related library items"><section id="rail-poster-summary" class="rail-card"><div class="poster-summary-box"><div class="poster-thumb-wrap">{poster}</div><div class="poster-meta-list"><div id="poster-meta-title-display" class="poster-meta-title">{title}</div><div class="poster-meta-row"><span class="poster-meta-key">Year:</span><span id="poster-meta-year" class="poster-meta-val tabular-nums">{year}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Genres:</span><span id="poster-meta-genres" class="poster-meta-val">{genres}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Audio:</span><span id="poster-meta-audio" class="poster-meta-val" title="{audio_full}">{audio}</span></div><div class="poster-meta-row"><span class="poster-meta-key">Subs:</span><span id="poster-meta-subs" class="poster-meta-val" title="{subs_full}">{subs}</span></div></div></div></section><section id="rail-up-next" class="rail-card"><h2 id="rail-up-next-title" class="rail-section-title"><span>{rail_title}</span><span id="up-next-count" class="tabular-nums" style="font-size:11px;color:var(--hb-text-muted);">{count} items</span></h2><div id="up-next-list" class="up-next-list" role="list">{items}</div></section></aside>"#,
-        poster = poster,
-        title = html(&detail.title),
-        year = html(&detail.year),
-        genres = html(&detail.genres),
-        audio = html(&detail.audio),
-        audio_full = html(&detail.audio),
-        subs = html(&detail.subtitles),
-        subs_full = html(&detail.subtitles_full),
-        rail_title = rail_title,
-        count = count,
-        items = up_next
-    )
-}
-
-pub(crate) fn folder_card(
-    name: &str,
-    relative: &std::path::Path,
-    library: Option<usize>,
-    folder: Option<usize>,
-    preview_id: Option<&str>,
-    cover_id: Option<&str>,
-    banner_id: Option<&str>,
-    progress: Option<f64>,
-) -> String {
-    folder_card_with_badge(
-        name,
-        relative,
-        library,
-        folder,
-        preview_id,
-        cover_id,
-        banner_id,
-        progress,
-        None,
-        None,
-    )
-}
-
 pub(crate) fn media_cover_url(media_id: &str) -> String {
     item_artwork_url(media_id, "cover")
 }
@@ -11185,54 +6813,6 @@ pub(crate) fn image_response(
         .into_response()
 }
 
-#[cfg(test)]
-pub(crate) fn media_card(
-    media: &Media,
-    library_config: &ConfigLibrary,
-    metadata: Option<&serde_json::Value>,
-    root: &std::path::Path,
-    folder: &std::path::Path,
-    media_path: &std::path::Path,
-    library: usize,
-    show_remove_from_continue: bool,
-) -> String {
-    media_card_render(
-        None,
-        media,
-        library_config,
-        metadata,
-        root,
-        folder,
-        media_path,
-        library,
-        show_remove_from_continue,
-    )
-}
-
-pub(crate) fn media_card_with_state(
-    state: &AppState,
-    media: &Media,
-    library_config: &ConfigLibrary,
-    metadata: Option<&serde_json::Value>,
-    root: &std::path::Path,
-    folder: &std::path::Path,
-    media_path: &std::path::Path,
-    library: usize,
-    show_remove_from_continue: bool,
-) -> String {
-    media_card_render(
-        Some(state),
-        media,
-        library_config,
-        metadata,
-        root,
-        folder,
-        media_path,
-        library,
-        show_remove_from_continue,
-    )
-}
-
 /// The show page link for one indexed episode: always the stable show id so
 /// the card, the page URL, and the page's ID chip agree
 /// (@rules.harbinger.media_artwork_ids). The show page still accepts episode
@@ -11252,121 +6832,6 @@ fn tv_show_href(
         })
         .unwrap_or_else(|| crate::media_store::short_id(&media.id));
     format!("/?{folder_query}id={}&view=show", url_encode(&show_id))
-}
-
-fn media_card_render(
-    state: Option<&AppState>,
-    media: &Media,
-    library_config: &ConfigLibrary,
-    metadata: Option<&serde_json::Value>,
-    root: &std::path::Path,
-    _folder: &std::path::Path,
-    media_path: &std::path::Path,
-    library: usize,
-    show_remove_from_continue: bool,
-) -> String {
-    let folder_index = library_config
-        .folders
-        .iter()
-        .position(|folder| folder == root)
-        .unwrap_or_default();
-    let folder_query = (folder_index > 0)
-        .then(|| format!("folder={folder_index}&"))
-        .unwrap_or_default();
-    let href = if library_config.kind == "tv" {
-        tv_show_href(&folder_query, library + 1, root, media)
-    } else {
-        format!(
-            "/?{folder_query}id={}",
-            url_encode(&crate::media_store::short_id(&media.id))
-        )
-    };
-    let tv = library_config.kind == "tv";
-    let title = if tv {
-        metadata
-            .and_then(|item| item.get("name"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|title| !title.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                media
-                    .path
-                    .strip_prefix(root)
-                    .ok()?
-                    .components()
-                    .next()
-                    .map(|component| component.as_os_str().to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| media.title.clone())
-    } else {
-        metadata
-            .and_then(|item| item.get("title"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|title| !title.is_empty())
-            .unwrap_or(&media.title)
-            .to_owned()
-    };
-    let year = metadata
-        .and_then(|item| item.get("year"))
-        .and_then(serde_json::Value::as_str)
-        .and_then(release_year)
-        .or_else(|| {
-            metadata
-                .and_then(|item| item.get("release_date"))
-                .and_then(serde_json::Value::as_str)
-                .and_then(release_year)
-        })
-        .or_else(|| title_year(&title))
-        .or_else(|| title_year(&media.title));
-    let (subtitle, details) = if tv {
-        tv_episode_card_labels(root, &media.path, metadata)
-    } else {
-        year.map(|year| year.to_string())
-            .map(|year| (Some(year), None))
-            .unwrap_or_default()
-    };
-    let related = state
-        .map(|state| {
-            let identity = if tv {
-                let show_path = media_path
-                    .components()
-                    .next()
-                    .map(|component| component.as_os_str().to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                crate::harbinger::cross_reference::tv_identity(library, &show_path, &title, year)
-            } else {
-                crate::harbinger::cross_reference::movie_identity(
-                    library,
-                    &media_path.to_string_lossy(),
-                    &title,
-                    year,
-                )
-            };
-            crate::harbinger::cross_reference::card_links(
-                &crate::harbinger::cross_reference::links_for(state, &identity),
-            )
-        })
-        .unwrap_or_default();
-    let progress = metadata.map(media_card_progress).unwrap_or_default();
-    media_cover_card_with_related(
-        state,
-        Some(&media.id),
-        &href,
-        &title,
-        subtitle.as_deref(),
-        details.as_deref(),
-        progress,
-        None,
-        media_path,
-        library,
-        tv,
-        is_metadata_library(&library_config.kind),
-        "item",
-        show_remove_from_continue,
-        !is_audiobook_library(&library_config.kind),
-        &related,
-        false,
-    )
 }
 
 pub(crate) fn tv_episode_card_labels(
@@ -11421,15 +6886,6 @@ pub(crate) fn release_year(date: &str) -> Option<u32> {
     (1888..=2100).contains(&year).then_some(year)
 }
 
-pub(crate) fn media_progress_markup(progress: f64) -> String {
-    let progress = progress.clamp(0.0, 1.0);
-    let percent = (progress * 100.0).round() as u32;
-    format!(
-        r#"<div class="media-card-progress-row" style="display:flex;align-items:center;gap:.45rem;grid-row:4;height:1rem"><div class="media-card-progress" role="progressbar" aria-label="Playback progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent}" style="flex:1;height:5px;margin:0"><span style="width:{:.2}%"></span></div><span class="media-card-percent" style="flex:0 0 auto;color:#9ca3af;font-size:.68rem;line-height:1">{percent}%</span></div>"#,
-        progress * 100.0
-    )
-}
-
 pub(crate) fn media_card_progress(metadata: &serde_json::Value) -> f64 {
     if metadata
         .get("mplex_view_count")
@@ -11451,886 +6907,6 @@ pub(crate) fn media_card_progress(metadata: &serde_json::Value) -> f64 {
     } else {
         0.0
     }
-}
-
-pub(crate) fn fix_match_dialog_markup() -> &'static str {
-    r#"<style>
-#tv-fix-match-dialog { position: fixed; inset: 0; width: min(760px, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); margin: auto; padding: 1.25rem; overflow: auto; color: #f9fafb; border: 1px solid #4b5563; border-radius: .75rem; background: #111827; }
-#tv-fix-match-dialog::backdrop { background: rgba(0,0,0,.7); }
-#tv-fix-match-dialog h2 { padding-right: 2.5rem; }
-.fix-match-close { position: absolute; top: .65rem; right: .65rem; min-width: 2.4rem; padding: .3rem .55rem; }
-.fix-match-search-row { display: flex; flex-wrap: wrap; gap: .5rem; margin: .9rem 0; }
-.fix-match-search-row input { flex: 1 1 16rem; min-width: 0; padding: .6rem .7rem; border: 1px solid #4b5563; border-radius: .4rem; color: #fff; background: #0b1220; font: inherit; }
-.fix-match-provider { padding: .6rem .7rem; border: 1px solid #4b5563; border-radius: .4rem; color: #fff; background: #0b1220; font: inherit; }
-.fix-match-results { display: grid; gap: .65rem; }
-.fix-match-result { display: flex; align-items: flex-start; gap: .9rem; padding: .75rem; border: 1px solid #374151; border-radius: .5rem; background: #1f2937; }
-.fix-match-cover { flex: 0 0 76px; width: 76px; height: 114px; object-fit: cover; border-radius: .3rem; background: #111827; }
-.fix-match-result-content { min-width: 0; }
-.fix-match-result h3 { margin: 0; }
-.fix-match-result p { margin: .35rem 0 .65rem; color: #cbd5e1; font-size: .85rem; line-height: 1.45; }
-.fix-match-status { min-height: 1.5rem; color: #cbd5e1; }
-.fix-match-keep-cover { display: flex; align-items: center; gap: .4rem; padding: .6rem .7rem; border: 1px solid #4b5563; border-radius: .4rem; color: #cbd5e1; background: #0b1220; font-size: .85rem; }
-.fix-match-keep-cover[hidden] { display: none; }
-@media (max-width: 420px) { .fix-match-cover { flex-basis: 60px; width: 60px; height: 90px; } .fix-match-result { gap: .6rem; } }
-</style><dialog id="tv-fix-match-dialog" aria-labelledby="tv-fix-match-heading"><button class="fix-match-close" type="button" aria-label="Close Fix Match dialog" title="Close">×</button><h2 id="tv-fix-match-heading">Fix TV Show Match</h2><p id="tv-fix-match-show" class="note"></p><div class="fix-match-search-row"><select id="tv-fix-match-provider" class="fix-match-provider" aria-label="Metadata provider" hidden><option value="audible">Audible</option><option value="itunes">iTunes</option><option value="google">Google Books</option><option value="openlibrary">OpenLibrary</option><option value="fantlab">FantLab</option></select><input id="tv-fix-match-query" type="search" aria-label="Search TV shows" autocomplete="off"><input id="tv-fix-match-author" type="search" aria-label="Author (optional)" placeholder="Author (optional)" autocomplete="off" hidden><button id="tv-fix-match-search" type="button">Search</button><label id="tv-fix-match-keep-cover-wrap" class="fix-match-keep-cover" hidden><input id="tv-fix-match-keep-cover" type="checkbox"> Keep current cover</label></div><p id="tv-fix-match-status" class="fix-match-status" role="status" aria-live="polite"></p><div id="tv-fix-match-results" class="fix-match-results"></div></dialog>"#
-}
-
-pub(crate) fn book_cover_dialog_markup() -> &'static str {
-    r#"<style>
-#book-cover-dialog { position: fixed; inset: 0; width: min(760px, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); margin: auto; padding: 1.25rem; overflow: auto; color: #f9fafb; border: 1px solid #4b5563; border-radius: .75rem; background: #111827; }
-#book-cover-dialog::backdrop { background: rgba(0,0,0,.7); }
-.book-cover-close { position: absolute; top: .65rem; right: .65rem; min-width: 2.4rem; padding: .3rem .55rem; }
-.book-cover-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: .7rem; margin-bottom: 1rem; }
-.book-cover-choice { display: grid; gap: .35rem; padding: .4rem; border: 1px solid #374151; border-radius: .5rem; color: #e5e7eb; background: #1f2937; font: inherit; font-size: .72rem; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
-.book-cover-choice:hover { border-color: #60a5fa; }
-.book-cover-choice img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: .35rem; background: #0b1220; }
-.book-cover-url-row { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0; }
-.book-cover-url-row input { flex: 1 1 18rem; min-width: 0; padding: .6rem .7rem; border: 1px solid #4b5563; border-radius: .4rem; color: #fff; background: #0b1220; font: inherit; }
-#book-cover-url-use, #book-cover-upload { padding: .6rem .8rem; }
-.book-cover-status { min-height: 1.4rem; color: #cbd5e1; }
-.book-cover-resolution { color: #9ca3af; font-size: .68rem; font-variant-numeric: tabular-nums; }
-</style><dialog id="book-cover-dialog" aria-labelledby="book-cover-heading"><button class="book-cover-close" type="button" aria-label="Close cover dialog" title="Close">×</button><h2 id="book-cover-heading">Choose cover</h2><p id="book-cover-status" class="book-cover-status" role="status" aria-live="polite"></p><h3>Stored in .hbgr</h3><div id="book-cover-stored" class="book-cover-grid"></div><h3>Embedded cover</h3><div id="book-cover-embedded" class="book-cover-grid"></div><h3>Images in book folder</h3><div id="book-cover-folder" class="book-cover-grid"></div><div class="book-cover-url-row"><input id="book-cover-url" type="url" placeholder="https://example.com/cover.jpg" aria-label="Cover image URL"><button id="book-cover-url-use" type="button">Use URL</button><button id="book-cover-upload" type="button">Upload image</button></div><input id="book-cover-upload-input" type="file" accept="image/png,image/jpeg,image/webp" hidden></dialog>"#
-}
-
-pub(crate) fn media_card_action_script() -> &'static str {
-    r##"<style>
-#media-info-dialog{position:fixed;inset:0;width:min(720px,calc(100vw - 2rem));max-height:calc(100vh - 2rem);margin:auto;padding:1.5rem;overflow:auto;color:#f9fafb;border:1px solid #4b5563;border-radius:.75rem;background:#111827}
-#media-info-dialog::backdrop{background:rgba(0,0,0,.72)}
-#media-info-dialog form{position:absolute;top:.75rem;right:.75rem;margin:0}
-#media-info-dialog form button{display:grid;place-items:center;width:2.3rem;height:2.3rem;border:1px solid #4b5563;border-radius:.4rem;color:#e5e7eb;background:#1f2937;font:inherit;font-size:1.1rem;cursor:pointer}
-#media-info-dialog h2{margin:0 2.5rem 1rem 0}
-#media-info-content{display:grid;gap:.2rem;padding:.15rem .1rem .35rem}
-#media-info-content .info-row{display:grid;grid-template-columns:minmax(8rem,14rem) minmax(0,1fr);gap:.75rem;padding:.42rem .15rem;border-top:1px solid #263244}
-#media-info-content .info-key{color:#9ca3af;font-size:.78rem;text-transform:capitalize}
-#media-info-content .info-value{min-width:0;overflow-wrap:anywhere;font-size:.82rem}
-#media-info-content .info-path-relative{color:#93c5fd}
-#media-info-content .info-chapters{margin-top:.8rem;padding-top:.55rem;border-top:1px solid #334155}
-#media-info-content .info-chapters summary{cursor:pointer;color:#e5e7eb;font-size:.8rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
-#media-info-content .info-chapters .info-row{grid-template-columns:5.5rem minmax(0,1fr)}
-</style><dialog id="media-info-dialog" aria-labelledby="media-info-heading"><form method="dialog"><button type="submit" aria-label="Close media information" title="Close">×</button></form><h2 id="media-info-heading">Media information</h2><div id="media-info-content">Loading…</div></dialog><script>
-window.__mplexCardActionsCleanup?.();
-const cardActionListeners = [];
-const bindCardAction = (element, type, handler, options) => {
-  if (!element) return;
-  element.addEventListener(type, handler, options);
-  cardActionListeners.push(() => element.removeEventListener(type, handler, options));
-};
-const replaceBrokenCoverImage = image => {
-  if (!(image instanceof HTMLImageElement) || !image.matches(".media-card-cover img")) return;
-  const placeholder = document.createElement("div");
-  const title = image.alt.replace(/^Cover for /, "");
-  const card = image.closest(".media-card");
-  const refreshing = card?.dataset.coverRefreshing === "1";
-  placeholder.className = "media-cover-placeholder";
-  placeholder.setAttribute("role", "img");
-  placeholder.setAttribute("aria-label", refreshing ? `No cover for ${title}, fetching metadata` : `Cover unavailable for ${title}`);
-  placeholder.textContent = refreshing ? "No cover, fetching metadata" : "No cover available";
-  image.replaceWith(placeholder);
-};
-bindCardAction(document, "error", event => replaceBrokenCoverImage(event.target), true);
-document.querySelectorAll(".media-card-cover img").forEach(image => {
-  if (image.complete && image.naturalWidth === 0) replaceBrokenCoverImage(image);
-});
-const fixMatchDialog = document.querySelector("#tv-fix-match-dialog");
-const fixMatchProvider = document.querySelector("#tv-fix-match-provider");
-const fixMatchQuery = document.querySelector("#tv-fix-match-query");
-const fixMatchAuthor = document.querySelector("#tv-fix-match-author");
-const fixMatchKeepCover = document.querySelector("#tv-fix-match-keep-cover");
-const fixMatchKeepCoverWrap = document.querySelector("#tv-fix-match-keep-cover-wrap");
-const keepCoverPreferenceKey = "harbingerKeepCoverOnMatch";
-if (fixMatchKeepCover) {
-  try { fixMatchKeepCover.checked = localStorage.getItem(keepCoverPreferenceKey) === "true"; } catch (_) {}
-  fixMatchKeepCover.addEventListener("change", () => {
-    try { localStorage.setItem(keepCoverPreferenceKey, String(fixMatchKeepCover.checked)); } catch (_) {}
-  });
-}
-const bookCoverDialog = document.querySelector("#book-cover-dialog");
-const bookCoverStatus = document.querySelector("#book-cover-status");
-const bookCoverStored = document.querySelector("#book-cover-stored");
-const bookCoverEmbedded = document.querySelector("#book-cover-embedded");
-const bookCoverFolder = document.querySelector("#book-cover-folder");
-const bookCoverUrl = document.querySelector("#book-cover-url");
-const bookCoverUrlUse = document.querySelector("#book-cover-url-use");
-const bookCoverUpload = document.querySelector("#book-cover-upload");
-const bookCoverUploadInput = document.querySelector("#book-cover-upload-input");
-const coverSectionGrids = [bookCoverStored, bookCoverEmbedded, bookCoverFolder];
-const setCoverSectionsVisible = visible => {
-  coverSectionGrids.forEach(grid => {
-    if (grid) grid.hidden = !visible;
-    const heading = grid?.previousElementSibling;
-    if (heading?.tagName === "H3") heading.hidden = !visible;
-  });
-};
-const finishCoverSave = () => {
-  const scope = bookCoverDialog?.__coverScope;
-  const isBook = bookCoverDialog?.dataset.mode === "book";
-  bookCoverDialog?.close();
-  if (isBook) {
-    refreshPage();
-    return;
-  }
-  const cover = scope?.querySelector(".media-card-cover");
-  if (!cover) return;
-  const image = cover.querySelector("img");
-  if (image) {
-    image.src = `${image.src.split("?")[0]}?v=${Date.now()}`;
-    return;
-  }
-  const mediaId = scope.dataset.mediaId;
-  if (!mediaId) return;
-  const replacement = document.createElement("img");
-  replacement.alt = `Cover for ${scope.querySelector(".media-card-title")?.textContent || "media"}`;
-  replacement.loading = "lazy";
-  replacement.src = `/api/artwork/media/${encodeURIComponent(mediaId)}/cover?v=${Date.now()}`;
-  const placeholder = cover.querySelector(".media-cover-placeholder");
-  if (placeholder) placeholder.replaceWith(replacement);
-  else cover.append(replacement);
-};
-const fixMatchSearchButton = document.querySelector("#tv-fix-match-search");
-const fixMatchStatus = document.querySelector("#tv-fix-match-status");
-const fixMatchResults = document.querySelector("#tv-fix-match-results");
-let matchSearchPending = false;
-// Connection status is owned by the app shell (web/app.js): one banner with
-// a working Retry, Escape to dismiss, and recovery-only clearing. These
-// pages no longer install their own copies (which had no Retry and never
-// went away) — every view routes through the shell implementation.
-const searchTvMatches = async () => {
-  if (matchSearchPending) return;
-  fixMatchResults.replaceChildren();
-  const query = fixMatchQuery.value.trim();
-  const isBook = fixMatchDialog.dataset.kind === "book";
-  if (!query) {
-    fixMatchStatus.textContent = isBook ? "Enter a book title to search." : "Enter a show title to search.";
-    return;
-  }
-  matchSearchPending = true;
-  const providerLabels = {
-    audible: "Audible",
-    google: "Google Books",
-    openlibrary: "Open Library",
-    itunes: "iTunes",
-    fantlab: "FantLab"
-  };
-  const selectedProvider = fixMatchProvider?.value || "google";
-  fixMatchStatus.textContent = isBook
-    ? `Searching ${providerLabels[selectedProvider] || "provider"}…`
-    : "Searching TMDB…";
-  fixMatchSearchButton.disabled = true;
-  try {
-    // The item id is the primary address (@rules.harbinger.media_artwork_ids);
-    // library/path are legacy context and are only sent when the surface has
-    // them — the audiobook/book detail pages carry the id alone, and an
-    // empty `library=` would be rejected by the query extractor.
-    const params = new URLSearchParams({
-      folder: fixMatchDialog.dataset.folder || "0",
-      query
-    });
-    if (fixMatchDialog.dataset.itemId) params.set("item_id", fixMatchDialog.dataset.itemId);
-    if (fixMatchDialog.dataset.library) params.set("library", fixMatchDialog.dataset.library);
-    if (fixMatchDialog.dataset.path) params.set("path", fixMatchDialog.dataset.path);
-    if (isBook && fixMatchProvider) params.set("provider", fixMatchProvider.value);
-    if (isBook && fixMatchAuthor?.value.trim()) params.set("author", fixMatchAuthor.value.trim());
-    const endpoint = isBook ? "/web/book-match/search" : "/web/tv-match/search";
-    const response = await fetch(`${endpoint}?${params}`, { cache: "no-store" });
-    const payload = await response.json().catch(() => ({}));
-    if (response.status === 404) {
-      throw new Error("The match search endpoint is unavailable (404).");
-    }
-    if (!response.ok) throw new Error(payload.error || `Match search failed (HTTP ${response.status}).`);
-    if (!payload.results.length) {
-      fixMatchStatus.textContent = payload.warning || "No matches found. Try another search.";
-      return;
-    }
-    fixMatchStatus.textContent = `${payload.warning ? payload.warning + " " : ""}${payload.results.length} results. Select the correct match.`;
-    payload.results.forEach(result => {
-      const item = document.createElement("div");
-      item.className = "fix-match-result";
-      const cover = document.createElement("img");
-      cover.className = "fix-match-cover";
-      cover.alt = "";
-      cover.loading = "lazy";
-      const content = document.createElement("div");
-      content.className = "fix-match-result-content";
-      const heading = document.createElement("h3");
-      const select = document.createElement("button");
-      select.type = "button";
-      select.textContent = "Use this match";
-      if (isBook) {
-        if (result.cover_url) cover.src = result.cover_url;
-        const year = result.published_year ? ` (${result.published_year})` : "";
-        heading.textContent = `${result.title}${year}`;
-        const overview = document.createElement("p");
-        const details = [];
-        if (result.authors?.length) details.push(result.authors.join(", "));
-        if (result.narrators?.length) details.push(`Narrated by ${result.narrators.join(", ")}`);
-        if (result.duration_minutes) details.push(`${Math.round(result.duration_minutes / 60)}h ${result.duration_minutes % 60}m`);
-        if (result.series?.length) details.push(`Series: ${result.series.join(", ")}`);
-        if (result.genres?.length) details.push(`Genres: ${result.genres.join(", ")}`);
-        if (result.tags?.length) details.push(`Tags: ${result.tags.join(", ")}`);
-        overview.textContent = details.join(" · ") || "No details available.";
-        select.dataset.matchBookId = result.provider_id;
-        select.dataset.matchProvider = result.provider || selectedProvider;
-        content.append(heading, overview, select);
-      } else {
-        if (result.poster_path) cover.src = `https://image.tmdb.org/t/p/w185${result.poster_path}`;
-        const year = result.first_air_date ? ` (${result.first_air_date.slice(0, 4)})` : "";
-        heading.textContent = `${result.title}${year}`;
-        const overview = document.createElement("p");
-        overview.textContent = result.overview || "No summary available.";
-        select.dataset.matchId = String(result.id);
-        content.append(heading, overview, select);
-      }
-      item.append(cover, content);
-      fixMatchResults.append(item);
-    });
-  } catch (error) {
-    if (error instanceof TypeError) {
-      window.__mplexShowConnectionLost("Lost connection to Harbinger.");
-      fixMatchStatus.textContent = "";
-    } else {
-      fixMatchStatus.textContent = error.message || "Match search failed.";
-    }
-  } finally {
-    matchSearchPending = false;
-    fixMatchSearchButton.disabled = false;
-  }
-};
-bindCardAction(fixMatchSearchButton, "click", searchTvMatches);
-bindCardAction(fixMatchQuery, "keydown", event => {
-  if (event.key === "Enter") {
-    event.preventDefault();
-    searchTvMatches();
-  }
-});
-bindCardAction(fixMatchResults, "click", async event => {
-  const isBook = fixMatchDialog.dataset.kind === "book";
-  const select = event.target.closest(isBook ? "[data-match-book-id]" : "[data-match-id]");
-  if (!select || select.disabled) return;
-  select.disabled = true;
-  fixMatchStatus.textContent = "Saving match and artwork…";
-  try {
-    const endpoint = isBook ? "/web/book-match/select" : "/web/tv-match/select";
-    const body = isBook
-      ? {
-          // The id is the primary address; library/path are legacy context
-          // and only sent when the surface has them (an empty dataset
-          // value would become a bogus `library: 0`).
-          library: fixMatchDialog.dataset.library
-            ? Number(fixMatchDialog.dataset.library)
-            : undefined,
-          folder: Number(fixMatchDialog.dataset.folder || 0),
-          item_id: fixMatchDialog.dataset.itemId || undefined,
-          path: fixMatchDialog.dataset.path || undefined,
-          provider: select.dataset.matchProvider || fixMatchProvider?.value || "audible",
-          keep_cover: Boolean(fixMatchKeepCover?.checked),
-          id: select.dataset.matchBookId
-        }
-      : {
-          library: Number(fixMatchDialog.dataset.library),
-          path: fixMatchDialog.dataset.path,
-          tmdb_id: Number(select.dataset.matchId)
-        };
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (response.status === 404) {
-      throw new Error("The match save endpoint is unavailable (404).");
-    }
-    if (!response.ok) throw new Error(payload.error || "Could not save this match.");
-    fixMatchDialog.close();
-    if (window.__mplexRefresh) window.__mplexRefresh();
-  } catch (error) {
-    select.disabled = false;
-    if (error instanceof TypeError) {
-      window.__mplexShowConnectionLost("Lost connection to Harbinger.");
-      fixMatchStatus.textContent = "";
-    } else {
-      fixMatchStatus.textContent = error.message || "Could not save this match.";
-    }
-  }
-});
-bindCardAction(document.querySelector(".fix-match-close"), "click", () => fixMatchDialog.close());
-bindCardAction(fixMatchDialog, "click", event => {
-  if (event.target === fixMatchDialog) fixMatchDialog.close();
-});
-const refreshPage = () => {
-  if (window.__mplexRefresh) window.__mplexRefresh();
-};
-const chooseBookCover = async (source, file) => {
-  const response = await fetch("/web/audiobook-cover/select", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      id: bookCoverDialog.dataset.itemId,
-      source,
-      file
-    })
-  });
-  if (!response.ok) throw new Error("Could not save that cover.");
-  bookCoverDialog.close();
-  refreshPage();
-};
-const addCoverChoices = (container, choices, source) => {
-  choices.forEach(choice => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "book-cover-choice";
-    const image = document.createElement("img");
-    image.alt = "";
-    image.loading = "lazy";
-    image.src = choice.url;
-    const label = document.createElement("span");
-    label.textContent = choice.label || choice.file || "Cover";
-    button.append(image, label);
-    const resolution = choice.resolution || (choice.width && choice.height ? `${choice.width} × ${choice.height}` : "");
-    if (resolution) {
-      const dimensions = document.createElement("span");
-      dimensions.className = "book-cover-resolution";
-      dimensions.textContent = resolution;
-      button.append(dimensions);
-    }
-    button.addEventListener("click", async () => {
-      button.disabled = true;
-      try {
-        await chooseBookCover(source, choice.file);
-      } catch (error) {
-        button.disabled = false;
-        bookCoverStatus.textContent = error.message || "Could not save that cover.";
-      }
-    });
-    container.append(button);
-  });
-};
-const openBookCoverDialog = async trigger => {
-  if (!bookCoverDialog) return;
-  const scope = trigger.closest(".media-card") || trigger.closest(".audiobook-detail") || trigger.closest(".overview-page");
-  // The cover flow addresses the item by its id, never by library index and
-  // filesystem path (@rules.harbinger.media_artwork_ids).
-  const itemId = scope?.dataset.itemId || scope?.dataset.mediaId || trigger.dataset.itemId || "";
-  if (!itemId) return;
-  bookCoverDialog.dataset.itemId = itemId;
-  const isBook = Boolean(
-    trigger.closest(".media-card-book")
-    || trigger.closest(".audiobook-detail")
-    || trigger.closest(".overview-page")
-    || scope?.dataset.watchScope === "audiobook"
-  );
-  bookCoverDialog.dataset.mode = isBook ? "book" : "video";
-  bookCoverDialog.__coverScope = scope;
-  setCoverSectionsVisible(isBook);
-  bookCoverStored.replaceChildren();
-  bookCoverEmbedded.replaceChildren();
-  bookCoverFolder.replaceChildren();
-  bookCoverUrl.value = "";
-  bookCoverStatus.textContent = "Loading cover choices…";
-  bookCoverDialog.showModal();
-  try {
-    const params = new URLSearchParams({ id: itemId });
-    const response = await fetch(`/web/audiobook-cover/options?${params}`, { cache: "no-store" });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || "Could not load cover choices.");
-    addCoverChoices(bookCoverStored, payload.stored || [], "stored");
-    if (payload.embedded) {
-      addCoverChoices(bookCoverEmbedded, [{ url: payload.embeddedUrl, label: "Embedded cover", resolution: payload.embeddedResolution }], "embedded");
-    }
-    addCoverChoices(bookCoverFolder, payload.folder || [], "folder");
-    const hasChoices = bookCoverStored.children.length
-      || bookCoverEmbedded.children.length
-      || bookCoverFolder.children.length;
-    bookCoverStatus.textContent = hasChoices
-      ? "Choose a cover source, load a URL, or upload an image."
-      : "No images found. Load a URL or upload an image.";
-  } catch (error) {
-    bookCoverStatus.textContent = error.message || "Could not load cover choices.";
-  }
-};
-const saveBookCoverUrl = async () => {
-  const url = bookCoverUrl.value.trim();
-  if (!url) {
-    bookCoverStatus.textContent = "Enter an image URL.";
-    return;
-  }
-  bookCoverUrlUse.disabled = true;
-  bookCoverStatus.textContent = "Downloading cover…";
-  try {
-    const response = await fetch("/web/audiobook-cover/url", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        id: bookCoverDialog.dataset.itemId,
-        url
-      })
-    });
-    if (!response.ok) throw new Error("Could not download that cover.");
-    finishCoverSave();
-  } catch (error) {
-    bookCoverStatus.textContent = error.message || "Could not download that cover.";
-  } finally {
-    bookCoverUrlUse.disabled = false;
-  }
-};
-const uploadBookCover = async file => {
-  if (!file) return;
-  bookCoverStatus.textContent = "Saving cover…";
-  try {
-    const response = await fetch(
-      `/web/audiobook-cover?id=${encodeURIComponent(bookCoverDialog.dataset.itemId)}`,
-      { method: "POST", headers: { "content-type": file.type || "application/octet-stream" }, body: await file.arrayBuffer() }
-    );
-    if (!response.ok) throw new Error("Could not save that cover.");
-    finishCoverSave();
-  } catch (error) {
-    bookCoverStatus.textContent = error.message || "Could not save that cover.";
-  }
-};
-bindCardAction(bookCoverUrlUse, "click", saveBookCoverUrl);
-bindCardAction(bookCoverUrl, "keydown", event => {
-  if (event.key === "Enter") {
-    event.preventDefault();
-    saveBookCoverUrl();
-  }
-});
-bindCardAction(bookCoverUpload, "click", () => bookCoverUploadInput?.click());
-bindCardAction(bookCoverUploadInput, "change", () => uploadBookCover(bookCoverUploadInput.files?.[0]));
-bindCardAction(document.querySelector(".book-cover-close"), "click", () => bookCoverDialog.close());
-bindCardAction(bookCoverDialog, "click", event => {
-  if (event.target === bookCoverDialog) bookCoverDialog.close();
-});
-
-bindCardAction(document, "click", async event => {
-  const menu = event.target.closest(".media-card-menu");
-  if (menu && event.target.closest("summary")) {
-    document.querySelectorAll(".media-card-menu[open]").forEach(openMenu => {
-      if (openMenu !== menu) openMenu.removeAttribute("open");
-    });
-  } else if (!menu) {
-    document.querySelectorAll(".media-card-menu[open]").forEach(openMenu => openMenu.removeAttribute("open"));
-  }
-  const button = event.target.closest("[data-watch-action]");
-  const setCoverButton = event.target.closest("[data-set-cover]");
-  const bookMatchButton = event.target.closest("[data-book-match]");
-  const ebookMatchButton = event.target.closest("[data-ebook-match]");
-  const fixMatchButton = event.target.closest("[data-fix-match]");
-  const refreshMetadataButton = event.target.closest("[data-refresh-metadata]");
-  if (setCoverButton) {
-    event.preventDefault();
-    document.querySelectorAll(".media-card-menu[open]").forEach(openMenu => openMenu.removeAttribute("open"));
-    openBookCoverDialog(setCoverButton);
-    return;
-  }
-  if (refreshMetadataButton) {
-    event.preventDefault();
-    const originalLabel = refreshMetadataButton.textContent;
-    refreshMetadataButton.disabled = true;
-    refreshMetadataButton.textContent = "Refreshing…";
-    try {
-      const response = await fetch(
-        `/settings/libraries/${refreshMetadataButton.dataset.library}/scan?path=${encodeURIComponent(refreshMetadataButton.dataset.path)}&refresh=true`,
-        { method: "POST", redirect: "follow" }
-      );
-      const resultUrl = new URL(response.url);
-      const error = resultUrl.searchParams.get("error");
-      if (!response.ok || error) throw new Error(error || "Could not refresh metadata.");
-      if (window.__mplexRefresh) window.__mplexRefresh();
-    } catch (error) {
-      refreshMetadataButton.disabled = false;
-      refreshMetadataButton.textContent = originalLabel;
-      let status = refreshMetadataButton.closest(".media-card-menu-items")?.querySelector(".media-card-menu-status");
-      if (!status) {
-        status = document.createElement("span");
-        status.className = "media-card-menu-status";
-        status.setAttribute("role", "status");
-        status.style.cssText = "padding:.45rem .65rem;color:#fca5a5;font-size:.72rem";
-        refreshMetadataButton.closest(".media-card-menu-items")?.append(status);
-      }
-      status.textContent = error.message || "Could not refresh metadata. Try again.";
-    }
-    return;
-  }
-
-  if (bookMatchButton || ebookMatchButton || fixMatchButton) {
-    event.preventDefault();
-    const fixMatchHeading = document.querySelector("#tv-fix-match-heading");
-    const fixMatchDescription = document.querySelector("#tv-fix-match-show");
-    if (!fixMatchDialog || !fixMatchQuery || !fixMatchSearchButton || !fixMatchStatus || !fixMatchResults || !fixMatchHeading || !fixMatchDescription) {
-      return;
-    }
-    document.querySelectorAll(".media-card-menu[open]").forEach(openMenu => openMenu.removeAttribute("open"));
-    const trigger = bookMatchButton || ebookMatchButton || fixMatchButton;
-    if (!trigger) return;
-    const card = trigger.closest(".media-card");
-    const detail = trigger.closest(".audiobook-detail, .overview-page");
-    const scope = card || detail;
-    // The audiobook detail page's h1 is an "Author - Title" page heading;
-    // the article's data-title is the clean title the match search wants.
-    const title = card?.querySelector(".media-card-title")?.textContent.trim()
-      || detail?.dataset.title?.trim()
-      || document.querySelector("main h1")?.textContent.trim()
-      || "Media item";
-    const isAudiobook = Boolean(bookMatchButton);
-    const isEbook = Boolean(ebookMatchButton);
-    const isBook = isAudiobook || isEbook;
-    fixMatchDialog.dataset.kind = isBook ? "book" : "tv";
-    if (fixMatchProvider) {
-      fixMatchProvider.hidden = !isBook;
-      fixMatchProvider.value = isEbook ? "google" : "audible";
-    }
-    if (fixMatchAuthor) {
-      fixMatchAuthor.hidden = !isBook;
-      const cardAuthor = card?.querySelector(".media-card-subtitle")?.textContent.trim() || "";
-      const detailAuthor = detail?.dataset.author?.trim() || "";
-      const overviewAuthor = detail?.querySelector(".overview-author")?.textContent.trim().replace(/^by\s+/i, "") || "";
-      const detectedAuthor = cardAuthor && cardAuthor.toLowerCase() !== "unknown"
-        ? cardAuthor
-        : (detailAuthor || overviewAuthor);
-      fixMatchAuthor.value = isBook ? detectedAuthor : "";
-    }
-    if (fixMatchKeepCoverWrap) fixMatchKeepCoverWrap.hidden = !isBook;
-    fixMatchHeading.textContent = isEbook ? "Match Book" : isAudiobook ? "Match Audiobook" : "Fix Match";
-    fixMatchQuery.setAttribute("aria-label", isEbook ? "Search books" : isAudiobook ? "Search Audible audiobooks" : "Search movies and TV shows");
-    fixMatchDialog.dataset.library = scope?.dataset.library || trigger.dataset.library || "";
-    fixMatchDialog.dataset.folder = scope?.dataset.folder || "0";
-    fixMatchDialog.dataset.itemId = card?.dataset.itemId || detail?.dataset.itemId || trigger.dataset.itemId || "";
-    fixMatchDialog.dataset.path = isBook
-      ? (card?.dataset.mediaPath || detail?.dataset.path || trigger.dataset.path || "")
-      : (trigger.dataset.path || detail?.dataset.path || card?.dataset.mediaPath || "");
-    fixMatchDescription.textContent = isEbook
-      ? `Search Google Books for ${title}.`
-      : isAudiobook
-        ? `Search Audible for ${title}.`
-        : `Search for the correct match for ${title}.`;
-    fixMatchQuery.value = title;
-    fixMatchStatus.textContent = "";
-    fixMatchResults.replaceChildren();
-    fixMatchDialog.showModal();
-    fixMatchStatus.textContent = "Review the title, then click Search to look for a match.";
-    return;
-  }
-  if (!button || button.disabled) return;
-  event.preventDefault();
-  button.disabled = true;
-  const card = button.closest(".media-card");
-  const { watchAction: action } = button.dataset;
-  const itemId = button.dataset.itemId || card?.dataset.itemId;
-  const watchScope = button.dataset.watchScope || card?.dataset.watchScope;
-  const watchKey = button.dataset.watchKey || card?.dataset.watchKey;
-  const showFailure = () => {
-    let status = button.closest(".media-card-menu")?.querySelector(".media-card-menu-status");
-    if (!status) {
-      status = document.createElement("span");
-      status.className = "media-card-menu-status";
-      status.setAttribute("role", "status");
-      status.style.cssText = "padding:.45rem .65rem;color:#fca5a5;font-size:.72rem";
-      button.closest(".media-card-menu-items")?.append(status);
-    }
-    status.textContent = "Could not update watch status. Try again.";
-  };
-  try {
-    const response = await fetch("/web/watch-action", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action, id: itemId, scope: watchScope })
-    });
-    if (!response.ok) {
-      button.disabled = false;
-      showFailure();
-      return;
-    }
-    button.closest(".media-card-menu")?.querySelector(".media-card-menu-status")?.remove();
-    button.closest("details")?.removeAttribute("open");
-    const matchesItem = item => watchScope === "show"
-      ? item.dataset.watchKey === watchKey
-      : item.dataset.itemId === itemId;
-    const isBookScope = watchScope === "audiobook" || watchScope === "book" || watchScope === "ebook";
-    if (action === "unwatched" || action === "watched") {
-      const percentValue = action === "watched" ? "100" : "0";
-      document.querySelectorAll(".media-card").forEach(item => {
-        if (!matchesItem(item)) return;
-        const progress = item.querySelector('[role="progressbar"]');
-        const fill = progress?.querySelector("span");
-        const percent = item.querySelector(".media-card-percent");
-        progress?.setAttribute("aria-valuenow", percentValue);
-        if (fill) fill.style.width = `${percentValue}%`;
-        if (percent) percent.textContent = `${percentValue}%`;
-        const badge = item.querySelector(".media-card-unwatched");
-        if (item.classList.contains("media-card-book")) {
-          if (action === "watched") {
-            if (badge) {
-              badge.textContent = "✓";
-              badge.setAttribute("aria-label", "Read");
-            } else {
-              const created = document.createElement("span");
-              created.className = "media-card-unwatched";
-              created.setAttribute("aria-label", "Read");
-              created.style.cssText = "position:absolute;right:0;top:0;z-index:2;min-width:1.5rem;padding:.2rem .4rem;border-radius:0 0 0 .35rem;color:#fff;background:rgba(17,24,39,.8);font-size:.85rem;font-weight:700;line-height:1;text-align:center";
-              created.textContent = "✓";
-              item.querySelector(".media-card-artwork")?.append(created);
-            }
-          } else {
-            badge?.remove();
-          }
-        }
-        // A finished item leaves every continue shelf; an unread book (or
-        // audiobook) leaves Continue Reading/Listening just the same.
-        if (item.closest(".shelf") && (action === "watched" || isBookScope)) item.remove();
-      });
-    } else if (action === "remove_from_continue") {
-      document.querySelectorAll(".shelf .media-card").forEach(item => {
-        if (matchesItem(item)) item.remove();
-      });
-    }
-    const shelfEmptyMessages = {
-      "home-continue-section": "Nothing to resume yet. Start watching something and it will appear here.",
-      "home-listening-section": "Nothing to resume yet. Start listening to an audiobook and it will appear here.",
-      "home-reading-section": "Nothing to resume yet. Start a book and it will appear here."
-    };
-    document.querySelectorAll(".section.shelf").forEach(section => {
-      const track = section.querySelector(".shelf-track");
-      if (!track || track.querySelector(".media-card")) return;
-      const message = shelfEmptyMessages[section.id];
-      if (!message || section.querySelector(".empty-state")) return;
-      const empty = document.createElement("p");
-      empty.className = "note empty-state";
-      empty.textContent = message;
-      section.append(empty);
-    });
-    if (action === "watched" && window.__mplexRefresh) window.__mplexRefresh();
-  } catch (_) {
-    button.disabled = false;
-    showFailure();
-  }
-});
-window.__mplexCardActionsCleanup = () => cardActionListeners.splice(0).forEach(remove => remove());
-const mediaInfoDialog = document.getElementById("media-info-dialog");
-const mediaInfoContent = document.getElementById("media-info-content");
-const addMediaInfoRow = (parent, key, item) => {
-  if (item && typeof item === "object" && !Array.isArray(item) && typeof item.Path === "string") {
-    const row = document.createElement("div");
-    row.className = "info-row";
-    const label = document.createElement("span");
-    label.className = "info-key";
-    label.textContent = (key || "Path").replaceAll("_", " ");
-    const value = document.createElement("span");
-    value.className = "info-value";
-    const full = String(item.Path ?? "");
-    const relative = typeof item.Relative === "string" ? item.Relative : "";
-    const offset = relative && full.endsWith(relative) ? full.length - relative.length : -1;
-    if (offset >= 0) {
-      value.append(document.createTextNode(full.slice(0, offset)));
-      const highlighted = document.createElement("span");
-      highlighted.className = "info-path-relative";
-      highlighted.textContent = full.slice(offset);
-      value.append(highlighted);
-    } else {
-      value.textContent = full;
-    }
-    row.append(label, value);
-    parent.append(row);
-    Object.entries(item).forEach(([childKey, childValue]) => {
-      if (childKey !== "Path" && childKey !== "Relative") addMediaInfoRow(parent, key ? `${key} / ${childKey}` : childKey, childValue);
-    });
-    return;
-  }
-  if (item && typeof item === "object") {
-    if (Array.isArray(item)) item.forEach((entry, index) => addMediaInfoRow(parent, `${key} ${index + 1}`, entry));
-    else Object.entries(item).forEach(([childKey, childValue]) => addMediaInfoRow(parent, key ? `${key} / ${childKey}` : childKey, childValue));
-    return;
-  }
-  const row = document.createElement("div");
-  row.className = "info-row";
-  const label = document.createElement("span");
-  label.className = "info-key";
-  label.textContent = key.replaceAll("_", " ");
-  const value = document.createElement("span");
-  value.className = "info-value";
-  value.textContent = String(item ?? "");
-  row.append(label, value);
-  parent.append(row);
-};
-function formatMarkerTime(value) {
-  const seconds = Math.max(0, Math.round(Number(value) / 1000));
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-}
-function renderMediaInfoChapters(parent, chapters) {
-  const details = document.createElement("details");
-  details.className = "info-chapters";
-  details.id = "media-info-chapters";
-  const summary = document.createElement("summary");
-  summary.id = "media-info-chapters-summary";
-  summary.textContent = `Chapters (${chapters.length})`;
-  details.append(summary);
-  chapters.forEach((chapter, index) => {
-    const row = document.createElement("div");
-    row.className = "info-row";
-    row.id = `media-info-chapter-${index}`;
-    const label = document.createElement("span");
-    label.className = "info-key";
-    label.textContent = chapter.Start || "";
-    const content = document.createElement("span");
-    content.className = "info-value";
-    content.textContent = chapter.Title || `Chapter ${index + 1}`;
-    row.append(label, content);
-    details.append(row);
-  });
-  parent.append(details);
-}
-function renderMarkerInfo(parent, button) {
-  let markers = [];
-  try { markers = JSON.parse(button.dataset.skipMarkers || "[]"); } catch (_) { markers = []; }
-  if (!Array.isArray(markers) || markers.length === 0) {
-    addMediaInfoRow(parent, "Markers", "None detected");
-    return;
-  }
-  markers.forEach(marker => {
-    const kind = marker && (marker.type === "credits" || marker.type === "credit") ? "Credits" : "Introduction";
-    const source = marker?.source === "introdb"
-      ? "Downloaded from TheIntroDB"
-      : marker?.source === "user"
-        ? "Manual"
-        : marker?.source === "detected"
-          ? "Generated locally"
-          : "";
-    const timing = `${formatMarkerTime(marker.startTimeOffset)}–${formatMarkerTime(marker.endTimeOffset)}`;
-    addMediaInfoRow(parent, kind, source ? `${timing} · ${source}` : timing);
-  });
-}
-// One renderer for every media information payload: nested objects flatten
-// into rows, a `Chapters` array becomes a collapsible section, and video
-// watch pages add their skip markers (data-skip-markers) below.
-function renderMediaInfoValue(parent, value) {
-  if (value && typeof value === "object" && Array.isArray(value.Chapters)) {
-    const { Chapters, ...rest } = value;
-    addMediaInfoRow(parent, "", rest);
-    renderMediaInfoChapters(parent, Chapters);
-  } else {
-    addMediaInfoRow(parent, "", value);
-  }
-}
-const openMediaInfo = async button => {
-  if (!mediaInfoDialog || !mediaInfoContent) return;
-  mediaInfoContent.replaceChildren();
-  const loading = document.createElement("div");
-  loading.className = "info-row";
-  loading.innerHTML = '<span class="info-key">File information</span><span class="info-value">Loading…</span>';
-  mediaInfoContent.append(loading);
-  mediaInfoDialog.showModal();
-  // Watch and photo pages carry the exact /web/info URL (data-info-url);
-  // card buttons address the item by its 7-char id.
-  const itemId = button.dataset.itemId || button.closest(".media-card")?.dataset.itemId;
-  const url = button.dataset.infoUrl || (itemId ? `/web/info?id=${encodeURIComponent(itemId)}` : "");
-  if (!url) {
-    loading.querySelector(".info-value").textContent = "This item has no id yet.";
-    return;
-  }
-  let response;
-  try {
-    response = await fetch(url, { cache: "no-store" });
-  } catch (_) {
-    loading.querySelector(".info-value").textContent = "Media analysis could not be loaded.";
-    return;
-  }
-  if (!response.ok) {
-    loading.querySelector(".info-value").textContent = "No cached technical analysis found. Run Scan or Force refresh in Settings.";
-    return;
-  }
-  try {
-    const value = await response.json();
-    mediaInfoContent.replaceChildren();
-    renderMediaInfoValue(mediaInfoContent, value);
-    if (button.hasAttribute("data-skip-markers")) renderMarkerInfo(mediaInfoContent, button);
-  } catch (_) {
-    mediaInfoContent.replaceChildren();
-    const row = document.createElement("div");
-    row.className = "info-row";
-    row.innerHTML = '<span class="info-key">File information</span><span class="info-value">Media analysis could not be loaded.</span>';
-    mediaInfoContent.append(row);
-  }
-};
-bindCardAction(document, "click", event => {
-  const button = event.target.closest?.("[data-media-info]");
-  if (!button) return;
-  event.preventDefault();
-  openMediaInfo(button);
-});
-</script>"##
-}
-
-pub(crate) fn spa_navigation_script() -> &'static str {
-    r#"<style>body { background: radial-gradient(ellipse at 75% -20%, #1b3151 0, transparent 44rem), #0b1020; }</style><script>
-if (!window.__mplexSpaBound) {
-window.__mplexSpaBound = true;
-history.scrollRestoration = "manual";
-let navigationSequence = 0;
-function saveHistoryState(includeContent) {
-  const state = Object.assign({}, history.state || {});
-  state.scrollY = window.scrollY;
-  if (includeContent) {
-    const content = document.querySelector(".library, .books-grid");
-    state.contentSelector = content ? (content.classList.contains("books-grid") ? ".books-grid" : ".library") : null;
-    state.contentHtml = content ? content.innerHTML : null;
-  }
-  try { history.replaceState(state, "", location.href); } catch (_) {}
-}
-let scrollSaveTimer = 0;
-window.addEventListener("scroll", () => {
-  window.clearTimeout(scrollSaveTimer);
-  scrollSaveTimer = window.setTimeout(() => saveHistoryState(false), 150);
-}, { passive: true });
-async function navigateMplex(url, addHistory, restoreScroll) {
-  if (addHistory) saveHistoryState(true);
-  window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
-  const sequence = ++navigationSequence;
-  const response = await fetch(url, { headers: { "X-Mplex-Web-Navigation": "1" }, cache: "no-store" });
-  if (!response.ok) {
-    if (response.status === 404) {
-      const main = document.querySelector("main");
-      if (main) {
-        main.innerHTML = `<section class="library" id="mplex-not-found"><h1 id="mplex-not-found-title">Not found</h1><p class="note" id="mplex-not-found-message">That media is no longer available. It may have been moved or deleted.</p><p><a class="ctrl-btn" id="mplex-not-found-home" data-spa-link href="/">Back to home</a></p></section>`;
-      }
-      if (addHistory) history.pushState({ scrollY: 0 }, "", url);
-      return;
-    }
-    window.location.assign(url);
-    return;
-  }
-  const parsed = new DOMParser().parseFromString(await response.text(), "text/html");
-  if (sequence !== navigationSequence) return;
-  const scripts = [...parsed.body.querySelectorAll("script")].map(script => script.textContent || "");
-  parsed.body.querySelectorAll("script").forEach(script => script.remove());
-  document.title = parsed.title;
-  document.head.innerHTML = parsed.head.innerHTML;
-  document.body.innerHTML = parsed.body.innerHTML;
-  window.__mplexShellInit?.();
-  if (addHistory) history.pushState({ scrollY: 0 }, "", url);
-  const targetState = history.state || {};
-  if (restoreScroll && targetState.contentHtml && targetState.contentSelector) {
-    const content = document.querySelector(targetState.contentSelector);
-    if (content) content.innerHTML = targetState.contentHtml;
-  }
-  scripts.forEach(source => {
-    const script = document.createElement("script");
-    script.textContent = `(() => { ${source}\n })()`;
-    document.body.append(script);
-  });
-  const scrollTop = restoreScroll ? (Number(targetState.scrollY) || 0) : 0;
-  requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, scrollTop)));
-}
-window.__mplexRefresh = () => { saveHistoryState(true); return navigateMplex(location.pathname + location.search + location.hash, false, true); };
-window.__mplexNavigate = url => navigateMplex(url, true, false);
-document.addEventListener("click", event => {
-  const link = event.target.closest("a[data-spa-link]");
-  if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-  const url = new URL(link.href);
-  if (url.origin !== location.origin || url.pathname !== "/") return;
-  event.preventDefault();
-  navigateMplex(url.pathname + url.search + url.hash, true, false).catch(() => window.location.assign(url.href));
-});
-window.addEventListener("popstate", () => navigateMplex(location.pathname + location.search + location.hash, false, true));
-}
-</script>"#
 }
 
 pub(crate) fn average_media_progress(
@@ -12446,106 +7022,6 @@ pub(crate) fn identity_year(
         .or_else(|| title_year(title))
 }
 
-pub(crate) fn folder_card_with_badge(
-    name: &str,
-    relative: &std::path::Path,
-    library: Option<usize>,
-    folder: Option<usize>,
-    preview_id: Option<&str>,
-    cover_id: Option<&str>,
-    banner_id: Option<&str>,
-    progress: Option<f64>,
-    badge: Option<&str>,
-    subtitle: Option<&str>,
-) -> String {
-    let location_query = format!(
-        "{}{}",
-        library
-            .map(|index| format!("library={index}&"))
-            .unwrap_or_default(),
-        folder
-            .map(|index| format!("folder={index}&"))
-            .unwrap_or_default()
-    );
-    let preview_markup = if cover_id.is_some() {
-        None
-    } else {
-        preview_id
-    }
-    .map(|id| {
-        // The preview still comes from the server-side cover URL — the
-        // fetched poster or the generated frame grab behind it — addressed
-        // by the preview's media id (@rules.harbinger.media_artwork_ids).
-        // The video element never seeks to fabricate its own poster.
-        format!(
-            r#"<video class="folder-preview-video" muted playsinline preload="auto" src="{}" poster="{}" aria-label="Preview of {}"></video>"#,
-            html(&web_stream_url(id)),
-            html(&group_artwork_url(id, "cover")),
-            html(name)
-        )
-    })
-    .unwrap_or_default();
-    // Folder artwork is addressed by a stable media id in the folder
-    // (@rules.harbinger.media_artwork_ids).
-    let artwork_markup = cover_id
-        .map(|id| {
-            format!(
-                r#"<img class="folder-cover" src="{}" alt="Cover for {}">"#,
-                group_artwork_url(id, "cover"),
-                html(name)
-            )
-        })
-        .unwrap_or_default();
-    let fallback_icon = if cover_id.is_some() || preview_id.is_some() {
-        String::new()
-    } else {
-        r#"<span class="folder-preview-icon" aria-hidden="true">📁</span>"#.to_owned()
-    };
-    let banner_style = banner_id
-        .map(|id| {
-            format!(
-                r#" style="background-image: linear-gradient(90deg, rgba(17,24,39,.45), rgba(17,24,39,.8)), url('{}')""#,
-                group_artwork_url(id, "banner")
-            )
-        })
-        .unwrap_or_default();
-    let progress_markup = progress.map(media_progress_markup).unwrap_or_default();
-    let badge_markup = badge
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            format!(
-                r#"<span style="position:absolute;top:.55rem;right:.55rem;z-index:2;min-width:1.7rem;padding:.25rem .45rem;border-radius:.35rem;color:#fff;background:rgba(17,24,39,.9);font-weight:700;text-align:center">{}</span>"#,
-                html(value)
-            )
-        })
-        .unwrap_or_default();
-    let subtitle_markup = subtitle
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            format!(
-                r#"<p style="margin:.25rem 0 0;color:#9ca3af;font-size:.8rem">{}</p>"#,
-                html(value)
-            )
-        })
-        .unwrap_or_default();
-    format!(
-        r#"<a class="folder-card" data-spa-link style="display:block;overflow:hidden;padding:0;color:inherit;text-decoration:none;border:1px solid #374151;border-radius:.75rem;background:#1f2937" href="/?{}path={}">
-  <div class="folder-preview" style="position:relative;display:grid;place-items:center;overflow:hidden;aspect-ratio:2/3;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827)"{}>{}{}{}{}</div>
-  <div class="folder-info" style="padding:.9rem 1rem 1rem"><h2 style="font-size:1rem;line-height:1.25;margin:0;overflow-wrap:anywhere">{}</h2>{}{}</div>
-</a>"#,
-        location_query,
-        url_encode(&relative.to_string_lossy()),
-        banner_style,
-        preview_markup,
-        badge_markup,
-        fallback_icon,
-        artwork_markup,
-        html(name),
-        subtitle_markup,
-        progress_markup,
-    )
-}
-
 fn audiobook_saved_progress(state: &AppState, item_id: &str) -> (i64, Option<i64>, bool) {
     state
         .db
@@ -12613,83 +7089,6 @@ fn audiobook_series_sequence(
                 .contains(&crate::harbinger::library_sort::series_base(series).to_lowercase())
         })
         .find_map(|value| crate::harbinger::library_sort::series_index(value))
-}
-
-fn audiobook_media_card(
-    item: &crate::audiobookshelf::catalog::Item,
-    relative: &std::path::Path,
-    library: usize,
-    saved_progress: (i64, Option<i64>, bool),
-    related: &str,
-) -> String {
-    // The navigation id addresses the page (the same id that names the
-    // stored object directory); the stable id addresses the cover
-    // (@rules.harbinger.media_artwork_ids).
-    let href = format!(
-        "/?id={}",
-        url_encode(&crate::media_store::short_id(&item.id))
-    );
-    let mut details_parts = Vec::new();
-    if !item.metadata.series.is_empty() {
-        details_parts.push(
-            item.metadata
-                .series
-                .iter()
-                .map(|series| crate::harbinger::library_sort::series_label(series))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-    }
-    if !item.metadata.narrators.is_empty() {
-        details_parts.push(format!(
-            "Narrated by {}",
-            item.metadata.narrators.join(", ")
-        ));
-    }
-    let details = details_parts.join(" · ");
-    let item_mid = crate::media_store::short_id(&item.id);
-    let cover_url = Some(item_artwork_url_with_version(
-        &item.id,
-        "cover",
-        item.cover_version,
-    ));
-    let (position, duration, watched) = saved_progress;
-    let progress = if watched {
-        1.0
-    } else {
-        match duration {
-            Some(duration) if duration > 0 => (position as f64 / duration as f64).clamp(0.0, 1.0),
-            _ => 0.0,
-        }
-    };
-    media_card_with_options(
-        None,
-        &href,
-        &item.title,
-        Some(&item.author),
-        (!details.is_empty()).then_some(details.as_str()),
-        progress,
-        watched.then_some(0),
-        relative,
-        library,
-        // Audiobook covers are not produced by the flagged artwork jobs
-        // (metadata/images/covers), so this surface never shows the
-        // refreshing placeholder.
-        false,
-        false,
-        false,
-        "audiobook",
-        false,
-        cover_url.as_deref(),
-        Some(&item.id),
-        false,
-        // The card addresses its item by MID so the cover flow and every
-        // player request never fall back to the internal audiobook id
-        // (@rules.harbinger.media_id_format).
-        Some(&item_mid),
-        related,
-        false,
-    )
 }
 
 /// Sanitize a provider-supplied description so it can be rendered as HTML in
@@ -13080,48 +7479,20 @@ pub(crate) async fn web_index_redirect(
     Redirect::temporary(&format!("http://{host}:{WEB_UI_PORT}/")).into_response()
 }
 
-async fn timed_web_client(
-    state: AppState,
-    query: WebPath,
-    request_path: String,
-    headers: HeaderMap,
-) -> Response {
-    let started = Instant::now();
-    let response = web_client(State(state), Query(query), headers).await;
-    let elapsed_ms = started.elapsed().as_millis();
-    if elapsed_ms > 250 {
-        info!(tag = "hb", path = %request_path, elapsed_ms, "web client request completed");
-    }
-    response
-}
-
 pub(crate) async fn root_handler(
     State(s): State<AppState>,
     headers: HeaderMap,
     uri: Uri,
-    Query(query): Query<WebPath>,
+    Query(_query): Query<WebPath>,
     surface: Option<axum::Extension<ListenerSurface>>,
 ) -> Response {
     if matches!(surface, Some(axum::Extension(ListenerSurface::Plex))) {
         return plex_root(&s).await;
     }
-    // An empty path param is not a media selection: the client router treats
-    // it as the (client-rendered) top-level grid, so serve the shell for it.
-    let has_media_selection = query.library.is_some()
-        || query.id.is_some()
-        || query.path.as_deref().is_some_and(|path| !path.is_empty())
-        || query.play.is_some()
-        || query.episode.is_some();
-    if matches!(surface, Some(axum::Extension(ListenerSurface::Web))) {
-        if spa_shell_available(&headers) {
-            return spa_shell_response();
-        }
-        return if has_media_selection {
-            timed_web_client(s, query, uri.to_string(), headers).await
-        } else {
-            home_client(State(s), query.search).await
-        };
-    }
+    // Every web UI URL serves the one static shell; the client router reads
+    // the URL and renders the view from /api/web/* JSON. On the shared
+    // listener a Plex client (or a request carrying Plex's identity query
+    // parameters) still gets the Plex XML root.
     let is_plex_client = headers.contains_key("X-Plex-Product")
         || headers.contains_key("X-Plex-Client-Identifier")
         || headers.contains_key("X-Plex-Token");
@@ -13130,10 +7501,8 @@ pub(crate) async fn root_handler(
         || plex_query_value(&uri, "X-Plex-Token").is_some();
     if is_plex_client || is_plex_query {
         plex_root(&s).await
-    } else if has_media_selection {
-        timed_web_client(s, query, uri.to_string(), headers).await
     } else {
-        home_client(State(s), query.search).await
+        spa_shell_response()
     }
 }
 
@@ -13237,6 +7606,11 @@ pub(crate) async fn web_auth_gate(
         || plex_query_value(request.uri(), "X-Plex-Product").is_some()
         || plex_query_value(request.uri(), "X-Plex-Client-Identifier").is_some()
         || plex_query_value(request.uri(), "X-Plex-Token").is_some();
+    // The auth document's own stylesheet and script load before a session
+    // exists (@rules.harbinger.spa: the auth page is a standalone document).
+    if matches!(path, "/web/auth.js" | "/web/auth.css") {
+        return next.run(request).await;
+    }
     let web_page = path == "/"
         || path == "/web"
         || path.starts_with("/web/")
@@ -13277,36 +7651,22 @@ pub(crate) async fn web_auth_gate(
     next.run(request).await
 }
 
-pub(crate) async fn auth_page(State(state): State<AppState>) -> Response {
-    let setup = !users_exist(&state);
-    let (title, description, button) = if setup {
-        (
-            "Create administrator login",
-            "Set a password for the Harbinger web interface.",
-            "Create login",
-        )
-    } else {
-        (
-            "Sign in",
-            "Sign in to manage your Harbinger server.",
-            "Sign in",
-        )
-    };
-    let action = if setup { "/auth/setup" } else { "/auth/login" };
-    let confirm = if setup {
-        r#"<label>Confirm password<input name="confirm_password" type="password" autocomplete="new-password" required></label>"#
-    } else {
-        ""
-    };
-    let body = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.ico" sizes="any"><title>{title} · harbinger</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b1020;color:#f9fafb;font:16px system-ui}}main{{box-sizing:border-box;width:min(92vw,410px);padding:2rem;border:1px solid #374151;border-radius:1rem;background:#111827}}h1{{margin-top:0}}p{{color:#9ca3af}}form,label{{display:grid;gap:.7rem}}form{{gap:1rem}}input,button{{box-sizing:border-box;width:100%;padding:.8rem;border-radius:.5rem;font:inherit}}input{{border:1px solid #4b5563;background:#0b1020;color:white}}button{{border:0;background:#2563eb;color:white;font-weight:700;cursor:pointer}}</style></head><main><h1>{title}</h1><p>{description}</p><form method="post" action="{action}"><label>Administrator password<input name="password" type="password" minlength="8" autocomplete="{autocomplete}" required></label>{confirm}<button>{button}</button></form></main></html>"#,
-        autocomplete = if setup {
-            "new-password"
-        } else {
-            "current-password"
-        }
-    );
-    Html(add_build_info_footer(body)).into_response()
+pub(crate) async fn auth_page() -> Response {
+    // The auth document is its own static asset (web/auth.html), not a
+    // Rust-built page: it must work before a session exists and never boots
+    // the app shell. The build-version badge stays the one dynamic piece.
+    let mut response = Html(add_build_info_footer(AUTH_HTML.to_owned())).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `GET /auth/state` — first-run state for the static auth page: `setup` is
+/// true while no administrator exists yet. Unauthenticated by design (the
+/// auth gate lets `/auth*` through).
+pub(crate) async fn auth_state(State(state): State<AppState>) -> Response {
+    Json(serde_json::json!({ "setup": !users_exist(&state) })).into_response()
 }
 
 pub(crate) async fn auth_setup(
@@ -13435,7 +7795,7 @@ fn photo_card_date(taken_at: i64) -> Option<String> {
 
 /// Card JSON for a media item (movie/TV/episode) — the client-side counterpart
 /// of `media_card_render`.
-fn media_card_json(
+pub(crate) fn media_card_json(
     state: &AppState,
     media: &Media,
     library: &ConfigLibrary,
@@ -13626,8 +7986,7 @@ fn media_card_json(
     })
 }
 
-/// Card JSON for a TV show (top-level TV grid) — mirrors the show card in
-/// `web_client`.
+/// Card JSON for a TV show (top-level TV grid) — the client show card.
 fn show_card_json(
     state: &AppState,
     show: &crate::harbinger::PlexTvShowGroup,
@@ -13820,6 +8179,7 @@ fn audiobook_card_json(
         "progress": progress,
         "watched": watched,
         "unwatched": watched.then_some(0usize),
+        "backgroundWork": crate::harbinger::library_artwork_work_active(state, library_index),
         "library": library_index,
         "folder": folder,
         "path": relative.to_string_lossy().into_owned(),
@@ -15421,6 +9781,516 @@ pub(crate) async fn api_web_show(
     .into_response()
 }
 
+/// `GET /api/web/watch?id=<mid>` — watch page / player data for
+/// web/views/watch.js: the shared card identity, the library breadcrumb trail,
+/// the detail strip (title, year, runtime, resolution, codec, rating, genres,
+/// audio/subtitle summaries, synopsis), the playback contract (stream URL,
+/// mime, poster artwork, audio/subtitle tracks with selections, bilingual
+/// state, skip modes and markers), the secondary rail (poster summary and up
+/// next / related items), the cross-reference links, and the action state.
+/// Only video items answer; every other `?id=` target 404s so the client
+/// router moves on to the reader/photo/audiobook endpoints.
+pub(crate) async fn api_web_watch(
+    State(s): State<AppState>,
+    Query(query): Query<WebPath>,
+) -> Response {
+    if query.view.is_some()
+        || query.play.is_some()
+        || query.episode.is_some()
+        || query.chapter.is_some()
+        || query.at.is_some()
+        || query.char_offset.is_some()
+        || query.last.is_some()
+        || query.season.is_some()
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(id) = query.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some((library_index, folder_index, root, media)) = media_for_item_id(&s, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(library) = s
+        .config
+        .lock()
+        .ok()
+        .and_then(|config| config.libraries.get(library_index).cloned())
+        .filter(|library| library.enabled)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if is_book_library(&library.kind) || is_audiobook_library(&library.kind) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some((_, mime)) = media_type(&media.path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !tokio::fs::metadata(&media.path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // Opening an item without stored metadata is the user's explicit signal
+    // to fetch it now: schedule the same gated scan an artwork miss schedules
+    // without blocking the view (@rules.harbinger.interactive_priority).
+    schedule_missing_metadata_scan(&s, library_index, &root, &media);
+
+    let media_index = media_snapshot(&s);
+    let section_metadata = plex_section_metadata(&s, library_index + 1);
+    let metadata = section_metadata.get(&media.id);
+    let watch_info = media_info_for(&s, &media).await;
+    let (
+        _,
+        audio_language_primary,
+        audio_language_secondary,
+        subtitle_language_primary,
+        subtitle_language_secondary,
+    ) = effective_plex_language_settings(&s);
+    let (bilingual_enabled, language_primary, language_secondary) =
+        configured_bilingual_languages(&s);
+    let (skip_intro_mode, skip_credits_mode) = s
+        .config
+        .lock()
+        .ok()
+        .map(|config| {
+            (
+                config.skip_intro_mode.as_str().to_owned(),
+                config.skip_credits_mode.as_str().to_owned(),
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                default_skip_mode().as_str().to_owned(),
+                default_skip_mode().as_str().to_owned(),
+            )
+        });
+    let subtitles = subtitle_tracks(&s, &media).await;
+    let audio_tracks = web_audio_tracks(&s, &media).await;
+    let stream_selection = s
+        .plex_stream_selections
+        .lock()
+        .ok()
+        .and_then(|selections| selections.get(&plex_part_id(&media)).copied());
+    let selected_audio_stream_id = stream_selection
+        .and_then(|selection| selection.audio_stream_id)
+        .unwrap_or_default();
+    let selected_subtitle_stream_id = selected_web_subtitle_stream_id(&s, &media, &subtitles);
+    let bilingual_stream_id = if bilingual_enabled {
+        plex_translated_subtitle_id(&media, &language_primary, &language_secondary)
+    } else {
+        0
+    };
+    let audio_summary = audio_track_summary(
+        &audio_tracks,
+        &audio_language_primary,
+        audio_language_secondary.as_deref(),
+    );
+    let subtitle_summary = subtitle_track_summary(
+        &subtitles,
+        &subtitle_language_primary,
+        &subtitle_language_secondary,
+    );
+    let detail = watch_detail(
+        &library.kind,
+        &root,
+        &media,
+        metadata,
+        watch_info.as_ref(),
+        &audio_summary,
+        &subtitle_summary,
+    );
+    let preferred_audio_stream_id =
+        [Some(audio_language_primary.as_str()), audio_language_secondary.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|language| {
+                audio_tracks
+                    .iter()
+                    .find(|track| track.language == language)
+                    .map(|track| track.stream_id)
+            });
+    let effective_audio_stream_id = if selected_audio_stream_id != 0 {
+        selected_audio_stream_id
+    } else {
+        preferred_audio_stream_id
+            .or_else(|| audio_tracks.first().map(|track| track.stream_id))
+            .unwrap_or_default()
+    };
+
+    let relative = media
+        .path
+        .strip_prefix(&root)
+        .unwrap_or(std::path::Path::new(""));
+    let episode_overview = if library.kind == "tv" {
+        tv_episode_overview(&s, &root, relative).await
+    } else {
+        None
+    };
+    let synopsis = if library.kind == "tv" {
+        episode_overview.or_else(|| {
+            metadata_text(
+                metadata.and_then(|metadata| metadata.get("mplex_episode_metadata")),
+                &["overview", "description", "summary"],
+            )
+        })
+    } else {
+        metadata_text(
+            metadata,
+            &["summary", "Summary", "overview", "description"],
+        )
+    }
+    .unwrap_or_else(|| "No synopsis available yet.".to_owned());
+
+    let watched = metadata
+        .and_then(|metadata| metadata.get("mplex_view_count"))
+        .and_then(serde_json::Value::as_i64)
+        .is_some_and(|count| count > 0);
+    let media_id = crate::media_store::short_id(&media.id);
+    let markers = watch_markers_value(&s, &media);
+    let artwork = item_cover_full_url(&media.id);
+    let stream_url = web_stream_url(&media.id);
+    let info_url = web_info_url(&media.id);
+    let rail = watch_rail_json(
+        &s,
+        &media_index,
+        &section_metadata,
+        &library,
+        &media,
+        &media_cover_url(&media.id),
+        &detail,
+    );
+    let related = if library.kind == "movie" {
+        let year = identity_year(&section_metadata, &media.id, &detail.title)
+            .or_else(|| title_year(&detail.title));
+        crate::harbinger::cross_reference::links_for(
+            &s,
+            &crate::harbinger::cross_reference::movie_identity(
+                library_index,
+                &relative.to_string_lossy(),
+                &detail.title,
+                year,
+            ),
+        )
+    } else {
+        Vec::new()
+    };
+    let breadcrumbs = watch_breadcrumbs_json(&s, library_index, &root, &media, &library.kind);
+    let subtitle_tracks_json: Vec<serde_json::Value> = subtitles
+        .iter()
+        .map(|track| {
+            serde_json::json!({
+                "label": track.label,
+                "url": track.url,
+                "streamId": track.stream_id,
+                "language": track.language.as_deref().unwrap_or("und"),
+                "bilingual": track.bilingual,
+                "pendingBilingual": track.pending_bilingual,
+                "generating": track.generating,
+            })
+        })
+        .collect();
+    let audio_tracks_json: Vec<serde_json::Value> = audio_tracks
+        .iter()
+        .map(|track| {
+            serde_json::json!({
+                "index": track.index,
+                "streamId": track.stream_id,
+                "label": track.label,
+                "language": track.language,
+            })
+        })
+        .collect();
+    let languages: Vec<serde_json::Value> = TRANSLATION_LANGUAGES
+        .iter()
+        .map(|(code, name)| serde_json::json!({ "code": code, "name": name }))
+        .collect();
+
+    Json(serde_json::json!({
+        "item": media_card_json(
+            &s,
+            &media,
+            &library,
+            metadata,
+            None,
+            &root,
+            library_index,
+            false,
+        ),
+        "library": { "id": library_index, "name": library.name, "kind": library.kind },
+        "folder": folder_index,
+        "breadcrumbs": breadcrumbs,
+        "watch": {
+            "kind": library.kind,
+            "mediaId": media_id,
+            "title": detail.title,
+            "year": detail.year,
+            "runtime": detail.runtime,
+            "resolution": detail.resolution,
+            "codec": detail.codec,
+            "genres": detail.genres,
+            "audio": detail.audio,
+            "subtitles": detail.subtitles,
+            "subtitlesFull": detail.subtitles_full,
+            "episode": detail.episode,
+            "rating": detail.rating,
+            "synopsis": synopsis,
+            "watched": watched,
+            "infoUrl": info_url,
+            "fixMatch": {
+                "itemId": media_id,
+                "library": library_index,
+                "folder": folder_index,
+                "path": relative.to_string_lossy(),
+            },
+            "markers": markers,
+        },
+        "player": {
+            "streamUrl": stream_url,
+            "mime": mime,
+            "artwork": artwork,
+            "title": detail.title,
+            "audioTracks": audio_tracks_json,
+            "selectedAudioStreamId": effective_audio_stream_id,
+            "subtitleTracks": subtitle_tracks_json,
+            "selectedSubtitleStreamId": selected_subtitle_stream_id,
+            "bilingualEnabled": bilingual_enabled,
+            "bilingualStreamId": bilingual_stream_id,
+            "languages": languages,
+            "languagePrimary": language_primary,
+            "languageSecondary": language_secondary,
+            "skipIntroMode": skip_intro_mode,
+            "skipCreditsMode": skip_credits_mode,
+            "markers": markers,
+        },
+        "rail": rail,
+        "related": crate::harbinger::cross_reference::links_json(&related),
+    }))
+    .into_response()
+}
+
+/// The marker list as JSON (the same shape the retired page embedded in
+/// `data-skip-markers`): id, type, start/end ms, final, and source.
+fn watch_markers_value(state: &AppState, media: &Media) -> serde_json::Value {
+    let markers = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| markers::markers_for_media(&db, &media.id).ok());
+    match markers {
+        Some(markers) => serde_json::Value::Array(
+            markers
+                .iter()
+                .map(|marker| {
+                    let mut value = serde_json::json!({
+                        "id": marker.id,
+                        "type": marker.kind.as_str(),
+                        "startTimeOffset": marker.start_ms,
+                        "endTimeOffset": marker.end_ms,
+                        "source": marker.source,
+                    });
+                    if marker.final_marker {
+                        value["final"] = serde_json::Value::Bool(true);
+                    }
+                    value
+                })
+                .collect(),
+        ),
+        None => serde_json::json!([]),
+    }
+}
+
+/// The TV watch page's breadcrumb trail: the show (show page) and its season
+/// (the show page's season tab). Movies carry no breadcrumb.
+fn watch_breadcrumbs_json(
+    state: &AppState,
+    library_index: usize,
+    root: &std::path::Path,
+    media: &Media,
+    library_kind: &str,
+) -> Vec<serde_json::Value> {
+    if library_kind != "tv" {
+        return Vec::new();
+    }
+    let show_directory = crate::harbinger::metadata_records::show_directory_for_media(root, &media.path);
+    let show_id = show_directory
+        .as_ref()
+        .and_then(|directory| directory.strip_prefix(root).ok())
+        .map(|relative| {
+            crate::harbinger::metadata_records::show_id_for(library_index + 1, relative)
+        });
+    let mut crumbs = Vec::new();
+    if let Some(show_id) = show_id {
+        crumbs.push(serde_json::json!({
+            "label": tv_show_title(&root.to_path_buf(), &media.path),
+            "href": format!("/?id={}&view=show", url_encode(&show_id)),
+        }));
+        if let Some(season) = tv_season_number(&root.to_path_buf(), &media.path)
+            .or_else(|| tv_episode_info(&root.to_path_buf(), &media.path).map(|episode| episode.season))
+        {
+            crumbs.push(serde_json::json!({
+                "label": format!("Season {season:02}"),
+                "href": format!("/?id={}&view=season&season={season}", url_encode(&show_id)),
+            }));
+        }
+    }
+    let _ = state;
+    crumbs
+}
+
+/// The secondary rail's data: poster summary plus up-next episodes (TV) or
+/// related movies in the same library (movies), capped at four — the exact
+/// selection the retired watch rail performed.
+fn watch_rail_json(
+    _state: &AppState,
+    media_index: &[Media],
+    section_metadata: &HashMap<String, serde_json::Value>,
+    library: &ConfigLibrary,
+    selected: &Media,
+    artwork: &str,
+    detail: &WatchDetail,
+) -> serde_json::Value {
+    let selected_root = library
+        .folders
+        .iter()
+        .find(|root| selected.path.starts_with(*root));
+    let selected_show = selected_root
+        .and_then(|root| selected.path.strip_prefix(root).ok())
+        .and_then(|relative| relative.components().next())
+        .and_then(|component| component.as_os_str().to_str())
+        .map(str::to_owned);
+    let mut items = Vec::new();
+    if library.kind == "tv" {
+        let current_end = selected_root
+            .zip(Some(selected))
+            .and_then(|(root, media)| tv_episode_info(root, &media.path))
+            .map(|episode| (episode.season, episode.episode_end.unwrap_or(episode.episode)));
+        let mut seen_episodes = std::collections::HashSet::new();
+        let mut candidates = Vec::new();
+        for media in media_index {
+            if !media_in_library(media, library) {
+                continue;
+            }
+            if media.id == selected.id {
+                continue;
+            }
+            let Some(root) = library
+                .folders
+                .iter()
+                .find(|root| media.path.starts_with(*root))
+            else {
+                continue;
+            };
+            if selected_root.is_some_and(|selected_root| selected_root != root) {
+                continue;
+            }
+            let Ok(relative) = media.path.strip_prefix(root) else {
+                continue;
+            };
+            let media_show = relative
+                .components()
+                .next()
+                .and_then(|component| component.as_os_str().to_str());
+            if let Some(show) = selected_show.as_deref() {
+                if media_show != Some(show) {
+                    continue;
+                }
+            }
+            let Some(info) = tv_episode_info(root, &media.path) else {
+                continue;
+            };
+            if !seen_episodes.insert((info.season, info.episode)) {
+                continue;
+            }
+            candidates.push((media, info));
+        }
+        candidates.sort_by_key(|(_, info)| (info.season, info.episode));
+        for (media, info) in candidates {
+            if let Some((season, episode)) = current_end {
+                if (info.season, info.episode) <= (season, episode) {
+                    continue;
+                }
+            }
+            let item_metadata = section_metadata.get(&media.id);
+            let title = tv_next_episode_title(media, item_metadata);
+            let sub = match info.episode_end.filter(|end| *end > info.episode) {
+                Some(end) => format!("S{:02}E{:02}-E{:02}", info.season, info.episode, end),
+                None => format!("S{:02}E{:02}", info.season, info.episode),
+            };
+            items.push(watch_rail_item(media, &title, &sub));
+            if items.len() == 4 {
+                break;
+            }
+        }
+    } else {
+        let selected_genres =
+            genres_from_metadata(section_metadata.get(&selected.id));
+        let mut candidates = Vec::new();
+        let mut seen_titles = std::collections::HashSet::new();
+        for media in media_index {
+            if !media_in_library(media, library) {
+                continue;
+            }
+            if media.id == selected.id {
+                continue;
+            }
+            let item_metadata = section_metadata.get(&media.id);
+            let title = metadata_text(item_metadata, &["title", "name"])
+                .unwrap_or_else(|| media.title.clone());
+            let score = genres_from_metadata(item_metadata)
+                .intersection(&selected_genres)
+                .count();
+            let year = metadata_year(item_metadata)
+                .or_else(|| title_year(&title))
+                .or_else(|| title_year(&media.title));
+            let title_key = format!("{}:{}", title.to_lowercase(), year.unwrap_or_default());
+            if !seen_titles.insert(title_key) {
+                continue;
+            }
+            candidates.push((score, title.to_lowercase(), media, title, year));
+        }
+        candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        for (_, _, media, title, year) in candidates {
+            let sub = year
+                .map(|year| year.to_string())
+                .unwrap_or_else(|| "Movie".to_owned());
+            items.push(watch_rail_item(media, &title, &sub));
+            if items.len() == 4 {
+                break;
+            }
+        }
+    }
+    let count = items.len();
+    let (heading, empty) = if library.kind == "tv" {
+        ("Up Next", "No later episodes in this show yet.")
+    } else {
+        ("Related Movies", "No other movies in this library yet.")
+    };
+    serde_json::json!({
+        "poster": {
+            "artwork": artwork,
+            "initial": detail.title.chars().next().unwrap_or('H').to_string(),
+        },
+        "heading": heading,
+        "empty": empty,
+        "count": count,
+        "items": items,
+    })
+}
+
+fn watch_rail_item(media: &Media, title: &str, sub: &str) -> serde_json::Value {
+    let media_id = crate::media_store::short_id(&media.id);
+    serde_json::json!({
+        "id": media_id,
+        "mediaId": media_id,
+        "title": title,
+        "sub": sub,
+        "href": format!("/?id={}", url_encode(&media_id)),
+        "cover": media_cover_url(&media.id),
+    })
+}
+
 /// Empty first page for a catalog-backed grid whose catalog is still warming
 /// in the background. Answering immediately, instead of awaiting the build,
 /// keeps library navigation responsive; the client shows a preparing note
@@ -15702,8 +10572,7 @@ pub(crate) async fn api_web_book(
 
 /// `GET /api/web/browse?path=...` — directory listing for the settings
 /// folder-browser modal. Returns the current path, its parent (if any), and the
-/// subdirectories to enter. Mirrors the read logic of `settings_browse` but
-/// returns JSON so the modal can navigate client-side.
+/// subdirectories to enter; the client modal navigates with the JSON listing.
 pub(crate) async fn api_web_browse(Query(query): Query<BrowseQuery>) -> Response {
     let (directory, folders) = match browse_listing(query.path.as_deref()).await {
         Ok(listing) => listing,

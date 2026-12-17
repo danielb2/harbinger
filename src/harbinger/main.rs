@@ -19,19 +19,16 @@ pub(crate) mod update;
 
 pub(crate) use api::{
     admin_password_valid, audiobook_item_cover, audiobook_item_matches, clean_relative_path,
-    description_html, episode_artwork_url, image_response, is_hidden_path,
-    item_artwork_url_with_version, library_page_bounds, media_cover_url, media_progress_markup,
+    description_html, image_response, is_hidden_path, item_artwork_url_with_version,
     settings_error, stream_for_id, web_auth_gate, web_title_sort_key, with_full_query,
 };
 #[cfg(test)]
 pub(crate) use api::{
-    contains_hidden_component, folder_card_json, folder_card_with_badge, item_artwork_url,
-    item_cover_full_url, item_cover_full_url_with_version, manual_search_author, media_card,
-    media_card_action_script, ordered_continue_paths, render_metadata_info_panel,
-    render_season_description_panel, render_toml_details, render_tv_show_metadata_details,
+    contains_hidden_component, episode_artwork_url, folder_card_json, item_artwork_url,
+    item_cover_full_url, item_cover_full_url_with_version, manual_search_author,
+    media_card_json, ordered_continue_paths,
     schedule_tv_show_recovery, show_page_rematch_attempts, show_page_rematch_in_flight,
-    sidebar_nav_with_library_links, sidebar_nav_with_settings, unwatched_episode_count,
-    SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
+    unwatched_episode_count, SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
 };
 
 pub(crate) use crate::plex::api::{
@@ -100,7 +97,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::{self, Write},
     net::SocketAddr,
     path::{Component, PathBuf},
@@ -135,7 +132,6 @@ use tracing_subscriber::{
     Layer,
 };
 
-const POSTER_CARD_MIN_WIDTH: usize = 140;
 pub(crate) const WEB_LIBRARY_PAGE_SIZE: usize = 60;
 
 /// Per-shelf cap for /api/web/home. The client carousels the shelf in
@@ -9627,7 +9623,6 @@ async fn ensure_tv_season_metadata(
 
 #[derive(Deserialize, Default, Clone)]
 pub(crate) struct WebPath {
-    pub(crate) search: Option<String>,
     pub(crate) id: Option<String>,
     pub(crate) path: Option<String>,
     pub(crate) library: Option<usize>,
@@ -11025,329 +11020,6 @@ pub(crate) fn library_artwork_work_active(state: &AppState, library_index: usize
     state
         .metrics
         .any_scan(|scan| scan.key == metadata || scan.key == images || scan.key == covers)
-}
-
-fn media_cover_card(
-    state: Option<&AppState>,
-    media_id: Option<&str>,
-    href: &str,
-    title: &str,
-    subtitle: Option<&str>,
-    details: Option<&str>,
-    progress: f64,
-    unwatched: Option<usize>,
-    media_path: &std::path::Path,
-    library: usize,
-    tv_card: bool,
-    allow_metadata_actions: bool,
-    watch_scope: &str,
-    show_remove_from_continue: bool,
-    allow_cover_upload: bool,
-    episode_card: bool,
-) -> String {
-    let background_work = state
-        .map(|state| library_artwork_work_active(state, library))
-        .unwrap_or(false);
-    media_card_with_options(
-        media_id,
-        href,
-        title,
-        subtitle,
-        details,
-        progress,
-        unwatched,
-        media_path,
-        library,
-        background_work,
-        tv_card,
-        allow_metadata_actions,
-        watch_scope,
-        show_remove_from_continue,
-        None,
-        None,
-        allow_cover_upload,
-        None,
-        "",
-        episode_card,
-    )
-}
-
-pub(crate) fn media_cover_card_with_related(
-    state: Option<&AppState>,
-    media_id: Option<&str>,
-    href: &str,
-    title: &str,
-    subtitle: Option<&str>,
-    details: Option<&str>,
-    progress: f64,
-    unwatched: Option<usize>,
-    media_path: &std::path::Path,
-    library: usize,
-    tv_card: bool,
-    allow_metadata_actions: bool,
-    watch_scope: &str,
-    show_remove_from_continue: bool,
-    allow_cover_upload: bool,
-    related: &str,
-    episode_card: bool,
-) -> String {
-    let background_work = state
-        .map(|state| library_artwork_work_active(state, library))
-        .unwrap_or(false);
-    media_card_with_options(
-        media_id,
-        href,
-        title,
-        subtitle,
-        details,
-        progress,
-        unwatched,
-        media_path,
-        library,
-        background_work,
-        tv_card,
-        allow_metadata_actions,
-        watch_scope,
-        show_remove_from_continue,
-        None,
-        None,
-        allow_cover_upload,
-        None,
-        related,
-        episode_card,
-    )
-}
-
-/// The single "file information" button icon (a rounded square with an i),
-/// shared by every info button so all surfaces show the same glyph.
-pub(crate) fn info_button_icon(size: usize) -> String {
-    format!(
-        r#"<svg viewBox="0 0 24 24" width="{size}" height="{size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 8h.01"/><path d="M12 12v4"/></svg>"#
-    )
-}
-
-pub(crate) fn media_card_with_options(
-    media_id: Option<&str>,
-    href: &str,
-    title: &str,
-    subtitle: Option<&str>,
-    details: Option<&str>,
-    progress: f64,
-    unwatched: Option<usize>,
-    media_path: &std::path::Path,
-    library: usize,
-    background_work: bool,
-    tv_card: bool,
-    allow_metadata_actions: bool,
-    watch_scope: &str,
-    show_remove_from_continue: bool,
-    cover_url: Option<&str>,
-    watch_key: Option<&str>,
-    allow_cover_upload: bool,
-    item_id: Option<&str>,
-    related: &str,
-    episode_card: bool,
-) -> String {
-    let subtitle = subtitle
-        .map(|value| format!("<span class=\"media-card-subtitle\">{}</span>", html(value)))
-        .unwrap_or_default();
-    let details = details
-        .map(|value| {
-            format!(
-                "<span class=\"media-card-details\" title=\"{}\">{}</span>",
-                html(value),
-                html(value)
-            )
-        })
-        .unwrap_or_default();
-    let cover = if let Some(url) = cover_url {
-        format!(
-            r#"<img src="{}" alt="Cover for {}" loading="lazy">"#,
-            html(url),
-            html(title)
-        )
-    } else if let Some(id) = media_id {
-        format!(
-            r#"<img src="{}" alt="Cover for {}" loading="lazy">"#,
-            html(&if episode_card {
-                episode_artwork_url(id)
-            } else {
-                media_cover_url(id)
-            }),
-            html(title)
-        )
-    } else {
-        // While the library's artwork work is running a missing cover is
-        // "fetching", not "unavailable" — the user watches the pull happen
-        // (@rules.harbinger.cover_display_state_machine).
-        let (aria, text) = if background_work {
-            (
-                format!("No cover for {title}, fetching metadata"),
-                "No cover, fetching metadata",
-            )
-        } else {
-            (
-                format!("Cover unavailable for {title}"),
-                "No cover available",
-            )
-        };
-        format!(
-            r#"<div class="media-cover-placeholder" role="img" aria-label="{aria}">{text}</div>"#
-        )
-    };
-    let path = html(&media_path.to_string_lossy());
-    // Card ids use the 7-char media id (@rules.harbinger.media_id_format), not
-    // the internal `<library>-<sequence>` id or a filesystem path.
-    let card_key = media_id
-        .filter(|value| !value.is_empty())
-        .or_else(|| item_id.filter(|value| !value.is_empty()))
-        .map(|value| crate::media_store::short_id(value))
-        .unwrap_or_else(|| crate::media_store::short_id(&format!("{library}-{}", media_path.to_string_lossy())));
-    let folder_index = href
-        .split('&')
-        .find_map(|part| part.strip_prefix("folder="))
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or_default();
-    let watch_key = watch_key.map(html).unwrap_or_else(|| {
-        if watch_scope == "show" {
-            media_path
-                .components()
-                .next()
-                .map(|component| html(&component.as_os_str().to_string_lossy()))
-                .unwrap_or_else(|| path.clone())
-        } else {
-            path.clone()
-        }
-    });
-    let book_card = matches!(watch_scope, "audiobook" | "book" | "ebook");
-    let ebook_card = watch_scope == "ebook";
-    let card_class = if episode_card {
-        "media-card media-card-tv media-card-episode"
-    } else if tv_card {
-        "media-card media-card-tv"
-    } else if ebook_card {
-        "media-card media-card-book media-card-ebook"
-    } else if book_card {
-        "media-card media-card-book"
-    } else {
-        "media-card"
-    };
-    let unwatched_badge = unwatched
-        .map(|count| {
-            let (label, aria) = if count == 0 {
-                (
-                    "✓".to_owned(),
-                    if book_card {
-                        "Read".to_owned()
-                    } else {
-                        "No unwatched episodes".to_owned()
-                    },
-                )
-            } else {
-                (
-                    count.to_string(),
-                    format!(
-                        "{count} unwatched episode{}",
-                        if count == 1 { "" } else { "s" }
-                    ),
-                )
-            };
-            format!(
-                r#"<span class="media-card-unwatched" aria-label="{}" style="position:absolute;right:0;top:0;z-index:2;min-width:1.5rem;padding:.2rem .4rem;border-radius:0 0 0 .35rem;color:#fff;background:rgba(17,24,39,.8);font-size:.85rem;font-weight:700;line-height:1;text-align:center">{}</span>"#,
-                html(&aria),
-                html(&label)
-            )
-        })
-        .unwrap_or_default();
-    let card_style = "align-self:start;background:rgba(31,41,55,.3);padding:.7rem";
-    let card_info_style = " style=\"box-sizing:border-box;height:4rem;padding-top:0;gap:0;grid-template-rows:1rem 1rem 1rem 1rem\"";
-    let title_style = " style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\"";
-    let remove_label = match watch_scope {
-        "audiobook" => "Remove from Continue Listening",
-        "book" | "ebook" => "Remove from Continue Reading",
-        _ => "Remove from Continue Watching",
-    };
-    let remove_action = format!(
-        r#"<button type="button" data-watch-action="remove_from_continue" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{remove_label}</button>"#
-    );
-    let fix_match_action = if allow_metadata_actions {
-        let action_path = if tv_card || watch_scope == "show" {
-            media_path
-                .components()
-                .next()
-                .map(|component| PathBuf::from(component.as_os_str()))
-                .unwrap_or_default()
-        } else {
-            media_path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| media_path.to_path_buf())
-        };
-        let action_path = html(&action_path.to_string_lossy());
-        format!(
-            "<button type=\"button\" data-refresh-metadata data-library=\"{library}\" data-path=\"{action_path}\">Refresh metadata</button><button type=\"button\" data-fix-match data-library=\"{library}\" data-path=\"{action_path}\">Fix Match</button>"
-        )
-    } else {
-        String::new()
-    };
-    let (watched_label, unwatched_label) = if book_card {
-        ("Mark as read", "Mark as unread")
-    } else {
-        ("Mark as watched", "Mark as unwatched")
-    };
-    let set_cover_action = if watch_scope == "audiobook" {
-        r#"<button type="button" data-set-cover>Set cover image</button><button type="button" data-book-match>Match audiobook</button>"#
-    } else if matches!(watch_scope, "book" | "ebook") {
-        r#"<button type="button" data-set-cover>Set cover image</button><button type="button" data-ebook-match>Match book</button>"#
-    } else if allow_cover_upload {
-        r#"<button type="button" data-set-cover>Set cover image</button>"#
-    } else {
-        ""
-    };
-    let info_item = item_id
-        .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
-        .unwrap_or_default();
-    let info_icon = info_button_icon(14);
-    let info_action = format!(
-        r#"<button type="button" data-media-info data-path="{path}" data-library="{library}" data-folder="{folder_index}"{info_item} id="media-card-info-{card_key}" aria-label="File information" title="File information">{info_icon}</button>"#
-    );
-    let menu = format!(
-        r#"<details class="media-card-menu" id="media-card-menu-{card_key}"><summary aria-label="More options" title="More options">⋮</summary><div class="media-card-menu-items">{info_action}<button type="button" data-watch-action="watched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{watched_label}</button><button type="button" data-watch-action="unwatched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{unwatched_label}</button>{set_cover_action}{remove_action}{fix_match_action}</div></details>"#
-    );
-    let item_id_attr = item_id
-        .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
-        .unwrap_or_default();
-    let cover_refreshing = if background_work { "1" } else { "0" };
-    let card = format!(
-        r#"<div class="{}" style="{}" data-media-id="{}"{} data-cover-refreshing="{cover_refreshing}" data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}" id="media-card-{card_key}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}" id="media-card-cover-{card_key}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{} id="media-card-title-{card_key}">{}</span>{}{}{}</a>{related}</div>"#,
-        card_class,
-        card_style,
-        html(media_id.map(crate::media_store::short_id).as_deref().unwrap_or_default()),
-        item_id_attr,
-        path,
-        library,
-        folder_index,
-        watch_scope,
-        watch_key,
-        html(href),
-        cover,
-        unwatched_badge,
-        menu,
-        html(href),
-        card_info_style,
-        html(title),
-        title_style,
-        html(title),
-        subtitle,
-        details,
-        media_progress_markup(progress),
-    );
-    if show_remove_from_continue {
-        card
-    } else {
-        card.replace(&remove_action, "")
-    }
 }
 
 /// Subtitle URLs address the media item by the same 7-char id as every other
@@ -14390,15 +14062,6 @@ fn parse_range(value: Option<&str>, size: u64) -> Result<(u64, u64), ()> {
         (start, end)
     };
     Ok((start, end))
-}
-
-pub(crate) fn html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 fn add_build_info_footer(mut document: String) -> String {

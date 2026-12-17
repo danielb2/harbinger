@@ -1,0 +1,15 @@
+/* Harbinger auth page — its own small static document, separate from the app
+   shell (it must work before a session exists and must not boot the SPA). */
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b1020; color: #f9fafb; font: 16px system-ui; }
+main { box-sizing: border-box; width: min(92vw, 410px); padding: 2rem; border: 1px solid #374151; border-radius: 1rem; background: #111827; }
+h1 { margin-top: 0; }
+p { color: #9ca3af; }
+form, label { display: grid; gap: .7rem; }
+form { gap: 1rem; }
+input, button { box-sizing: border-box; width: 100%; padding: .8rem; border-radius: .5rem; font: inherit; }
+input { border: 1px solid #4b5563; background: #0b1020; color: white; }
+button { border: 0; background: #2563eb; color: white; font-weight: 700; cursor: pointer; }
+button:disabled { opacity: .6; cursor: default; }
+#auth-status { min-height: 1.2rem; margin: .8rem 0 0; color: #fca5a5; font-size: .85rem; }
+.auth-reset { margin: 1.2rem 0 0; padding-top: .8rem; border-top: 1px solid #263244; font-size: .75rem; line-height: 1.5; }
+.auth-reset code { color: #cbd5e1; overflow-wrap: anywhere; }

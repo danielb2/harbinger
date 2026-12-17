@@ -18,8 +18,6 @@ use std::time::{Duration, Instant};
 
 const CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_DETAIL_LINKS: usize = 8;
-const MAX_CARD_LINKS: usize = 3;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RelatedKind {
     Movie,
@@ -29,15 +27,6 @@ pub(crate) enum RelatedKind {
 }
 
 impl RelatedKind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Movie => "Movie",
-            Self::Tv => "TV",
-            Self::Book => "Book",
-            Self::Audiobook => "Audiobook",
-        }
-    }
-
     fn is_text(self) -> bool {
         matches!(self, Self::Book | Self::Audiobook)
     }
@@ -735,61 +724,6 @@ fn normalize_asin(value: Option<&str>) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-pub(crate) fn detail_section(links: &[RelatedLink]) -> String {
-    if links.is_empty() {
-        return String::new();
-    }
-    let items = links
-        .iter()
-        .take(MAX_DETAIL_LINKS)
-        .map(|link| {
-            let cover = link
-                .cover
-                .as_deref()
-                .map(|url| {
-                    format!(
-                        r#"<img class="related-cover" src="{}" alt="" loading="lazy">"#,
-                        crate::harbinger::html(url)
-                    )
-                })
-                .unwrap_or_default();
-            format!(
-                r#"<a class="related-link" data-spa-link href="{}" title="{} in {}">{}{} · {}</a>"#,
-                crate::harbinger::html(&link.href),
-                crate::harbinger::html(&link.title),
-                crate::harbinger::html(&link.library),
-                cover,
-                crate::harbinger::html(link.kind.label()),
-                crate::harbinger::html(&link.library)
-            )
-        })
-        .collect::<String>();
-    format!(
-        r#"<section class="related-section"><h2>Also available as</h2><div class="related-links">{items}</div></section>"#
-    )
-}
-
-pub(crate) fn card_links(links: &[RelatedLink]) -> String {
-    if links.is_empty() {
-        return String::new();
-    }
-    let items = links
-        .iter()
-        .take(MAX_CARD_LINKS)
-        .map(|link| {
-            format!(
-                r#"<a class="media-card-related-link" data-spa-link href="{}" title="{} in {}">{} · {}</a>"#,
-                crate::harbinger::html(&link.href),
-                crate::harbinger::html(&link.title),
-                crate::harbinger::html(&link.library),
-                crate::harbinger::html(link.kind.label()),
-                crate::harbinger::html(&link.library)
-            )
-        })
-        .collect::<String>();
-    format!(r#"<div class="media-card-related">{items}</div>"#)
-}
-
 /// JSON form of the card links, for the client-side SPA renderers.
 pub(crate) fn links_json(links: &[RelatedLink]) -> serde_json::Value {
     let items = links
@@ -811,10 +745,6 @@ pub(crate) fn links_json(links: &[RelatedLink]) -> serde_json::Value {
         })
         .collect::<Vec<_>>();
     serde_json::Value::Array(items)
-}
-
-pub(crate) fn style() -> &'static str {
-    r#".related-section{grid-column:1/-1;margin-top:2rem}.related-section h2{margin:0 0 .7rem;font-size:1.15rem}.related-links{display:flex;flex-wrap:wrap;gap:.5rem}.related-link{display:inline-flex;align-items:center;gap:.6rem;padding:.55rem .75rem;border:1px solid #374151;border-radius:.45rem;background:#111827;color:#93c5fd;text-decoration:none}.related-cover{width:2.4rem;height:3.4rem;object-fit:cover;border-radius:.25rem;background:#0b1020}.media-card-related{display:flex;flex-direction:column;align-items:center;gap:.1rem;margin-top:.2rem}.media-card-related-link{display:block;max-width:100%;overflow:hidden;color:#93c5fd;font-size:.68rem;line-height:1.2;text-decoration:none;text-overflow:ellipsis;white-space:nowrap}.media-card-related-link:hover{text-decoration:underline}"#
 }
 
 #[cfg(test)]

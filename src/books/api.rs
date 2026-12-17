@@ -15,20 +15,6 @@ use serde::Deserialize;
 use std::path::Path;
 use tokio_util::io::ReaderStream;
 
-/// The book reader, the book overview, and the library grid are all
-/// client-rendered now (`/api/web/read`, `/api/web/books`, `/api/web/library`),
-/// so this HTML path has nothing left to serve: it answers 404 and the SPA JSON
-/// views own these URLs (@rules.harbinger.spa). It stays a tombstone for the
-/// `web_client` fallback chain, which the watch-page migration retires.
-pub(crate) async fn books_web_client(
-    _state: AppState,
-    _query: WebPath,
-    _user_id: String,
-) -> Response {
-    StatusCode::NOT_FOUND.into_response()
-}
-
-
 pub(crate) fn resolve_book(
     catalog: &Catalog,
     item_id: Option<&str>,
@@ -79,37 +65,6 @@ fn map_progress<'a>(
 }
 
 
-pub(crate) fn search_cards(
-    state: &AppState,
-    catalog: &Catalog,
-    user_id: &str,
-    query: &str,
-) -> String {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return String::new();
-    }
-    let progress = progress::progress_map(state, user_id);
-    catalog
-        .works(catalog.books.iter())
-        .into_iter()
-        .filter(|editions| {
-            editions.iter().any(|book| {
-                book.title.to_lowercase().contains(&needle)
-                    || book
-                        .author
-                        .as_deref()
-                        .is_some_and(|author| author.to_lowercase().contains(&needle))
-            })
-        })
-        .map(|editions| {
-            let book = display_edition(&editions);
-            let reading = work_progress(&progress, &editions);
-            book_card(state, book, reading.as_ref(), editions.len())
-        })
-        .collect()
-}
-
 /// JSON card for one book work (shared editions) — the client-side
 /// counterpart of `book_card`, used by the /api/web/* data layer.
 pub(crate) fn work_card_json(
@@ -154,6 +109,10 @@ pub(crate) fn work_card_json(
         "cover": book.cover_url(),
         "progress": percent,
         "finished": finished,
+        "backgroundWork": crate::harbinger::library_artwork_work_active(
+            state,
+            book.library_index,
+        ),
         "watchScope": "ebook",
         "actions": {
             "info": true,
@@ -409,89 +368,6 @@ fn matches_filter(value: Option<&str>, filter: Option<&str>) -> bool {
     })
 }
 
-fn book_matches_filters(
-    book: &super::catalog::Book,
-    author: Option<&str>,
-    series: Option<&str>,
-    genre: Option<&str>,
-) -> bool {
-    let author_ok = author.is_none_or(|author| {
-        author.trim().is_empty()
-            || super::catalog::authors_compatible(book.author.as_deref(), Some(author))
-    });
-    let series_ok = series.is_none_or(|series| {
-        series.trim().is_empty()
-            || book
-                .series
-                .as_deref()
-                .is_some_and(|value| matches_filter(Some(value), Some(series)))
-    });
-    let genre_ok = genre.is_none_or(|genre| {
-        let genre = genre.trim().to_lowercase();
-        genre.is_empty()
-            || book
-                .genres
-                .iter()
-                .chain(book.tags.iter())
-                .any(|tag| tag.to_lowercase().contains(&genre))
-    });
-    author_ok && series_ok && genre_ok
-}
-
-pub(crate) fn library_cards(
-    catalog: &Catalog,
-    state: &AppState,
-    user_id: &str,
-    library_index: usize,
-    offset: usize,
-    sort: crate::harbinger::library_sort::LibrarySort,
-    author: Option<&str>,
-    series: Option<&str>,
-    genre: Option<&str>,
-) -> (String, bool) {
-    let mut works = catalog
-        .works_for_library(library_index)
-        .into_iter()
-        .filter(|editions| {
-            editions
-                .iter()
-                .any(|book| book_matches_filters(book, author, series, genre))
-        })
-        .collect::<Vec<_>>();
-    let progress = progress::progress_map(state, user_id);
-    crate::harbinger::library_sort::sort_series_grid(
-        &mut works,
-        series,
-        sort,
-        |editions, series| series_sequence(editions, series),
-        |editions| {
-            let book = preferred_edition(editions);
-            let finished = work_progress(&progress, editions).is_some_and(|saved| saved.finished);
-            crate::harbinger::library_sort::LibrarySortKey::new(
-                &book.title,
-                book.author.as_deref(),
-                editions
-                    .iter()
-                    .map(|edition| edition.modified as i64)
-                    .max()
-                    .unwrap_or_default(),
-                book.published_year.as_deref(),
-                finished,
-            )
-        },
-    );
-    let (range, more) = crate::harbinger::library_page_bounds(works.len(), offset);
-    let cards = works[range]
-        .iter()
-        .map(|editions| {
-            let book = display_edition(editions);
-            let reading = work_progress(&progress, editions);
-            book_card(state, book, reading.as_ref(), editions.len())
-        })
-        .collect();
-    (cards, more)
-}
-
 pub(crate) fn display_edition<'a>(
     editions: &[&'a super::catalog::Book],
 ) -> &'a super::catalog::Book {
@@ -501,69 +377,6 @@ pub(crate) fn display_edition<'a>(
         .find(|book| book.series.is_some() || book.description.is_some())
         .unwrap_or_else(|| preferred_edition(editions))
 }
-
-fn book_card(
-    state: &AppState,
-    book: &super::catalog::Book,
-    reading: Option<&ReadingProgress>,
-    edition_count: usize,
-) -> String {
-    let related = crate::harbinger::cross_reference::card_links(
-        &crate::harbinger::cross_reference::links_for(
-            state,
-            &crate::harbinger::cross_reference::book_identity(book),
-        ),
-    );
-    let finished = reading.as_ref().is_some_and(|progress| progress.finished);
-    let percent = reading.as_ref().map(|progress| progress.percent).unwrap_or(0.0);
-    let details = if let Some(error) = &book.error {
-        format!("{} · {error}", book.format)
-    } else {
-        let mut parts = Vec::new();
-        if let Some(series) = book
-            .series
-            .as_deref()
-            .filter(|series| !series.trim().is_empty())
-        {
-            parts.push(crate::harbinger::library_sort::series_label(series));
-        }
-        if edition_count > 1 {
-            parts.push(format!("{edition_count} editions"));
-        }
-        parts.join(" · ")
-    };
-    let details = (!details.is_empty()).then_some(details.as_str());
-    let subtitle = book.author.as_deref();
-    let cover = book.cover_url();
-    let path = Path::new(&book.rel_path);
-    crate::harbinger::media_card_with_options(
-        None,
-        &book.overview_href(),
-        &book.title,
-        subtitle,
-        details,
-        percent,
-        finished.then_some(0),
-        path,
-        book.library_index,
-        crate::harbinger::library_artwork_work_active(state, book.library_index),
-        false,
-        false,
-        "ebook",
-        false,
-        cover.as_deref(),
-        Some(&book.rel_path),
-        false,
-        Some(&book.id),
-        &related,
-        false,
-    )
-}
-
-
-
-
-
 
 #[derive(Deserialize)]
 pub(crate) struct BookProgressUpdate {

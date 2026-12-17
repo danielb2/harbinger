@@ -2,26 +2,22 @@
 //
 // One static shell (index.html + styles.css) plus this module. The shell's
 // chrome (library links, build version) is populated from GET /api/web/shell.
-// In-page navigation fetches /api/web/* JSON for views that have a registered
-// client renderer and draws them into <main id="app">. Views the server still
-// renders as HTML fall back to the X-Harbinger-View swap, so the app stays
-// functional while views migrate one by one. Navigation, forms, and history
-// therefore never trigger a full document load.
+// In-page navigation fetches /api/web/* JSON for the view registered for the
+// URL and draws it into <main id="app">. Every app view is a client module
+// under web/views/; there is no server-rendered HTML fallback. Navigation,
+// forms, and history therefore never trigger a full document load.
 
 if (window.__harbingerSpaBooted) throw new Error("Harbinger app module loaded twice.");
 window.__harbingerSpaBooted = true;
 
-const VIEW_HEADER = "X-Harbinger-View";
-const VIEW_STYLE_ATTR = "data-spa-view-style";
+import { renderItems } from "./views/cards.js";
+
 const isTyping = target =>
   target instanceof Element && !!target.closest("input, textarea, select, [contenteditable='true']");
 
 let _appRootEl = null;
-// Hold a stable reference to the shell's content node. applyPage renames this
-// element's id to the incoming view's main id (e.g. "book-reader") so page
-// scripts can locate their root via getElementById; that rename would make
-// getElementById("app") return null on the next in-page navigation, so cache
-// the node itself instead of re-querying by a volatile id.
+// Hold a stable reference to the shell's content node so a later navigation
+// always finds it even while a view temporarily owns the DOM inside it.
 const appRoot = () => {
   if (!_appRootEl) _appRootEl = document.getElementById("app");
   return _appRootEl;
@@ -42,21 +38,20 @@ let shellData = null;
 const VIEW_FETCH_TIMEOUT_MS = 12000;
 const VIEW_FETCH_MAX_RETRIES = 2;
 
-// JSON view registry. Phase 3 view modules register renderers here:
-//   window.__harbingerRegisterView(matcher, renderer, { fallbackHtml })
+// JSON view registry. Every view module registers its renderer here:
+//   window.__harbingerRegisterView(matcher, renderer)
 // matcher:  (url: URL) => string | null  — the /api/web/* JSON URL to fetch
 // renderer: async (json, url, root) => void
-// fallbackHtml: when every claimed view's endpoint 404s (e.g. the URL
-// resolves to the watch page or a book reader), fall back to the
-// X-Harbinger-View HTML swap instead of rendering a not-found view.
+// There is no server-HTML fallback: every UI URL is answered by a registered
+// view module from /api/web/* JSON.
 const viewRegistry = new Map();
-window.__harbingerRegisterView = (matcher, renderer, options) =>
-  viewRegistry.set(matcher, { renderer, fallbackHtml: options?.fallbackHtml === true });
+window.__harbingerRegisterView = (matcher, renderer) =>
+  viewRegistry.set(matcher, { renderer });
 // Every registered view that claims this URL, in registration order. Item
-// URLs (e.g. `/?id=`) can be claimed by several views while their endpoints
-// migrate one at a time — the photo, audiobook, watch, and reader views all
-// answer `/?id=` and each 404s for the other kinds — so navigation tries
-// their JSON endpoints in order until one answers.
+// URLs (e.g. `/?id=`) are claimed by several views — the photo, audiobook,
+// reader, and watch views all answer `/?id=` and each 404s for the other
+// kinds — so navigation tries their JSON endpoints in order until one
+// answers.
 const viewFor = url => {
   const matches = [];
   for (const [matcher, view] of viewRegistry) {
@@ -71,9 +66,7 @@ const isUiPath = pathname =>
   pathname === "/settings" ||
   pathname.startsWith("/books/") ||
   pathname.startsWith("/library/") ||
-  (pathname.startsWith("/settings/") &&
-    pathname !== "/settings/browse" &&
-    !pathname.startsWith("/settings/browse/"));
+  pathname.startsWith("/settings/");
 
 const isUiUrl = url => {
   if (url.origin !== location.origin) return false;
@@ -164,86 +157,6 @@ window.addEventListener(
   },
   { passive: true },
 );
-
-const collectStyles = (parsed) => {
-  document.querySelectorAll(`[${VIEW_STYLE_ATTR}]`).forEach((node) => node.remove());
-  const seen = new Set(
-    [...document.querySelectorAll("style, link[rel='stylesheet']")].map(
-      (node) => node.textContent || node.getAttribute("href") || "",
-    ),
-  );
-  const nodes = [
-    ...parsed.head.querySelectorAll("style, link[rel='stylesheet']"),
-    ...parsed.body.querySelectorAll("style"),
-  ];
-  for (const node of nodes) {
-    // The legacy page carries the shell's own CSS copy (sidebar, topbar,
-    // universal UI). styles.css already owns those rules for the SPA shell;
-    // re-injecting the copy lets a stale server build override the live shell
-    // (for example rotating the right-pointing settings chevron -90deg so it
-    // points up while collapsed).
-    if (node.hasAttribute("data-shell-style")) continue;
-    const key = node.tagName === "LINK" ? node.getAttribute("href") : node.textContent;
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    const clone = node.cloneNode(true);
-    clone.setAttribute(VIEW_STYLE_ATTR, "");
-    document.head.append(clone);
-  }
-};
-
-const collectScripts = (parsed) => {
-  const scripts = [...parsed.body.querySelectorAll("script")];
-  const runnable = [];
-  for (const script of scripts) {
-    const type = (script.getAttribute("type") || "text/javascript").toLowerCase();
-    if (!type.includes("javascript") && type !== "module") continue;
-    const text = script.textContent || "";
-    if (
-      text.includes("__mplexSpaBound") ||
-      text.includes("__mplexShellBound") ||
-      text.includes("__harbingerSpaBooted") ||
-      text.includes("__mplexGlobalSearchBound")
-    ) {
-      continue;
-    }
-    const src = script.getAttribute("src");
-    if (!src && !text.trim()) continue;
-    runnable.push({ src, text });
-  }
-  scripts.forEach((script) => script.remove());
-  return runnable;
-};
-
-const executeInlineScript = (code) => {
-  const script = document.createElement("script");
-  script.textContent = `(function(){\n${code}\n})();`;
-  document.body.append(script);
-  script.remove();
-};
-
-const executeScripts = (scripts) => {
-  for (const item of scripts) {
-    if (item.src) {
-      let url;
-      try {
-        url = new URL(item.src, location.href).href;
-      } catch (_) {
-        continue;
-      }
-      const alreadyLoaded = [...document.querySelectorAll("script[src]")].some(
-        (script) => script.src === url,
-      );
-      if (alreadyLoaded) continue;
-      const element = document.createElement("script");
-      element.src = url;
-      element.async = false;
-      document.body.append(element);
-    } else {
-      executeInlineScript(item.text);
-    }
-  }
-};
 
 const activeLibrary = (url) => {
   if (url.pathname !== "/") return null;
@@ -424,74 +337,6 @@ const updateChrome = (url) => {
   window.__mplexShellInit?.();
 };
 
-const applyPage = (html, responseUrl, options) => {
-  const parsed = new DOMParser().parseFromString(html, "text/html");
-  const incoming = parsed.querySelector("main");
-  if (!incoming) throw new Error("The server returned a page without content.");
-
-  const scripts = collectScripts(parsed);
-  collectStyles(parsed);
-
-  const target = appRoot();
-  if (!target) throw new Error("The app shell is missing.");
-
-  window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
-  window.__harbingerViewCleanup?.();
-  window.__harbingerDashboardCleanup?.();
-
-  [...target.attributes].forEach((attribute) => target.removeAttribute(attribute.name));
-  target.id = incoming.getAttribute("id") || "app";
-  [...incoming.attributes].forEach((attribute) => {
-    if (attribute.name === "id") return;
-    target.setAttribute(attribute.name, attribute.value);
-  });
-  target.innerHTML = incoming.innerHTML;
-
-  const incomingShell = parsed.querySelector(".app-shell");
-  const shell = shellElement();
-  if (shell && incomingShell) {
-    const preserved = ["sidebar-collapsed", "mobile-drawer-open"].filter((name) =>
-      shell.classList.contains(name),
-    );
-    shell.className = incomingShell.className;
-    preserved.forEach((name) => shell.classList.add(name));
-  }
-
-  document.querySelectorAll("[data-spa-view-node]").forEach((node) => node.remove());
-  [...parsed.body.children]
-    .filter(
-      (node) =>
-        node !== incoming &&
-        node.tagName !== "SCRIPT" &&
-        node.tagName !== "STYLE" &&
-        node.tagName !== "LINK" &&
-        !node.classList?.contains("app-shell"),
-    )
-    .forEach((node) => {
-      const clone = node.cloneNode(true);
-      clone.setAttribute("data-spa-view-node", "");
-      document.body.append(clone);
-    });
-
-  document.body.className = parsed.body.className;
-  if (parsed.title) document.title = parsed.title;
-
-  updateChrome(new URL(responseUrl, location.href));
-  executeScripts(scripts);
-
-  if (options.push) {
-    history.pushState({ scrollY: 0 }, "", responseUrl);
-  }
-  const scrollTop = options.restoreScroll
-    ? Number(options.scrollY) || 0
-    : options.keepScroll
-      ? Number(window.scrollY) || 0
-      : 0;
-  requestAnimationFrame(() =>
-    requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
-  );
-};
-
 const renderNotFound = (url, push) => {
   const target = appRoot();
   if (!target) return;
@@ -551,9 +396,7 @@ const buildShellChrome = async () => {
 
 const notFoundError = Object.assign(new Error("not found"), { name: "NotFound" });
 
-// silentNotFound: 404 only throws (no not-found view) so the caller can
-// fall back to the HTML path.
-const fetchJson = async (url, signal, silentNotFound = false) => {
+const fetchJson = async (url, signal) => {
   const response = await fetch(url, {
     cache: "no-store",
     credentials: "same-origin",
@@ -565,7 +408,6 @@ const fetchJson = async (url, signal, silentNotFound = false) => {
     throw new Error("authentication required");
   }
   if (response.status === 404) {
-    if (!silentNotFound) renderNotFound(response.url || String(url), false);
     throw notFoundError;
   }
   if (!response.ok) {
@@ -625,114 +467,83 @@ const navigate = async (
       }
     }
     applyRememberedSort(pageUrl);
-    const views = method === "GET" ? viewFor(pageUrl) : [];
+    if (method !== "GET") {
+      // A non-GET form action (the few non-native forms): post it, then
+      // render the redirect target through the normal JSON view path.
+      const response = await fetch(url, {
+        method,
+        body,
+        credentials: "same-origin",
+        redirect: "follow",
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (sequence !== navigationSequence) return;
+      const responseUrl = response.url || String(url);
+      let target;
+      try {
+        target = new URL(responseUrl);
+      } catch (_) {
+        target = new URL(String(url), location.href);
+      }
+      if (response.status === 401 || target.pathname.startsWith("/auth")) {
+        window.location.assign("/auth");
+        return;
+      }
+      if (!response.ok) {
+        showStatus(`Harbinger could not complete that request (${response.status}).`, () =>
+          navigate(url, { push, restoreScroll, scrollY, keepScroll, method, body }),
+        );
+        return;
+      }
+      return navigate(responseUrl, { push, restoreScroll, scrollY, keepScroll });
+    }
+    const views = viewFor(pageUrl);
     let json = null;
     let renderedView = null;
-    let fallbackRequested = false;
     for (const view of views) {
-      fallbackRequested = fallbackRequested || view.fallbackHtml;
       try {
         // A silent 404: another claimed view may still answer this URL.
-        json = await fetchJson(view.jsonUrl, controller.signal, true);
+        json = await fetchJson(view.jsonUrl, controller.signal);
         renderedView = view;
         break;
       } catch (error) {
         if (error?.name !== "NotFound") throw error;
       }
     }
-    if (json !== null && renderedView) {
-      if (sequence !== navigationSequence) return;
-      const target = appRoot();
-      if (!target) throw new Error("The app shell is missing.");
-      window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
-      window.__harbingerViewCleanup?.();
-      window.__harbingerDashboardCleanup?.();
-      target.id = "app";
-      target.className = "spa-view";
-      try {
-        await renderedView.renderer(json, pageUrl, target);
-      } catch (error) {
-        console.error(`[harbinger] failed to render view for ${pageUrl}:`, error);
-        throw Object.assign(
-          new Error("This view could not be rendered. Use Retry to try again."),
-          { viewError: true },
-        );
-      }
-      updateChrome(pageUrl);
-      if (push) history.pushState({ scrollY: 0 }, "", pageUrl);
-      // A rendered view may own the scroll position (grid previous-state
-      // restore); otherwise the navigation options decide.
-      const viewScroll = window.__mplexViewScroll;
-      delete window.__mplexViewScroll;
-      const scrollTop = viewScroll ?? options_scrollTop(restoreScroll, keepScroll, scrollY);
-      requestAnimationFrame(() =>
-        requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
-      );
+    if (json === null || !renderedView) {
+      // No registered view answered: the item or page is genuinely gone.
+      renderNotFound(pageUrl.href, push);
       return;
     }
-    if (views.length > 0 && !fallbackRequested) {
-      // Every claimed view answered 404 and none falls back: the item or
-      // page is genuinely gone.
-      renderNotFound(pageUrl.href, false);
-      return;
-    }
-    // No view claimed the URL, or a 404ed view asked for the fallback:
-    // continue below with the HTML view swap.
-    const response = await fetch(url, {
-      method,
-      body,
-      headers: { [VIEW_HEADER]: "1" },
-      credentials: "same-origin",
-      redirect: "follow",
-      cache: "no-store",
-      signal: controller.signal,
-    });
     if (sequence !== navigationSequence) return;
-    const responseUrl = response.url || String(url);
-    let target;
+    const target = appRoot();
+    if (!target) throw new Error("The app shell is missing.");
+    window.__mplexBookGeneration = (Number(window.__mplexBookGeneration) || 0) + 1;
+    window.__harbingerViewCleanup?.();
+    window.__harbingerDashboardCleanup?.();
+    target.id = "app";
+    target.className = "spa-view";
     try {
-      target = new URL(responseUrl);
-    } catch (_) {
-      target = new URL(String(url), location.href);
-    }
-    if (target.pathname === "/auth" || target.pathname.startsWith("/auth/")) {
-      window.location.assign(responseUrl);
-      return;
-    }
-    if (response.status === 404) {
-      renderNotFound(responseUrl, push);
-      return;
-    }
-    if (response.status === 401) {
-      window.location.assign("/auth");
-      return;
-    }
-    if (!response.ok) {
-      showStatus(`Harbinger could not complete that request (${response.status}).`, () =>
-        navigate(url, { push, restoreScroll, scrollY, keepScroll, method, body }),
-      );
-      return;
-    }
-    const contentType = response.headers.get("content-type") || "";
-    if (!contentType.includes("text/html")) {
-      if (method !== "GET") {
-        showStatus("The server did not return a page for that action.");
-      } else {
-        window.location.assign(responseUrl);
-      }
-      return;
-    }
-    const html = await response.text();
-    if (sequence !== navigationSequence) return;
-    try {
-      applyPage(html, responseUrl, { push, restoreScroll, scrollY, keepScroll });
+      await renderedView.renderer(json, pageUrl, target);
     } catch (error) {
-      console.error(`[harbinger] failed to load page for ${responseUrl}:`, error);
+      console.error(`[harbinger] failed to render view for ${pageUrl}:`, error);
       throw Object.assign(
-        new Error("This page could not be loaded. Use Retry to try again."),
+        new Error("This view could not be rendered. Use Retry to try again."),
         { viewError: true },
       );
     }
+    updateChrome(pageUrl);
+    if (push) history.pushState({ scrollY: 0 }, "", pageUrl);
+    // A rendered view may own the scroll position (grid previous-state
+    // restore); otherwise the navigation options decide.
+    const viewScroll = window.__mplexViewScroll;
+    delete window.__mplexViewScroll;
+    const scrollTop = viewScroll ?? options_scrollTop(restoreScroll, keepScroll, scrollY);
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
+    );
+    return;
   } catch (error) {
     if (timedOut && error?.name === "AbortError") {
       // The server stopped answering mid-navigation. Retry a bounded number
@@ -1081,13 +892,29 @@ window.addEventListener("keydown", (event) => {
         results.textContent = "Searching…";
         input.setAttribute("aria-expanded", "true");
         try {
-          const response = await fetch(`/web/search?query=${encodeURIComponent(query)}`, {
+          const response = await fetch(`/api/web/search?query=${encodeURIComponent(query)}`, {
             cache: "no-store",
           });
           if (!response.ok) throw new Error("Search failed.");
-          const markup = await response.text();
+          const payload = await response.json();
           if (request !== searchRequest) return;
-          results.innerHTML = markup || '<p class="note">No matching media found.</p>';
+          const matches = Array.isArray(payload.results) ? payload.results : [];
+          if (matches.length === 0) {
+            const empty = document.createElement("p");
+            empty.className = "note empty-state";
+            empty.id = "global-search-empty";
+            empty.setAttribute("role", "status");
+            empty.textContent = `No matching media found for “${payload.query || query}”.`;
+            results.replaceChildren(empty);
+            return;
+          }
+          const list = document.createElement("div");
+          list.className = "global-search-results-list";
+          list.id = "global-search-results-list";
+          list.style.cssText =
+            "display:grid;grid-template-columns:repeat(auto-fill,minmax(8rem,1fr));gap:.5rem";
+          renderItems(list, matches);
+          results.replaceChildren(list);
         } catch (_) {
           if (request === searchRequest) results.textContent = "Search failed. Try again.";
         }
@@ -1527,6 +1354,7 @@ const boot = async () => {
     import("./views/photo.js"),
     import("./views/audiobook.js"),
     import("./views/reader.js"),
+    import("./views/watch.js"),
   ]);
   navigate(location.href);
   startBackgroundWorkIndicator();

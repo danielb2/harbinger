@@ -829,5 +829,4 @@ window.__harbingerRegisterView(
     }
     renderReader(json, url, root, chapterJson);
   },
-  { fallbackHtml: true },
 );

@@ -11,6 +11,7 @@ tmp/
 plans/
 *.html
 !web/index.html
+!web/auth.html
 *.mhtml
 *.txt
 *.png

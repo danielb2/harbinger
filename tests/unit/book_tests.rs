@@ -165,7 +165,9 @@ fn author_names_are_order_insensitive() {
 
 #[test]
 fn ebook_match_button_is_included_in_the_dialog_trigger() {
-    let script = crate::harbinger::media_card_action_script();
+    // The client card-action module (web/views/cards.js) owns the Fix Match
+    // dialog for every surface; the retired server script is gone.
+    let script = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
     assert!(script.contains("bookMatchButton || ebookMatchButton || fixMatchButton"));
     assert!(script.contains("trigger.dataset.path"));
     assert!(script.contains("fixMatchDialog.dataset.itemId"));
@@ -174,7 +176,7 @@ fn ebook_match_button_is_included_in_the_dialog_trigger() {
 
 #[test]
 fn ebook_match_status_and_provider_follow_the_selection() {
-    let script = crate::harbinger::media_card_action_script();
+    let script = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
     assert!(!script.contains("Searching Audible…"));
     assert!(script.contains("providerLabels[selectedProvider]"));
     assert!(script.contains("select.dataset.matchProvider = result.provider"));
@@ -182,7 +184,7 @@ fn ebook_match_status_and_provider_follow_the_selection() {
 
 #[test]
 fn editing_book_match_title_keeps_the_author() {
-    let script = crate::harbinger::media_card_action_script();
+    let script = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
     assert!(!script.contains("defaultAuthor"));
     assert!(!script.contains("fixMatchAuthor.value = \"\""));
     assert!(script.contains("params.set(\"author\""));

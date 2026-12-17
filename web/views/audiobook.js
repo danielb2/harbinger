@@ -1217,5 +1217,4 @@ window.__harbingerRegisterView(
     preparingAttempts = 0;
     renderAudiobook(json, url, root);
   },
-  { fallbackHtml: true },
 );

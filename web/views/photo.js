@@ -185,5 +185,4 @@ window.__harbingerRegisterView(
       document.removeEventListener("keydown", onKey);
     };
   },
-  { fallbackHtml: true },
 );
