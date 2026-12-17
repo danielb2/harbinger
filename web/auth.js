@@ -7,6 +7,20 @@ const loginForm = document.getElementById("auth-login-form");
 const setupForm = document.getElementById("auth-setup-form");
 const status = document.getElementById("auth-status");
 
+// Once the user has typed or submitted, the /auth/state fetch must not swap
+// the form underneath them: it picks which form a fresh page shows, nothing
+// more. Typing (not mere focus) is the guard, so a first-run visitor who has
+// not typed anything still gets the setup form when the state lands.
+let userEngaged = false;
+for (const form of [loginForm, setupForm]) {
+  form?.addEventListener("input", () => {
+    userEngaged = true;
+  });
+  form?.addEventListener("submit", () => {
+    userEngaged = true;
+  });
+}
+
 const show = (form, other) => {
   if (!form || !other) return;
   form.hidden = false;
@@ -46,6 +60,7 @@ const bindSubmit = (form) => {
 };
 
 const loadState = async () => {
+  if (userEngaged) return;
   try {
     const response = await fetch("/auth/state", { cache: "no-store", credentials: "same-origin" });
     if (!response.ok) return;

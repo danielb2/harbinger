@@ -773,6 +773,43 @@ fn log_query_filters_and_bounds() {
     assert_eq!(bounded.len(), 1);
 }
 
+#[tokio::test]
+async fn server_logs_request_id_matches_a_digit_boundary() {
+    // The log file slot is process-wide: hold the file-test lock so these
+    // pushes cannot interleave with another test's init/rotation window.
+    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    // The ring is process-wide: unique markers keep this test's lines apart
+    // from any parallel test's.
+    push_log_line(
+        "2026-12-16 15:00:00 +0700 [INF] id=12 msg=\"f7-request-12\"".to_owned(),
+    );
+    push_log_line(
+        "2026-12-16 15:00:01 +0700 [INF] id=123 msg=\"f7-request-123\"".to_owned(),
+    );
+    push_log_line(
+        "2026-12-16 15:00:02 +0700 [INF] id=120 msg=\"f7-request-120\"".to_owned(),
+    );
+    let answer = crate::mcp::tools::debug::server_logs(
+        &fixture.state,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        None,
+        Some(12),
+        50,
+    )
+    .await;
+    let serialized = serde_json::to_string(&answer).unwrap();
+    // `id=12 ` (trailing space) matches only the request-12 line: 120 and
+    // 123 carry `id=120`/`id=123`, and the marker itself is substring-safe.
+    assert!(serialized.contains("id=12 msg="), "{serialized}");
+    assert!(!serialized.contains("id=123"), "{serialized}");
+    assert!(!serialized.contains("id=120"), "{serialized}");
+}
+
 /// The log file keeps the retained history alive across restarts: startup
 /// seeds the ring from the file's tail, pushes append to it, rotation keeps
 /// the tail bounded, and a failed file never blocks logging. Serialized
@@ -802,6 +839,8 @@ async fn log_file_persists_seeds_and_rotates() {
 
     // New lines append to the file.
     push_log_line("2026-12-16 11:00:00 +0700 [INF] msg=\"log-file-append-marker\"".to_owned());
+    // The writer thread owns the file: wait for the queued append to land.
+    crate::harbinger::log_file_sync_for_test();
     let content = std::fs::read_to_string(&path).unwrap();
     assert!(content.contains("log-file-append-marker"), "{content}");
     assert!(content.contains("previous process crashed"), "{content}");
@@ -811,6 +850,7 @@ async fn log_file_persists_seeds_and_rotates() {
     for index in 0..40 {
         push_log_line(format!("2026-12-16 12:00:{index:02} +0700 [INF] msg=\"rotate-{index}\""));
     }
+    crate::harbinger::log_file_sync_for_test();
     let content = std::fs::read_to_string(&path).unwrap();
     assert!(content.contains("rotate-39"), "the newest line must survive: {content}");
     assert!(
@@ -841,14 +881,17 @@ async fn log_rotation_slices_on_a_utf8_boundary_when_lines_carry_multibyte_text(
     let multibyte_line = format!("{}{}{}", "A".repeat(10), "à", "A".repeat(58));
     assert_eq!(multibyte_line.len(), 70, "the test's byte math depends on this");
     crate::harbinger::push_log_line(multibyte_line);
-    // The rotation completed without panicking and left a valid UTF-8 file
-    // (read_to_string fails on invalid UTF-8, so this line is the assertion).
+    // The rotation runs on the writer thread: wait for it, then the file must
+    // be valid UTF-8 (read_to_string fails on invalid UTF-8, so this line is
+    // the assertion — a mid-character slice panics instead).
+    crate::harbinger::log_file_sync_for_test();
     let _content = std::fs::read_to_string(&path).unwrap();
 
     // Persistence survives the rotation: the next line lands in the file.
     crate::harbinger::push_log_line(
         "2026-12-16 14:00:00 +0700 [INF] msg=\"utf8-rotation-survivor\"".to_owned(),
     );
+    crate::harbinger::log_file_sync_for_test();
     let content = std::fs::read_to_string(&path).unwrap();
     assert!(content.contains("utf8-rotation-survivor"), "{content}");
 

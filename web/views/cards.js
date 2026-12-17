@@ -5,10 +5,17 @@
 // (home, library grid, books) shares one implementation of cards, the Fix
 // Match / cover picker / media info dialogs, and their behaviors.
 
+// The one escape for every client-rendered value. The DOM round-trip escapes
+// `&`, `<`, `>`; the replaceAll calls add the quotes the serializer leaves
+// raw, because esc() output is interpolated into double- (and sometimes
+// single-) quoted HTML attributes (alt=, title=, data-path=, href=) where a
+// bare quote would break out of the attribute and inject markup. Entities
+// decode back to the literal character in text positions, so text rendering
+// is unchanged.
 export const esc = (value) => {
   const div = document.createElement("div");
   div.textContent = value ?? "";
-  return div.innerHTML;
+  return div.innerHTML.replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 };
 
 // The single "file information" icon shared by every info button — the

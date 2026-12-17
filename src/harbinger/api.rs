@@ -4577,8 +4577,12 @@ struct SearchMatch<'a> {
 /// never shows twice (@rules.harbinger.search_media,
 /// @rules.harbinger.no_doubles). `seen_paths` belongs to the caller so the
 /// JSON surface keeps deduplicating its audiobook results against the same
-/// canonical paths.
+/// canonical paths. `canonical_paths` is the caller's batch-resolved map
+/// (path -> canonical path): resolving it here would run one blocking
+/// `canonicalize` per item on the request path
+/// (@rules.harbinger.no_request_storms).
 fn search_media_matches<'a>(
+    canonical_paths: &HashMap<std::path::PathBuf, std::path::PathBuf>,
     libraries: &'a [ConfigLibrary],
     metadata_by_library: &'a [HashMap<String, serde_json::Value>],
     media_index: &'a [Media],
@@ -4604,8 +4608,10 @@ fn search_media_matches<'a>(
         else {
             continue;
         };
-        let canonical_path =
-            std::fs::canonicalize(&media.path).unwrap_or_else(|_| media.path.clone());
+        let canonical_path = canonical_paths
+            .get(&media.path)
+            .cloned()
+            .unwrap_or_else(|| media.path.clone());
         if !seen_paths.insert(canonical_path) {
             continue;
         }
@@ -8199,6 +8205,26 @@ fn audiobook_card_json(
 
 /// Live search results as JSON (video + books + audiobooks) — the
 /// client-side counterpart of `web_search_results_markup`.
+/// Resolve canonical paths in one batch on the blocking pool: search dedup
+/// must never run a blocking `canonicalize` per item on a Tokio worker
+/// (@rules.harbinger.no_request_storms). A path that fails to resolve keeps
+/// its original value, the same fallback the inline calls used.
+async fn canonicalize_paths(
+    paths: Vec<std::path::PathBuf>,
+) -> HashMap<std::path::PathBuf, std::path::PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|path| {
+                let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                (path, canonical)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 async fn web_api_search_results(
     state: &AppState,
     config: &Config,
@@ -8210,7 +8236,13 @@ async fn web_api_search_results(
     let needle = query.to_lowercase();
     let mut results = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
+    let media_paths = media_index
+        .iter()
+        .map(|media| media.path.clone())
+        .collect::<Vec<_>>();
+    let canonical_paths = canonicalize_paths(media_paths).await;
     for hit in search_media_matches(
+        &canonical_paths,
         &config.libraries,
         metadata_by_library,
         media_index,
@@ -8237,36 +8269,45 @@ async fn web_api_search_results(
     ));
     let audiobook_catalog = crate::audiobookshelf::catalog::Catalog::load_async(state).await;
     let progress_map = audiobook_progress_map(state);
-    for library in &audiobook_catalog.libraries {
-        for item in &library.items {
-            if !audiobook_item_matches(item, &needle) {
-                continue;
-            }
-            let canonical = std::fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
-            if !seen_paths.insert(canonical) {
-                continue;
-            }
-            let (folder_index, relative) = library
-                .folders
-                .iter()
-                .enumerate()
-                .find_map(|(index, folder)| {
-                    item.path
-                        .strip_prefix(std::path::Path::new(&folder.full_path))
-                        .ok()
-                        .map(|path| (index, path.to_path_buf()))
-                })
-                .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
-            let saved_progress = progress_map.get(&item.id).copied().unwrap_or((0, None, false));
-            results.push(audiobook_card_json(
-                state,
-                item,
-                &relative,
-                library.source_index,
-                (folder_index > 0).then_some(folder_index),
-                saved_progress,
-            ));
+    let matched_audiobooks = audiobook_catalog
+        .libraries
+        .iter()
+        .flat_map(|library| library.items.iter().map(move |item| (library, item)))
+        .filter(|(_library, item)| audiobook_item_matches(item, &needle))
+        .collect::<Vec<_>>();
+    let audiobook_paths = matched_audiobooks
+        .iter()
+        .map(|(_library, item)| item.path.clone())
+        .collect::<Vec<_>>();
+    let audiobook_canonical = canonicalize_paths(audiobook_paths).await;
+    for (library, item) in matched_audiobooks {
+        let canonical = audiobook_canonical
+            .get(&item.path)
+            .cloned()
+            .unwrap_or_else(|| item.path.clone());
+        if !seen_paths.insert(canonical) {
+            continue;
         }
+        let (folder_index, relative) = library
+            .folders
+            .iter()
+            .enumerate()
+            .find_map(|(index, folder)| {
+                item.path
+                    .strip_prefix(std::path::Path::new(&folder.full_path))
+                    .ok()
+                    .map(|path| (index, path.to_path_buf()))
+            })
+            .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
+        let saved_progress = progress_map.get(&item.id).copied().unwrap_or((0, None, false));
+        results.push(audiobook_card_json(
+            state,
+            item,
+            &relative,
+            library.source_index,
+            (folder_index > 0).then_some(folder_index),
+            saved_progress,
+        ));
     }
     results
 }
@@ -8732,7 +8773,7 @@ pub(crate) async fn api_web_photo(
     State(s): State<AppState>,
     Query(query): Query<WebPath>,
 ) -> Response {
-    let Some(id) = query.id.as_deref().filter(|id| !id.is_empty()) else {
+    let Some(id) = query.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some((library_index, _folder_index, root, media)) = media_for_item_id(&s, id) else {
@@ -8945,7 +8986,12 @@ pub(crate) async fn api_web_audiobook(
     // Strictly MID-only: an item is addressed by its id. No legacy
     // `library`+`path` resolution — Harbinger is in alpha.
     let resolved: Option<(crate::audiobookshelf::catalog::Item, usize)> =
-        query.id.as_deref().filter(|id| !id.is_empty()).and_then(|id| {
+        query
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
             catalog.find_item(id).and_then(|item| {
                 catalog
                     .item_library(item)

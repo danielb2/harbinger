@@ -544,6 +544,16 @@ function wireWatchPlayer(json, root) {
       const searchGoButton = subtitleSearchDialog.querySelector(".subtitle-search-go");
       const searchStatus = subtitleSearchDialog.querySelector(".subtitle-search-status");
       const searchResults = subtitleSearchDialog.querySelector(".subtitle-search-results");
+      // The download poll must not outlive the view: in-page navigation has
+      // no page unload, so an abandoned download would otherwise keep polling
+      // (and writing to detached DOM) for its full retry window.
+      let subtitleDownloadPollTimer = null;
+      let subtitleDownloadPollActive = true;
+      cleanupTasks.push(() => {
+        subtitleDownloadPollActive = false;
+        if (subtitleDownloadPollTimer) clearTimeout(subtitleDownloadPollTimer);
+        subtitleDownloadPollTimer = null;
+      });
       subtitleSearchDialog
         .querySelector(".subtitle-search-dialog-close")
         ?.addEventListener("click", () => subtitleSearchDialog.close());
@@ -629,6 +639,7 @@ function wireWatchPlayer(json, root) {
                   const started = await response.json();
                   let attempts = 0;
                   const poll = async () => {
+                    if (!subtitleDownloadPollActive) return;
                     attempts += 1;
                     if (attempts > 80) {
                       searchStatus.textContent = "Download is taking longer than expected.";
@@ -650,7 +661,7 @@ function wireWatchPlayer(json, root) {
                         return;
                       }
                     } catch (_) {}
-                    window.setTimeout(poll, 1500);
+                    subtitleDownloadPollTimer = window.setTimeout(poll, 1500);
                   };
                   poll();
                 })

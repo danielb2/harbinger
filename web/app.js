@@ -50,7 +50,7 @@ window.__harbingerRegisterView = (matcher, renderer) =>
 // Every registered view that claims this URL, in registration order. Item
 // URLs (e.g. `/?id=`) are claimed by several views — the photo, audiobook,
 // reader, and watch views all answer `/?id=` and each 404s for the other
-// kinds — so navigation tries their JSON endpoints in order until one
+// kinds — so navigation probes their JSON endpoints (in parallel) until one
 // answers.
 const viewFor = url => {
   const matches = [];
@@ -499,18 +499,34 @@ const navigate = async (
       return navigate(responseUrl, { push, restoreScroll, scrollY, keepScroll });
     }
     const views = viewFor(pageUrl);
+    // Probe every claiming view's endpoint in parallel: exactly one answers
+    // 200 for a given item (the others 404 by kind), so an item view costs
+    // one round-trip instead of one per registered view. Registration order
+    // still decides which answer wins if two somehow both succeed.
+    const probed = await Promise.allSettled(
+      views.map(async (view) => ({
+        view,
+        json: await fetchJson(view.jsonUrl, controller.signal),
+      })),
+    );
     let json = null;
     let renderedView = null;
-    for (const view of views) {
-      try {
-        // A silent 404: another claimed view may still answer this URL.
-        json = await fetchJson(view.jsonUrl, controller.signal);
-        renderedView = view;
-        break;
-      } catch (error) {
-        if (error?.name !== "NotFound") throw error;
+    let firstError = null;
+    for (const result of probed) {
+      if (result.status === "fulfilled") {
+        if (json === null) {
+          json = result.value.json;
+          renderedView = result.value.view;
+        }
+        continue;
+      }
+      // A silent 404: another claimed view may still answer this URL. Any
+      // other error (auth, 5xx, abort) surfaces once probing is done.
+      if (result.reason?.name !== "NotFound" && firstError === null) {
+        firstError = result.reason;
       }
     }
+    if (firstError) throw firstError;
     if (json === null || !renderedView) {
       // No registered view answered: the item or page is genuinely gone.
       renderNotFound(pageUrl.href, push);

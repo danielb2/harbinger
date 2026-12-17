@@ -81,8 +81,17 @@ pub(crate) fn write_sidecar(
     ));
     let bytes = serde_json::to_vec_pretty(&all)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(temp, dir.join(PROGRESS_FILE))
+    // A failed write or rename leaves no stray temp file behind: the
+    // directory only ever holds progress.json plus this write's temp.
+    if let Err(error) = std::fs::write(&temp, bytes) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temp, dir.join(PROGRESS_FILE)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Map the ten `watch_progress` progress columns of one row into an
@@ -312,11 +321,22 @@ mod tests {
         });
         let all = read_sidecar(&dir);
         for index in 0..8 {
-            assert!(
-                all.contains_key(&format!("user-{index}")),
-                "lost user-{index}: {all:?}"
-            );
+            let entry = all
+                .get(&format!("user-{index}"))
+                .unwrap_or_else(|| panic!("lost user-{index}: {all:?}"));
+            // Every thread's last round survives intact: no interleaved or
+            // partially merged entry.
+            assert_eq!(entry.updated_at, 3, "user-{index} lost its last write: {entry:?}");
+            assert_eq!(entry.percent, Some(index as f64 / 10.0), "user-{index}: {entry:?}");
         }
+        // No stray temp files: the directory holds progress.json and nothing
+        // else — a collided or failed write would leave one behind.
+        let strays = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(strays, 0, "stray temp files remain in {dir:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

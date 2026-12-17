@@ -2027,6 +2027,61 @@ async fn bookmarks_round_trip_through_the_user_and_item_endpoints() {
 }
 
 #[tokio::test]
+async fn concurrent_bookmark_saves_at_one_timestamp_leave_a_single_consistent_row() {
+    let fixture = fixture();
+    let state = fixture.state.clone();
+    let item_id = fixture.item_id.clone();
+    // Eight saves racing at the same timestamp: the old check-then-act
+    // INSERT/UPDATE let the UNIQUE loser's title vanish silently. The atomic
+    // upsert must leave exactly one row whose title is one of the saved
+    // titles, and every caller must observe a consistent bookmark.
+    let results = std::thread::scope(|scope| {
+        let handles = (0..8)
+            .map(|index| {
+                let state = state.clone();
+                let item_id = item_id.clone();
+                scope.spawn(move || {
+                    let title = if index % 2 == 0 { "first title" } else { "second title" };
+                    crate::audiobookshelf::api::upsert_bookmark_record(
+                        &state,
+                        "abs-test-user",
+                        &item_id,
+                        12.5,
+                        title,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("bookmark save thread"))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        results.iter().all(|bookmark| bookmark.is_some()),
+        "every concurrent save must observe the stored bookmark: {results:?}"
+    );
+    let db = fixture.state.db.lock().unwrap();
+    let mut statement = db
+        .prepare("SELECT title FROM abs_bookmarks WHERE item_id = ?1 AND time = 12.5")
+        .unwrap();
+    let titles = statement
+        .query_map([item_id], |row| rusqlite::Row::get(row, 0))
+        .unwrap()
+        .map(|title| title.unwrap())
+        .collect::<Vec<String>>();
+    assert_eq!(
+        titles.len(),
+        1,
+        "the race must not duplicate or lose the row: {titles:?}"
+    );
+    assert!(
+        titles[0] == "first title" || titles[0] == "second title",
+        "the stored title must be one of the saved titles: {titles:?}"
+    );
+}
+
+#[tokio::test]
 async fn stats_fall_back_to_saved_progress_when_no_sessions_exist() {
     let fixture = fixture();
     let token = login(&fixture).await;

@@ -31,11 +31,29 @@ pub(crate) async fn server_logs(
             ..Default::default()
         });
         let trace = matched.iter().find(|trace| trace.id == request_id).cloned();
+        let needle = format!("id={request_id}");
         let (lines, _) = query_log_lines(LogQueryFilter {
-            contains: Some(&format!("id={request_id}")),
+            contains: Some(&needle),
             levels: &[],
             limit: 50,
         });
+        // `contains` is a substring match: `id=12` also matches lines of
+        // requests 120, 1234, … Keep only the lines whose id ends at a
+        // non-digit boundary (or the end of the line).
+        let lines: Vec<String> = lines
+            .into_iter()
+            .filter(|line| {
+                let mut search_from = 0;
+                while let Some(offset) = line[search_from..].find(&needle) {
+                    let end = search_from + offset + needle.len();
+                    if line.as_bytes().get(end).is_none_or(|byte| !byte.is_ascii_digit()) {
+                        return true;
+                    }
+                    search_from = end;
+                }
+                false
+            })
+            .collect();
         return section(
             json!({
                 "trace": trace,

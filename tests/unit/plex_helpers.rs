@@ -1906,3 +1906,47 @@ fn client_fix_match_and_info_dialogs_own_the_action_script() {
     assert!(cards.contains("info-path-relative"));
     assert!(cards.contains("addMediaInfoRow"));
 }
+
+#[test]
+fn client_view_lifecycle_guards_own_their_cleanup() {
+    // The client views own their teardown: an item URL probes the claiming
+    // views' endpoints in parallel (one round-trip, not one per view), the
+    // watch view stops its subtitle-download poll on cleanup, and the auth
+    // page never swaps its form under a user who has started typing.
+    let app = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+    assert!(
+        app.contains("Promise.allSettled"),
+        "item URLs must probe the claiming views in parallel"
+    );
+    let watch = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    assert!(watch.contains("subtitleDownloadPollActive"));
+    assert!(watch.contains("cleanupTasks.push"));
+    let auth = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/auth.js"));
+    assert!(auth.contains("userEngaged"));
+    assert!(auth.contains("if (userEngaged) return;"));
+}
+
+#[test]
+fn client_esc_escapes_quotes_for_attribute_contexts() {
+    // esc() output is interpolated into double-quoted HTML attributes
+    // (alt=, title=, data-path=, href=); the DOM text round-trip escapes
+    // only `&`, `<`, `>`, so esc must escape the quotes itself or a title
+    // containing a quote breaks out of the attribute and injects markup.
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    assert!(
+        cards.contains("div.innerHTML.replaceAll('\"', \"&quot;\").replaceAll(\"'\", \"&#39;\")"),
+        "esc must escape both quote kinds after the DOM round-trip"
+    );
+    // One escape implementation for every client view that renders
+    // user-controlled values: they import esc from cards.js rather than
+    // carrying their own copy.
+    let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/views");
+    for name in ["books.js", "settings.js", "show.js", "watch.js"] {
+        let source = std::fs::read_to_string(views.join(name)).unwrap();
+        assert!(source.contains("esc"), "{name} must keep using the shared esc");
+        assert!(
+            !source.contains("const esc =") && !source.contains("function esc"),
+            "{name} must not define its own esc"
+        );
+    }
+}

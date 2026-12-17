@@ -1030,7 +1030,10 @@ pub(crate) fn read_bookmark(
 
 /// Create or update the bookmark at `time` for one item — the same
 /// upsert-by-time key the ABS surface uses. Returns the stored bookmark, or
-/// None when the database is unavailable.
+/// None when the database is unavailable. One atomic statement: a
+/// check-then-act INSERT/UPDATE raced two concurrent saves at the same
+/// timestamp (the UNIQUE loser was swallowed and its title dropped); last
+/// writer wins on the title.
 pub(crate) fn upsert_bookmark_record(
     state: &crate::harbinger::AppState,
     user_id: &str,
@@ -1039,30 +1042,24 @@ pub(crate) fn upsert_bookmark_record(
     title: &str,
 ) -> Option<AbsBookmark> {
     let now = now_millis();
-    let existing = read_bookmark(state, user_id, item_id, time).is_some();
     {
         let db = state.db.lock().ok()?;
-        if existing {
-            let _ = db.execute(
-                "UPDATE abs_bookmarks SET title = ?1, updated_at = ?2
-                  WHERE user_id = ?3 AND item_id = ?4 AND time = ?5",
-                params![title, now, user_id, item_id, time],
-            );
-        } else {
-            let _ = db.execute(
-                "INSERT INTO abs_bookmarks
-                    (id, user_id, item_id, time, title, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-                params![
-                    format!("bm_{}", random_hex(16)),
-                    user_id,
-                    item_id,
-                    time,
-                    title,
-                    now
-                ],
-            );
-        }
+        db.execute(
+            "INSERT INTO abs_bookmarks
+                (id, user_id, item_id, time, title, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT (user_id, item_id, time)
+             DO UPDATE SET title = ?5, updated_at = ?6",
+            params![
+                format!("bm_{}", random_hex(16)),
+                user_id,
+                item_id,
+                time,
+                title,
+                now
+            ],
+        )
+        .ok()?;
     }
     read_bookmark(state, user_id, item_id, time)
 }

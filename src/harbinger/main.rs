@@ -917,7 +917,31 @@ const DEFAULT_LOG_FILE_CAP: u64 = 8 * 1024 * 1024;
 static LOG_BUFFER: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static LOG_HISTORY: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+/// Commands for the one writer thread that owns the log file. Log appends
+/// and the byte-cap rotation are blocking filesystem work, so they never run
+/// on a Tokio worker (@rules.harbinger.no_request_storms): the emitting
+/// thread only queues the payload.
+enum LogWriterCommand {
+    /// Open `path` for appending and report the result to the caller.
+    Init {
+        path: PathBuf,
+        reply: std::sync::mpsc::Sender<Option<std::io::Error>>,
+    },
+    Append(Vec<u8>),
+    /// Forget the file's lines: truncate it and reset the byte counter.
+    Clear,
+    /// Answer once every queued command has been processed; tests use it to
+    /// observe the file after pushing lines.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Sync(std::sync::mpsc::Sender<()>),
+}
+/// Bounded so a wedged disk cannot grow the queue without limit; a full
+/// queue drops the line (the in-memory ring still holds it).
+const LOG_WRITER_QUEUE_CAPACITY: usize = 4096;
+static LOG_WRITER: OnceLock<std::sync::mpsc::SyncSender<LogWriterCommand>> = OnceLock::new();
+/// Whether the writer thread currently holds a live log file.
+static LOG_FILE_AVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static LOG_FILE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Bytes currently in the file, tracked in-process so rotation needs no stat.
 static LOG_FILE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -1068,32 +1092,144 @@ pub(crate) fn log_file_path_for(config_path: &std::path::Path) -> PathBuf {
 /// the file's tail, so a restart — or a crash followed by one — still answers
 /// log queries with what the previous process recorded. A failure disables
 /// file persistence; logging itself must never wedge the server.
+/// The writer thread that owns the log file: opens it, appends queued
+/// lines, rotates past the byte cap, and truncates on clear — all blocking
+/// filesystem work confined to this one thread, never a Tokio worker.
+fn log_writer() -> &'static std::sync::mpsc::SyncSender<LogWriterCommand> {
+    LOG_WRITER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(LOG_WRITER_QUEUE_CAPACITY);
+        std::thread::Builder::new()
+            .name("harbinger-log-writer".to_owned())
+            .spawn(move || log_writer_thread(receiver))
+            .expect("spawn the log writer thread");
+        sender
+    })
+}
+
+fn log_writer_thread(receiver: std::sync::mpsc::Receiver<LogWriterCommand>) {
+    let mut file: Option<std::fs::File> = None;
+    let mut path: Option<PathBuf> = None;
+    while let Ok(command) = receiver.recv() {
+        match command {
+            LogWriterCommand::Init { path: next, reply } => {
+                file = None;
+                match std::fs::OpenOptions::new().append(true).create(true).open(&next) {
+                    Ok(handle) => {
+                        let bytes = std::fs::metadata(&next).map(|meta| meta.len()).unwrap_or(0);
+                        LOG_FILE_BYTES.store(bytes, Ordering::Relaxed);
+                        LOG_FILE_AVAILABLE.store(true, Ordering::Relaxed);
+                        file = Some(handle);
+                        path = Some(next.clone());
+                        if let Ok(mut slot) = LOG_FILE_PATH.lock() {
+                            *slot = Some(next);
+                        }
+                        let _ = reply.send(None);
+                    }
+                    Err(error) => {
+                        LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
+                        let _ = reply.send(Some(error));
+                    }
+                }
+            }
+            LogWriterCommand::Append(payload) => {
+                let Some(handle) = file.as_mut() else {
+                    continue;
+                };
+                match handle.write_all(&payload) {
+                    Ok(()) => {
+                        let total =
+                            LOG_FILE_BYTES.fetch_add(payload.len() as u64, Ordering::Relaxed)
+                                + payload.len() as u64;
+                        if total >= LOG_FILE_CAP.load(Ordering::Relaxed) {
+                            if !rotate_log_file(path.as_ref()) {
+                                // A rotation that cannot read or rewrite the
+                                // file would retry a full-file rewrite on
+                                // every later line (the cap stays crossed):
+                                // disable persistence like a write failure.
+                                file = None;
+                                LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
+                                LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!("log rotation failed; keeping logs in memory only");
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // One failure is enough: keep logging in memory,
+                        // report the file state through the log query.
+                        file = None;
+                        LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
+                        LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!("log file write failed; keeping logs in memory only");
+                    }
+                }
+            }
+            LogWriterCommand::Clear => {
+                if let Some(path) = path.as_ref() {
+                    match std::fs::File::create(path) {
+                        Ok(_) => LOG_FILE_BYTES.store(0, Ordering::Relaxed),
+                        Err(_) => {
+                            // A clear that cannot truncate is a failure the
+                            // operator must see: the old lines survive in the
+                            // file and would re-seed the ring on restart.
+                            LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            LogWriterCommand::Sync(reply) => {
+                let _ = reply.send(());
+            }
+        }
+    }
+}
+
+/// Wait until every queued log write has landed, so a test can read the file
+/// right after pushing lines.
+#[cfg(test)]
+pub(crate) fn log_file_sync_for_test() {
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+    if log_writer().send(LogWriterCommand::Sync(reply_sender)).is_ok() {
+        let _ = reply_receiver.recv();
+    }
+}
+
 pub(crate) fn init_log_file(path: PathBuf) {
     let seeded = read_log_tail(&path, MAX_LOG_HISTORY_LINES);
     if !seeded.is_empty() {
         seed_log_history(seeded);
     }
-    match std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&path)
+    // The writer thread opens the file; wait for its result so availability
+    // is reported synchronously, exactly as the inline open used to be.
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+    if log_writer()
+        .send(LogWriterCommand::Init {
+            path: path.clone(),
+            reply: reply_sender,
+        })
+        .is_err()
     {
-        Ok(file) => {
-            let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-            LOG_FILE_BYTES.store(bytes, Ordering::Relaxed);
-            if let Ok(mut slot) = LOG_FILE.lock() {
-                *slot = Some(file);
-            }
-            if let Ok(mut slot) = LOG_FILE_PATH.lock() {
-                *slot = Some(path);
-            }
-        }
-        Err(error) => {
+        LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            path = %path.display(),
+            "log writer unavailable; keeping logs in memory only"
+        );
+        return;
+    }
+    match reply_receiver.recv() {
+        Ok(None) => {}
+        Ok(Some(error)) => {
             LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 %error,
                 path = %path.display(),
                 "log file unavailable; keeping logs in memory only"
+            );
+        }
+        Err(_) => {
+            LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                path = %path.display(),
+                "log writer died before reporting; keeping logs in memory only"
             );
         }
     }
@@ -1126,69 +1262,32 @@ fn seed_log_history(lines: Vec<String>) {
 }
 
 fn append_log_file(line: &str) {
-    let failed = {
-        let mut slot = match LOG_FILE.lock() {
-            Ok(slot) => slot,
-            Err(poisoned) => {
-                // A panic while the slot was held leaves the file handle's
-                // state unknown and the mutex poisoned for the process
-                // lifetime: drop the slot and report the failure instead of
-                // silently dropping every later line. The mutex stays
-                // poisoned, and the warn below re-enters this function — on
-                // re-entry the slot is already empty, so the recursion stops.
-                let mut slot = poisoned.into_inner();
-                let was_live = slot.take().is_some();
-                drop(slot);
-                if was_live {
-                    LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!("log file slot poisoned after a panic; persistence disabled");
-                }
-                return;
-            }
-        };
-        let Some(file) = slot.as_mut() else {
-            return;
-        };
-        let payload = format!("{line}\n");
-        match file.write_all(payload.as_bytes()) {
-            Ok(()) => {
-                let total = LOG_FILE_BYTES.fetch_add(payload.len() as u64, Ordering::Relaxed)
-                    + payload.len() as u64;
-                if total >= LOG_FILE_CAP.load(Ordering::Relaxed) {
-                    rotate_log_file();
-                }
-                false
-            }
-            Err(_) => {
-                // One failure is enough: keep logging in memory, report the
-                // file state through the log query.
-                *slot = None;
-                true
-            }
-        }
-    };
-    if failed {
-        LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
-        tracing::warn!("log file write failed; keeping logs in memory only");
+    if !LOG_FILE_AVAILABLE.load(Ordering::Relaxed) {
+        return;
     }
+    // Non-blocking queue: the emitting worker never waits on the disk, and a
+    // full queue drops the line (the in-memory ring still holds it).
+    let _ = log_writer().try_send(LogWriterCommand::Append(format!("{line}\n").into_bytes()));
 }
 
 /// Bound the file by its byte tail: keep the last half of the cap, dropping
-/// the first partial line. The append handle keeps writing at the new end of
-/// file.
-fn rotate_log_file() {
-    let Some(path) = LOG_FILE_PATH.lock().ok().and_then(|slot| slot.clone()) else {
-        return;
+/// the first partial line. Runs on the writer thread; the append handle keeps
+/// writing at the new end of file (O_APPEND). Returns whether the rotation
+/// completed — a failure means the byte cap stays crossed, so the caller
+/// disables persistence instead of retrying a full-file rewrite per line.
+fn rotate_log_file(path: Option<&PathBuf>) -> bool {
+    let Some(path) = path else {
+        return false;
     };
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return;
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
     };
     let keep = (LOG_FILE_CAP.load(Ordering::Relaxed) / 2) as usize;
     let start = content.len().saturating_sub(keep);
     // Never slice mid-character: a log line carrying non-ASCII text (titles,
     // messages) can put the raw byte offset inside a multi-byte character,
-    // which panics — and this runs while the file mutex is held, so the panic
-    // would poison it and silently kill file persistence for the process.
+    // and slicing there panics — on the writer thread that would kill file
+    // persistence for the process.
     let start = content.floor_char_boundary(start);
     let tail = &content[start..];
     // Drop the first partial line so the file stays line-aligned.
@@ -1199,26 +1298,23 @@ fn rotate_log_file() {
     match std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
-        .open(&path)
+        .open(path)
     {
-        Ok(mut file) => {
-            let _ = file.write_all(tail.as_bytes());
-            LOG_FILE_BYTES.store(tail.len() as u64, Ordering::Relaxed);
-        }
-        Err(_) => {
-            LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
-        }
+        Ok(mut file) => match file.write_all(tail.as_bytes()) {
+            Ok(()) => {
+                LOG_FILE_BYTES.store(tail.len() as u64, Ordering::Relaxed);
+                true
+            }
+            Err(_) => false,
+        },
+        Err(_) => false,
     }
 }
 
 /// The persisted log state for the log query: whether the file is live, where
 /// it is, and how many writes failed.
 pub(crate) fn log_file_state() -> (bool, Option<String>, u64) {
-    let enabled = LOG_FILE
-        .lock()
-        .ok()
-        .and_then(|slot| slot.as_ref().map(|_| true))
-        .unwrap_or(false);
+    let enabled = LOG_FILE_AVAILABLE.load(Ordering::Relaxed);
     let path = LOG_FILE_PATH
         .lock()
         .ok()
@@ -1233,15 +1329,16 @@ pub(crate) fn set_log_file_cap_for_test(bytes: u64) {
 
 #[cfg(test)]
 pub(crate) fn reset_log_file_for_test() {
-    if let Ok(mut slot) = LOG_FILE.lock() {
-        *slot = None;
-    }
-    if let Ok(mut slot) = LOG_FILE_PATH.lock() {
-        *slot = None;
-    }
+    LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
     LOG_FILE_BYTES.store(0, Ordering::Relaxed);
     LOG_FILE_WRITE_ERRORS.store(0, Ordering::Relaxed);
     LOG_FILE_CAP.store(DEFAULT_LOG_FILE_CAP, Ordering::Relaxed);
+    if let Ok(mut slot) = LOG_FILE_PATH.lock() {
+        *slot = None;
+    }
+    // Drain the queue so the next test starts with no pending writes; the
+    // writer thread drops its handle on the next Init.
+    log_file_sync_for_test();
 }
 
 pub(crate) fn clear_log_lines() {
@@ -1257,14 +1354,13 @@ pub(crate) fn clear_log_lines() {
             .clear();
     }
     // The file is the durable copy: a clear forgets the lines everywhere, so
-    // a restart does not re-seed what the operator cleared.
-    if let Ok(slot) = LOG_FILE_PATH.lock() {
-        if let Some(path) = slot.as_ref() {
-            if std::fs::File::create(path).is_ok() {
-                LOG_FILE_BYTES.store(0, Ordering::Relaxed);
-            }
-        }
-    }
+    // a restart does not re-seed what the operator cleared. The writer thread
+    // truncates it — queued behind pending appends, so those land first and
+    // are forgotten with everything else. A line pushed in the instant between
+    // this function clearing the ring and the writer truncating can still
+    // survive in the file (it was logged while the operator cleared); the
+    // window is the microseconds between the ring push and the queue send.
+    let _ = log_writer().try_send(LogWriterCommand::Clear);
     let sequence = LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let _ = log_broadcast().send(LogEvent::Cleared(sequence));
 }

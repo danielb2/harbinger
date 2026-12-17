@@ -984,6 +984,12 @@ async fn first_run_creates_admin_and_starts_an_authenticated_session() {
     }
     let setup = send(&app, Method::GET, "/auth", Body::empty()).await;
     assert_eq!(setup.status(), StatusCode::OK);
+    // The first-run state endpoint is unauthenticated by design (the auth
+    // gate lets /auth* through): it answers the setup question before any
+    // session exists.
+    let (state_status, state_payload) = web_json_response(&app, "/auth/state").await;
+    assert_eq!(state_status, StatusCode::OK);
+    assert_eq!(state_payload["setup"], serde_json::json!(true));
     let created = send_form(
         &app,
         Method::POST,
@@ -992,6 +998,9 @@ async fn first_run_creates_admin_and_starts_an_authenticated_session() {
     )
     .await;
     assert_eq!(created.status(), StatusCode::SEE_OTHER);
+    let (state_status, state_payload) = web_json_response(&app, "/auth/state").await;
+    assert_eq!(state_status, StatusCode::OK);
+    assert_eq!(state_payload["setup"], serde_json::json!(false));
     assert!(created.headers()[header::SET_COOKIE]
         .to_str()
         .unwrap()
