@@ -864,7 +864,8 @@ async fn cover(
         .item_library(item)
         .map(|library| library.source_index)
         .unwrap_or_default();
-    let path = match item.cover_path.clone().filter(|path| path.is_file()) {
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&state, source_index, &item);
+    let path = match crate::audiobookshelf::catalog::existing_cover(&item, &sidecar) {
         Some(path) => Some(path),
         None => {
             crate::audiobookshelf::catalog::ensure_embedded_cover_async(

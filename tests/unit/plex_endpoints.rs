@@ -4128,6 +4128,96 @@ async fn web_single_file_audiobook_answers_the_json_view() {
 }
 
 #[tokio::test]
+async fn web_audiobook_detail_advertises_a_sidecar_cover() {
+    // A cover that landed in the item's sidecar after the catalog build
+    // (embedded-cover extraction shape) must be advertised on the detail
+    // page exactly when the artwork route serves it — one cover
+    // resolution, not the build-time cover_path alone (@rules.dry,
+    // @rules.harbinger.cover_display_state_machine).
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let root = fixture.root.join("audiobooks-sidecar-cover");
+    let book_dir = root.join("Author One").join("Book One");
+    std::fs::create_dir_all(&book_dir).unwrap();
+    std::fs::write(book_dir.join("Chapter 01.m4b"), b"0123456789abcdef").unwrap();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].kind = "audiobooks".to_owned();
+        config.libraries[0].folders = vec![root];
+    }
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    // Precondition: no cover anywhere at build time — the catalog
+    // resolved none, so cover_path stays None through this test.
+    assert!(item.cover_path.is_none());
+    let mid = crate::media_store::short_id(&item.id);
+    // The cover arrives in the sidecar after the build.
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, &item);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(sidecar.join("cover.png"), b"sidecar-cover").unwrap();
+    // The detail JSON advertises the full-size cover…
+    let (status, payload) =
+        web_audiobook_json(&fixture.app, &format!("/api/web/audiobook?id={mid}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let cover = payload["audiobook"]["cover"]
+        .as_str()
+        .expect("a sidecar cover must be advertised on the detail page");
+    assert!(
+        cover.starts_with(&format!("/api/artwork/media/{mid}/cover")),
+        "{cover}"
+    );
+    assert!(cover.contains("full=1"), "{cover}");
+    // …and the artwork route serves it: the two agree.
+    let artwork = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{mid}/cover"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(artwork.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn web_audiobook_detail_omits_the_cover_when_none_exists() {
+    // With no cover anywhere the detail JSON stays null — the client keeps
+    // its "No cover available" placeholder for genuinely coverless items
+    // (@rules.harbinger.cover_display_state_machine: the fallback is only
+    // the last resort, never a substitute for a cover that exists).
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let root = fixture.root.join("audiobooks-no-cover");
+    let book_dir = root.join("Author One").join("Book One");
+    std::fs::create_dir_all(&book_dir).unwrap();
+    std::fs::write(book_dir.join("Chapter 01.m4b"), b"0123456789abcdef").unwrap();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        config.libraries[0].kind = "audiobooks".to_owned();
+        config.libraries[0].folders = vec![root];
+    }
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    let mid = crate::media_store::short_id(&item.id);
+    let (status, payload) =
+        web_audiobook_json(&fixture.app, &format!("/api/web/audiobook?id={mid}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        payload["audiobook"]["cover"].is_null(),
+        "a coverless item must not advertise a cover"
+    );
+    let artwork = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{mid}/cover"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(artwork.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn web_audiobook_detail_uses_abs_metadata_and_saves_progress() {
     let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture_with_metadata(

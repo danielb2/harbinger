@@ -5764,11 +5764,7 @@ pub(crate) async fn audiobook_item_cover(
     full: bool,
 ) -> Response {
     let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(state, library_index, item);
-    let cover = item
-        .cover_path
-        .clone()
-        .filter(|path| path.is_file())
-        .or_else(|| crate::audiobookshelf::scanner::stored_cover(&sidecar));
+    let cover = crate::audiobookshelf::catalog::existing_cover(item, &sidecar);
     let Some(cover) = cover else {
         crate::audiobookshelf::catalog::spawn_embedded_cover_extraction(
             state.clone(),
@@ -9326,6 +9322,14 @@ pub(crate) async fn api_web_audiobook(
         .position(|folder| item.path.starts_with(folder))
         .unwrap_or(0);
     let relative = std::path::PathBuf::from(&item.rel_path);
+    // The detail cover must agree with what the artwork route serves: the
+    // cover file that exists now (catalog path or the sidecar's stored
+    // cover), not the build-time cover_path alone — an extracted cover
+    // lands in the sidecar after the catalog build (@rules.dry).
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&s, library_index, &item);
+    let cover = crate::audiobookshelf::catalog::existing_cover(&item, &sidecar)
+        .is_some()
+        .then(|| item_cover_full_url_with_version(&item.id, item.cover_version));
     Json(serde_json::json!({
         "item": audiobook_card_json(&s, &item, &relative, library_index, (folder_index > 0).then_some(folder_index), saved_progress),
         "library": { "id": library_index, "name": library.name, "kind": library.kind },
@@ -9348,7 +9352,7 @@ pub(crate) async fn api_web_audiobook(
             "watched": watched,
             "tracks": tracks,
             "chapters": chapters_json,
-            "cover": item.cover_path.as_ref().map(|_| item_cover_full_url_with_version(&item.id, item.cover_version)),
+            "cover": cover,
             "facts": facts,
             "format": format_label,
             "sourceTrack": item.audio_files.first().map(|file| file.rel_path.clone()).unwrap_or_default(),
