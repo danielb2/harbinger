@@ -68,11 +68,13 @@ const itemViews = new Map();
 window.__harbingerRegisterItemView = (jsonPath, renderer) =>
   itemViews.set(jsonPath, { renderer });
 
+// Only paths the server actually serves as UI documents: "/" and
+// "/settings". The legacy /books/ and /library/ document prefixes are gone
+// (MID-only addressing: items live at /?id=<mid>), and the server answers
+// them with 404, so the SPA must not intercept them.
 const isUiPath = pathname =>
   pathname === "/" ||
   pathname === "/settings" ||
-  pathname.startsWith("/books/") ||
-  pathname.startsWith("/library/") ||
   pathname.startsWith("/settings/");
 
 const isUiUrl = url => {

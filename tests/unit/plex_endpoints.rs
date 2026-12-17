@@ -1546,6 +1546,20 @@ async fn spa_navigation_inherits_the_library_context_once() {
 }
 
 #[tokio::test]
+async fn dead_document_prefixes_are_not_ui_urls() {
+    // The legacy /books/ and /library/ document prefixes are dead: the
+    // server serves no route for them (MID-only addressing — items live at
+    // /?id=<mid>), so isUiPath must not intercept them as UI URLs.
+    let fixture = fixture();
+    let app_js = body_string(
+        send(&fixture.app, Method::GET, "/web/app.js", Body::empty()).await,
+    )
+    .await;
+    assert!(!app_js.contains("pathname.startsWith(\"/books/\")"));
+    assert!(!app_js.contains("pathname.startsWith(\"/library/\")"));
+}
+
+#[tokio::test]
 async fn watch_view_inserts_the_translated_subtitle_option_first() {
     // Bilingual entries lead the subtitle list — the shared order the server
     // applies to both the web track list and the Plex stream list — so the
