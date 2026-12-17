@@ -24377,6 +24377,76 @@ async fn chromaprint_template_verdict_is_deferred_and_refuted_after_three_failur
     assert!(record["intro"]["failures"].as_u64().unwrap() >= 3);
 }
 
+#[tokio::test]
+async fn chromaprint_unbuildable_season_refutes_after_one_pass_and_stops_re_decoding() {
+    let fixture = tv_fixture();
+    let show = "Chromaprint Unbuildable Show";
+    // Two episodes with unrelated melodies: no recurring segment exists for
+    // the season fingerprint to build from, so the build fails — the same
+    // shape as a real show whose episodes never share a theme above the
+    // threshold. The intro kind keeps the test off the credits path's
+    // duration requirement; the fail-closed recording is kind-agnostic.
+    let episode_one = chromaprint_test_media(
+        &fixture.root,
+        show,
+        1,
+        1,
+        &chromaprint_test_melody(11, 6_000),
+    );
+    let episode_two = chromaprint_test_media(
+        &fixture.root,
+        show,
+        1,
+        2,
+        &chromaprint_test_melody(77, 9_000),
+    );
+    set_fixture_media(&fixture, vec![episode_one.clone(), episode_two.clone()]);
+
+    let updated = super::detect_markers_for_episode(
+        fixture.state.clone(),
+        episode_one.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated, 0, "unrelated windows must not mark anything");
+    assert!(fixture_intro_markers(&fixture, &episode_one.id).is_empty());
+
+    // Regression: a first failed build must record a refuted slot naming the
+    // attempted episodes. While the slot was absent nothing was recorded, so
+    // every scan re-decoded both windows forever while updating nothing.
+    let record = fixture_season_fingerprint(&fixture, show, 1);
+    assert_eq!(record["intro"]["state"], "refuted");
+    let failed = record["intro"]["failed_episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(failed, vec!["S01E01".to_owned(), "S01E02".to_owned()]);
+
+    // A later scan sees the refuted slot with every episode recorded: the
+    // gate skips the rebuild, so nothing is re-decoded and nothing changes.
+    let updated = super::detect_markers_for_episode(
+        fixture.state.clone(),
+        episode_one.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated, 0);
+    let record_again = fixture_season_fingerprint(&fixture, show, 1);
+    assert_eq!(record_again["intro"]["state"], "refuted");
+    assert_eq!(
+        record_again["intro"]["failed_episodes"],
+        record["intro"]["failed_episodes"]
+    );
+}
+
 #[test]
 fn season_fingerprint_show_record_writes_are_atomic_and_preserve_metadata() {
     let fixture = tv_fixture();

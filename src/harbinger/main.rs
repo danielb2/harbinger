@@ -13314,20 +13314,52 @@ impl SeasonDetection<'_> {
         }
         // Fail closed. Remember the attempted episodes on a refuted slot so a
         // later scan does not rebuild on every pass; a new episode retries.
-        let labels = episode_numbers
+        // Only episodes that produced a window are recorded: one whose decode
+        // failed stays eligible for the next scan's retry.
+        let attempted = episodes
             .iter()
-            .map(|episode| self.episode_label(*episode))
+            .map(|episode| episode.episode_label.clone())
             .collect::<Vec<_>>();
-        if let Some(record) = self.record.as_mut() {
-            if let Some(slot) = record.slot(kind) {
-                if slot.state == markers::SlotState::Refuted {
-                    let mut slot = slot.clone();
-                    for label in &labels {
-                        if !slot.failed_episodes.contains(label) {
-                            slot.failed_episodes.push(label.clone());
+        if !attempted.is_empty() {
+            info!(tag = "mark",
+                marker_type = kind.as_str(),
+                show = %self.show_title,
+                season = self.season,
+                episodes = attempted.len(),
+                "season fingerprint build failed; the slot is refuted so later scans skip the rebuild"
+            );
+            // A first failed build must record the refutation even when the
+            // season record does not exist yet: create it, so the detection
+            // gate skips rebuilds instead of re-decoding every window on
+            // every scan.
+            self.ensure_record();
+            if let Some(record) = self.record.as_mut() {
+                match record.slot(kind).cloned() {
+                    Some(mut slot) if slot.state == markers::SlotState::Refuted => {
+                        for label in &attempted {
+                            if !slot.failed_episodes.contains(label) {
+                                slot.failed_episodes.push(label.clone());
+                            }
                         }
+                        record.set_slot(kind, Some(slot));
                     }
-                    record.set_slot(kind, Some(slot));
+                    Some(slot) if slot.state == markers::SlotState::Pending => {
+                        record.set_slot(
+                            kind,
+                            Some(markers::FingerprintSlot::refuted(
+                                slot.failures.saturating_add(1),
+                                attempted,
+                            )),
+                        );
+                    }
+                    // A Built slot never reaches the fail path; leave it alone.
+                    Some(_) => {}
+                    None => {
+                        record.set_slot(
+                            kind,
+                            Some(markers::FingerprintSlot::refuted(1, attempted)),
+                        );
+                    }
                 }
             }
         }
