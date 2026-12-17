@@ -6,6 +6,10 @@ h1 { margin-top: 0; }
 p { color: #9ca3af; }
 form, label { display: grid; gap: .7rem; }
 form { gap: 1rem; }
+/* The hidden attribute must beat the display rules above: an author display
+   rule overrides the UA stylesheet's [hidden] { display: none }, which would
+   show the login and setup forms at once. The toggle stays authoritative. */
+[hidden] { display: none !important; }
 input, button { box-sizing: border-box; width: 100%; padding: .8rem; border-radius: .5rem; font: inherit; }
 input { border: 1px solid #4b5563; background: #0b1020; color: white; }
 button { border: 0; background: #2563eb; color: white; font-weight: 700; cursor: pointer; }

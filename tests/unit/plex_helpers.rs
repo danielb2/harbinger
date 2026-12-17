@@ -1908,6 +1908,23 @@ fn client_fix_match_and_info_dialogs_own_the_action_script() {
 }
 
 #[test]
+fn auth_page_shows_exactly_one_form() {
+    // The auth page toggles its two forms through the hidden attribute; the
+    // stylesheet's display rules must not override it, or the sign-in and
+    // create-admin forms show at once regardless of the server state.
+    let html = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/auth.html"));
+    assert!(
+        html.contains("id=\"auth-setup-form\" hidden"),
+        "the setup form starts hidden until /auth/state says otherwise"
+    );
+    let css = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/auth.css"));
+    assert!(
+        css.contains("[hidden] { display: none"),
+        "auth.css must keep the hidden attribute authoritative over its display rules"
+    );
+}
+
+#[test]
 fn client_view_lifecycle_guards_own_their_cleanup() {
     // The client views own their teardown: an item URL probes the claiming
     // views' endpoints in parallel (one round-trip, not one per view), the
