@@ -823,6 +823,40 @@ async fn log_file_persists_seeds_and_rotates() {
 }
 
 #[tokio::test]
+async fn log_rotation_slices_on_a_utf8_boundary_when_lines_carry_multibyte_text() {
+    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    let root = std::env::temp_dir().join(format!("harbinger-log-file-utf8-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("harbinger.log");
+    // Seed 61 bytes so the first push crosses the 120-byte cap and rotates.
+    std::fs::write(&path, format!("{}\n", "x".repeat(60))).unwrap();
+
+    crate::harbinger::init_log_file(path.clone());
+    crate::harbinger::set_log_file_cap_for_test(120);
+
+    // A 70-byte line whose two-byte character occupies relative offsets 10-11:
+    // the rotated file is 132 bytes, so the raw tail offset (len - cap/2 = 72)
+    // lands on the character's continuation byte. Slicing there panics inside
+    // the tracing emit; rotation must keep from the lead byte instead.
+    let multibyte_line = format!("{}{}{}", "A".repeat(10), "à", "A".repeat(58));
+    assert_eq!(multibyte_line.len(), 70, "the test's byte math depends on this");
+    crate::harbinger::push_log_line(multibyte_line);
+    // The rotation completed without panicking and left a valid UTF-8 file
+    // (read_to_string fails on invalid UTF-8, so this line is the assertion).
+    let _content = std::fs::read_to_string(&path).unwrap();
+
+    // Persistence survives the rotation: the next line lands in the file.
+    crate::harbinger::push_log_line(
+        "2026-12-16 14:00:00 +0700 [INF] msg=\"utf8-rotation-survivor\"".to_owned(),
+    );
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("utf8-rotation-survivor"), "{content}");
+
+    crate::harbinger::reset_log_file_for_test();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn log_file_failure_never_blocks_logging() {
     let _guard = LOG_FILE_TEST_LOCK.lock().await;
     // A config path whose parent cannot hold a file: init must disable file

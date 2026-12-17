@@ -1129,7 +1129,22 @@ fn append_log_file(line: &str) {
     let failed = {
         let mut slot = match LOG_FILE.lock() {
             Ok(slot) => slot,
-            Err(_) => return,
+            Err(poisoned) => {
+                // A panic while the slot was held leaves the file handle's
+                // state unknown and the mutex poisoned for the process
+                // lifetime: drop the slot and report the failure instead of
+                // silently dropping every later line. The mutex stays
+                // poisoned, and the warn below re-enters this function — on
+                // re-entry the slot is already empty, so the recursion stops.
+                let mut slot = poisoned.into_inner();
+                let was_live = slot.take().is_some();
+                drop(slot);
+                if was_live {
+                    LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!("log file slot poisoned after a panic; persistence disabled");
+                }
+                return;
+            }
         };
         let Some(file) = slot.as_mut() else {
             return;
@@ -1170,6 +1185,11 @@ fn rotate_log_file() {
     };
     let keep = (LOG_FILE_CAP.load(Ordering::Relaxed) / 2) as usize;
     let start = content.len().saturating_sub(keep);
+    // Never slice mid-character: a log line carrying non-ASCII text (titles,
+    // messages) can put the raw byte offset inside a multi-byte character,
+    // which panics — and this runs while the file mutex is held, so the panic
+    // would poison it and silently kill file persistence for the process.
+    let start = content.floor_char_boundary(start);
     let tail = &content[start..];
     // Drop the first partial line so the file stays line-aligned.
     let tail = match tail.find('\n') {
