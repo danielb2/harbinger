@@ -2093,10 +2093,22 @@ pub(crate) async fn start_plex_auth(State(state): State<AppState>, headers: Head
     {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    // The fallback names the server's real Plex port, so a client that
+    // reaches the PIN endpoint without a Host header still gets a callback
+    // URL on the port the Plex listener actually bound.
+    let fallback_host = state
+        .config
+        .lock()
+        .ok()
+        .and_then(|config| config.bind.parse::<SocketAddr>().ok())
+        .map_or_else(
+            || "127.0.0.1:32400".to_owned(),
+            |address| format!("127.0.0.1:{}", address.port()),
+        );
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
-        .unwrap_or("127.0.0.1:32400");
+        .unwrap_or(&fallback_host);
     let proto = headers
         .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
@@ -7461,6 +7473,7 @@ pub(crate) async fn dashboard_stats(State(state): State<AppState>) -> Response {
 }
 
 pub(crate) async fn web_index_redirect(
+    State(s): State<AppState>,
     headers: HeaderMap,
     surface: Option<axum::Extension<ListenerSurface>>,
 ) -> Response {
@@ -7479,7 +7492,8 @@ pub(crate) async fn web_index_redirect(
         Ok(std::net::IpAddr::V6(_)) => format!("[{host}]"),
         _ => host,
     };
-    Redirect::temporary(&format!("http://{host}:{WEB_UI_PORT}/")).into_response()
+    let port = s.web_port.load(std::sync::atomic::Ordering::Relaxed);
+    Redirect::temporary(&format!("http://{host}:{port}/")).into_response()
 }
 
 pub(crate) async fn root_handler(

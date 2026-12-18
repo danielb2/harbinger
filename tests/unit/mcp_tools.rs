@@ -78,6 +78,12 @@ fn fixture() -> Fixture {
         mcp_enabled: true,
         mcp_allowed_hosts: Vec::new(),
         opds_enabled: true,
+        plex_enabled: true,
+        audiobookshelf_enabled: true,
+        immich_enabled: true,
+        web_port: 4826,
+        audiobookshelf_port: 13378,
+        immich_port: 2283,
         plex_account_preferences: BTreeMap::new(),
     };
     let state = AppState {
@@ -105,6 +111,9 @@ fn fixture() -> Fixture {
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: metrics::Metrics::new(),
         updates: crate::harbinger::update::UpdateManager::new(),
+        web_port: Arc::new(std::sync::atomic::AtomicU16::new(
+            crate::harbinger::WEB_UI_PORT,
+        )),
         plex_tls: PlexTls::load(root.join("config/certs")).unwrap(),
     };
     Fixture { state, root }
@@ -711,8 +720,11 @@ fn the_slowest_requests_survive_the_ring_rolling_over() {
     );
 }
 
-#[test]
-fn log_query_filters_and_bounds() {
+#[tokio::test]
+async fn log_query_filters_and_bounds() {
+    // The log state is process-wide: hold the log-test lock so these pushes
+    // cannot land in another test's log file.
+    let _guard = crate::harbinger::LOG_TEST_LOCK.lock().await;
     // The ring receives display-formatted lines (the buffer layer's format),
     // so the filter must match their bracketed level tokens.
     push_log_line("2026-12-16 21:52:11 +0700 [INF] tag=hb msg=\"scan started\"".to_owned());
@@ -774,9 +786,9 @@ fn log_query_filters_and_bounds() {
 
 #[tokio::test]
 async fn server_logs_request_id_matches_a_digit_boundary() {
-    // The log file slot is process-wide: hold the file-test lock so these
+    // The log file slot is process-wide: hold the log-test lock so these
     // pushes cannot interleave with another test's init/rotation window.
-    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    let _guard = crate::harbinger::LOG_TEST_LOCK.lock().await;
     let fixture = fixture();
     // The ring is process-wide: unique markers keep this test's lines apart
     // from any parallel test's.
@@ -809,15 +821,12 @@ async fn server_logs_request_id_matches_a_digit_boundary() {
     assert!(!serialized.contains("id=120"), "{serialized}");
 }
 
-/// The log file keeps the retained history alive across restarts: startup
-/// seeds the ring from the file's tail, pushes append to it, rotation keeps
-/// the tail bounded, and a failed file never blocks logging. Serialized
-/// because the log file is one process-wide slot.
-static LOG_FILE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// The log state is process-wide: the shared lock lives beside the log
+// machinery in the harbinger module.
 
 #[tokio::test]
 async fn log_file_persists_seeds_and_rotates() {
-    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    let _guard = crate::harbinger::LOG_TEST_LOCK.lock().await;
     let root = std::env::temp_dir().join(format!("harbinger-log-file-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("harbinger.log");
@@ -863,7 +872,7 @@ async fn log_file_persists_seeds_and_rotates() {
 
 #[tokio::test]
 async fn log_rotation_slices_on_a_utf8_boundary_when_lines_carry_multibyte_text() {
-    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    let _guard = crate::harbinger::LOG_TEST_LOCK.lock().await;
     let root = std::env::temp_dir().join(format!("harbinger-log-file-utf8-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("harbinger.log");
@@ -900,7 +909,7 @@ async fn log_rotation_slices_on_a_utf8_boundary_when_lines_carry_multibyte_text(
 
 #[tokio::test]
 async fn log_file_failure_never_blocks_logging() {
-    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    let _guard = crate::harbinger::LOG_TEST_LOCK.lock().await;
     // A config path whose parent cannot hold a file: init must disable file
     // persistence without panicking, and pushes must keep updating the ring.
     let blocker = std::env::temp_dir().join(format!("harbinger-log-file-blocker-{}", uuid::Uuid::new_v4()));

@@ -66,6 +66,8 @@ docker run --name harbinger -p 32400:32400 -p 4826:4826 -p 13378:13378 -p 2283:2
 
 The media mount is read-only by default. Remove `:ro` to let server actions delete or rename files, or to write bilingual subtitle sidecars.
 
+Services and ports are configured in `config.toml` inside the config volume — edit it, then restart to apply. See [Configuration](#configuration). Keep the `ports:` mappings above in sync with the ports you set there.
+
 ## Standalone binaries
 
 Each [release](https://github.com/danielb2/harbinger/releases) publishes Linux archives (`linux-x86_64`, `linux-aarch64`, and static musl builds), macOS archives (Intel and Apple Silicon), and a `windows-x86_64` archive, each with a `.sha256`. Extract one and run:
@@ -79,6 +81,21 @@ FFmpeg and FFprobe must be on `PATH`; set `HARBINGER_FFMPEG` and `HARBINGER_FFPR
 ## Configuration
 
 `config.toml` and `state.sqlite` live in `./config` (override with `--config`). Ports: Plex `32400`, web `4826`, Audiobookshelf `13378`, Immich `2283`.
+
+The compatibility APIs can be turned off, and their ports changed, in `config.toml`; a toggle set to `false` leaves its port unbound:
+
+```toml
+plex_enabled = true          # Plex API; its host and port come from `bind`
+audiobookshelf_enabled = true
+immich_enabled = true
+web_port = 4826
+audiobookshelf_port = 13378
+immich_port = 2283
+mcp_enabled = true           # MCP endpoint on the web port
+opds_enabled = true          # OPDS catalog on the web port
+```
+
+`--no-api` turns all three compatibility APIs off for one run, and `--port` overrides the web UI port for one run.
 
 ## Limitations
 

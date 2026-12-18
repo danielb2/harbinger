@@ -83,7 +83,8 @@ fn demo_nav() -> String {
 }
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
-static LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// The log state is process-wide: the shared lock lives beside the log
+// machinery in this module (`super::LOG_TEST_LOCK`).
 // The book catalog is a process-wide cache. Serialize tests that rebuild or
 // read it so one fixture cannot invalidate another test's catalog mid-request.
 static BOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -169,6 +170,12 @@ fn fixture() -> Fixture {
         mcp_enabled: true,
         mcp_allowed_hosts: Vec::new(),
         opds_enabled: true,
+        plex_enabled: true,
+        audiobookshelf_enabled: true,
+        immich_enabled: true,
+        web_port: 4826,
+        audiobookshelf_port: 13378,
+        immich_port: 2283,
         plex_account_preferences: BTreeMap::new(),
     };
     sync_config_libraries(&db, &config).unwrap();
@@ -212,6 +219,7 @@ fn fixture() -> Fixture {
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: super::metrics::Metrics::new(),
         updates: crate::harbinger::update::UpdateManager::new(),
+        web_port: Arc::new(std::sync::atomic::AtomicU16::new(super::WEB_UI_PORT)),
 
         plex_tls: PlexTls::load(root.join("config/certs")).unwrap(),
     };
@@ -619,6 +627,12 @@ fn tv_fixture() -> Fixture {
         mcp_enabled: true,
         mcp_allowed_hosts: Vec::new(),
         opds_enabled: true,
+        plex_enabled: true,
+        audiobookshelf_enabled: true,
+        immich_enabled: true,
+        web_port: 4826,
+        audiobookshelf_port: 13378,
+        immich_port: 2283,
         plex_account_preferences: BTreeMap::new(),
     };
     sync_config_libraries(&db, &config).unwrap();
@@ -649,6 +663,7 @@ fn tv_fixture() -> Fixture {
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: super::metrics::Metrics::new(),
         updates: crate::harbinger::update::UpdateManager::new(),
+        web_port: Arc::new(std::sync::atomic::AtomicU16::new(super::WEB_UI_PORT)),
 
         plex_tls: PlexTls::load(root.join("config/certs")).unwrap(),
     };
@@ -1371,7 +1386,7 @@ async fn settings_folder_browse_lists_directories_for_the_picker() {
 
 #[tokio::test]
 async fn settings_logs_tab_displays_recent_events() {
-    let _log_guard = LOG_TEST_LOCK.lock().await;
+    let _log_guard = super::LOG_TEST_LOCK.lock().await;
     let mut log_updates = super::log_broadcast().subscribe();
     let fixture = fixture();
     super::push_log_line("event=http_request method=GET path=/settings".to_owned());
@@ -1469,7 +1484,7 @@ async fn settings_logs_tab_displays_recent_events() {
 
 #[tokio::test]
 async fn settings_logs_can_clear_the_in_memory_buffer() {
-    let _log_guard = LOG_TEST_LOCK.lock().await;
+    let _log_guard = super::LOG_TEST_LOCK.lock().await;
     let fixture = fixture();
     let mut log_updates = super::log_broadcast().subscribe();
     let token = format!(
@@ -1576,7 +1591,7 @@ async fn watch_view_inserts_the_translated_subtitle_option_first() {
 
 #[tokio::test]
 async fn settings_log_download_keeps_history_beyond_the_live_buffer() {
-    let _log_guard = LOG_TEST_LOCK.lock().await;
+    let _log_guard = super::LOG_TEST_LOCK.lock().await;
     let fixture = fixture();
     super::clear_log_lines();
     let token = "event=history_marker";
@@ -1602,7 +1617,7 @@ async fn settings_log_download_keeps_history_beyond_the_live_buffer() {
 
 #[tokio::test]
 async fn settings_logs_can_select_the_lowest_visible_level() {
-    let _log_guard = LOG_TEST_LOCK.lock().await;
+    let _log_guard = super::LOG_TEST_LOCK.lock().await;
     let fixture = fixture();
     let _ = super::set_log_level("info");
 
@@ -1656,7 +1671,7 @@ async fn settings_logs_can_select_the_lowest_visible_level() {
 
 #[tokio::test]
 async fn settings_logs_can_be_downloaded_as_a_text_file() {
-    let _log_guard = LOG_TEST_LOCK.lock().await;
+    let _log_guard = super::LOG_TEST_LOCK.lock().await;
     let fixture = fixture();
     let token = format!(
         "event=download_log_test_{}",
@@ -23472,6 +23487,31 @@ fn cli_flags_set_the_web_port_and_disable_the_compatibility_apis() {
     let defaults = super::Args::try_parse_from(["harbinger"]).expect("no flags parse");
     assert!(!defaults.no_api);
     assert_eq!(defaults.port, None);
+}
+
+#[test]
+fn config_defaults_keep_every_service_on_and_the_documented_ports() {
+    let config: super::Config = toml::from_str("").unwrap();
+    assert!(config.plex_enabled);
+    assert!(config.audiobookshelf_enabled);
+    assert!(config.immich_enabled);
+    assert_eq!(config.web_port, 4826);
+    assert_eq!(config.audiobookshelf_port, 13378);
+    assert_eq!(config.immich_port, 2283);
+}
+
+#[test]
+fn config_toggles_and_ports_override_the_defaults() {
+    let config: super::Config = toml::from_str(
+        "plex_enabled = false\naudiobookshelf_enabled = false\nimmich_enabled = false\nweb_port = 5001\naudiobookshelf_port = 5002\nimmich_port = 5003\n",
+    )
+    .unwrap();
+    assert!(!config.plex_enabled);
+    assert!(!config.audiobookshelf_enabled);
+    assert!(!config.immich_enabled);
+    assert_eq!(config.web_port, 5001);
+    assert_eq!(config.audiobookshelf_port, 5002);
+    assert_eq!(config.immich_port, 5003);
 }
 
 #[tokio::test]

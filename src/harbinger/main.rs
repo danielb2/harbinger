@@ -103,7 +103,7 @@ use std::{
     path::{Component, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -138,7 +138,7 @@ pub(crate) const WEB_LIBRARY_PAGE_SIZE: usize = 60;
 /// windows of 8 (continue watching) and 10 (recently added), so the server
 /// returns enough items to page through.
 pub(crate) const WEB_HOME_SHELF_LIMIT: usize = 40;
-const WEB_UI_PORT: u16 = 4826;
+pub(crate) const WEB_UI_PORT: u16 = 4826;
 const ABS_PORT: u16 = 13378;
 /// The Immich-compatible listener uses Immich's conventional port so an
 /// Immich phone client only needs the host address.
@@ -279,6 +279,25 @@ pub(crate) struct Config {
     /// a live gate on a shared listener rather than a startup-only bind.
     #[serde(default = "default_true")]
     pub(crate) opds_enabled: bool,
+    /// Whether the Plex API listener binds. `--no-api` turns it off for one
+    /// run; GDM discovery and plex.tv publication follow the listener.
+    #[serde(default = "default_true")]
+    pub(crate) plex_enabled: bool,
+    /// Whether the Audiobookshelf compatibility listener binds.
+    #[serde(default = "default_true")]
+    pub(crate) audiobookshelf_enabled: bool,
+    /// Whether the Immich compatibility listener binds.
+    #[serde(default = "default_true")]
+    pub(crate) immich_enabled: bool,
+    /// Port for the Harbinger web UI. `--port` overrides it for one run.
+    #[serde(default = "default_web_port")]
+    pub(crate) web_port: u16,
+    /// Port for the Audiobookshelf compatibility listener.
+    #[serde(default = "default_audiobookshelf_port")]
+    pub(crate) audiobookshelf_port: u16,
+    /// Port for the Immich compatibility listener.
+    #[serde(default = "default_immich_port")]
+    pub(crate) immich_port: u16,
     #[serde(default)]
     pub(crate) plex_account_preferences: BTreeMap<String, String>,
 }
@@ -441,6 +460,15 @@ fn default_metadata_storage() -> String {
 fn default_true() -> bool {
     true
 }
+fn default_web_port() -> u16 {
+    WEB_UI_PORT
+}
+fn default_audiobookshelf_port() -> u16 {
+    ABS_PORT
+}
+fn default_immich_port() -> u16 {
+    IMMICH_PORT
+}
 
 pub(crate) fn default_scan_interval_value() -> u32 {
     5
@@ -473,6 +501,11 @@ pub(crate) struct AppState {
     pub(crate) plex_webhook_delivery_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) metrics: metrics::Metrics,
     pub(crate) updates: Arc<update::UpdateManager>,
+    /// The port the web UI listener bound, so surfaces that hand out web
+    /// URLs (the cross-surface redirect) name the real port. Shared because
+    /// the listener binds after `AppState` is cloned out, and an ephemeral
+    /// port (0) only resolves to its real value at bind time.
+    pub(crate) web_port: Arc<std::sync::atomic::AtomicU16>,
 
     pub(crate) plex_tls: PlexTls,
 }
@@ -947,6 +980,14 @@ static LOG_FILE_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Write failures since init; file persistence is disabled after the first.
 static LOG_FILE_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
 static LOG_FILE_CAP: AtomicU64 = AtomicU64::new(DEFAULT_LOG_FILE_CAP);
+/// Serializes tests that touch the process-wide log state — the in-memory
+/// ring, the broadcast, and the log-file slot — so one test's pushes, init,
+/// rotation, or clear cannot interleave with another's assertions. The log
+/// file keeps the retained history alive across restarts: startup seeds the
+/// ring from the file's tail, pushes append to it, rotation keeps the tail
+/// bounded, and a failed file never blocks logging.
+#[cfg(test)]
+pub(crate) static LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static HTTP_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static LOG_BROADCAST: OnceLock<tokio::sync::broadcast::Sender<LogEvent>> = OnceLock::new();
 
@@ -1637,11 +1678,18 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     if let Some(bind) = args.bind {
         config.bind = bind.to_string();
     }
-    // `--port` is Harbinger's own web UI port, not the Plex API port, and
-    // `--no-api` turns the compatibility listeners off entirely. Both are
-    // process-local overrides: they are never written back to config.toml.
-    let web_port = args.port.unwrap_or(WEB_UI_PORT);
+    // Which compatibility listeners bind, and where, is config: `bind`
+    // (host and port) for the Plex API, the `*_enabled` toggles and
+    // `*_port` fields for the rest. `--no-api` turns all three listeners
+    // off and `--port` overrides the web UI port, both for one run only;
+    // the flags win over the config and are never written back to it.
+    let web_port = args.port.unwrap_or(config.web_port);
+    let abs_port = config.audiobookshelf_port;
+    let immich_port = config.immich_port;
     let no_api = args.no_api;
+    let plex_disabled = no_api || !config.plex_enabled;
+    let abs_disabled = no_api || !config.audiobookshelf_enabled;
+    let immich_disabled = no_api || !config.immich_enabled;
     let (db, machine_identifier) = open_database(&config_path)?;
     apply_stored_settings(&db, &mut config);
     if let Some(level) = explicit_setting_from_db(&db, "log_level") {
@@ -1681,6 +1729,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         .join("certs");
     let plex_tls = PlexTls::load(cert_dir).map_err(std::io::Error::other)?;
     let (plex_notifications, _) = tokio::sync::broadcast::channel(64);
+    let web_port_cell = Arc::new(AtomicU16::new(web_port));
     let state = AppState {
         config: Arc::new(Mutex::new(config.clone())),
         config_path: Arc::new(config_path),
@@ -1703,6 +1752,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: metrics::Metrics::new(),
         updates: update::UpdateManager::new(),
+        web_port: web_port_cell.clone(),
 
         plex_tls,
     };
@@ -1747,7 +1797,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let server_tls = state.plex_tls.clone();
     let publication_state = state.clone();
     let startup_server_name = server_name.clone();
-    let publication_task = (!no_api).then(|| tokio::spawn(async move {
+    let publication_task = (!plex_disabled).then(|| tokio::spawn(async move {
         let saved_registration = publication_state
             .db
             .lock()
@@ -1828,9 +1878,9 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let abs_app = crate::audiobookshelf::router(state.clone());
     let immich_app = crate::immich::router(state.clone());
     let bind_address = config.bind.parse::<SocketAddr>()?;
-    // `--no-api` serves only the Harbinger web UI: no Plex, Audiobookshelf,
-    // or Immich listener, so none of their ports are occupied.
-    let plex_listener = if no_api {
+    // A compatibility listener turned off by `--no-api` or its config
+    // toggle leaves none of its ports occupied.
+    let plex_listener = if plex_disabled {
         None
     } else {
         Some(tokio::net::TcpListener::bind(bind_address).await?)
@@ -1843,8 +1893,11 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let web_address = SocketAddr::new(bind_ip, web_port);
     let web_listener = tokio::net::TcpListener::bind(web_address).await?;
     let web_address = web_listener.local_addr()?;
-    let abs_address = SocketAddr::new(bind_ip, ABS_PORT);
-    let abs_listener = if no_api {
+    // An ephemeral web port only resolves to its real value here; hand it
+    // to the surfaces that name the web UI.
+    web_port_cell.store(web_address.port(), Ordering::Relaxed);
+    let abs_address = SocketAddr::new(bind_ip, abs_port);
+    let abs_listener = if abs_disabled {
         None
     } else {
         match tokio::net::TcpListener::bind(abs_address).await {
@@ -1855,8 +1908,8 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             }
         }
     };
-    let immich_address = SocketAddr::new(bind_ip, IMMICH_PORT);
-    let immich_listener = if no_api {
+    let immich_address = SocketAddr::new(bind_ip, immich_port);
+    let immich_listener = if immich_disabled {
         None
     } else {
         match tokio::net::TcpListener::bind(immich_address).await {
@@ -1889,21 +1942,34 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             "harbinger Plex API: http://{host}:{}/\n",
             address.port()
         ));
+    } else {
+        banner.push_str("Harbinger Plex API is disabled\n");
     }
     banner.push_str(&format!(
         "Harbinger web UI: http://{host}:{}/\n",
         web_address.port()
     ));
-    if no_api {
-        banner.push_str("(Plex, Audiobookshelf, and Immich APIs are disabled by --no-api)\n");
+    if abs_disabled {
+        banner.push_str("Harbinger Audiobookshelf API is disabled\n");
     } else {
+        // Name the port the listener actually bound, not the requested one.
+        let port = abs_listener
+            .as_ref()
+            .and_then(|listener| listener.local_addr().ok())
+            .map_or(abs_address.port(), |address| address.port());
         banner.push_str(&format!(
-            "Harbinger Audiobookshelf API: http://{host}:{}/\n",
-            abs_address.port()
+            "Harbinger Audiobookshelf API: http://{host}:{port}/\n"
         ));
+    }
+    if immich_disabled {
+        banner.push_str("Harbinger Immich API is disabled\n");
+    } else {
+        let port = immich_listener
+            .as_ref()
+            .and_then(|listener| listener.local_addr().ok())
+            .map_or(immich_address.port(), |address| address.port());
         banner.push_str(&format!(
-            "Harbinger Immich API: http://{host}:{}/\n",
-            immich_address.port()
+            "Harbinger Immich API: http://{host}:{port}/\n"
         ));
     }
     print!("\n");
@@ -3415,6 +3481,12 @@ fn load_config(path: &std::path::Path) -> Result<Config, Box<dyn std::error::Err
             mcp_enabled: default_true(),
             mcp_allowed_hosts: Vec::new(),
             opds_enabled: default_true(),
+            plex_enabled: default_true(),
+            audiobookshelf_enabled: default_true(),
+            immich_enabled: default_true(),
+            web_port: default_web_port(),
+            audiobookshelf_port: default_audiobookshelf_port(),
+            immich_port: default_immich_port(),
             plex_account_preferences: BTreeMap::new(),
         });
     }
