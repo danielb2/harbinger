@@ -2,6 +2,34 @@
 
 Notable changes are summarized by release. Versions match the repository tags.
 
+## 0.10.0 - 2026-12-18
+
+### Features
+- The web UI is now a single-page app: home, libraries, show and season pages, the movie/episode watch page, the book reader, the audiobook player, the photo viewer, search, and settings all render client-side from JSON with in-page navigation, so no action triggers a full-page reload. Login is a standalone static page.
+- Intro and credits are detected per season with audio fingerprints and become skip markers; detection is bounded, stores fingerprints with the show, and remembers refuted seasons so scans don't redo them.
+- Subtitle search and download for movies and TV: results are ranked, downloads land in the item's object directory, and downloads follow the metadata storage setting.
+- The server updates itself from the UI with operator approval, listeners take CLI-specified addresses, and first run is gated behind a setup screen.
+- The OPDS catalog is served on the web surface, with feeds paginated for low-memory readers.
+- Settings were rebuilt on a shared page chrome — Dashboard, Integrations (now with an OPDS section, accordions collapsed by default), Users, and Logs.
+- TV shows store their own artwork and full season episode lists; show surfaces on web and Plex serve the show's poster instead of an episode still, and Home shows series posters.
+
+### Fixes
+- The audiobook detail page shows the cover that exists: a cover extracted into the item's sidecar is served and advertised, matching the grid instead of "No cover available".
+- Watched episodes stay watched, and the flat TV player is restored.
+- Bilingual subtitles lead the subtitle list on both the web player and Plex stream lists.
+- Resetting an item's progress deletes it from both the database and the sidecar, so a catalog rebuild can't resurrect it.
+- Opening an item resolves its view with a single request instead of probing every media kind, and dead path-based URLs are gone, so item URLs are strictly id-addressed.
+- The login page shows exactly one form — sign-in or create-administrator — never both.
+- Log-file rotation stays on a UTF-8 boundary, so multi-byte characters no longer panic rotation or silently drop later lines.
+- Every stored subtitle — generated, merged, and downloaded — lives in the item's object directory.
+- Episode cover art serves the episode's own still; photo media info reports the complete EXIF record; the photo view is decluttered and keeps the library active while stepping.
+- Audiobookshelf include patterns expand only on exact tokens.
+
+### Tooling
+- Bumped kindling-mobi to clear zip security advisories.
+- Release CI grants discussions write so each release links its announcement discussion.
+- Shared the duplicated grid, search, reader, and Plex logic behind one implementation so the web and Plex surfaces stay consistent.
+
 ## 0.9.0 - 2026-12-12
 
 ### Features

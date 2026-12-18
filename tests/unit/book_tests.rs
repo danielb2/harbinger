@@ -165,7 +165,9 @@ fn author_names_are_order_insensitive() {
 
 #[test]
 fn ebook_match_button_is_included_in_the_dialog_trigger() {
-    let script = crate::harbinger::media_card_action_script();
+    // The client card-action module (web/views/cards.js) owns the Fix Match
+    // dialog for every surface; the retired server script is gone.
+    let script = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
     assert!(script.contains("bookMatchButton || ebookMatchButton || fixMatchButton"));
     assert!(script.contains("trigger.dataset.path"));
     assert!(script.contains("fixMatchDialog.dataset.itemId"));
@@ -174,7 +176,7 @@ fn ebook_match_button_is_included_in_the_dialog_trigger() {
 
 #[test]
 fn ebook_match_status_and_provider_follow_the_selection() {
-    let script = crate::harbinger::media_card_action_script();
+    let script = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
     assert!(!script.contains("Searching Audible…"));
     assert!(script.contains("providerLabels[selectedProvider]"));
     assert!(script.contains("select.dataset.matchProvider = result.provider"));
@@ -182,7 +184,7 @@ fn ebook_match_status_and_provider_follow_the_selection() {
 
 #[test]
 fn editing_book_match_title_keeps_the_author() {
-    let script = crate::harbinger::media_card_action_script();
+    let script = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
     assert!(!script.contains("defaultAuthor"));
     assert!(!script.contains("fixMatchAuthor.value = \"\""));
     assert!(script.contains("params.set(\"author\""));
@@ -190,11 +192,12 @@ fn editing_book_match_title_keeps_the_author() {
 
 #[test]
 fn book_placeholder_uses_the_same_square_box_as_a_cover() {
-    let style = super::api::books_style();
-    assert!(style.contains(".media-card-book .media-card-cover{aspect-ratio:1/1}"));
-    assert!(style.contains(
-        ".media-cover-placeholder{display:grid;place-items:center;width:100%;height:100%;"
-    ));
+    // The client grid owns the card geometry (web/styles.css): book-kind
+    // cards — books and audiobooks, both carrying media-card-book — tile
+    // square, and the placeholder matches the cover box.
+    let style = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+    assert!(style.contains(".media-card-book .media-card-cover img { aspect-ratio: 1 / 1; }"));
+    assert!(style.contains(".media-card-book .media-cover-placeholder { aspect-ratio: 1 / 1; }"));
 }
 
 #[test]

@@ -717,5 +717,4 @@ window.__harbingerRegisterView(
       });
     }
   },
-  { fallbackHtml: true },
 );

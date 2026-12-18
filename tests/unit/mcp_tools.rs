@@ -82,7 +82,6 @@ fn fixture() -> Fixture {
     };
     let state = AppState {
         config: Arc::new(Mutex::new(config)),
-        subtitle_checkpoints_dir: Arc::new(root.join("config/translated_subtitles")),
         config_path: Arc::new(config_path),
         db: Arc::new(Mutex::new(db)),
         server_name: Arc::new(RwLock::new("harbinger".to_owned())),
@@ -714,9 +713,11 @@ fn the_slowest_requests_survive_the_ring_rolling_over() {
 
 #[test]
 fn log_query_filters_and_bounds() {
-    push_log_line("ts=\"x\" level=info tag=hb msg=\"scan started\"".to_owned());
-    push_log_line("ts=\"x\" level=warn tag=hb msg=\"scan slow\"".to_owned());
-    push_log_line("ts=\"x\" level=error tag=plex msg=\"provider failed\"".to_owned());
+    // The ring receives display-formatted lines (the buffer layer's format),
+    // so the filter must match their bracketed level tokens.
+    push_log_line("2026-12-16 21:52:11 +0700 [INF] tag=hb msg=\"scan started\"".to_owned());
+    push_log_line("2026-12-16 21:52:12 +0700 [WRN] tag=hb msg=\"scan slow\"".to_owned());
+    push_log_line("2026-12-16 21:52:13 +0700 [ERR] tag=plex msg=\"provider failed\"".to_owned());
 
     let (lines, scanned) = crate::harbinger::query_log_lines(
         crate::harbinger::LogQueryFilter {
@@ -735,7 +736,33 @@ fn log_query_filters_and_bounds() {
         levels: &levels,
         limit: 50,
     });
-    assert_eq!(errors.len(), 1, "{errors:?}");
+    // Parallel tests may add their own [ERR] lines, so assert on this test's
+    // marker and on the token contract, not on an exact count.
+    assert!(
+        errors.iter().any(|line| line.contains("provider failed")),
+        "{errors:?}"
+    );
+    assert!(errors.iter().all(|line| line.contains("[ERR]")), "{errors:?}");
+
+    // Every level name resolves to its display token.
+    for (name, token) in [
+        ("error", "[ERR]"),
+        ("warn", "[WRN]"),
+        ("info", "[INF]"),
+        ("debug", "[DBG]"),
+        ("trace", "[TRC]"),
+    ] {
+        let levels = vec![name.to_owned()];
+        let (matched, _) = crate::harbinger::query_log_lines(crate::harbinger::LogQueryFilter {
+            contains: None,
+            levels: &levels,
+            limit: 50,
+        });
+        assert!(
+            matched.iter().all(|line| line.contains(token)),
+            "level {name} must match only {token} lines: {matched:?}"
+        );
+    }
 
     let (bounded, _) = crate::harbinger::query_log_lines(crate::harbinger::LogQueryFilter {
         contains: None,
@@ -743,6 +770,157 @@ fn log_query_filters_and_bounds() {
         limit: 1,
     });
     assert_eq!(bounded.len(), 1);
+}
+
+#[tokio::test]
+async fn server_logs_request_id_matches_a_digit_boundary() {
+    // The log file slot is process-wide: hold the file-test lock so these
+    // pushes cannot interleave with another test's init/rotation window.
+    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    // The ring is process-wide: unique markers keep this test's lines apart
+    // from any parallel test's.
+    push_log_line(
+        "2026-12-16 15:00:00 +0700 [INF] id=12 msg=\"f7-request-12\"".to_owned(),
+    );
+    push_log_line(
+        "2026-12-16 15:00:01 +0700 [INF] id=123 msg=\"f7-request-123\"".to_owned(),
+    );
+    push_log_line(
+        "2026-12-16 15:00:02 +0700 [INF] id=120 msg=\"f7-request-120\"".to_owned(),
+    );
+    let answer = crate::mcp::tools::debug::server_logs(
+        &fixture.state,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        None,
+        Some(12),
+        50,
+    )
+    .await;
+    let serialized = serde_json::to_string(&answer).unwrap();
+    // `id=12 ` (trailing space) matches only the request-12 line: 120 and
+    // 123 carry `id=120`/`id=123`, and the marker itself is substring-safe.
+    assert!(serialized.contains("id=12 msg="), "{serialized}");
+    assert!(!serialized.contains("id=123"), "{serialized}");
+    assert!(!serialized.contains("id=120"), "{serialized}");
+}
+
+/// The log file keeps the retained history alive across restarts: startup
+/// seeds the ring from the file's tail, pushes append to it, rotation keeps
+/// the tail bounded, and a failed file never blocks logging. Serialized
+/// because the log file is one process-wide slot.
+static LOG_FILE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn log_file_persists_seeds_and_rotates() {
+    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    let root = std::env::temp_dir().join(format!("harbinger-log-file-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("harbinger.log");
+    // A previous process's tail: seeding must bring it into the ring.
+    std::fs::write(
+        &path,
+        "2026-12-15 10:00:00 +0700 [ERR] msg=\"previous process crashed\"\n",
+    )
+    .unwrap();
+
+    crate::harbinger::init_log_file(path.clone());
+    let (errors, _) = crate::harbinger::query_log_lines(crate::harbinger::LogQueryFilter {
+        contains: Some("previous process crashed"),
+        levels: &[],
+        limit: 50,
+    });
+    assert_eq!(errors.len(), 1, "the seed must reach the query window");
+
+    // New lines append to the file.
+    push_log_line("2026-12-16 11:00:00 +0700 [INF] msg=\"log-file-append-marker\"".to_owned());
+    // The writer thread owns the file: wait for the queued append to land.
+    crate::harbinger::log_file_sync_for_test();
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("log-file-append-marker"), "{content}");
+    assert!(content.contains("previous process crashed"), "{content}");
+
+    // Past the cap the file keeps the retained tail: the oldest lines go.
+    crate::harbinger::set_log_file_cap_for_test(120);
+    for index in 0..40 {
+        push_log_line(format!("2026-12-16 12:00:{index:02} +0700 [INF] msg=\"rotate-{index}\""));
+    }
+    crate::harbinger::log_file_sync_for_test();
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("rotate-39"), "the newest line must survive: {content}");
+    assert!(
+        !content.contains("rotate-0\""),
+        "the oldest lines must be dropped: {content}"
+    );
+
+    crate::harbinger::reset_log_file_for_test();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn log_rotation_slices_on_a_utf8_boundary_when_lines_carry_multibyte_text() {
+    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    let root = std::env::temp_dir().join(format!("harbinger-log-file-utf8-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("harbinger.log");
+    // Seed 61 bytes so the first push crosses the 120-byte cap and rotates.
+    std::fs::write(&path, format!("{}\n", "x".repeat(60))).unwrap();
+
+    crate::harbinger::init_log_file(path.clone());
+    crate::harbinger::set_log_file_cap_for_test(120);
+
+    // A 70-byte line whose two-byte character occupies relative offsets 10-11:
+    // the rotated file is 132 bytes, so the raw tail offset (len - cap/2 = 72)
+    // lands on the character's continuation byte. Slicing there panics inside
+    // the tracing emit; rotation must keep from the lead byte instead.
+    let multibyte_line = format!("{}{}{}", "A".repeat(10), "à", "A".repeat(58));
+    assert_eq!(multibyte_line.len(), 70, "the test's byte math depends on this");
+    crate::harbinger::push_log_line(multibyte_line);
+    // The rotation runs on the writer thread: wait for it, then the file must
+    // be valid UTF-8 (read_to_string fails on invalid UTF-8, so this line is
+    // the assertion — a mid-character slice panics instead).
+    crate::harbinger::log_file_sync_for_test();
+    let _content = std::fs::read_to_string(&path).unwrap();
+
+    // Persistence survives the rotation: the next line lands in the file.
+    crate::harbinger::push_log_line(
+        "2026-12-16 14:00:00 +0700 [INF] msg=\"utf8-rotation-survivor\"".to_owned(),
+    );
+    crate::harbinger::log_file_sync_for_test();
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("utf8-rotation-survivor"), "{content}");
+
+    crate::harbinger::reset_log_file_for_test();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn log_file_failure_never_blocks_logging() {
+    let _guard = LOG_FILE_TEST_LOCK.lock().await;
+    // A config path whose parent cannot hold a file: init must disable file
+    // persistence without panicking, and pushes must keep updating the ring.
+    let blocker = std::env::temp_dir().join(format!("harbinger-log-file-blocker-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let path = blocker.join("nested").join("harbinger.log");
+    crate::harbinger::init_log_file(path.clone());
+    let (enabled, _, write_errors) = crate::harbinger::log_file_state();
+    assert!(!enabled, "a file that cannot open must report disabled");
+    assert!(write_errors >= 1);
+
+    push_log_line("2026-12-16 13:00:00 +0700 [INF] msg=\"log-file-failure-marker\"".to_owned());
+    let (lines, _) = crate::harbinger::query_log_lines(crate::harbinger::LogQueryFilter {
+        contains: Some("log-file-failure-marker"),
+        levels: &[],
+        limit: 50,
+    });
+    assert_eq!(lines.len(), 1, "the ring must still receive the line");
+
+    crate::harbinger::reset_log_file_for_test();
+    let _ = std::fs::remove_dir_all(&blocker);
 }
 
 #[tokio::test]

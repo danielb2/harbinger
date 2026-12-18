@@ -18,21 +18,17 @@ pub(crate) mod subtitle_provider;
 pub(crate) mod update;
 
 pub(crate) use api::{
-    admin_password_valid, app_shell_script, app_shell_style, audiobook_item_cover,
-    audiobook_item_matches, book_cover_dialog_markup, clean_relative_path, description_html,
-    episode_artwork_url, fix_match_dialog_markup, global_topbar_markup, image_response,
-    is_hidden_path, item_artwork_url_with_version, library_page_bounds, media_card_action_script,
-    media_cover_url, media_progress_markup, settings_error, sidebar_nav_for, spa_navigation_script,
-    stream_for_id, web_auth_gate, web_title_sort_key, with_full_query,
+    admin_password_valid, audiobook_item_cover, audiobook_item_matches, clean_relative_path,
+    description_html, image_response, is_hidden_path, item_artwork_url_with_version,
+    settings_error, stream_for_id, web_auth_gate, web_title_sort_key, with_full_query,
 };
 #[cfg(test)]
 pub(crate) use api::{
-    contains_hidden_component, folder_card_json, folder_card_with_badge, item_artwork_url,
-    item_cover_full_url, item_cover_full_url_with_version, manual_search_author, media_card,
-    ordered_continue_paths, render_metadata_info_panel, render_season_description_panel,
-    render_toml_details, render_tv_show_metadata_details, schedule_tv_show_recovery,
-    show_page_rematch_attempts, show_page_rematch_in_flight, sidebar_nav_with_library_links,
-    sidebar_nav_with_settings, unwatched_episode_count, SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
+    contains_hidden_component, episode_artwork_url, folder_card_json, item_artwork_url,
+    item_cover_full_url, item_cover_full_url_with_version, manual_search_author,
+    media_card_json, ordered_continue_paths,
+    schedule_tv_show_recovery, show_page_rematch_attempts, show_page_rematch_in_flight,
+    unwatched_episode_count, SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
 };
 
 pub(crate) use crate::plex::api::{
@@ -101,7 +97,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::{self, Write},
     net::SocketAddr,
     path::{Component, PathBuf},
@@ -136,7 +132,6 @@ use tracing_subscriber::{
     Layer,
 };
 
-const POSTER_CARD_MIN_WIDTH: usize = 140;
 pub(crate) const WEB_LIBRARY_PAGE_SIZE: usize = 60;
 
 /// Per-shelf cap for /api/web/home. The client carousels the shelf in
@@ -459,7 +454,6 @@ pub(crate) fn default_scan_interval_unit() -> String {
 pub(crate) struct AppState {
     pub(crate) config: Arc<Mutex<Config>>,
     pub(crate) config_path: Arc<PathBuf>,
-    pub(crate) subtitle_checkpoints_dir: Arc<PathBuf>,
     pub(crate) db: Arc<Mutex<Connection>>,
     pub(crate) server_name: Arc<RwLock<String>>,
     pub(crate) machine_identifier: Arc<str>,
@@ -913,9 +907,46 @@ const MAX_LOG_LINES: usize = 1000;
 /// a slow startup is still available after the live buffer has rolled over.
 const MAX_LOG_HISTORY_LINES: usize = 20_000;
 const MAX_LOG_LINE_BYTES: usize = 4096;
+/// The ring dies with the process, so lines before a crash or a restart would
+/// be lost. A log file beside the config keeps the retained history alive
+/// across restarts; startup seeds the ring from it, so a log query right
+/// after a crash still shows what killed the previous process. The cap bounds
+/// the file: past it the oldest lines are dropped, keeping the retained tail.
+const DEFAULT_LOG_FILE_CAP: u64 = 8 * 1024 * 1024;
 static LOG_BUFFER: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static LOG_HISTORY: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// Commands for the one writer thread that owns the log file. Log appends
+/// and the byte-cap rotation are blocking filesystem work, so they never run
+/// on a Tokio worker (@rules.harbinger.no_request_storms): the emitting
+/// thread only queues the payload.
+enum LogWriterCommand {
+    /// Open `path` for appending and report the result to the caller.
+    Init {
+        path: PathBuf,
+        reply: std::sync::mpsc::Sender<Option<std::io::Error>>,
+    },
+    Append(Vec<u8>),
+    /// Forget the file's lines: truncate it and reset the byte counter.
+    Clear,
+    /// Answer once every queued command has been processed; tests use it to
+    /// observe the file after pushing lines.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Sync(std::sync::mpsc::Sender<()>),
+}
+/// Bounded so a wedged disk cannot grow the queue without limit; a full
+/// queue drops the line (the in-memory ring still holds it).
+const LOG_WRITER_QUEUE_CAPACITY: usize = 4096;
+static LOG_WRITER: OnceLock<std::sync::mpsc::SyncSender<LogWriterCommand>> = OnceLock::new();
+/// Whether the writer thread currently holds a live log file.
+static LOG_FILE_AVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LOG_FILE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Bytes currently in the file, tracked in-process so rotation needs no stat.
+static LOG_FILE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Write failures since init; file persistence is disabled after the first.
+static LOG_FILE_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
+static LOG_FILE_CAP: AtomicU64 = AtomicU64::new(DEFAULT_LOG_FILE_CAP);
 static HTTP_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static LOG_BROADCAST: OnceLock<tokio::sync::broadcast::Sender<LogEvent>> = OnceLock::new();
 
@@ -1021,24 +1052,292 @@ pub(crate) fn push_log_line(line: String) {
         .chars()
         .take(MAX_LOG_LINE_BYTES)
         .collect::<String>();
-    let mut logs = LOG_BUFFER
-        .get_or_init(|| Mutex::new(VecDeque::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if logs.len() == MAX_LOG_LINES {
-        logs.pop_front();
+    {
+        let mut logs = LOG_BUFFER
+            .get_or_init(|| Mutex::new(VecDeque::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if logs.len() == MAX_LOG_LINES {
+            logs.pop_front();
+        }
+        logs.push_back(line.clone());
     }
-    logs.push_back(line.clone());
-    let mut history = LOG_HISTORY
-        .get_or_init(|| Mutex::new(VecDeque::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if history.len() == MAX_LOG_HISTORY_LINES {
-        history.pop_front();
+    {
+        let mut history = LOG_HISTORY
+            .get_or_init(|| Mutex::new(VecDeque::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if history.len() == MAX_LOG_HISTORY_LINES {
+            history.pop_front();
+        }
+        history.push_back(line.clone());
     }
-    history.push_back(line.clone());
     let sequence = LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
-    let _ = log_broadcast().send(LogEvent::Entry(sequence, line));
+    let _ = log_broadcast().send(LogEvent::Entry(sequence, line.clone()));
+    // No ring lock is held here: a failed append warns through tracing, and
+    // the nested line re-enters this function.
+    append_log_file(&line);
+}
+
+/// The log file path for a config path: beside config.toml.
+pub(crate) fn log_file_path_for(config_path: &std::path::Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("harbinger.log")
+}
+
+/// Start persisting log lines at `path` and seed the retained history from
+/// the file's tail, so a restart — or a crash followed by one — still answers
+/// log queries with what the previous process recorded. A failure disables
+/// file persistence; logging itself must never wedge the server.
+/// The writer thread that owns the log file: opens it, appends queued
+/// lines, rotates past the byte cap, and truncates on clear — all blocking
+/// filesystem work confined to this one thread, never a Tokio worker.
+fn log_writer() -> &'static std::sync::mpsc::SyncSender<LogWriterCommand> {
+    LOG_WRITER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(LOG_WRITER_QUEUE_CAPACITY);
+        std::thread::Builder::new()
+            .name("harbinger-log-writer".to_owned())
+            .spawn(move || log_writer_thread(receiver))
+            .expect("spawn the log writer thread");
+        sender
+    })
+}
+
+fn log_writer_thread(receiver: std::sync::mpsc::Receiver<LogWriterCommand>) {
+    let mut file: Option<std::fs::File> = None;
+    let mut path: Option<PathBuf> = None;
+    while let Ok(command) = receiver.recv() {
+        match command {
+            LogWriterCommand::Init { path: next, reply } => {
+                file = None;
+                match std::fs::OpenOptions::new().append(true).create(true).open(&next) {
+                    Ok(handle) => {
+                        let bytes = std::fs::metadata(&next).map(|meta| meta.len()).unwrap_or(0);
+                        LOG_FILE_BYTES.store(bytes, Ordering::Relaxed);
+                        LOG_FILE_AVAILABLE.store(true, Ordering::Relaxed);
+                        file = Some(handle);
+                        path = Some(next.clone());
+                        if let Ok(mut slot) = LOG_FILE_PATH.lock() {
+                            *slot = Some(next);
+                        }
+                        let _ = reply.send(None);
+                    }
+                    Err(error) => {
+                        LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
+                        let _ = reply.send(Some(error));
+                    }
+                }
+            }
+            LogWriterCommand::Append(payload) => {
+                let Some(handle) = file.as_mut() else {
+                    continue;
+                };
+                match handle.write_all(&payload) {
+                    Ok(()) => {
+                        let total =
+                            LOG_FILE_BYTES.fetch_add(payload.len() as u64, Ordering::Relaxed)
+                                + payload.len() as u64;
+                        if total >= LOG_FILE_CAP.load(Ordering::Relaxed) {
+                            if !rotate_log_file(path.as_ref()) {
+                                // A rotation that cannot read or rewrite the
+                                // file would retry a full-file rewrite on
+                                // every later line (the cap stays crossed):
+                                // disable persistence like a write failure.
+                                file = None;
+                                LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
+                                LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!("log rotation failed; keeping logs in memory only");
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // One failure is enough: keep logging in memory,
+                        // report the file state through the log query.
+                        file = None;
+                        LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
+                        LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!("log file write failed; keeping logs in memory only");
+                    }
+                }
+            }
+            LogWriterCommand::Clear => {
+                if let Some(path) = path.as_ref() {
+                    match std::fs::File::create(path) {
+                        Ok(_) => LOG_FILE_BYTES.store(0, Ordering::Relaxed),
+                        Err(_) => {
+                            // A clear that cannot truncate is a failure the
+                            // operator must see: the old lines survive in the
+                            // file and would re-seed the ring on restart.
+                            LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            LogWriterCommand::Sync(reply) => {
+                let _ = reply.send(());
+            }
+        }
+    }
+}
+
+/// Wait until every queued log write has landed, so a test can read the file
+/// right after pushing lines.
+#[cfg(test)]
+pub(crate) fn log_file_sync_for_test() {
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+    if log_writer().send(LogWriterCommand::Sync(reply_sender)).is_ok() {
+        let _ = reply_receiver.recv();
+    }
+}
+
+pub(crate) fn init_log_file(path: PathBuf) {
+    let seeded = read_log_tail(&path, MAX_LOG_HISTORY_LINES);
+    if !seeded.is_empty() {
+        seed_log_history(seeded);
+    }
+    // The writer thread opens the file; wait for its result so availability
+    // is reported synchronously, exactly as the inline open used to be.
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+    if log_writer()
+        .send(LogWriterCommand::Init {
+            path: path.clone(),
+            reply: reply_sender,
+        })
+        .is_err()
+    {
+        LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            path = %path.display(),
+            "log writer unavailable; keeping logs in memory only"
+        );
+        return;
+    }
+    match reply_receiver.recv() {
+        Ok(None) => {}
+        Ok(Some(error)) => {
+            LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "log file unavailable; keeping logs in memory only"
+            );
+        }
+        Err(_) => {
+            LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                path = %path.display(),
+                "log writer died before reporting; keeping logs in memory only"
+            );
+        }
+    }
+}
+
+/// The last `limit` lines of a log file, oldest first. A missing or unreadable
+/// file is an empty tail.
+fn read_log_tail(path: &std::path::Path, limit: usize) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(limit);
+    lines[start..].iter().map(|line| (*line).to_owned()).collect()
+}
+
+/// Seed the retained history without broadcasting or re-appending: these
+/// lines already live in the file.
+fn seed_log_history(lines: Vec<String>) {
+    let history = LOG_HISTORY.get_or_init(|| Mutex::new(VecDeque::new()));
+    let Ok(mut history) = history.lock() else {
+        return;
+    };
+    for line in lines {
+        if history.len() == MAX_LOG_HISTORY_LINES {
+            history.pop_front();
+        }
+        history.push_back(line);
+    }
+}
+
+fn append_log_file(line: &str) {
+    if !LOG_FILE_AVAILABLE.load(Ordering::Relaxed) {
+        return;
+    }
+    // Non-blocking queue: the emitting worker never waits on the disk, and a
+    // full queue drops the line (the in-memory ring still holds it).
+    let _ = log_writer().try_send(LogWriterCommand::Append(format!("{line}\n").into_bytes()));
+}
+
+/// Bound the file by its byte tail: keep the last half of the cap, dropping
+/// the first partial line. Runs on the writer thread; the append handle keeps
+/// writing at the new end of file (O_APPEND). Returns whether the rotation
+/// completed — a failure means the byte cap stays crossed, so the caller
+/// disables persistence instead of retrying a full-file rewrite per line.
+fn rotate_log_file(path: Option<&PathBuf>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let keep = (LOG_FILE_CAP.load(Ordering::Relaxed) / 2) as usize;
+    let start = content.len().saturating_sub(keep);
+    // Never slice mid-character: a log line carrying non-ASCII text (titles,
+    // messages) can put the raw byte offset inside a multi-byte character,
+    // and slicing there panics — on the writer thread that would kill file
+    // persistence for the process.
+    let start = content.floor_char_boundary(start);
+    let tail = &content[start..];
+    // Drop the first partial line so the file stays line-aligned.
+    let tail = match tail.find('\n') {
+        Some(index) => &tail[index + 1..],
+        None => tail,
+    };
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+    {
+        Ok(mut file) => match file.write_all(tail.as_bytes()) {
+            Ok(()) => {
+                LOG_FILE_BYTES.store(tail.len() as u64, Ordering::Relaxed);
+                true
+            }
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// The persisted log state for the log query: whether the file is live, where
+/// it is, and how many writes failed.
+pub(crate) fn log_file_state() -> (bool, Option<String>, u64) {
+    let enabled = LOG_FILE_AVAILABLE.load(Ordering::Relaxed);
+    let path = LOG_FILE_PATH
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|path| path.display().to_string()));
+    (enabled, path, LOG_FILE_WRITE_ERRORS.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+pub(crate) fn set_log_file_cap_for_test(bytes: u64) {
+    LOG_FILE_CAP.store(bytes, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_log_file_for_test() {
+    LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
+    LOG_FILE_BYTES.store(0, Ordering::Relaxed);
+    LOG_FILE_WRITE_ERRORS.store(0, Ordering::Relaxed);
+    LOG_FILE_CAP.store(DEFAULT_LOG_FILE_CAP, Ordering::Relaxed);
+    if let Ok(mut slot) = LOG_FILE_PATH.lock() {
+        *slot = None;
+    }
+    // Drain the queue so the next test starts with no pending writes; the
+    // writer thread drops its handle on the next Init.
+    log_file_sync_for_test();
 }
 
 pub(crate) fn clear_log_lines() {
@@ -1053,6 +1352,14 @@ pub(crate) fn clear_log_lines() {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
+    // The file is the durable copy: a clear forgets the lines everywhere, so
+    // a restart does not re-seed what the operator cleared. The writer thread
+    // truncates it — queued behind pending appends, so those land first and
+    // are forgotten with everything else. A line pushed in the instant between
+    // this function clearing the ring and the writer truncating can still
+    // survive in the file (it was logged while the operator cleared); the
+    // window is the microseconds between the ring push and the queue send.
+    let _ = log_writer().try_send(LogWriterCommand::Clear);
     let sequence = LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let _ = log_broadcast().send(LogEvent::Cleared(sequence));
 }
@@ -1074,6 +1381,20 @@ pub(crate) struct LogQueryFilter<'a> {
     pub(crate) limit: usize,
 }
 
+/// The retained lines are display-formatted, so a level name matches its
+/// bracketed token (`info` → `[INF]`). An unrecognized token falls back to a
+/// raw substring match, so an explicitly passed token still filters.
+fn log_level_token(level: &str) -> String {
+    match level.trim().to_lowercase().as_str() {
+        "error" | "err" => "[ERR]".to_owned(),
+        "warn" | "warning" | "wrn" => "[WRN]".to_owned(),
+        "info" => "[INF]".to_owned(),
+        "debug" | "dbg" => "[DBG]".to_owned(),
+        "trace" | "trc" => "[TRC]".to_owned(),
+        other => other.trim().to_owned(),
+    }
+}
+
 /// Newest first. Returns the matching lines and how many were scanned.
 pub(crate) fn query_log_lines(filter: LogQueryFilter<'_>) -> (Vec<String>, usize) {
     let limit = filter.limit.clamp(1, 200);
@@ -1084,11 +1405,7 @@ pub(crate) fn query_log_lines(filter: LogQueryFilter<'_>) -> (Vec<String>, usize
         return (Vec::new(), 0);
     };
     let needle = filter.contains.map(|contains| contains.to_lowercase());
-    let levels: Vec<String> = filter
-        .levels
-        .iter()
-        .map(|level| format!("level={}", level.trim().to_lowercase()))
-        .collect();
+    let levels: Vec<String> = filter.levels.iter().map(|level| log_level_token(level)).collect();
     let mut matched = Vec::new();
     let mut scanned = 0usize;
     for line in history.iter().rev() {
@@ -1312,6 +1629,10 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         };
         config_path_in_dir(&config_dir)?
     };
+    // Persist log lines beside the config from the first line onward, and
+    // seed the ring from the previous process's tail so a crash survives its
+    // own restart in the log query.
+    init_log_file(log_file_path_for(&config_path));
     let mut config = load_config(&config_path)?;
     if let Some(bind) = args.bind {
         config.bind = bind.to_string();
@@ -1362,13 +1683,6 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let (plex_notifications, _) = tokio::sync::broadcast::channel(64);
     let state = AppState {
         config: Arc::new(Mutex::new(config.clone())),
-        subtitle_checkpoints_dir: Arc::new(
-            config_path
-                .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join("data")
-                .join("subtitles"),
-        ),
         config_path: Arc::new(config_path),
         db: Arc::new(Mutex::new(db)),
         server_name: Arc::new(RwLock::new(server_name.clone())),
@@ -9417,7 +9731,6 @@ async fn ensure_tv_season_metadata(
 
 #[derive(Deserialize, Default, Clone)]
 pub(crate) struct WebPath {
-    pub(crate) search: Option<String>,
     pub(crate) id: Option<String>,
     pub(crate) path: Option<String>,
     pub(crate) library: Option<usize>,
@@ -10815,329 +11128,6 @@ pub(crate) fn library_artwork_work_active(state: &AppState, library_index: usize
     state
         .metrics
         .any_scan(|scan| scan.key == metadata || scan.key == images || scan.key == covers)
-}
-
-fn media_cover_card(
-    state: Option<&AppState>,
-    media_id: Option<&str>,
-    href: &str,
-    title: &str,
-    subtitle: Option<&str>,
-    details: Option<&str>,
-    progress: f64,
-    unwatched: Option<usize>,
-    media_path: &std::path::Path,
-    library: usize,
-    tv_card: bool,
-    allow_metadata_actions: bool,
-    watch_scope: &str,
-    show_remove_from_continue: bool,
-    allow_cover_upload: bool,
-    episode_card: bool,
-) -> String {
-    let background_work = state
-        .map(|state| library_artwork_work_active(state, library))
-        .unwrap_or(false);
-    media_card_with_options(
-        media_id,
-        href,
-        title,
-        subtitle,
-        details,
-        progress,
-        unwatched,
-        media_path,
-        library,
-        background_work,
-        tv_card,
-        allow_metadata_actions,
-        watch_scope,
-        show_remove_from_continue,
-        None,
-        None,
-        allow_cover_upload,
-        None,
-        "",
-        episode_card,
-    )
-}
-
-pub(crate) fn media_cover_card_with_related(
-    state: Option<&AppState>,
-    media_id: Option<&str>,
-    href: &str,
-    title: &str,
-    subtitle: Option<&str>,
-    details: Option<&str>,
-    progress: f64,
-    unwatched: Option<usize>,
-    media_path: &std::path::Path,
-    library: usize,
-    tv_card: bool,
-    allow_metadata_actions: bool,
-    watch_scope: &str,
-    show_remove_from_continue: bool,
-    allow_cover_upload: bool,
-    related: &str,
-    episode_card: bool,
-) -> String {
-    let background_work = state
-        .map(|state| library_artwork_work_active(state, library))
-        .unwrap_or(false);
-    media_card_with_options(
-        media_id,
-        href,
-        title,
-        subtitle,
-        details,
-        progress,
-        unwatched,
-        media_path,
-        library,
-        background_work,
-        tv_card,
-        allow_metadata_actions,
-        watch_scope,
-        show_remove_from_continue,
-        None,
-        None,
-        allow_cover_upload,
-        None,
-        related,
-        episode_card,
-    )
-}
-
-/// The single "file information" button icon (a rounded square with an i),
-/// shared by every info button so all surfaces show the same glyph.
-pub(crate) fn info_button_icon(size: usize) -> String {
-    format!(
-        r#"<svg viewBox="0 0 24 24" width="{size}" height="{size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 8h.01"/><path d="M12 12v4"/></svg>"#
-    )
-}
-
-pub(crate) fn media_card_with_options(
-    media_id: Option<&str>,
-    href: &str,
-    title: &str,
-    subtitle: Option<&str>,
-    details: Option<&str>,
-    progress: f64,
-    unwatched: Option<usize>,
-    media_path: &std::path::Path,
-    library: usize,
-    background_work: bool,
-    tv_card: bool,
-    allow_metadata_actions: bool,
-    watch_scope: &str,
-    show_remove_from_continue: bool,
-    cover_url: Option<&str>,
-    watch_key: Option<&str>,
-    allow_cover_upload: bool,
-    item_id: Option<&str>,
-    related: &str,
-    episode_card: bool,
-) -> String {
-    let subtitle = subtitle
-        .map(|value| format!("<span class=\"media-card-subtitle\">{}</span>", html(value)))
-        .unwrap_or_default();
-    let details = details
-        .map(|value| {
-            format!(
-                "<span class=\"media-card-details\" title=\"{}\">{}</span>",
-                html(value),
-                html(value)
-            )
-        })
-        .unwrap_or_default();
-    let cover = if let Some(url) = cover_url {
-        format!(
-            r#"<img src="{}" alt="Cover for {}" loading="lazy">"#,
-            html(url),
-            html(title)
-        )
-    } else if let Some(id) = media_id {
-        format!(
-            r#"<img src="{}" alt="Cover for {}" loading="lazy">"#,
-            html(&if episode_card {
-                episode_artwork_url(id)
-            } else {
-                media_cover_url(id)
-            }),
-            html(title)
-        )
-    } else {
-        // While the library's artwork work is running a missing cover is
-        // "fetching", not "unavailable" — the user watches the pull happen
-        // (@rules.harbinger.cover_display_state_machine).
-        let (aria, text) = if background_work {
-            (
-                format!("No cover for {title}, fetching metadata"),
-                "No cover, fetching metadata",
-            )
-        } else {
-            (
-                format!("Cover unavailable for {title}"),
-                "No cover available",
-            )
-        };
-        format!(
-            r#"<div class="media-cover-placeholder" role="img" aria-label="{aria}">{text}</div>"#
-        )
-    };
-    let path = html(&media_path.to_string_lossy());
-    // Card ids use the 7-char media id (@rules.harbinger.media_id_format), not
-    // the internal `<library>-<sequence>` id or a filesystem path.
-    let card_key = media_id
-        .filter(|value| !value.is_empty())
-        .or_else(|| item_id.filter(|value| !value.is_empty()))
-        .map(|value| crate::media_store::short_id(value))
-        .unwrap_or_else(|| crate::media_store::short_id(&format!("{library}-{}", media_path.to_string_lossy())));
-    let folder_index = href
-        .split('&')
-        .find_map(|part| part.strip_prefix("folder="))
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or_default();
-    let watch_key = watch_key.map(html).unwrap_or_else(|| {
-        if watch_scope == "show" {
-            media_path
-                .components()
-                .next()
-                .map(|component| html(&component.as_os_str().to_string_lossy()))
-                .unwrap_or_else(|| path.clone())
-        } else {
-            path.clone()
-        }
-    });
-    let book_card = matches!(watch_scope, "audiobook" | "book" | "ebook");
-    let ebook_card = watch_scope == "ebook";
-    let card_class = if episode_card {
-        "media-card media-card-tv media-card-episode"
-    } else if tv_card {
-        "media-card media-card-tv"
-    } else if ebook_card {
-        "media-card media-card-book media-card-ebook"
-    } else if book_card {
-        "media-card media-card-book"
-    } else {
-        "media-card"
-    };
-    let unwatched_badge = unwatched
-        .map(|count| {
-            let (label, aria) = if count == 0 {
-                (
-                    "✓".to_owned(),
-                    if book_card {
-                        "Read".to_owned()
-                    } else {
-                        "No unwatched episodes".to_owned()
-                    },
-                )
-            } else {
-                (
-                    count.to_string(),
-                    format!(
-                        "{count} unwatched episode{}",
-                        if count == 1 { "" } else { "s" }
-                    ),
-                )
-            };
-            format!(
-                r#"<span class="media-card-unwatched" aria-label="{}" style="position:absolute;right:0;top:0;z-index:2;min-width:1.5rem;padding:.2rem .4rem;border-radius:0 0 0 .35rem;color:#fff;background:rgba(17,24,39,.8);font-size:.85rem;font-weight:700;line-height:1;text-align:center">{}</span>"#,
-                html(&aria),
-                html(&label)
-            )
-        })
-        .unwrap_or_default();
-    let card_style = "align-self:start;background:rgba(31,41,55,.3);padding:.7rem";
-    let card_info_style = " style=\"box-sizing:border-box;height:4rem;padding-top:0;gap:0;grid-template-rows:1rem 1rem 1rem 1rem\"";
-    let title_style = " style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\"";
-    let remove_label = match watch_scope {
-        "audiobook" => "Remove from Continue Listening",
-        "book" | "ebook" => "Remove from Continue Reading",
-        _ => "Remove from Continue Watching",
-    };
-    let remove_action = format!(
-        r#"<button type="button" data-watch-action="remove_from_continue" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{remove_label}</button>"#
-    );
-    let fix_match_action = if allow_metadata_actions {
-        let action_path = if tv_card || watch_scope == "show" {
-            media_path
-                .components()
-                .next()
-                .map(|component| PathBuf::from(component.as_os_str()))
-                .unwrap_or_default()
-        } else {
-            media_path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| media_path.to_path_buf())
-        };
-        let action_path = html(&action_path.to_string_lossy());
-        format!(
-            "<button type=\"button\" data-refresh-metadata data-library=\"{library}\" data-path=\"{action_path}\">Refresh metadata</button><button type=\"button\" data-fix-match data-library=\"{library}\" data-path=\"{action_path}\">Fix Match</button>"
-        )
-    } else {
-        String::new()
-    };
-    let (watched_label, unwatched_label) = if book_card {
-        ("Mark as read", "Mark as unread")
-    } else {
-        ("Mark as watched", "Mark as unwatched")
-    };
-    let set_cover_action = if watch_scope == "audiobook" {
-        r#"<button type="button" data-set-cover>Set cover image</button><button type="button" data-book-match>Match audiobook</button>"#
-    } else if matches!(watch_scope, "book" | "ebook") {
-        r#"<button type="button" data-set-cover>Set cover image</button><button type="button" data-ebook-match>Match book</button>"#
-    } else if allow_cover_upload {
-        r#"<button type="button" data-set-cover>Set cover image</button>"#
-    } else {
-        ""
-    };
-    let info_item = item_id
-        .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
-        .unwrap_or_default();
-    let info_icon = info_button_icon(14);
-    let info_action = format!(
-        r#"<button type="button" data-media-info data-path="{path}" data-library="{library}" data-folder="{folder_index}"{info_item} id="media-card-info-{card_key}" aria-label="File information" title="File information">{info_icon}</button>"#
-    );
-    let menu = format!(
-        r#"<details class="media-card-menu" id="media-card-menu-{card_key}"><summary aria-label="More options" title="More options">⋮</summary><div class="media-card-menu-items">{info_action}<button type="button" data-watch-action="watched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{watched_label}</button><button type="button" data-watch-action="unwatched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{unwatched_label}</button>{set_cover_action}{remove_action}{fix_match_action}</div></details>"#
-    );
-    let item_id_attr = item_id
-        .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
-        .unwrap_or_default();
-    let cover_refreshing = if background_work { "1" } else { "0" };
-    let card = format!(
-        r#"<div class="{}" style="{}" data-media-id="{}"{} data-cover-refreshing="{cover_refreshing}" data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}" id="media-card-{card_key}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}" id="media-card-cover-{card_key}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{} id="media-card-title-{card_key}">{}</span>{}{}{}</a>{related}</div>"#,
-        card_class,
-        card_style,
-        html(media_id.map(crate::media_store::short_id).as_deref().unwrap_or_default()),
-        item_id_attr,
-        path,
-        library,
-        folder_index,
-        watch_scope,
-        watch_key,
-        html(href),
-        cover,
-        unwatched_badge,
-        menu,
-        html(href),
-        card_info_style,
-        html(title),
-        title_style,
-        html(title),
-        subtitle,
-        details,
-        media_progress_markup(progress),
-    );
-    if show_remove_from_continue {
-        card
-    } else {
-        card.replace(&remove_action, "")
-    }
 }
 
 /// Subtitle URLs address the media item by the same 7-char id as every other
@@ -13316,20 +13306,52 @@ impl SeasonDetection<'_> {
         }
         // Fail closed. Remember the attempted episodes on a refuted slot so a
         // later scan does not rebuild on every pass; a new episode retries.
-        let labels = episode_numbers
+        // Only episodes that produced a window are recorded: one whose decode
+        // failed stays eligible for the next scan's retry.
+        let attempted = episodes
             .iter()
-            .map(|episode| self.episode_label(*episode))
+            .map(|episode| episode.episode_label.clone())
             .collect::<Vec<_>>();
-        if let Some(record) = self.record.as_mut() {
-            if let Some(slot) = record.slot(kind) {
-                if slot.state == markers::SlotState::Refuted {
-                    let mut slot = slot.clone();
-                    for label in &labels {
-                        if !slot.failed_episodes.contains(label) {
-                            slot.failed_episodes.push(label.clone());
+        if !attempted.is_empty() {
+            info!(tag = "mark",
+                marker_type = kind.as_str(),
+                show = %self.show_title,
+                season = self.season,
+                episodes = attempted.len(),
+                "season fingerprint build failed; the slot is refuted so later scans skip the rebuild"
+            );
+            // A first failed build must record the refutation even when the
+            // season record does not exist yet: create it, so the detection
+            // gate skips rebuilds instead of re-decoding every window on
+            // every scan.
+            self.ensure_record();
+            if let Some(record) = self.record.as_mut() {
+                match record.slot(kind).cloned() {
+                    Some(mut slot) if slot.state == markers::SlotState::Refuted => {
+                        for label in &attempted {
+                            if !slot.failed_episodes.contains(label) {
+                                slot.failed_episodes.push(label.clone());
+                            }
                         }
+                        record.set_slot(kind, Some(slot));
                     }
-                    record.set_slot(kind, Some(slot));
+                    Some(slot) if slot.state == markers::SlotState::Pending => {
+                        record.set_slot(
+                            kind,
+                            Some(markers::FingerprintSlot::refuted(
+                                slot.failures.saturating_add(1),
+                                attempted,
+                            )),
+                        );
+                    }
+                    // A Built slot never reaches the fail path; leave it alone.
+                    Some(_) => {}
+                    None => {
+                        record.set_slot(
+                            kind,
+                            Some(markers::FingerprintSlot::refuted(1, attempted)),
+                        );
+                    }
                 }
             }
         }
@@ -14182,15 +14204,6 @@ fn parse_range(value: Option<&str>, size: u64) -> Result<(u64, u64), ()> {
     Ok((start, end))
 }
 
-pub(crate) fn html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
 fn add_build_info_footer(mut document: String) -> String {
     let footer = format!(
         r#"<aside class="harbinger-build-info" aria-label="Harbinger version and commit">Harbinger v{} · commit {}</aside><style>.harbinger-build-info{{position:fixed;left:.75rem;bottom:.65rem;z-index:30;padding:.35rem .55rem;border:1px solid rgba(148,163,184,.18);border-radius:.45rem;color:#9ca3af;background:rgba(11,16,32,.88);backdrop-filter:blur(8px);font:500 .68rem/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap}}html{{scrollbar-gutter:stable}}.media-card-cover{{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3}}.media-card-cover img{{display:block;box-sizing:border-box;width:100%;height:100%;object-fit:cover;border-radius:.35rem;background:#111827}}.media-card-book .media-card-cover{{aspect-ratio:1/1}}.media-card-ebook .media-card-cover{{aspect-ratio:2/3}}.media-cover-placeholder{{display:grid;box-sizing:border-box;width:100%;height:100%;place-items:center;border-radius:.35rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);font-size:.9rem;padding:.7rem;text-align:center;overflow-wrap:anywhere}}@media(max-width:700px){{.harbinger-build-info{{display:none}}}}</style>"#,
@@ -14253,4 +14266,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/plex_endpoints.rs"]
-mod plex_endpoint_tests;
+pub(crate) mod plex_endpoint_tests;

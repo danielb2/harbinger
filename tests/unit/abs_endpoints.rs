@@ -242,7 +242,6 @@ fn fixture() -> Fixture {
     let (plex_notifications, _) = tokio::sync::broadcast::channel(64);
     let state = AppState {
         config: Arc::new(Mutex::new(config)),
-        subtitle_checkpoints_dir: Arc::new(config_dir.join("translated_subtitles")),
         config_path: Arc::new(config_dir.join("config.toml")),
         db: Arc::new(Mutex::new(db)),
         server_name: Arc::new(RwLock::new("harbinger".to_owned())),
@@ -668,6 +667,55 @@ async fn resetting_progress_persists_and_leaves_items_in_progress() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn reset_progress_clears_the_sidecar_so_a_rebuild_cannot_resurrect() {
+    // Regression: DELETE removed the index row but left the user's
+    // progress.json record, so the next catalog rebuild re-seeded the row
+    // from it and the item returned to Continue Listening — a reset that
+    // landed between DELETE and GET made the row flaky in this suite.
+    let fixture = fixture();
+    let token = login(&fixture).await;
+    let progress_path = format!("/api/me/progress/{}", fixture.item_id);
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::PATCH,
+        &progress_path,
+        Some(&token),
+        Some(json!({"currentTime": 30.0, "duration": 100.0})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::DELETE,
+        &progress_path,
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Force the rebuild that used to resurrect the row: a catalog build
+    // re-seeds index rows from any surviving sidecar record.
+    Catalog::clear_cache();
+    let _ = Catalog::load(&fixture.state);
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::GET,
+        &progress_path,
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a reset must survive a catalog rebuild"
+    );
 }
 
 #[tokio::test]
@@ -2024,6 +2072,61 @@ async fn bookmarks_round_trip_through_the_user_and_item_endpoints() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn concurrent_bookmark_saves_at_one_timestamp_leave_a_single_consistent_row() {
+    let fixture = fixture();
+    let state = fixture.state.clone();
+    let item_id = fixture.item_id.clone();
+    // Eight saves racing at the same timestamp: the old check-then-act
+    // INSERT/UPDATE let the UNIQUE loser's title vanish silently. The atomic
+    // upsert must leave exactly one row whose title is one of the saved
+    // titles, and every caller must observe a consistent bookmark.
+    let results = std::thread::scope(|scope| {
+        let handles = (0..8)
+            .map(|index| {
+                let state = state.clone();
+                let item_id = item_id.clone();
+                scope.spawn(move || {
+                    let title = if index % 2 == 0 { "first title" } else { "second title" };
+                    crate::audiobookshelf::api::upsert_bookmark_record(
+                        &state,
+                        "abs-test-user",
+                        &item_id,
+                        12.5,
+                        title,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("bookmark save thread"))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        results.iter().all(|bookmark| bookmark.is_some()),
+        "every concurrent save must observe the stored bookmark: {results:?}"
+    );
+    let db = fixture.state.db.lock().unwrap();
+    let mut statement = db
+        .prepare("SELECT title FROM abs_bookmarks WHERE item_id = ?1 AND time = 12.5")
+        .unwrap();
+    let titles = statement
+        .query_map([item_id], |row| rusqlite::Row::get(row, 0))
+        .unwrap()
+        .map(|title| title.unwrap())
+        .collect::<Vec<String>>();
+    assert_eq!(
+        titles.len(),
+        1,
+        "the race must not duplicate or lose the row: {titles:?}"
+    );
+    assert!(
+        titles[0] == "first title" || titles[0] == "second title",
+        "the stored title must be one of the saved titles: {titles:?}"
+    );
 }
 
 #[tokio::test]

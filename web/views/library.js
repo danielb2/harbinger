@@ -1,6 +1,6 @@
 // Library grid view — rendered client-side from GET /api/web/library.
 // Watch pages, readers, overviews, and detail views 404 on this endpoint and
-// fall back to the in-page HTML path (registered with fallbackHtml below).
+// render through their own view modules.
 // Sorting lives in the top navbar (@rules.harbinger.library_sort_topbar).
 import { renderItems, bindCardActions } from "./cards.js";
 
@@ -562,5 +562,4 @@ window.__harbingerRegisterView(
       };
     }
   },
-  { fallbackHtml: true },
 );
