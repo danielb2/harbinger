@@ -139,6 +139,13 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      # The release notes below are extracted from CHANGELOG.md, so this job
+      # needs the repository files present — it otherwise only downloads the
+      # built binaries as an artifact and never sees CHANGELOG.md.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
       - uses: actions/download-artifact@v7
         with:
           path: dist
