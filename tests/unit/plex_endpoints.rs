@@ -13520,6 +13520,18 @@ async fn web_player_receives_markers_and_independent_skip_modes() {
     assert!(cards_js.contains("\"Introduction\""));
     assert!(cards_js.contains("Downloaded from TheIntroDB"));
     assert!(cards_js.contains("Generated locally"));
+    // Marker info is rendered first, near the top of the info dialog, not
+    // appended after all file information and chapters.
+    let marker_pos = cards_js
+        .find("renderMarkerInfo(mediaInfoContent, button)")
+        .expect("watch marker renderer");
+    let value_pos = cards_js
+        .find("renderMediaInfoValue(mediaInfoContent, value)")
+        .expect("media info renderer");
+    assert!(
+        marker_pos < value_pos,
+        "skip markers must render before the file information"
+    );
 }
 
 #[tokio::test]
@@ -16610,8 +16622,39 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     assert!(watch_js.contains("id=\"seek-bar\""));
     assert!(watch_js.contains("id=\"time-readout\""));
     assert!(watch_js.contains("data-player-control=\"play-pause\""));
+    assert!(watch_js.contains("id=\"play-btn-icon\""));
+    assert!(watch_js.contains("const PLAY_SVG"));
+    assert!(watch_js.contains("const PAUSE_SVG"));
+    assert!(watch_js.contains("playButtonIcon.innerHTML = playing ? PAUSE_SVG : PLAY_SVG"));
+    assert!(!watch_js.contains("play-btn-text"));
     assert!(watch_js.contains("id=\"btn-player-theater\""));
     assert!(watch_js.contains("id=\"btn-fullscreen\""));
+    // Player controls are overlaid on the video bottom and detailed
+    // audio/subtitle/generation controls live behind CC and Settings dialogs.
+    assert!(watch_js.contains("id=\"player-controls\""));
+    assert!(watch_js.contains("id=\"btn-player-cc\""));
+    assert!(watch_js.contains("id=\"btn-player-settings\""));
+    assert!(watch_js.contains("id=\"player-cc-dialog\""));
+    assert!(watch_js.contains("id=\"player-settings-dialog\""));
+    assert!(watch_js.contains("controls-hidden"));
+    assert!(watch_js.contains("class=\"player-stage controls-hidden\""));
+    assert!(!watch_js.contains("PLAYER_CONTROLS_HIDE_MS"));
+    assert!(watch_js.contains("pointermove"));
+    assert!(watch_js.contains("pointerenter"));
+    assert!(watch_js.contains("pointerleave"));
+    assert!(watch_js.contains("focusin"));
+    assert!(watch_js.contains("aria-label=\"Close subtitle settings\" title=\"Close\""));
+    assert!(watch_js.contains("aria-label=\"Close player settings\" title=\"Close\""));
+    assert!(watch_js.contains("id=\"subtitle-switcher\""));
+    assert!(watch_js.contains("id=\"audio-switcher\""));
+    assert!(watch_js.contains("id=\"player-cc-dialog-close\""));
+    assert!(watch_js.contains("id=\"player-settings-dialog-close\""));
+    assert!(watch_js.find("id=\"player-controls\"") > watch_js.find("id=\"player-stage\""));
+    assert!(watch_js.find("id=\"player-cc-dialog\"") > watch_js.find("id=\"player-stage\""));
+    // The watch-page info button uses the shared info icon (no text pill).
+    assert!(watch_js.contains("action-chip-btn icon-only"));
+    assert!(watch_js.contains("${infoIconSvg(16)}"));
+    assert!(!watch_js.contains("<span>Stream Info</span>"));
     assert!(watch_js.contains("id=\"btn-fix-match\""));
     assert!(watch_js.contains("data-fix-match"));
     assert!(watch_js.contains("data-library=\"${esc(String(fixMatch.library"));
@@ -16641,6 +16684,12 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     )
     .await;
     assert!(styles.contains(".app-shell.theater-mode .secondary-rail { order: 4; }"));
+    assert!(styles.contains(".player-controls { position: absolute;"));
+    assert!(styles.contains(".player-play-toggle { width: 34px; padding: 0; border-radius: 999px; }"));
+    assert!(styles.contains(".player-stage.controls-hidden .player-controls, .player-stage.controls-hidden .skip-controls { opacity: 0; pointer-events: none; }"));
+    assert!(styles.contains(".player-panel-dialog { position: fixed;"));
+    assert!(styles.contains(".player-panel-close { position: absolute; top: .65rem; right: .65rem;"));
+    assert!(styles.contains(".action-chip-btn.icon-only {"));
 }
 
 #[tokio::test]
@@ -24303,6 +24352,9 @@ async fn built_in_player_offers_subtitle_search_and_settings_section() {
     assert!(watch_js.contains("subtitle-search-button"));
     assert!(watch_js.contains("subtitle-search-dialog"));
     assert!(watch_js.contains("Search subtitles online"));
+    assert!(watch_js.contains("translate-lang-select"));
+    assert!(watch_js.contains("player-cc-dialog"));
+    assert!(watch_js.contains("player-settings-dialog"));
     let view_js = body_string(
         send(&fixture.app, Method::GET, "/web/views/settings.js", Body::empty())
             .await,

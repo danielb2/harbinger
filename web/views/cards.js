@@ -1142,10 +1142,10 @@ export function bindCardActions() {
       addMediaInfoRow(parent, kind, source ? `${timing} · ${source}` : timing);
     });
   };
-  // One renderer for every media information payload: nested objects flatten
+  // The renderer for every media information payload: nested objects flatten
   // into rows, a `Chapters` array becomes a collapsible section, and video
-  // watch pages add their skip markers (data-skip-markers) below. Mirrors the
-  // server-side media_card_action_script implementation.
+  // watch pages put their skip markers first (near the top, before the file
+  // details) via data-skip-markers. Mirrors the server-side media_card_action_script implementation.
   const renderMediaInfoValue = (parent, value) => {
     if (value && typeof value === "object" && Array.isArray(value.Chapters)) {
       const { Chapters, ...rest } = value;
@@ -1186,8 +1186,9 @@ export function bindCardActions() {
     try {
       const value = await response.json();
       mediaInfoContent.replaceChildren();
-      renderMediaInfoValue(mediaInfoContent, value);
+      // Marker data is the first thing a TV/movie info dialog shows.
       if (button.hasAttribute("data-skip-markers")) renderMarkerInfo(mediaInfoContent, button);
+      renderMediaInfoValue(mediaInfoContent, value);
     } catch (_) {
       mediaInfoContent.replaceChildren();
       const row = document.createElement("div");

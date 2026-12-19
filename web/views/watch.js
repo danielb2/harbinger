@@ -8,10 +8,16 @@
 // bilingual translation, progress save, pagehide flush, and keyboard
 // shortcuts. Everything the view binds is released through
 // window.__harbingerViewCleanup on the next navigation (@rules.harbinger.spa).
-import { bindCardActions, esc } from "./cards.js";
+import { bindCardActions, esc, infoIconSvg } from "./cards.js";
 
 const THEATER_SVG =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/></svg>';
+const PLAY_SVG =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z"/></svg>';
+const PAUSE_SVG =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
+const SETTINGS_SVG =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 const CHECK_SVG =
   '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>';
 const HEART_SVG =
@@ -51,8 +57,8 @@ function renderPlayer(player, markersJson, mid) {
     .join("");
   const audioSection =
     audioTracks.length === 0
-      ? '<span class="audio-note">No embedded audio tracks detected.</span>'
-      : `<label class="audio-picker">Voice <select id="audio-switcher" class="compact-select audio-select" data-selected-stream-id="${selectedAudio}" aria-label="Voice track"><option value="-1" data-stream-id="0" data-track-index="-1"${selectedAudio === 0 ? " selected" : ""}>Default</option>${audioOptions}</select></label><span class="audio-note" role="status" aria-live="polite"></span>`;
+      ? '<span class="audio-note" id="audio-track-note">No embedded audio tracks detected.</span>'
+      : `<label class="audio-picker">Voice <select id="audio-switcher" class="compact-select audio-select" data-selected-stream-id="${selectedAudio}" aria-label="Voice track"><option value="-1" data-stream-id="0" data-track-index="-1"${selectedAudio === 0 ? " selected" : ""}>Default</option>${audioOptions}</select></label><span class="audio-note" id="audio-track-note" role="status" aria-live="polite"></span>`;
 
   const subtitleOptions = subtitleTracks
     .map(
@@ -73,42 +79,60 @@ function renderPlayer(player, markersJson, mid) {
     .join("");
 
   const translationControls = player.bilingualEnabled
-    ? `<div class="subtitle-translation"><label>From <select class="translation-first">${languageOptions(languages, player.languagePrimary)}</select></label><label>To <select id="translate-lang-select" class="translation-second">${languageOptions(languages, player.languageSecondary)}</select></label><button type="button" class="translate-prepare ctrl-btn" aria-label="Generate bilingual subtitle" title="Generate bilingual subtitle">Translate</button><span class="translation-source-label sr-only" role="status" aria-live="polite"></span><div class="translation-strip" role="status" aria-live="polite"><span>Translating…</span><div class="progress-mini-track"><div class="progress-mini-fill" data-translation-fill></div></div><span class="translation-progress-label">0%</span></div><progress class="translation-progress sr-only" max="100" value="0" hidden aria-label="Bilingual subtitle generation progress"></progress><span class="translation-status" role="status" aria-live="polite"></span></div>`
+    ? `<div class="subtitle-translation" id="subtitle-translation"><label>From <select id="translate-lang-from" class="translation-first">${languageOptions(languages, player.languagePrimary)}</select></label><label>To <select id="translate-lang-select" class="translation-second">${languageOptions(languages, player.languageSecondary)}</select></label><button type="button" id="translate-prepare-button" class="translate-prepare ctrl-btn" aria-label="Generate bilingual subtitle" title="Generate bilingual subtitle">Translate</button><span class="translation-source-label sr-only" id="translation-source-label" role="status" aria-live="polite"></span><div class="translation-strip" id="translation-strip" role="status" aria-live="polite"><span>Translating…</span><div class="progress-mini-track"><div class="progress-mini-fill" data-translation-fill></div></div><span class="translation-progress-label">0%</span></div><progress class="translation-progress sr-only" id="translation-progress" max="100" value="0" hidden aria-label="Bilingual subtitle generation progress"></progress><span class="translation-status" id="translation-status" role="status" aria-live="polite"></span></div>`
     : "";
 
-  const subtitleSearchDialog = `<dialog class="subtitle-search-dialog" id="subtitle-search-dialog" aria-labelledby="subtitle-search-dialog-heading"><button class="subtitle-search-dialog-close" type="button" aria-label="Close subtitle search" title="Close">×</button><h2 id="subtitle-search-dialog-heading">Search subtitles</h2><div class="subtitle-search-row"><label>Language <select class="subtitle-search-language-select" aria-label="Subtitle search language">${languageOptions(languages, player.languagePrimary)}</select></label><button type="button" class="ctrl-btn subtitle-search-go">Search</button></div><p class="subtitle-search-status" role="status" aria-live="polite"></p><div class="subtitle-search-results"></div></dialog>`;
+  const subtitleSearchDialog = `<dialog class="subtitle-search-dialog" id="subtitle-search-dialog" aria-labelledby="subtitle-search-dialog-heading"><button class="subtitle-search-dialog-close" id="subtitle-search-dialog-close" type="button" aria-label="Close subtitle search" title="Close">×</button><h2 id="subtitle-search-dialog-heading">Search subtitles</h2><div class="subtitle-search-row"><label>Language <select class="subtitle-search-language-select" aria-label="Subtitle search language">${languageOptions(languages, player.languagePrimary)}</select></label><button type="button" class="ctrl-btn subtitle-search-go">Search</button></div><p class="subtitle-search-status" role="status" aria-live="polite"></p><div class="subtitle-search-results"></div></dialog>`;
 
   const poster = player.artwork
     ? ` poster="${esc(player.artwork)}"`
     : "";
   return `<article class="theatre-card" id="watch-theatre-card">
   <section class="player-card" id="player-card" aria-label="Video player">
-    <div class="player-stage" id="player-stage">
+    <div class="player-stage controls-hidden" id="player-stage">
       <video preload="auto" playsinline data-item-id="${esc(mid)}" data-skip-markers="${esc(markersJson)}" data-skip-intro-mode="${esc(player.skipIntroMode || "manual")}" data-skip-credits-mode="${esc(player.skipCreditsMode || "manual")}"${poster} src="${esc(streamUrl)}" type="${esc(player.mime || "")}">
       ${tracksMarkup}
       Your browser does not support HTML video. <a href="${esc(streamUrl)}">Open the stream</a>.
       </video>
       <div class="skip-controls" role="group" aria-label="Skip controls"><button type="button" class="skip-intro-button" data-skip-kind="intro" title="Skip to two seconds before the intro ends" aria-label="Skip intro" hidden>Skip Intro</button><button type="button" class="skip-credits-button" data-skip-kind="credits" title="Skip to two seconds before the credits end" aria-label="Skip credits" hidden>Skip Credits</button></div>
-    </div>
-    <div class="player-controls">
-      <div class="seek-row"><input type="range" id="seek-bar" class="seek-slider" min="0" max="1000" value="0" aria-label="Seek timeline"></div>
-      <div class="controls-bar">
-        <div class="controls-left">
-          <button type="button" id="btn-play-pause" class="ctrl-btn primary" data-player-control="play-pause" aria-pressed="false" aria-label="Play" title="Play / Pause"><span id="play-btn-text">Play</span></button>
-          <button type="button" class="ctrl-btn" data-player-control="back-10" title="Back 10 seconds">-10s</button>
-          <button type="button" class="ctrl-btn" data-player-control="forward-10" title="Forward 10 seconds">+10s</button>
-          <div class="volume-group"><button type="button" id="btn-mute" class="ctrl-btn" data-player-control="mute" aria-pressed="false" aria-label="Mute or unmute" title="Mute / Unmute">🔊</button><input type="range" id="volume-slider" class="volume-slider" min="0" max="100" value="100" aria-label="Volume"></div>
-          <span id="time-readout" class="time-readout tabular-nums">00:00 / 00:00</span>
-        </div>
-        <div class="controls-right">
-          ${audioSection}${subtitlePicker}<button type="button" class="ctrl-btn subtitle-search-button" id="subtitle-search-button" aria-label="Search subtitles online" title="Search subtitles online">Search</button>
-          <button type="button" id="btn-player-theater" class="ctrl-btn" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)" aria-label="Theatrical view (T)">${THEATER_SVG}</button>
-          <button type="button" id="btn-fullscreen" class="ctrl-btn" data-fullscreen="true" aria-label="Toggle fullscreen" title="Fullscreen">⛶</button>
+      <div class="player-controls" id="player-controls">
+        <div class="seek-row"><input type="range" id="seek-bar" class="seek-slider" min="0" max="1000" value="0" aria-label="Seek timeline"></div>
+        <div class="controls-bar">
+          <div class="controls-left">
+            <button type="button" id="btn-play-pause" class="ctrl-btn player-play-toggle" data-player-control="play-pause" aria-pressed="false" aria-label="Play" title="Play / Pause"><span id="play-btn-icon" class="player-play-icon" aria-hidden="true">${PLAY_SVG}</span></button>
+            <button type="button" class="ctrl-btn" data-player-control="back-10" title="Back 10 seconds">-10s</button>
+            <button type="button" class="ctrl-btn" data-player-control="forward-10" title="Forward 10 seconds">+10s</button>
+            <div class="volume-group"><button type="button" id="btn-mute" class="ctrl-btn" data-player-control="mute" aria-pressed="false" aria-label="Mute or unmute" title="Mute / Unmute">🔊</button><input type="range" id="volume-slider" class="volume-slider" min="0" max="100" value="100" aria-label="Volume"></div>
+            <span id="time-readout" class="time-readout tabular-nums">00:00 / 00:00</span>
+          </div>
+          <div class="controls-right">
+            <button type="button" id="btn-player-cc" class="ctrl-btn player-panel-toggle" aria-haspopup="dialog" aria-controls="player-cc-dialog" aria-expanded="false" aria-label="Subtitles and captions" title="Subtitles and captions">CC</button>
+            <button type="button" id="btn-player-settings" class="ctrl-btn player-panel-toggle" aria-haspopup="dialog" aria-controls="player-settings-dialog" aria-expanded="false" aria-label="Player settings" title="Player settings">${SETTINGS_SVG}</button>
+            <button type="button" id="btn-player-theater" class="ctrl-btn" data-theater-toggle="true" aria-pressed="false" title="Theatrical view (T)" aria-label="Theatrical view (T)">${THEATER_SVG}</button>
+            <button type="button" id="btn-fullscreen" class="ctrl-btn" data-fullscreen="true" aria-label="Toggle fullscreen" title="Fullscreen">⛶</button>
+          </div>
         </div>
       </div>
-      ${translationControls}
-      ${subtitleSearchDialog}
     </div>
+    <dialog class="player-panel-dialog" id="player-cc-dialog" aria-labelledby="player-cc-heading">
+      <button class="player-panel-close" id="player-cc-dialog-close" type="button" aria-label="Close subtitle settings" title="Close">×</button>
+      <h2 id="player-cc-heading">Subtitles &amp; captions</h2>
+      <div class="player-panel-body">
+        ${subtitlePicker}
+        ${translationControls}
+        <div class="player-panel-actions">
+          <button type="button" class="ctrl-btn subtitle-search-button" id="subtitle-search-button" aria-label="Search subtitles online" title="Search subtitles online">Search subtitles online</button>
+        </div>
+      </div>
+    </dialog>
+    <dialog class="player-panel-dialog" id="player-settings-dialog" aria-labelledby="player-settings-heading">
+      <button class="player-panel-close" id="player-settings-dialog-close" type="button" aria-label="Close player settings" title="Close">×</button>
+      <h2 id="player-settings-heading">Player settings</h2>
+      <div class="player-panel-body">
+        ${audioSection}
+      </div>
+    </dialog>
+    ${subtitleSearchDialog}
   </section>
   <a class="sr-only" href="${esc(streamUrl)}">Open stream</a>
 </article>`;
@@ -141,7 +165,7 @@ function renderInfoStrip(watch, markersJson, mid) {
       <button type="button" id="btn-watched" class="action-chip-btn" aria-pressed="${watched}">${CHECK_SVG}<span id="label-watched">${watched ? "Watched ✓" : "Watched"}</span></button>
       <button type="button" id="btn-favorite" class="action-chip-btn" aria-pressed="false">${HEART_SVG}<span id="label-favorite">Favorite</span></button>
       <button type="button" id="btn-fix-match" class="action-chip-btn" data-fix-match data-item-id="${esc(fixMatch.itemId || mid)}" data-library="${esc(String(fixMatch.library ?? ""))}" data-folder="${esc(String(fixMatch.folder ?? ""))}" data-path="${esc(fixMatch.path || "")}"><span>Match Metadata</span></button>
-      <button type="button" id="btn-open-info" class="action-chip-btn" data-media-info data-info-url="${esc(watch.infoUrl || "")}" data-skip-markers="${esc(markersJson)}" aria-label="Stream info" title="Stream info"><span>Stream Info</span></button>
+      <button type="button" id="btn-open-info" class="action-chip-btn icon-only" data-media-info data-info-url="${esc(watch.infoUrl || "")}" data-skip-markers="${esc(markersJson)}" aria-label="Stream info" title="Stream info">${infoIconSvg(16)}</button>
     </div>
   </div>
   <p id="movie-synopsis" class="compact-synopsis" data-expandable>${esc(watch.synopsis || "")}</p>
@@ -287,8 +311,78 @@ function wireWatchPlayer(json, root) {
   const cleanupTasks = [];
   let tearingDown = false;
 
+  // Player overlays: the control bar sits on the video; detailed audio,
+  // subtitle, and generation controls live behind CC and Settings dialogs so
+  // they do not occupy player space until requested.
+  const articleHost = root.querySelector(".theatre-card");
+  const ccDialog = articleHost?.querySelector("#player-cc-dialog");
+  const settingsDialog = articleHost?.querySelector("#player-settings-dialog");
+  const wirePlayerDialog = (dialog, triggerId, closeId, otherDialog) => {
+    if (!dialog) return;
+    const trigger = articleHost?.querySelector(`#${triggerId}`);
+    const closeButton = dialog.querySelector(`#${closeId}`);
+    const closeDialog = () => {
+      if (dialog.open) dialog.close();
+    };
+    trigger?.addEventListener("click", () => {
+      if (dialog.open) {
+        closeDialog();
+        return;
+      }
+      if (otherDialog?.open) otherDialog.close();
+      dialog.showModal();
+      trigger.setAttribute("aria-expanded", "true");
+    });
+    dialog.addEventListener("close", () => {
+      trigger?.setAttribute("aria-expanded", "false");
+    });
+    closeButton?.addEventListener("click", closeDialog);
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) closeDialog();
+    });
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeDialog();
+      }
+    });
+  };
+  wirePlayerDialog(ccDialog, "btn-player-cc", "player-cc-dialog-close", settingsDialog);
+  wirePlayerDialog(settingsDialog, "btn-player-settings", "player-settings-dialog-close", ccDialog);
+
   const video = root.querySelector("video");
   if (video) {
+    // Hide the video overlays immediately when the pointer is not over the
+    // stage; hovering (or focusing the controls / tapping on touch) brings
+    // them back. No idle timer.
+    const playerStage = articleHost?.querySelector("#player-stage");
+    const setPlayerControlsHidden = (hidden) => {
+      if (!playerStage) return;
+      playerStage.classList.toggle("controls-hidden", hidden);
+    };
+    const showPlayerControls = () => setPlayerControlsHidden(false);
+    const hidePlayerControlsIfInactive = () => {
+      if (!playerStage) return;
+      const active = document.activeElement;
+      const controlsFocused =
+        active &&
+        playerStage.contains(active) &&
+        active.closest(".player-controls, .skip-controls");
+      if (controlsFocused) return;
+      setPlayerControlsHidden(true);
+    };
+    playerStage?.addEventListener("pointerenter", showPlayerControls);
+    playerStage?.addEventListener("pointermove", showPlayerControls);
+    playerStage?.addEventListener("pointerdown", showPlayerControls);
+    playerStage?.addEventListener("pointerleave", (event) => {
+      if (event.pointerType === "touch") return;
+      hidePlayerControlsIfInactive();
+    });
+    playerStage?.addEventListener("touchstart", showPlayerControls, { passive: true });
+    playerStage?.addEventListener("focusin", showPlayerControls);
+    playerStage?.addEventListener("focusout", hidePlayerControlsIfInactive);
+    setPlayerControlsHidden(true);
+
     let skipMarkers = [];
     try {
       skipMarkers = JSON.parse(video.dataset.skipMarkers || "[]");
@@ -558,6 +652,7 @@ function wireWatchPlayer(json, root) {
         .querySelector(".subtitle-search-dialog-close")
         ?.addEventListener("click", () => subtitleSearchDialog.close());
       subtitleSearchButton.addEventListener("click", () => {
+        if (ccDialog?.open) ccDialog.close();
         subtitleSearchDialog.showModal();
         searchLanguageSelect?.focus();
       });
@@ -1220,7 +1315,7 @@ function wireWatchPlayer(json, root) {
       const article = video.closest("article");
       const seekBar = article?.querySelector("#seek-bar");
       const playPauseButton = article?.querySelector("[data-player-control='play-pause']");
-      const playButtonText = article?.querySelector("#play-btn-text");
+      const playButtonIcon = article?.querySelector("#play-btn-icon");
       const muteButton = article?.querySelector("[data-player-control='mute']");
       const volumeSlider = article?.querySelector("#volume-slider");
       const timeReadout = article?.querySelector("#time-readout");
@@ -1248,7 +1343,8 @@ function wireWatchPlayer(json, root) {
         const playing = !video.paused && !video.ended;
         playPauseButton?.setAttribute("aria-pressed", String(playing));
         playPauseButton?.setAttribute("aria-label", playing ? "Pause" : "Play");
-        if (playButtonText) playButtonText.textContent = playing ? "Pause" : "Play";
+        playPauseButton?.setAttribute("title", playing ? "Pause" : "Play");
+        if (playButtonIcon) playButtonIcon.innerHTML = playing ? PAUSE_SVG : PLAY_SVG;
         if (muteButton) {
           muteButton.setAttribute("aria-pressed", String(video.muted));
           muteButton.textContent = video.muted ? "🔇" : "🔊";
