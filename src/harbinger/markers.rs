@@ -753,6 +753,12 @@ pub(crate) struct FingerprintSlot {
     pub(crate) failures: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) failed_episodes: Vec<String>,
+    /// Episodes this built fingerprint did not match, keyed by episode label
+    /// with the episode's media group fingerprint. A later scan skips
+    /// re-decoding the window while the file is unchanged; the episode falls
+    /// back to TheIntroDB instead.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) unmatched_episodes: BTreeMap<String, String>,
 }
 
 impl FingerprintSlot {
@@ -767,6 +773,7 @@ impl FingerprintSlot {
             built_from,
             failures: 0,
             failed_episodes: Vec::new(),
+            unmatched_episodes: BTreeMap::new(),
         }
     }
 
@@ -781,6 +788,7 @@ impl FingerprintSlot {
             built_from: Vec::new(),
             failures: 0,
             failed_episodes: Vec::new(),
+            unmatched_episodes: BTreeMap::new(),
         }
     }
 
@@ -795,6 +803,7 @@ impl FingerprintSlot {
             built_from: Vec::new(),
             failures,
             failed_episodes,
+            unmatched_episodes: BTreeMap::new(),
         }
     }
 
@@ -809,6 +818,7 @@ impl FingerprintSlot {
             built_from: Vec::new(),
             failures,
             failed_episodes,
+            unmatched_episodes: BTreeMap::new(),
         }
     }
 
@@ -876,6 +886,15 @@ impl SeasonFingerprint {
 pub(crate) fn season_fingerprint_id(record: &SeasonFingerprint) -> String {
     let mut stable = record.clone();
     stable.updated_at = 0;
+    // Bookkeeping of episodes the fingerprint did not match is not part of
+    // the fingerprint's identity: recording a miss must not invalidate every
+    // other episode's detected markers.
+    for slot in [stable.intro.as_mut(), stable.credits.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        slot.unmatched_episodes.clear();
+    }
     let bytes = serde_json::to_vec(&stable).unwrap_or_default();
     format!("{:x}", Sha256::digest(&bytes))
 }
@@ -1455,6 +1474,15 @@ mod tests {
 
         let id_one = season_fingerprint_id(&record);
         record.updated_at = 123;
+        assert_eq!(season_fingerprint_id(&record), id_one);
+        // Recording a missed episode is bookkeeping, not fingerprint identity:
+        // it must not invalidate every matched episode's markers.
+        record
+            .intro
+            .as_mut()
+            .unwrap()
+            .unmatched_episodes
+            .insert("S01E03".to_owned(), "episode-group".to_owned());
         assert_eq!(season_fingerprint_id(&record), id_one);
         record.set_slot(
             MarkerKind::Credits,

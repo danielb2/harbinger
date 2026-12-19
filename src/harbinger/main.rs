@@ -9206,6 +9206,49 @@ fn season_404_attempts() -> &'static Mutex<HashMap<(i64, u32), u32>> {
     SEASON_404_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// How often a season whose stored episode list does not cover the episode
+/// files on disk (an airing show whose new episode arrived after the season
+/// was first fetched) is re-requested before automatic scans stop trying for
+/// the life of the process. A restart or a manual scan starts the budget
+/// over, like `SEASON_404_MAX_ATTEMPTS`.
+const SEASON_COVERAGE_MAX_ATTEMPTS: u32 = 5;
+
+static SEASON_COVERAGE_ATTEMPTS: OnceLock<Mutex<HashMap<(i64, u32, u32), u32>>> =
+    OnceLock::new();
+
+fn season_coverage_attempts() -> &'static Mutex<HashMap<(i64, u32, u32), u32>> {
+    SEASON_COVERAGE_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// On-disk episodes of one season that have no canonical fact yet (an airing
+/// show's newly arrived file). Absolute-numbered files keep the per-episode
+/// path because their filename coordinates do not match TMDB's.
+fn tv_season_uncovered_episodes(
+    record: &crate::harbinger::metadata_records::ShowRecord,
+    folder: &PathBuf,
+    episodes: &[&Media],
+    season: u32,
+) -> Vec<u32> {
+    let mut uncovered = Vec::new();
+    for media in episodes {
+        let Some(info) = tv_episode_info(folder, &media.path) else {
+            continue;
+        };
+        if info.season != season || !tv_episode_has_explicit_season(folder, &media.path) {
+            continue;
+        }
+        let covered = record
+            .episode(info.season, info.episode)
+            .is_some_and(|fact| fact.fetched || fact.not_found);
+        if !covered {
+            uncovered.push(info.episode);
+        }
+    }
+    uncovered.sort_unstable();
+    uncovered.dedup();
+    uncovered
+}
+
 /// Fetch one season's own info (description, air date, episode count, poster
 /// path) into the show record. A 404 season is retried under the same bounded
 /// budget as before and is not marked fetched.
@@ -9806,11 +9849,46 @@ async fn ensure_tv_season_metadata(
         let season_complete = record
             .season_record(season)
             .is_some_and(|season| season.fetched && season.episodes_complete);
-        if (replace_existing || !season_complete)
+        // An airing show's new episode file outgrows the stored episode list
+        // fetched earlier: refresh the season (bounded) so the new episode
+        // gets its canonical facts instead of staying without a description.
+        let uncovered = tv_season_uncovered_episodes(record, folder, &episodes, season);
+        if manual {
+            if let Ok(mut attempts) = season_coverage_attempts().lock() {
+                for episode in &uncovered {
+                    attempts.remove(&(show_id, season, *episode));
+                }
+            }
+        }
+        let coverage_needs_refresh = uncovered.iter().any(|episode| {
+            season_coverage_attempts()
+                .lock()
+                .ok()
+                .map_or(true, |attempts| {
+                    attempts
+                        .get(&(show_id, season, *episode))
+                        .copied()
+                        .unwrap_or(0)
+                        < SEASON_COVERAGE_MAX_ATTEMPTS
+                })
+        });
+        if (replace_existing || !season_complete || coverage_needs_refresh)
             && fetch_tv_season_details(client, token, show_id, season, record, folder, &episodes, manual)
                 .await?
         {
             dirty = true;
+            if !uncovered.is_empty() {
+                let remaining = tv_season_uncovered_episodes(record, folder, &episodes, season);
+                if let Ok(mut attempts) = season_coverage_attempts().lock() {
+                    for episode in &uncovered {
+                        if remaining.contains(episode) {
+                            *attempts.entry((show_id, season, *episode)).or_insert(0) += 1;
+                        } else {
+                            attempts.remove(&(show_id, season, *episode));
+                        }
+                    }
+                }
+            }
         }
         if sidecar_mode {
             let season_directory = tv_season_directory(show_directory, season, episode_path);
@@ -12693,6 +12771,14 @@ fn media_tmdb_id(state: &AppState, media: &Media) -> Option<i64> {
         .folders
         .iter()
         .find(|folder| media.path.starts_with(folder))?;
+    if library.kind == "tv" {
+        // TV's TMDB identity lives in the show record; the old per-group
+        // metadata sidecar is no longer written for shows.
+        let show_directory = metadata_records::show_directory_for_media(root, &media.path)?;
+        return metadata_records::read_show_record(state, section, root, &show_directory)
+            .and_then(|record| record.tmdb_id)
+            .filter(|id| *id > 0);
+    }
     let media_key = database_media_key(section, &media.id);
     let group_path = metadata_group_path(root, &media.path, &library.kind);
     read_metadata_sidecar(state, &media_key, &group_path)?
@@ -13501,13 +13587,48 @@ impl SeasonDetection<'_> {
         Ok(false)
     }
 
+    fn fallback_lookup_needed(&self, files: &[Media], kind: markers::MarkerKind) -> bool {
+        let Some(representative) = files.first() else {
+            return false;
+        };
+        let fingerprints = files
+            .iter()
+            .map(|file| media_fingerprint(&self.root, file))
+            .collect::<Vec<_>>();
+        let group = group_fingerprint(&self.root, std::slice::from_ref(representative));
+        introdb_lookup_needed(
+            self.state,
+            files,
+            &fingerprints,
+            &group,
+            kind,
+            self.force,
+        )
+    }
+
+    /// Key a recorded fingerprint miss to the episode's exact file set and
+    /// the threshold it was matched with: changing either must retry the
+    /// window instead of trusting the old miss.
+    fn unmatched_key(&self, files: &[Media]) -> String {
+        format!(
+            "{}:{:x}",
+            group_fingerprint(&self.root, files),
+            self.max_distance.to_bits()
+        )
+    }
+
+    /// Mark every episode whose audio window matches the season fingerprint,
+    /// returning the episodes that produced a window but did not match (the
+    /// candidates for TheIntroDB fallback).
     async fn mark_episodes(
         &mut self,
         kind: markers::MarkerKind,
         slot: &markers::FingerprintSlot,
         group_id: &str,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, Vec<u32>, Vec<u32>), String> {
         let mut updated = 0usize;
+        let mut missed = Vec::new();
+        let mut matched = Vec::new();
         let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
         let mut records = MarkerRecordBatch::default();
         for episode in episode_numbers {
@@ -13519,6 +13640,15 @@ impl SeasonDetection<'_> {
             if !needs_work {
                 continue;
             }
+            // A miss recorded against this exact episode file set and
+            // threshold is settled: do not decode the same window again on
+            // every scan.
+            if !self.force
+                && slot.unmatched_episodes.get(&self.episode_label(episode))
+                    == Some(&self.unmatched_key(&files))
+            {
+                continue;
+            }
             let Some(window) = self.window_for(episode).await else {
                 continue;
             };
@@ -13527,6 +13657,11 @@ impl SeasonDetection<'_> {
                     start_ms: matched.start_ms,
                     end_ms: matched.end_ms,
                 });
+            if range.is_none() {
+                missed.push(episode);
+            } else {
+                matched.push(episode);
+            }
             let duration_ms = window.duration_ms;
             let mut exports = Vec::new();
             {
@@ -13584,7 +13719,7 @@ impl SeasonDetection<'_> {
             }
         }
         records.flush()?;
-        Ok(updated)
+        Ok((updated, missed, matched))
     }
 
     async fn detect_kind(&mut self, kind: markers::MarkerKind) -> Result<usize, String> {
@@ -13621,64 +13756,61 @@ impl SeasonDetection<'_> {
             .and_then(|record| record.slot(kind))
             .map(|slot| slot.state);
         if slot_state != Some(markers::SlotState::Built) {
-            let fallback_applies = match slot_state {
-                Some(markers::SlotState::Pending) => true,
-                Some(markers::SlotState::Refuted) | None => self.episode_groups.len() < 2,
-                Some(markers::SlotState::Built) => false,
-            };
-            if fallback_applies {
-                let fallback_kinds: Vec<markers::MarkerKind> = self
-                    .kinds
-                    .iter()
-                    .copied()
-                    .filter(|candidate| {
-                        self.record
-                            .as_ref()
-                            .and_then(|record| record.slot(*candidate))
-                            .map(|slot| slot.state)
-                            != Some(markers::SlotState::Built)
-                    })
-                    .collect();
-                if fallback_kinds.contains(&kind) {
-                    let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
-                    for episode in episode_numbers {
-                        if self.introdb_budget.as_deref() == Some(&0) {
-                            debug!(tag = "mark",
-                                marker_type = kind.as_str(),
-                                "TheIntroDB lookup budget for this pass is exhausted; remaining episodes resume on the next scan"
-                            );
-                            break;
-                        }
-                        let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
-                        match self
-                            .introdb_fallback_for_episode(&files, episode, &fallback_kinds)
-                            .await
-                        {
-                            Ok((count, lookup_attempted)) => {
-                                updated += count;
-                                if lookup_attempted {
-                                    if let Some(remaining) = self.introdb_budget.as_deref_mut() {
-                                        *remaining = remaining.saturating_sub(1);
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                // The lookup request was attempted before failing;
-                                // count it against the pass budget.
+            // Any season without a built fingerprint (pending, refuted, or
+            // absent) resolves its episodes from TheIntroDB: a refuted season
+            // whose episodes share no detectable theme still deserves the
+            // published timestamps instead of no markers at all.
+            let fallback_kinds: Vec<markers::MarkerKind> = self
+                .kinds
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    self.record
+                        .as_ref()
+                        .and_then(|record| record.slot(*candidate))
+                        .map(|slot| slot.state)
+                        != Some(markers::SlotState::Built)
+                })
+                .collect();
+            if fallback_kinds.contains(&kind) {
+                let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
+                for episode in episode_numbers {
+                    if self.introdb_budget.as_deref() == Some(&0) {
+                        debug!(tag = "mark",
+                            marker_type = kind.as_str(),
+                            "TheIntroDB lookup budget for this pass is exhausted; remaining episodes resume on the next scan"
+                        );
+                        break;
+                    }
+                    let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
+                    match self
+                        .introdb_fallback_for_episode(&files, episode, &fallback_kinds)
+                        .await
+                    {
+                        Ok((count, lookup_attempted)) => {
+                            updated += count;
+                            if lookup_attempted {
                                 if let Some(remaining) = self.introdb_budget.as_deref_mut() {
                                     *remaining = remaining.saturating_sub(1);
                                 }
-                                warn!(tag = "mark",
-                                    marker_type = kind.as_str(),
-                                    episode = %self.episode_label(episode),
-                                    %error,
-                                    "TheIntroDB fallback failed; a later scan retries it"
-                                );
-                                // A transport or rate-limit failure would repeat
-                                // for the remaining episodes, so stop this season
-                                // instead of hammering.
-                                break;
                             }
+                        }
+                        Err(error) => {
+                            // The lookup request was attempted before failing;
+                            // count it against the pass budget.
+                            if let Some(remaining) = self.introdb_budget.as_deref_mut() {
+                                *remaining = remaining.saturating_sub(1);
+                            }
+                            warn!(tag = "mark",
+                                marker_type = kind.as_str(),
+                                episode = %self.episode_label(episode),
+                                %error,
+                                "TheIntroDB fallback failed; a later scan retries it"
+                            );
+                            // A transport or rate-limit failure would repeat
+                            // for the remaining episodes, so stop this season
+                            // instead of hammering.
+                            break;
                         }
                     }
                 }
@@ -13693,8 +13825,96 @@ impl SeasonDetection<'_> {
         };
         let slot = slot.clone();
         let group_id = markers::season_fingerprint_id(record);
-        let marked = self.mark_episodes(kind, &slot, &group_id).await?;
-        Ok(updated + marked)
+        let (marked, missed, matched) = self.mark_episodes(kind, &slot, &group_id).await?;
+        updated += marked;
+
+        // Episodes whose audio did not match the season fingerprint fall back
+        // to TheIntroDB: the fingerprint is authoritative for what it matches,
+        // not a veto over an episode with a different theme (for example a
+        // special opening). An episode this fingerprint already missed is
+        // revisited only while its fallback lookup is still outstanding, so
+        // steady-state scans neither re-decode nor re-query.
+        let mut candidates = missed;
+        for episode in self.episode_groups.keys() {
+            if candidates.contains(episode) {
+                continue;
+            }
+            let label = self.episode_label(*episode);
+            let files = self.episode_groups.get(episode).cloned().unwrap_or_default();
+            let unmatched_current = slot.unmatched_episodes.get(&label)
+                == Some(&self.unmatched_key(&files));
+            if unmatched_current && self.fallback_lookup_needed(&files, kind) {
+                candidates.push(*episode);
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut newly_unmatched = Vec::new();
+        for episode in candidates {
+            let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
+            let episode_key = self.unmatched_key(&files);
+            if self.introdb_budget.as_deref() == Some(&0) {
+                debug!(tag = "mark",
+                    marker_type = kind.as_str(),
+                    "TheIntroDB lookup budget for this pass is exhausted; remaining episodes resume on the next scan"
+                );
+                newly_unmatched.push((self.episode_label(episode), episode_key));
+                break;
+            }
+            match self.introdb_fallback_for_episode(&files, episode, &[kind]).await {
+                Ok((count, lookup_attempted)) => {
+                    updated += count;
+                    if lookup_attempted {
+                        if let Some(remaining) = self.introdb_budget.as_deref_mut() {
+                            *remaining = remaining.saturating_sub(1);
+                        }
+                    }
+                    newly_unmatched.push((self.episode_label(episode), episode_key));
+                }
+                Err(error) => {
+                    if let Some(remaining) = self.introdb_budget.as_deref_mut() {
+                        *remaining = remaining.saturating_sub(1);
+                    }
+                    warn!(tag = "mark",
+                        marker_type = kind.as_str(),
+                        episode = %self.episode_label(episode),
+                        %error,
+                        "TheIntroDB fallback failed for an episode that missed the season fingerprint; a later scan retries it"
+                    );
+                    // Still record the miss so later scans skip the expensive
+                    // window decode and only retry the lookup.
+                    newly_unmatched.push((self.episode_label(episode), episode_key));
+                    break;
+                }
+            }
+        }
+        let matched_labels: Vec<String> = matched
+            .into_iter()
+            .map(|episode| self.episode_label(episode))
+            .collect();
+        if !newly_unmatched.is_empty() || !matched_labels.is_empty() {
+            let mut dirty = false;
+            if let Some(record) = self.record.as_mut() {
+                if let Some(mut updated_slot) = record.slot(kind).cloned() {
+                    for label in matched_labels {
+                        if updated_slot.unmatched_episodes.remove(&label).is_some() {
+                            dirty = true;
+                        }
+                    }
+                    for (label, fingerprint) in newly_unmatched {
+                        if updated_slot.unmatched_episodes.get(&label) != Some(&fingerprint) {
+                            updated_slot.unmatched_episodes.insert(label, fingerprint);
+                            dirty = true;
+                        }
+                    }
+                    record.set_slot(kind, Some(updated_slot));
+                }
+            }
+            if dirty {
+                self.save_record()?;
+            }
+        }
+        Ok(updated)
     }
 }
 

@@ -20039,6 +20039,117 @@ async fn season_response_seeds_explicit_episode_facts_without_per_episode_calls(
 }
 
 #[tokio::test]
+async fn season_refreshes_when_on_disk_episode_outgrows_stored_list() {
+    let _prompt = provider_mock_context().await;
+    let fixture = tv_fixture();
+    let media_root = fixture.root.join("media");
+    let show = "Airing Show";
+    let season_dir = media_root.join(show).join("Season 01");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    let mut media = Vec::new();
+    for number in [1u32, 2, 11] {
+        let path = season_dir.join(format!("Airing.Show.S01E{number:02}.mkv"));
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        media.push(Media {
+            id: format!("air-{number}"),
+            title: format!("Airing.Show.S01E{number:02}"),
+            path,
+            size: 16,
+            container: "mkv".to_owned(),
+            mime: "video/x-matroska".to_owned(),
+            metadata_revision: 0,
+            modified_at: 0,
+        });
+    }
+    let server = wiremock::MockServer::start().await;
+    let episodes: Vec<serde_json::Value> = (1..=12u32)
+        .map(|number| {
+            serde_json::json!({
+                "episode_number": number,
+                "name": format!("Episode {number}"),
+                "overview": format!("Summary {number}"),
+                "air_date": "2020-01-01",
+                "runtime": 24,
+                "still_path": null
+            })
+        })
+        .collect();
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/tv/888/season/1"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({
+                "overview": "Season summary",
+                "air_date": "2020-01-01",
+                "episode_count": 12,
+                "poster_path": null,
+                "episodes": episodes
+            }),
+        ))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+    crate::net::set_test_url_override("https://image.tmdb.org", &server.uri());
+
+    let mut record = super::metadata_records::ShowRecord::new(
+        super::metadata_records::show_id_for(1, std::path::Path::new(show)),
+        show.to_owned(),
+    );
+    record.tmdb_id = Some(888);
+    let season = record.ensure_season(1);
+    season.episode_count = 2;
+    season.fetched = true;
+    season.episodes_complete = true;
+    for number in [1u32, 2] {
+        let fact = record.ensure_episode(1, number);
+        fact.title = Some(format!("Episode {number}"));
+        fact.overview = Some(format!("Summary {number}"));
+        fact.fetched = true;
+    }
+    // Episode 11 arrived after the season was first fetched: the stored list
+    // (complete, count 2) no longer covers the files on disk.
+    let client = reqwest::Client::new();
+    super::ensure_tv_season_metadata(
+        &fixture.state,
+        &client,
+        "token",
+        &media_root,
+        &media_root.join(show),
+        &media,
+        1,
+        &mut record,
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let fact = record.episode(1, 11).expect("episode 11 fact");
+    assert_eq!(fact.title.as_deref(), Some("Episode 11"));
+    assert_eq!(fact.overview.as_deref(), Some("Summary 11"));
+    assert!(fact.fetched);
+    assert_eq!(
+        record.season_record(1).map(|season| season.episode_count),
+        Some(12)
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/3/tv/888/season/1")
+            .count(),
+        1,
+        "one season refresh fills the missing episode"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.url.path().contains("/episode/")),
+        "covered episodes need no per-episode request"
+    );
+}
+
+#[tokio::test]
 async fn show_artwork_is_stored_in_the_show_object_directory() {
     let _prompt = provider_mock_context().await;
     let fixture = tv_fixture();
@@ -24788,6 +24899,212 @@ async fn chromaprint_unbuildable_season_refutes_after_one_pass_and_stops_re_deco
     assert_eq!(
         record_again["intro"]["failed_episodes"],
         record["intro"]["failed_episodes"]
+    );
+}
+
+#[tokio::test]
+async fn chromaprint_missed_episode_falls_back_to_introdb_and_stops_re_decoding() {
+    let _prompt = provider_mock_context().await;
+    let fixture = tv_fixture();
+    let show = "IntroDB Fallback Show";
+    let root = fixture.root.join("media");
+    let show_directory = root.join(show);
+    let mut record = super::metadata_records::ShowRecord::new(
+        super::metadata_records::show_id_for(1, std::path::Path::new(show)),
+        show.to_owned(),
+    );
+    record.tmdb_id = Some(987654);
+    super::metadata_records::write_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        &record,
+    )
+    .unwrap();
+
+    // Two episodes share the season's opening theme; the special has its own.
+    let episode_one = chromaprint_test_media(
+        &fixture.root,
+        show,
+        1,
+        1,
+        &chromaprint_test_episode_with_intro(11, 101, 3_000, 3_000),
+    );
+    let episode_two = chromaprint_test_media(
+        &fixture.root,
+        show,
+        1,
+        2,
+        &chromaprint_test_episode_with_intro(12, 101, 5_000, 2_000),
+    );
+    let special = chromaprint_test_media(
+        &fixture.root,
+        show,
+        1,
+        3,
+        &chromaprint_test_episode_with_intro(13, 777, 4_000, 3_000),
+    );
+    set_fixture_media(
+        &fixture,
+        vec![episode_one.clone(), episode_two.clone(), special.clone()],
+    );
+
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/media"))
+        .and(wiremock::matchers::query_param("tmdb_id", "987654"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({
+                "tvdb_id": 987654,
+                "type": "tv",
+                "intro": [{"start_ms": 0, "end_ms": 30000}]
+            }),
+        ))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.theintrodb.org/v4", &server.uri());
+
+    let updated = super::detect_markers_for_episode(
+        fixture.state.clone(),
+        episode_one.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated, 3, "two detected markers plus one fallback marker");
+
+    for media in [&episode_one, &episode_two] {
+        let intro = fixture_intro_markers(&fixture, &media.id);
+        assert_eq!(intro.len(), 1, "detected intro missing for {}", media.id);
+        assert_eq!(intro[0].source, "detected");
+    }
+    let fallback = fixture_intro_markers(&fixture, &special.id);
+    assert_eq!(fallback.len(), 1, "the missed episode has no fallback marker");
+    assert_eq!(fallback[0].source, "introdb");
+    assert_eq!(fallback[0].start_ms, 0);
+    assert_eq!(fallback[0].end_ms, 30_000);
+
+    let season_record = fixture_season_fingerprint(&fixture, show, 1);
+    assert_eq!(season_record["intro"]["state"], "built");
+    assert!(
+        season_record["intro"]["unmatched_episodes"]
+            .get("S01E03")
+            .and_then(|value| value.as_str())
+            .is_some(),
+        "the miss must be recorded against the fingerprint: {season_record}"
+    );
+
+    let all_first = server.received_requests().await.unwrap();
+    let urls: Vec<String> = all_first.iter().map(|request| request.url.to_string()).collect();
+    let requests_after_first = all_first
+        .iter()
+        .filter(|request| request.url.query().is_some_and(|query| query.contains("tmdb_id=987654")))
+        .count();
+    assert_eq!(requests_after_first, 1, "{urls:?}");
+    let first_miss_key = season_record["intro"]["unmatched_episodes"]["S01E03"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let updated = super::detect_markers_for_episode(
+        fixture.state.clone(),
+        episode_one.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated, 0);
+    let requests_after_second = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.query().is_some_and(|query| query.contains("tmdb_id=987654")))
+        .count();
+    assert_eq!(
+        requests_after_second, requests_after_first,
+        "a settled fallback must not re-query TheIntroDB"
+    );
+    let season_record = fixture_season_fingerprint(&fixture, show, 1);
+    assert_eq!(
+        season_record["intro"]["unmatched_episodes"]["S01E03"].as_str(),
+        Some(first_miss_key.as_str()),
+        "the same miss stays recorded when nothing changed"
+    );
+
+    // Audit A1: a different detection threshold must retry the window instead
+    // of trusting a miss recorded under another threshold, re-recording the
+    // miss against the new threshold.
+    let updated = super::detect_markers_for_episode(
+        fixture.state.clone(),
+        episode_one.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(Some(9.5)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated, 0);
+    let season_record = fixture_season_fingerprint(&fixture, show, 1);
+    let retried_miss_key = season_record["intro"]["unmatched_episodes"]["S01E03"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert_ne!(
+        retried_miss_key, first_miss_key,
+        "a changed threshold must re-record the miss under the new threshold"
+    );
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request
+                .url
+                .query()
+                .is_some_and(|query| query.contains("tmdb_id=987654")))
+            .count(),
+        requests_after_first,
+        "a changed threshold must not re-query a settled IntroDB fallback"
+    );
+
+    // Audit A2: an episode that later matches the fingerprint gets a detected
+    // marker and its stale miss entry is cleared.
+    write_chromaprint_test_wav(
+        &special.path,
+        &chromaprint_test_episode_with_intro(13, 101, 4_000, 4_000),
+    );
+    let mut matched_special = special.clone();
+    matched_special.size = std::fs::metadata(&special.path).unwrap().len();
+    set_fixture_media(
+        &fixture,
+        vec![episode_one.clone(), episode_two.clone(), matched_special],
+    );
+    let updated = super::detect_markers_for_episode(
+        fixture.state.clone(),
+        episode_one.clone(),
+        markers::MarkerKind::Intro,
+        false,
+        markers::detection_threshold(None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated, 1);
+    let intro = fixture_intro_markers(&fixture, &special.id);
+    assert_eq!(intro.len(), 1);
+    assert_eq!(intro[0].source, "detected");
+    let season_record = fixture_season_fingerprint(&fixture, show, 1);
+    assert!(
+        season_record["intro"]["unmatched_episodes"]
+            .get("S01E03")
+            .is_none(),
+        "a matched episode must clear its stale miss entry: {season_record}"
     );
 }
 

@@ -1371,6 +1371,117 @@ async fn generate_bilingual_subtitle_rejects_an_unknown_item() {
 }
 
 #[tokio::test]
+async fn diagnose_item_exposes_metadata_skip_markers_and_season_fingerprint() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.state.config.lock().unwrap();
+        config.libraries[0].kind = "tv".to_owned();
+        config.libraries[0].name = "Shows".to_owned();
+    }
+    let show = "Diagnose Show";
+    let path = fixture
+        .root
+        .join("media")
+        .join(show)
+        .join("Season 1")
+        .join("Diagnose.Show.S01E11.mkv");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"0123456789abcdef").unwrap();
+    let media = Media {
+        id: "1-11".to_owned(),
+        title: "Episode 11".to_owned(),
+        path,
+        size: 16,
+        container: "mkv".to_owned(),
+        mime: "video/x-matroska".to_owned(),
+        metadata_revision: 0,
+        modified_at: 0,
+    };
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+
+    let root = fixture.root.join("media");
+    let show_directory = root.join(show);
+    let mut record = crate::harbinger::metadata_records::ShowRecord::new(
+        crate::harbinger::metadata_records::show_id_for(1, std::path::Path::new(show)),
+        show.to_owned(),
+    );
+    record.tmdb_id = Some(4242);
+    let season = record.ensure_season(1);
+    season.episode_count = 10;
+    season.fetched = true;
+    season.episodes_complete = true;
+    let mut fingerprint = crate::harbinger::markers::SeasonFingerprint::new();
+    let mut intro_slot = crate::harbinger::markers::FingerprintSlot::built(
+        vec![1, 2, 3],
+        18_000,
+        "S01E01".to_owned(),
+        2.0,
+        vec!["S01E01".to_owned()],
+    );
+    intro_slot
+        .unmatched_episodes
+        .insert("S01E11".to_owned(), "episode-key".to_owned());
+    fingerprint.set_slot(crate::harbinger::markers::MarkerKind::Intro, Some(intro_slot));
+    record.ensure_season(1).fingerprint = Some(fingerprint);
+    let fact = record.ensure_episode(1, 11);
+    fact.title = Some("Episode Eleven".to_owned());
+    fact.fetched = false;
+    crate::harbinger::metadata_records::write_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        &record,
+    )
+    .unwrap();
+    {
+        let db = fixture.state.db.lock().unwrap();
+        crate::harbinger::markers::create_user_marker(
+            &db,
+            &media.id,
+            crate::harbinger::markers::MarkerKind::Credits,
+            1_000,
+            2_000,
+            3_600_000,
+        )
+        .unwrap();
+    }
+
+    let value = crate::mcp::tools::debug::diagnose_item(&fixture.state, &media.id).await;
+    assert_eq!(value["metadata"]["showTitle"], show);
+    assert_eq!(value["metadata"]["tmdbId"], 4242);
+    assert_eq!(value["metadata"]["season"]["episodeCount"], 10);
+    assert_eq!(value["metadata"]["season"]["episodesComplete"], true);
+    assert_eq!(value["metadata"]["episode"]["number"], 11);
+    assert_eq!(value["metadata"]["episode"]["title"], "Episode Eleven");
+    assert_eq!(value["metadata"]["episode"]["fetched"], false);
+    assert_eq!(
+        value["metadata"]["episode"]["overview"],
+        serde_json::Value::Null
+    );
+    assert_eq!(value["skipMarkers"][0]["type"], "credits");
+    assert_eq!(value["skipMarkers"][0]["source"], "user");
+    assert_eq!(value["skipMarkers"][0]["startMs"], 1000);
+    assert_eq!(value["seasonFingerprint"]["compatible"], true);
+    assert_eq!(value["seasonFingerprint"]["intro"]["state"], "built");
+    assert_eq!(
+        value["seasonFingerprint"]["intro"]["unmatchedEpisodes"]["S01E11"],
+        "episode-key"
+    );
+    assert_eq!(
+        value["seasonFingerprint"]["credits"],
+        serde_json::Value::Null
+    );
+    let omissions = value["omissions"].as_array().unwrap();
+    assert!(
+        omissions
+            .iter()
+            .all(|omission| omission["item"] != "skip markers"),
+        "skip markers are now exposed: {omissions:?}"
+    );
+}
+
+#[tokio::test]
 async fn generate_bilingual_subtitle_can_target_a_single_language() {
     let fixture = fixture();
     let (media, nav) = add_conan_movie(&fixture);

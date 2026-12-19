@@ -137,7 +137,12 @@ pub(crate) async fn lookup(
     if tmdb_id <= 0 {
         return Err(LookupError::Missing);
     }
-    let url = media_query(&base_url(), tmdb_id, season_episode, duration_ms);
+    let url = crate::net::endpoint(&media_query(
+        &base_url(),
+        tmdb_id,
+        season_episode,
+        duration_ms,
+    ));
     fetch_segments(&url, duration_ms).await
 }
 
