@@ -1722,6 +1722,7 @@ dependencies = [
  "uuid",
  "vuio-media-info",
  "webpki-roots",
+ "whatlang",
  "wiremock",
  "xxhash-rust",
  "zip",

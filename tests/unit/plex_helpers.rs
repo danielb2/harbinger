@@ -2,7 +2,8 @@ use super::{
     apply_plex_technical_metadata, ass_to_vtt, contains_hidden_component, copy_sidecar_tree,
     default_log_tag, external_subtitle_content, external_subtitle_label,
     external_subtitle_language_token, external_subtitle_pair, extract_xml_token, extract_xml_value,
-    logfmt_value, next_tv_episode_paths, ordered_continue_paths, parse_range,
+    logfmt_value, needs_subtitle_detection, next_tv_episode_paths, ordered_continue_paths,
+    parse_range,
     parse_sidecar_metadata, parse_tv_episode_marker, parse_tv_season_directory, plex_children_json,
     plex_codec, plex_connectivity_url, plex_device_announce_query, plex_device_announce_url,
     plex_direct_play_decision_response, plex_empty_extras_response, plex_external_subtitle_id,
@@ -14,7 +15,8 @@ use super::{
     plex_rating_key, plex_rating_key_from_source, plex_request_token, plex_safe_numeric_id,
     plex_scrobble_threshold_reached, plex_search_hubs, plex_search_rank,
     plex_search_result_entries, plex_search_type_matches, plex_stream_id,
-    plex_stream_id_and_format, plex_track_label, plex_tv_episode_parents, plex_tv_season_groups,
+    plex_stream_id_and_format, plex_track_label, plex_track_language, plex_tv_episode_parents,
+    plex_tv_season_groups,
     plex_tv_season_json, plex_tv_show_groups, plex_tv_show_json, plex_user_avatar_source,
     plex_video_json, plex_video_resolution, plex_webhook_account_from_access_tokens,
     plex_webhook_destinations_for_account, plex_webhook_destinations_from_response,
@@ -136,6 +138,62 @@ fn media_info_json_duration_and_tracks_map_to_plex_fields() {
     assert_eq!(plex_video_resolution(1080), "1080");
     assert_eq!(plex_codec("AC-3"), "ac3");
     assert_eq!(plex_track_label(&tracks[2], 2), "English (AC3 5.1)");
+}
+#[test]
+fn plex_track_language_uses_detected_language_only_as_last_fallback() {
+    // No container tag and no track name: the scan-time content detection is
+    // the only signal, so it is used.
+    let detected = serde_json::json!({
+        "@type": "Text",
+        "Format": "ASS",
+        "DetectedLanguage": { "code": "jpn", "confidence": 0.99, "method": "script" }
+    });
+    assert_eq!(plex_track_language(&detected), ("ja", "Japanese"));
+
+    // An embedded container language tag outranks the detection.
+    let tagged = serde_json::json!({
+        "Language": "eng",
+        "DetectedLanguage": { "code": "jpn" }
+    });
+    assert_eq!(plex_track_language(&tagged), ("en", "English"));
+
+    // A Matroska track name outranks the detection too.
+    let named = serde_json::json!({
+        "Title": "Spanish",
+        "DetectedLanguage": { "code": "jpn" }
+    });
+    assert_eq!(plex_track_language(&named), ("es", "Spanish"));
+
+    // With no signal at all the track stays Unknown.
+    let bare = serde_json::json!({ "@type": "Text", "Format": "ASS" });
+    assert_eq!(plex_track_language(&bare), ("und", "Unknown"));
+}
+#[test]
+fn plex_track_label_shows_detected_subtitle_language() {
+    let track = serde_json::json!({
+        "@type": "Text",
+        "Format": "ASS",
+        "DetectedLanguage": { "code": "kor", "confidence": 0.99, "method": "script" }
+    });
+    assert_eq!(plex_track_label(&track, 3), "Korean (ASS)");
+}
+#[test]
+fn needs_subtitle_detection_only_flags_unlabeled_text_tracks() {
+    let unlabeled = serde_json::json!({
+        "media": {"track": [
+            {"@type":"Text", "Format":"ASS"},
+            {"@type":"Text", "Format":"ASS", "Language":"eng"},
+            {"@type":"Audio", "Format":"AC-3"}
+        ]}
+    });
+    assert!(needs_subtitle_detection(&unlabeled));
+
+    let labeled = serde_json::json!({
+        "media": {"track": [
+            {"@type":"Text", "Format":"ASS", "Language":"eng"}
+        ]}
+    });
+    assert!(!needs_subtitle_detection(&labeled));
 }
 #[test]
 fn plex_media_advertises_playable_part_audio_video_and_external_subtitle() {

@@ -1235,7 +1235,19 @@ pub(crate) fn plex_track_language(track: &serde_json::Value) -> (&'static str, &
         .split(|character: char| !character.is_ascii_alphabetic())
         .next()
         .unwrap_or_default();
-    plex_language(title_language)
+    let from_title = plex_language(title_language);
+    if from_title.0 != "und" {
+        return from_title;
+    }
+
+    // Content-based detection stored during the scan is the last resort; it
+    // only ever fills a gap the container left empty.
+    let detected = track
+        .get("DetectedLanguage")
+        .and_then(|value| value.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    plex_language(detected)
 }
 
 pub(crate) fn plex_video_resolution(height: u64) -> &'static str {

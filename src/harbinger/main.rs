@@ -14,6 +14,7 @@ pub(crate) mod markers;
 pub(crate) mod metadata_records;
 pub(crate) mod metrics;
 mod subtitles;
+pub(crate) mod subtitle_language;
 pub(crate) mod subtitle_provider;
 pub(crate) mod update;
 
@@ -7416,6 +7417,61 @@ fn write_config_metadata(state: &AppState, media_key: &str, metadata: &serde_jso
         .is_some_and(|contents| std::fs::write(path, contents).is_ok())
 }
 
+/// True when any translatable embedded text track still lacks a language —
+/// no container tag, no track name, and no stored detection.
+fn needs_subtitle_detection(info: &serde_json::Value) -> bool {
+    technical_tracks(info)
+        .iter()
+        .any(|track| is_translatable_embedded_track(track) && plex_track_language(track).0 == "und")
+}
+
+/// Embed content-based language detections into the technical info's text
+/// tracks that carry no language. Detections only fill gaps: a track with a
+/// container language tag, a track name, or an existing detection is left
+/// alone (`@rules.harbinger.embedded_metadata_first`). Extraction failures and
+/// low-confidence results leave the track Unknown rather than guessing.
+async fn embed_subtitle_languages(
+    media: &Media,
+    mut info: serde_json::Value,
+) -> serde_json::Value {
+    if !supports_embedded_subtitle_extraction(media) {
+        return info;
+    }
+    // Snapshot the tracks that need a detection so the info can be mutated
+    // while each track is extracted and detected.
+    let pending: Vec<(usize, serde_json::Value)> = technical_tracks(&info)
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| {
+            is_translatable_embedded_track(track) && plex_track_language(track).0 == "und"
+        })
+        .map(|(index, track)| (index, track.clone()))
+        .collect();
+    for (index, track) in pending {
+        let Ok(srt) = extract_embedded_subtitle_text(media, &track).await else {
+            continue;
+        };
+        let Some(detected) = subtitle_language::detect_from_subtitle_text(&srt) else {
+            continue;
+        };
+        if let Some(track_obj) = info
+            .pointer_mut("/media/track")
+            .and_then(|tracks| tracks.get_mut(index))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            track_obj.insert(
+                "DetectedLanguage".to_owned(),
+                serde_json::json!({
+                    "code": detected.code,
+                    "confidence": detected.confidence,
+                    "method": detected.method,
+                }),
+            );
+        }
+    }
+    info
+}
+
 async fn persist_media_technical_info(
     state: &AppState,
     section: usize,
@@ -7423,12 +7479,14 @@ async fn persist_media_technical_info(
     kind: &str,
     media: &Media,
 ) -> Result<bool, String> {
-    if cached_media_info(state, media).await.is_some() {
-        return Ok(false);
-    }
-    let technical = inspect_media(&media.path)
-        .await
-        .ok_or_else(|| format!("Could not inspect {}", media.path.display()))?;
+    let technical = match cached_media_info(state, media).await {
+        Some(info) if !needs_subtitle_detection(&info) => return Ok(false),
+        Some(info) => info,
+        None => inspect_media(&media.path)
+            .await
+            .ok_or_else(|| format!("Could not inspect {}", media.path.display()))?,
+    };
+    let technical = embed_subtitle_languages(media, technical).await;
     if kind == "tv" {
         // TV episodes carry only file-scoped facts: the probe result lands in
         // the episode record, never in an echo of the show metadata.
@@ -10041,35 +10099,26 @@ pub(crate) async fn external_subtitle_files(video: &std::path::Path) -> Vec<Path
     tracks
 }
 
-async fn embedded_subtitle_source(
-    state: &AppState,
+const EMBEDDED_SUBTITLE_UNSUPPORTED: &str =
+    "Embedded subtitle extraction supports Matroska text tracks and MP4 mov_text tracks";
+const EMBEDDED_SUBTITLE_IMAGE_BASED: &str =
+    "This embedded subtitle is image based and cannot be translated as text";
+
+/// Extract an embedded subtitle track's text as SRT. Shared by subtitle
+/// serving (bilingual translation) and scan-time language detection.
+async fn extract_embedded_subtitle_text(
     media: &Media,
-    stream_id: u64,
-) -> Result<(String, String), String> {
+    track: &serde_json::Value,
+) -> Result<String, String> {
     if !supports_embedded_subtitle_extraction(media) {
-        return Err(
-            "Embedded subtitle extraction supports Matroska text tracks and MP4 mov_text tracks"
-                .to_owned(),
-        );
+        return Err(EMBEDDED_SUBTITLE_UNSUPPORTED.to_owned());
     }
-    let info = ensure_media_info(state, media)
-        .await
-        .ok_or_else(|| "Embedded subtitle metadata is unavailable".to_owned())?;
-    let track = technical_tracks(&info)
-        .into_iter()
-        .find(|track| {
-            technical_text(track, "@type") == Some("Text")
-                && technical_track_id(track).saturating_add(1) == stream_id
-        })
-        .ok_or_else(|| "The selected subtitle stream was not found".to_owned())?;
     let codec = technical_text(track, "Format")
         .or_else(|| technical_text(track, "CodecID"))
         .unwrap_or_default()
         .to_ascii_lowercase();
     if !is_translatable_text_codec(&codec) {
-        return Err(
-            "This embedded subtitle is image based and cannot be translated as text".to_owned(),
-        );
+        return Err(EMBEDDED_SUBTITLE_IMAGE_BASED.to_owned());
     }
     let stream_order =
         technical_text(track, "StreamOrder").and_then(|value| value.parse::<u64>().ok());
@@ -10085,7 +10134,7 @@ async fn embedded_subtitle_source(
         .to_owned();
     let path = media.path.clone();
     let mp4_text = is_mov_text_codec(&track_codec);
-    let srt = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         if mp4_text {
             extract_mp4_mov_text_subtitle(&path, container_track_id)
         } else {
@@ -10100,7 +10149,28 @@ async fn embedded_subtitle_source(
         }
     })
     .await
-    .map_err(|_| "Embedded subtitle extraction failed".to_owned())??;
+    .map_err(|_| "Embedded subtitle extraction failed".to_owned())?
+}
+
+async fn embedded_subtitle_source(
+    state: &AppState,
+    media: &Media,
+    stream_id: u64,
+) -> Result<(String, String), String> {
+    if !supports_embedded_subtitle_extraction(media) {
+        return Err(EMBEDDED_SUBTITLE_UNSUPPORTED.to_owned());
+    }
+    let info = ensure_media_info(state, media)
+        .await
+        .ok_or_else(|| "Embedded subtitle metadata is unavailable".to_owned())?;
+    let track = technical_tracks(&info)
+        .into_iter()
+        .find(|track| {
+            technical_text(track, "@type") == Some("Text")
+                && technical_track_id(track).saturating_add(1) == stream_id
+        })
+        .ok_or_else(|| "The selected subtitle stream was not found".to_owned())?;
+    let srt = extract_embedded_subtitle_text(media, track).await?;
     let language = plex_track_language(track).0.to_owned();
     Ok((srt, language))
 }
