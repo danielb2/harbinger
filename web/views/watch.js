@@ -361,26 +361,22 @@ function wireWatchPlayer(json, root) {
       playerStage.classList.toggle("controls-hidden", hidden);
     };
     const showPlayerControls = () => setPlayerControlsHidden(false);
-    const hidePlayerControlsIfInactive = () => {
-      if (!playerStage) return;
-      const active = document.activeElement;
-      const controlsFocused =
-        active &&
-        playerStage.contains(active) &&
-        active.closest(".player-controls, .skip-controls");
-      if (controlsFocused) return;
-      setPlayerControlsHidden(true);
-    };
+    const hidePlayerControls = () => setPlayerControlsHidden(true);
     playerStage?.addEventListener("pointerenter", showPlayerControls);
     playerStage?.addEventListener("pointermove", showPlayerControls);
     playerStage?.addEventListener("pointerdown", showPlayerControls);
     playerStage?.addEventListener("pointerleave", (event) => {
       if (event.pointerType === "touch") return;
-      hidePlayerControlsIfInactive();
+      // Hide as soon as the pointer leaves, even if a clicked control kept
+      // focus — otherwise toggling theater mode leaves the bar stuck open.
+      hidePlayerControls();
     });
     playerStage?.addEventListener("touchstart", showPlayerControls, { passive: true });
     playerStage?.addEventListener("focusin", showPlayerControls);
-    playerStage?.addEventListener("focusout", hidePlayerControlsIfInactive);
+    playerStage?.addEventListener("focusout", () => {
+      if (playerStage?.contains(document.activeElement)) return;
+      hidePlayerControls();
+    });
     setPlayerControlsHidden(true);
 
     let skipMarkers = [];

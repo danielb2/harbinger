@@ -16643,6 +16643,7 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     assert!(watch_js.contains("pointerenter"));
     assert!(watch_js.contains("pointerleave"));
     assert!(watch_js.contains("focusin"));
+    assert!(!watch_js.contains("controlsFocused"));
     assert!(watch_js.contains("aria-label=\"Close subtitle settings\" title=\"Close\""));
     assert!(watch_js.contains("aria-label=\"Close player settings\" title=\"Close\""));
     assert!(watch_js.contains("id=\"subtitle-switcher\""));
@@ -16670,6 +16671,7 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     assert!(cards_js.contains("\"media-info-dialog\""));
     assert!(cards_js.contains("\"media-info-chapters\""));
     assert!(cards_js.contains("aria-label=\"Close media information\""));
+    assert!(cards_js.contains("event.target === mediaInfoDialog"));
     assert!(!cards_js.contains("id=\"match-drawer\""));
     assert!(!cards_js.contains("Applying match…"));
     let app_js = body_string(

@@ -1200,6 +1200,9 @@ export function bindCardActions() {
   bindCardAction(mediaInfoDialog, "keydown", (event) => {
     if (event.key === "Escape") mediaInfoDialog.close();
   });
+  bindCardAction(mediaInfoDialog, "click", (event) => {
+    if (event.target === mediaInfoDialog) mediaInfoDialog.close();
+  });
   bindCardAction(document, "click", (event) => {
     const button = event.target.closest?.("[data-media-info]");
     if (!button) return;
