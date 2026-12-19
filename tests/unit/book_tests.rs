@@ -191,13 +191,30 @@ fn editing_book_match_title_keeps_the_author() {
 }
 
 #[test]
-fn book_placeholder_uses_the_same_square_box_as_a_cover() {
-    // The client grid owns the card geometry (web/styles.css): book-kind
-    // cards — books and audiobooks, both carrying media-card-book — tile
-    // square, and the placeholder matches the cover box.
+fn book_card_poster_sizes_audiobook_square_ebook_two_three() {
+    // The client grid owns the card geometry (web/styles.css): audiobook
+    // cards tile square, and ebook cards — which also carry
+    // media-card-book — cancel the square and restore the standard 2:3
+    // poster ratio (@rules.harbinger.library_poster_ratio). Each
+    // placeholder matches its kind's cover box.
     let style = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
     assert!(style.contains(".media-card-book .media-card-cover img { aspect-ratio: 1 / 1; }"));
     assert!(style.contains(".media-card-book .media-cover-placeholder { aspect-ratio: 1 / 1; }"));
+    assert!(style.contains(".media-card-ebook .media-card-cover img { aspect-ratio: 2 / 3; }"));
+    assert!(style.contains(".media-card-ebook .media-cover-placeholder { aspect-ratio: 2 / 3; }"));
+    // The ebook rules share specificity with the book rules, so the
+    // override only works while they come later in the file; a reorder
+    // would silently square every ebook card again.
+    let book_rule = style
+        .find(".media-card-book .media-card-cover img")
+        .expect("book cover rule missing");
+    let ebook_rule = style
+        .find(".media-card-ebook .media-card-cover img")
+        .expect("ebook cover rule missing");
+    assert!(
+        ebook_rule > book_rule,
+        "the ebook 2/3 override must come after the media-card-book square rule"
+    );
 }
 
 #[test]

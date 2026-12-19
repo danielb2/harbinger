@@ -3463,6 +3463,7 @@ async fn web_library_root_shows_audiobook_cards() {
     )
     .await;
     assert!(styles.contains(".media-card-book .media-card-cover img { aspect-ratio: 1 / 1; }"));
+    assert!(styles.contains(".media-card-ebook .media-card-cover img { aspect-ratio: 2 / 3; }"));
     assert!(styles.contains(".media-cover-placeholder { display: grid;"));
 
     let info_uri = format!("/web/info?id={item_id}");

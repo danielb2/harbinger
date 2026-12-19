@@ -418,12 +418,16 @@ a { color: #93c5fd; }
 .media-card-cover { display: block; }
 .media-card-cover img { display: block; width: 100%; aspect-ratio: 2 / 3; border-radius: .35rem; object-fit: cover; background: #111827; }
 .media-card-episode .media-card-cover img { aspect-ratio: 16 / 9; }
-/* Books and audiobooks tile square — the geometry of the original server
-   grid (commit 1a382eb). Every media-card-ebook card also carries
-   media-card-book, so this one rule governs all book-kind cards; other
-   covers keep the base poster ratio above. */
+/* Audiobooks tile square — the geometry of the original server grid
+   (commit 1a382eb). Ebook cards also carry media-card-book, so the
+   media-card-ebook rules below cancel the square and restore the
+   standard 2:3 poster ratio (@rules.harbinger.library_poster_ratio);
+   the ebook rules must stay after the book rules so the override
+   wins. Other covers keep the base poster ratio above. */
 .media-card-book .media-card-cover img { aspect-ratio: 1 / 1; }
 .media-card-book .media-cover-placeholder { aspect-ratio: 1 / 1; }
+.media-card-ebook .media-card-cover img { aspect-ratio: 2 / 3; }
+.media-card-ebook .media-cover-placeholder { aspect-ratio: 2 / 3; }
 /* Photos tile like a photo grid: square previews, no poster ratio. Videos
    living in an images library share this geometry (the client adds the
    media-card-image class) so their cards are photo-sized; playback progress
