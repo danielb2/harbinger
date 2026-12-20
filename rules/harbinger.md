@@ -57,6 +57,11 @@
 - runtime_log_check: before reporting a task complete, triage the running server's logs through its MCP log query (`server_logs` — error and warn levels, plus the request traces): every error, and every warning the change could plausibly cause, must be fixed or explicitly justified as known-benign (for example `http_response` latency warnings while the thumbnail cache is warming). The MCP query is the interface; `output.log` is only the wire-format stream that `hl` renders in the terminal. The log file seeded at startup keeps a crash that predates the current process queryable. If the change was never exercised against the running server, say so instead of claiming the log is clean, and name the exact action the user must take to produce a fresh trace.
   - Verify: the completion report quotes the MCP log query result since the last server start (or states why it was unavailable), lists each unresolved warning or error with its disposition, and names the user action needed when a fresh trace requires it.
 
+## mcp
+
+- mcp_tool_proposals: when controlling or debugging a running Harbinger server needs an MCP capability the endpoint does not expose yet, propose the addition — the tool's name, its arguments, and what it reports or changes — and wait for the user's explicit approval before implementing it. Do not register a new MCP tool on your own initiative; the proposal should name the existing MCP tools that fall short so the user can weigh the addition against them.
+  - Verify: a diff that registers a new MCP tool is preceded in the conversation by a concrete proposal the user explicitly approved (tool name, arguments, purpose, and the existing tools that fall short); without that approval the tool is not implemented.
+
 ## metadata
 
 - embedded_metadata_first: when a media file carries embedded metadata, that metadata outranks automatically discovered or provider metadata and filename/folder guesses for the same field. This applies across ebooks, audiobooks, and other embedded-metadata media. A user-confirmed manual match is the only thing that may override embedded values, because the user explicitly selected it. Discovered metadata fills fields the file does not provide, and a missing embedded series sequence may be completed from matched or filename evidence without replacing the embedded series name.

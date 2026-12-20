@@ -1,6 +1,6 @@
 use super::{
     apply_plex_technical_metadata, ass_to_vtt, contains_hidden_component, copy_sidecar_tree,
-    default_log_tag, external_subtitle_content, external_subtitle_label,
+    default_log_tag, external_subtitle_content, external_subtitle_label, http_request_tag,
     external_subtitle_language_token, external_subtitle_pair, extract_xml_token, extract_xml_value,
     logfmt_value, needs_subtitle_detection, next_tv_episode_paths, ordered_continue_paths,
     parse_range,
@@ -1777,6 +1777,21 @@ fn log_tags_follow_the_listener_module() {
     assert_eq!(default_log_tag("harbinger::audiobookshelf::api"), "abs");
     assert_eq!(default_log_tag("harbinger::api"), "hb");
     assert_eq!(default_log_tag("harbinger::main"), "hb");
+    assert_eq!(default_log_tag("harbinger::opds::routes"), "opds");
+}
+
+#[test]
+fn opds_requests_are_tagged_as_their_own_surface() {
+    assert_eq!(http_request_tag("hb", "/opds"), "opds");
+    assert_eq!(http_request_tag("hb", "/opds/library/1"), "opds");
+    assert_eq!(http_request_tag("hb", "/opds/acquire/Abc1234/1"), "opds");
+    assert_eq!(http_request_tag("hb", "/opdsx"), "hb");
+    assert_eq!(http_request_tag("hb", "/api/web/settings"), "hb");
+    assert_eq!(http_request_tag("hb", "/"), "hb");
+    // Other listeners never become opds: protocol isolation keeps each
+    // listener's tag intact even if a path were misrouted.
+    assert_eq!(http_request_tag("plex", "/opds"), "plex");
+    assert_eq!(http_request_tag("immich", "/opds"), "immich");
 }
 
 #[derive(Clone)]
