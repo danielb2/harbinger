@@ -2,6 +2,7 @@
 pub(crate) mod api;
 #[path = "catalog.rs"]
 pub(crate) mod catalog;
+mod huffcdic;
 #[path = "matching.rs"]
 pub(crate) mod matching;
 #[path = "metadata.rs"]

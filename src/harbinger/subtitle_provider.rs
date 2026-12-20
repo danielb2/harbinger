@@ -788,7 +788,7 @@ pub(crate) async fn plex_provider_download(
         return Err("plex provider download needs a claimed server".to_owned());
     };
     let url = crate::net::endpoint(&format!("{PLEX_PROVIDER_BASE}{}", key));
-    let client = Client::builder()
+    let client = crate::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| error.to_string())?;
@@ -817,7 +817,7 @@ pub(crate) async fn plex_provider_download(
         return Err(format!("plex provider download answered {status} without a link"));
     };
     // The provider's own link is fetched anonymously, without credentials.
-    let file_client = Client::builder()
+    let file_client = crate::http::client_builder()
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .map_err(|error| error.to_string())?;
@@ -993,7 +993,7 @@ pub(crate) async fn opensubtitles_download(
     let Some(api_key) = settings.opensubtitles_key() else {
         return Err("opensubtitles: no API key configured".to_owned());
     };
-    let client = Client::builder()
+    let client = crate::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| error.to_string())?;
@@ -1038,7 +1038,7 @@ pub(crate) async fn opensubtitles_download(
             parsed.host_str().unwrap_or_default()
         ));
     }
-    let file_client = Client::builder()
+    let file_client = crate::http::client_builder()
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .map_err(|error| error.to_string())?;
@@ -2416,7 +2416,7 @@ pub(crate) async fn subtitle_automatic_pass(
     if search_languages.is_empty() {
         return Ok(());
     }
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let media_index = super::media_snapshot(state);
     for media in media_index
         .iter()

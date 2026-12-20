@@ -2079,7 +2079,7 @@ async fn tmdb_artwork_never_overwrites_a_user_cover() {
     std::fs::write(&marker, b"").unwrap();
     let media = fixture.state.media.read().unwrap()[0].clone();
     let metadata = serde_json::json!({"poster_path": "/poster.jpg"});
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
 
     super::download_tmdb_artwork(
         &client,
@@ -7639,7 +7639,7 @@ async fn translation_client_avoids_the_rustls_fingerprint_google_rejects() {
     let advertises_http_1_1_alpn =
         |hello: &[u8]| hello.windows(8).any(|window| window == b"http/1.1");
 
-    let rustls_client = reqwest::Client::builder().use_rustls_tls().build().unwrap();
+    let rustls_client = crate::http::client_builder().use_rustls_tls().build().unwrap();
     assert!(advertises_http_1_1_alpn(
         &captured_client_hello(&rustls_client).await
     ));
@@ -15004,7 +15004,7 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     matched.ratings_count = Some(120);
     let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
     let book = catalog.find(1, "Author/Book.epub").cloned().unwrap();
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     assert!(
         crate::books::metadata::persist_match(
             &fixture.state,
@@ -15846,7 +15846,7 @@ async fn embedded_book_metadata_outranks_automatic_match_until_manual_override()
     matched.provider_id = "trust-1".to_owned();
     matched.title = "Discovered Title".to_owned();
     matched.authors = vec!["Discovered Author".to_owned()];
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     assert!(
         crate::books::metadata::persist_match(
             &fixture.state,
@@ -19892,7 +19892,7 @@ async fn absolute_episode_numbers_fetch_the_matching_tmdb_episode() {
     for (number, count) in [(1, 25), (2, 41), (3, 28), (4, 18)] {
         record.ensure_season(number).episode_count = count;
     }
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let changed = super::fetch_tv_episode_details(
         &fixture.state,
         &client,
@@ -19982,7 +19982,7 @@ async fn season_response_seeds_explicit_episode_facts_without_per_episode_calls(
         "Seeded Show".to_owned(),
     );
     record.tmdb_id = Some(777);
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let changed = super::fetch_tv_season_details(
         &client,
         "token",
@@ -20107,7 +20107,7 @@ async fn season_refreshes_when_on_disk_episode_outgrows_stored_list() {
     }
     // Episode 11 arrived after the season was first fetched: the stored list
     // (complete, count 2) no longer covers the files on disk.
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     super::ensure_tv_season_metadata(
         &fixture.state,
         &client,
@@ -20177,7 +20177,7 @@ async fn show_artwork_is_stored_in_the_show_object_directory() {
         "backdrop_path": "/backdrop.jpg",
     });
     super::download_tmdb_artwork(
-        &reqwest::Client::new(),
+        &crate::http::client(),
         "token",
         &media_root,
         &show_directory,
@@ -22372,7 +22372,7 @@ async fn plex_certificate_rotation_reissues_when_plex_tv_rotates_the_subject() {
         .await;
     crate::plex::plex_tls::set_test_key_pair(Some(&new_key));
 
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let result = tls
         .ensure_certificate(&client, "machine-rotation", "harbinger", "srv-token")
         .await;
@@ -22411,7 +22411,7 @@ async fn plex_certificate_keeps_the_installed_certificate_when_the_subject_match
     // Only the subject endpoint is mocked: a reissue would hit wiremock's
     // 404 for the unmounted CSR endpoint and fail the run.
     plex_mock_subject("stablehash0").mount(&server).await;
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let result = tls
         .ensure_certificate(&client, "machine-stable", "harbinger", "srv-token")
         .await;
@@ -22443,7 +22443,7 @@ async fn plex_certificate_rotation_records_a_plex_failure_and_keeps_the_installe
         .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("forbidden"))
         .mount(&server)
         .await;
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let error = tls
         .ensure_certificate(&client, "machine-denied", "harbinger", "srv-token")
         .await
@@ -22490,7 +22490,7 @@ async fn plex_certificate_keeps_the_installed_certificate_when_the_subject_fetch
         .respond_with(wiremock::ResponseTemplate::new(500))
         .mount(&server)
         .await;
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let result = tls
         .ensure_certificate(&client, "machine-offline", "harbinger", "srv-token")
         .await;

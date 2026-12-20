@@ -1808,7 +1808,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             if !was_claimed {
                 info!("retrying Plex server registration with the saved server token");
             }
-            let client = reqwest::Client::new();
+            let client = crate::http::client();
             if let Err(error) = publication_state
                 .plex_tls
                 .ensure_certificate(
@@ -4740,7 +4740,7 @@ fn translation_http_client() -> Result<reqwest::Client, String> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols.clear();
-    reqwest::Client::builder()
+    crate::http::client_builder()
         .use_preconfigured_tls(tls)
         .timeout(Duration::from_secs(45))
         .build()
@@ -5612,7 +5612,7 @@ pub(crate) async fn claim_and_publish_plex_server(
     account_token: &str,
 ) -> Result<(String, bool, Option<String>), String> {
     let configured_server_name = server_name(state);
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|error| format!("could not initialize Plex server claim: {error}"))?;
@@ -6217,11 +6217,11 @@ const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn metadata_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::http::client_builder()
         .connect_timeout(METADATA_CONNECT_TIMEOUT)
         .timeout(METADATA_REQUEST_TIMEOUT)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .unwrap_or_else(|_| crate::http::client())
 }
 
 #[axum::debug_handler]
@@ -11609,7 +11609,7 @@ async fn deliver_plex_webhook(
         );
         return;
     };
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::http::client_builder()
         .timeout(Duration::from_secs(5))
         .build()
     else {

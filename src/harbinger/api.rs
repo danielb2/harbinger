@@ -1681,7 +1681,7 @@ async fn download_cover_image(url: &str) -> Result<Vec<u8>, Response> {
         Ok(url) if matches!(url.scheme(), "http" | "https") => url,
         _ => return Err(StatusCode::BAD_REQUEST.into_response()),
     };
-    let client = match reqwest::Client::builder()
+    let client = match crate::http::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -2033,7 +2033,7 @@ pub(crate) async fn web_media_for_relative(
 }
 
 pub(crate) async fn start_plex_auth(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let client = match reqwest::Client::builder()
+    let client = match crate::http::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
     {
@@ -2147,7 +2147,7 @@ pub(crate) async fn disconnect_plex(
             "harbinger is not connected to Plex.tv",
         );
     };
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let devices = match client
         .get(crate::net::endpoint("https://plex.tv/devices.xml").as_str())
         .header("Accept", "application/xml")
@@ -2230,7 +2230,7 @@ pub(crate) async fn claim_plex_with_code(
             "Enter the claim code from plex.tv/claim.",
         );
     }
-    let client = match reqwest::Client::builder()
+    let client = match crate::http::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
     {
@@ -2271,7 +2271,7 @@ pub(crate) async fn claim_plex_with_code(
     if claimed {
         let presence_state = state.clone();
         tokio::spawn(async move {
-            let client = reqwest::Client::new();
+            let client = crate::http::client();
             run_plex_presence(&client, &presence_state, &server_token).await;
         });
     }
@@ -2421,7 +2421,7 @@ pub(crate) async fn update_preferences(
         .filter(|token| !token.is_empty())
         .map(str::to_owned);
     if let Some(token) = requested_token.as_deref() {
-        let Ok(response) = reqwest::Client::new()
+        let Ok(response) = crate::http::client()
             .get(endpoint("https://api.themoviedb.org/3/configuration").as_str())
             .bearer_auth(token)
             .send()
@@ -2564,7 +2564,7 @@ pub(crate) fn manual_search_author(value: Option<&str>) -> String {
 }
 
 fn book_match_client() -> Option<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::http::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -2859,7 +2859,7 @@ pub(crate) async fn book_match_select(
             }
         }
     };
-    let client = match reqwest::Client::builder()
+    let client = match crate::http::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -2946,7 +2946,7 @@ pub(crate) async fn tv_match_search(
     };
     let media_kind = if library.kind == "tv" { "tv" } else { "movie" };
     info!(library = %library.name, title = %title, query = search, "metadata fix-match search started");
-    let response = match reqwest::Client::new()
+    let response = match crate::http::client()
         .get(endpoint(&format!("https://api.themoviedb.org/3/search/{media_kind}")).as_str())
         .bearer_auth(token)
         .query(&[("query", search), ("language", "en-US")])
@@ -3042,7 +3042,7 @@ pub(crate) async fn tv_match_select(
     };
     let media_kind = if library.kind == "tv" { "tv" } else { "movie" };
     info!(library = %library.name, title = %title, tmdb_id = selection.tmdb_id, "metadata fix-match selection started");
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let response = match client
         .get(
             endpoint(&format!(
@@ -3252,7 +3252,7 @@ pub(crate) async fn scan_media_metadata(
     if title.is_empty() {
         return settings_error("A match title is required");
     }
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let Ok(response) = client
         .get(endpoint(&format!("https://api.themoviedb.org/3/search/{kind}")).as_str())
         .bearer_auth(token)
@@ -5176,7 +5176,7 @@ pub(crate) async fn web_subtitle_search(
         })
         .unwrap_or_else(|| "en".to_owned());
     request.languages = vec![language];
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let outcome =
         crate::harbinger::subtitle_provider::search_subtitle_candidates(&client, &settings, &request)
             .await;
