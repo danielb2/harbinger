@@ -50,6 +50,13 @@ pub(crate) fn read_sidecar(dir: &Path) -> HashMap<String, ItemProgress> {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
+/// Serializes sidecar read-modify-writes across threads: a reader that
+/// flushes several positions in one second must not interleave with itself
+/// or with another user's save.
+static SIDECAR_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SIDECAR_TEMP_SEQUENCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Atomically write one user's progress into the item's `progress.json`,
 /// preserving every other user's entry: a same-directory temporary file,
 /// then a rename, so a reader never observes a partial write.
@@ -58,14 +65,57 @@ pub(crate) fn write_sidecar(
     user_id: &str,
     progress: &ItemProgress,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    let _guard = SIDECAR_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut all = read_sidecar(dir);
     all.insert(user_id.to_owned(), progress.clone());
-    let temp = dir.join(format!("{PROGRESS_FILE}.tmp"));
-    let bytes = serde_json::to_vec_pretty(&all)
+    write_sidecar_map(dir, &all)
+}
+
+/// Remove one user's progress record from the item's `progress.json`,
+/// preserving every other user's entry. The reset ("mark unread") paths
+/// call this alongside the index-row delete: the durable home must lose
+/// the record too, or the next catalog rebuild re-seeds the index row
+/// from it and silently undoes the reset
+/// (@rules.harbinger.media_progress_portable).
+pub(crate) fn remove_sidecar_entry(dir: &Path, user_id: &str) -> std::io::Result<()> {
+    let _guard = SIDECAR_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut all = read_sidecar(dir);
+    if all.remove(user_id).is_none() {
+        // Nothing to remove; leave the file untouched.
+        return Ok(());
+    }
+    write_sidecar_map(dir, &all)
+}
+
+/// The atomic write mechanism shared by [`write_sidecar`] and
+/// [`remove_sidecar_entry`]: a unique temp name per write — two processes
+/// sharing the directory (the upgrade path runs them briefly side by side)
+/// must not rename each other's temp file away mid-write; a lost rename
+/// was a 500 on save. A failed write or rename leaves no stray temp file
+/// behind: the directory only ever holds progress.json plus this write's
+/// temp.
+fn write_sidecar_map(dir: &Path, all: &HashMap<String, ItemProgress>) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let temp = dir.join(format!(
+        "{PROGRESS_FILE}.tmp.{}.{}",
+        std::process::id(),
+        SIDECAR_TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let bytes = serde_json::to_vec_pretty(all)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(temp, dir.join(PROGRESS_FILE))
+    if let Err(error) = std::fs::write(&temp, bytes) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temp, dir.join(PROGRESS_FILE)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Map the ten `watch_progress` progress columns of one row into an
@@ -266,6 +316,55 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_sidecar_writes_never_lose_an_entry() {
+        // A reader flushing several positions in one second (or two users
+        // saving at once) must not race the temp-file rename or lose an
+        // entry: every writer succeeds and every user's entry survives.
+        let dir = std::env::temp_dir().join(format!(
+            "mplex-progress-concurrent-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let dir = dir.clone();
+                scope.spawn(move || {
+                    for round in 0..4 {
+                        let progress = ItemProgress {
+                            updated_at: round,
+                            percent: Some(index as f64 / 10.0),
+                            ..Default::default()
+                        };
+                        write_sidecar(&dir, &format!("user-{index}"), &progress).unwrap();
+                    }
+                });
+            }
+        });
+        let all = read_sidecar(&dir);
+        for index in 0..8 {
+            let entry = all
+                .get(&format!("user-{index}"))
+                .unwrap_or_else(|| panic!("lost user-{index}: {all:?}"));
+            // Every thread's last round survives intact: no interleaved or
+            // partially merged entry.
+            assert_eq!(entry.updated_at, 3, "user-{index} lost its last write: {entry:?}");
+            assert_eq!(entry.percent, Some(index as f64 / 10.0), "user-{index}: {entry:?}");
+        }
+        // No stray temp files: the directory holds progress.json and nothing
+        // else — a collided or failed write would leave one behind.
+        let strays = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(strays, 0, "stray temp files remain in {dir:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn sidecar_round_trip_preserves_every_user() {
         let dir = std::env::temp_dir().join(format!(
             "mplex-progress-test-{}-{}",
@@ -321,5 +420,50 @@ mod tests {
         let map = index_map(&db, "admin");
         assert_eq!(map.len(), 1);
         assert!(index_get(&db, "other", "1-1").is_none());
+    }
+
+    #[test]
+    fn remove_sidecar_entry_clears_one_user_and_preserves_the_rest() {
+        let dir = std::env::temp_dir().join(format!(
+            "mplex-progress-remove-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_sidecar(
+            &dir,
+            "first",
+            &ItemProgress {
+                position_ms: 100,
+                updated_at: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_sidecar(
+            &dir,
+            "second",
+            &ItemProgress {
+                position_ms: 200,
+                updated_at: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        remove_sidecar_entry(&dir, "first").unwrap();
+        let all = read_sidecar(&dir);
+        assert!(
+            !all.contains_key("first"),
+            "removed user's record survived: {all:?}"
+        );
+        assert_eq!(all.get("second").unwrap().position_ms, 200);
+        // Removing again is a no-op, and removing the last user leaves an
+        // empty map that a rebuild seeds nothing from.
+        remove_sidecar_entry(&dir, "first").unwrap();
+        remove_sidecar_entry(&dir, "second").unwrap();
+        assert!(read_sidecar(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

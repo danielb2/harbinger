@@ -849,7 +849,7 @@ mod tests {
     async fn google_translation_success_produces_bilingual_timed_cues() {
         let endpoint = stub_endpoint().await;
         let output = translate_bilingual_at(
-            &reqwest::Client::new(),
+            &crate::http::client(),
             &endpoint,
             "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
             "en",
@@ -866,7 +866,7 @@ mod tests {
     async fn google_translation_failure_is_reported() {
         let endpoint = stub_endpoint().await;
         let result = translate_bilingual_at(
-            &reqwest::Client::new(),
+            &crate::http::client(),
             &endpoint,
             "00:00:01,000 --> 00:00:02,000\nHello\n",
             "en",
@@ -898,7 +898,7 @@ mod tests {
         .unwrap();
 
         let output = translate_bilingual_resumable_at(
-            &reqwest::Client::new(),
+            &crate::http::client(),
             &format!("http://{address}/"),
             "1\n00:00:01,000 --> 00:00:02,000\nHello\n\n2\n00:00:02,000 --> 00:00:03,000\nWorld\n",
             "en",
@@ -934,7 +934,7 @@ mod tests {
         let output_part = directory.path().join("Movie.vi.vtt.part");
 
         let output = translate_single_resumable_at(
-            &reqwest::Client::new(),
+            &crate::http::client(),
             &format!("http://{address}/"),
             "1\n00:00:01,000 --> 00:00:02,000\nHello\n\n2\n00:00:02,000 --> 00:00:03,000\nWorld\n",
             "en",
@@ -978,7 +978,7 @@ mod tests {
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             translate_bilingual_resumable_at(
-                &reqwest::Client::new(),
+                &crate::http::client(),
                 &format!("http://{address}/"),
                 &source,
                 "en",
@@ -1061,7 +1061,7 @@ mod tests {
         let endpoint = format!("http://{address}/");
         let job = tokio::spawn(async move {
             translate_bilingual_resumable_at(
-                &reqwest::Client::new(),
+                &crate::http::client(),
                 &endpoint,
                 "00:00:01,000 --> 00:00:02,000\nHello\n",
                 "en",
@@ -1107,7 +1107,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let output_part = directory.path().join("Movie.en-vi.vtt.part");
         let result = translate_bilingual_resumable_at(
-            &reqwest::Client::new(),
+            &crate::http::client(),
             &format!("http://{address}/"),
             "00:00:01,000 --> 00:00:02,000\nHello\n",
             "en",
@@ -1133,7 +1133,7 @@ mod tests {
         let output_part = directory.path().join("Movie.en-en.vtt.part");
         let (progress, mut cues) = tokio::sync::mpsc::unbounded_channel();
         let output = translate_bilingual_resumable_at(
-            &reqwest::Client::new(),
+            &crate::http::client(),
             "http://127.0.0.1:1/unused",
             "00:00:01,000 --> 00:00:02,000\nHello\n",
             "en",

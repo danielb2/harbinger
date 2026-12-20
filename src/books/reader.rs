@@ -5,6 +5,7 @@ use super::catalog::Book;
 use ebook_rs::Book as EbookBook;
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const DOCUMENT_CACHE_SIZE: usize = 4;
@@ -349,9 +350,111 @@ fn normalize_mobi_image_sources(document: &EbookBook, content: &str) -> String {
         .keys()
         .cloned()
         .collect::<Vec<_>>();
+    let section_htmls = document.sections().iter().map(|section| {
+        if section.processed_html.trim().is_empty() {
+            section.raw_html.as_str()
+        } else {
+            section.processed_html.as_str()
+        }
+    });
+    let assignments = mobi_image_assignments(&keys, section_htmls);
     map_src_attributes(content, |value| {
-        mobi_image_key(&keys, value).unwrap_or_else(|| value.to_owned())
+        mobi_image_key(&keys, value)
+            .or_else(|| assignments.get(value).cloned())
+            .unwrap_or_else(|| value.to_owned())
     })
+}
+
+/// The `src` attribute values of a fragment, in document order. The same
+/// scanner contract as `map_src_attributes` so a value collected here is
+/// rewritten there.
+fn src_attribute_values(html: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut index = 0;
+    while index < html.len() {
+        let rest = &html[index..];
+        let (prefix_len, quote) = if rest.starts_with("src=\"") {
+            (5, '"')
+        } else if rest.starts_with("src='") {
+            (5, '\'')
+        } else {
+            let character = rest.chars().next().unwrap_or(' ');
+            index += character.len_utf8();
+            continue;
+        };
+        let after = &rest[prefix_len..];
+        let Some(end) = after.find(quote) else { break };
+        values.push(after[..end].to_owned());
+        index += prefix_len + end + 1;
+    }
+    values
+}
+
+/// Image record keys of an archive in record order. ebook-rs numbers MOBI
+/// image records `img_NNNN.<ext>`; sorting by that number recovers the order
+/// the references were numbered in, which the archive key order loses.
+fn mobi_image_record_keys(keys: &[String]) -> Vec<String> {
+    let mut images: Vec<(u64, String)> = keys
+        .iter()
+        .filter(|key| {
+            key.rsplit_once('.').is_some_and(|(_, extension)| {
+                matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"
+                )
+            })
+        })
+        .map(|key| {
+            let number = key
+                .rsplit_once("img_")
+                .and_then(|(_, rest)| rest.split('.').next())
+                .and_then(|digits| digits.parse::<u64>().ok())
+                .unwrap_or(u64::MAX);
+            (number, key.clone())
+        })
+        .collect();
+    images.sort_by(|left, right| {
+        left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
+    });
+    images.into_iter().map(|(_, key)| key).collect()
+}
+
+/// Retail MOBI HTML can reference an image by its original filename, which
+/// the archive re-keying (`img_NNNN.<ext>`) loses, so the reference 404s at
+/// the asset route. The image records were numbered in reference order, so
+/// each reference that no resolvable src claims — in first-appearance order —
+/// takes the next unreferenced record. References with no record left stay
+/// unresolved (the previous behavior).
+fn mobi_image_assignments<'a>(
+    keys: &[String],
+    section_htmls: impl Iterator<Item = &'a str>,
+) -> HashMap<String, String> {
+    let mut referenced: HashSet<String> = HashSet::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    for html in section_htmls {
+        for value in src_attribute_values(html) {
+            if let Some(key) = mobi_image_key(keys, &value) {
+                referenced.insert(key);
+            } else if !value.starts_with("kindle:embed:")
+                && !value.starts_with("data:")
+                && !value.starts_with("http:")
+                && !value.starts_with("https:")
+                && !unresolved.contains(&value)
+            {
+                unresolved.push(value);
+            }
+        }
+    }
+    let mut pool = mobi_image_record_keys(keys)
+        .into_iter()
+        .filter(|key| !referenced.contains(key));
+    let mut assignments = HashMap::new();
+    for value in unresolved {
+        if let Some(key) = pool.next() {
+            assignments.insert(value, key);
+        }
+    }
+    assignments
 }
 
 fn mobi_image_key(keys: &[String], value: &str) -> Option<String> {
@@ -562,6 +665,48 @@ pub(crate) fn read_asset(book: &Book, asset: &str) -> Option<(Vec<u8>, &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobi_bare_image_refs_take_unreferenced_records_in_order() {
+        let keys = vec![
+            "OEBPS/images/img_0001.jpg".to_owned(),
+            "OEBPS/images/img_0002.jpg".to_owned(),
+            "OEBPS/images/img_0003.jpg".to_owned(),
+        ];
+        let sections = [
+            r#"<img src="butc_9781440653902_msr_cvi_r1.jpg">"#.to_owned(),
+            r#"<img src="kindle:embed:0001?mime=image/jpg">"#.to_owned(),
+            // The same bare reference again later: one assignment, first appearance.
+            r#"<img src='butc_9781440653902_msr_cvi_r1.jpg'>"#.to_owned(),
+        ];
+        let assignments = mobi_image_assignments(&keys, sections.iter().map(String::as_str));
+        // The kindle reference claims img_0001, so the bare reference takes
+        // the next unreferenced record in order.
+        assert_eq!(
+            assignments
+                .get("butc_9781440653902_msr_cvi_r1.jpg")
+                .map(String::as_str),
+            Some("OEBPS/images/img_0002.jpg")
+        );
+        assert_eq!(assignments.len(), 1);
+    }
+
+    #[test]
+    fn mobi_image_assignments_stop_when_records_run_out() {
+        let keys = vec!["OEBPS/images/img_0001.jpg".to_owned()];
+        let sections = [
+            r#"<img src="cover.jpg">"#.to_owned(),
+            r#"<img src="author.jpg">"#.to_owned(),
+        ];
+        let assignments = mobi_image_assignments(&keys, sections.iter().map(String::as_str));
+        // Only one record exists: the first bare reference takes it, the
+        // second stays unresolved (the previous 404 behavior).
+        assert_eq!(
+            assignments.get("cover.jpg").map(String::as_str),
+            Some("OEBPS/images/img_0001.jpg")
+        );
+        assert!(assignments.get("author.jpg").is_none());
+    }
 
     #[test]
     fn mobi_images_resolve_to_archive_keys_and_asset_urls() {

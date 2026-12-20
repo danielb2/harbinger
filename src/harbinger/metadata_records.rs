@@ -18,11 +18,14 @@
 // Old-format sidecars are never read (re-scan repopulates records;
 // @rules.harbinger.no_legacy_without_confirmation).
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
 
 use serde::{Deserialize, Serialize};
 
-use super::{database_media_key, tv_episode_info, AppState, Media};
+use super::{database_media_key, markers, tv_episode_info, AppState, Media};
 use crate::media_store::{object_dir, short_id};
 
 /// Schema version written into every record. A file without a matching
@@ -61,6 +64,12 @@ pub(crate) struct SeasonRecord {
     /// records without this flag get one backfill request per season.
     #[serde(default)]
     pub episodes_complete: bool,
+    /// Skip-detection theme fingerprints for this season (intro and credits
+    /// music). Lives in the show record so the season's fingerprints travel
+    /// with the show, survive scan/refresh read-modify-write cycles, and stay
+    /// portable in both storage modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<markers::SeasonFingerprint>,
 }
 
 /// One canonical episode of the series, stored once in the show record no
@@ -568,25 +577,53 @@ pub(crate) fn read_show_record(
         return read_media_show_record(show_directory);
     }
     let show_relative = show_directory.strip_prefix(root).ok()?;
-    let record = read_show_record_for_key(state, section, show_relative)?;
+    let record = show_record_path(state, section, root, show_directory)
+        .and_then(|path| ShowRecord::parse(&std::fs::read(path).ok()?))?;
     debug_assert_eq!(record.show_id, show_id_for(section, show_relative));
     Some(record)
 }
 
-fn read_show_record_for_key(
+/// Location of a show's record in the active storage mode.
+pub(crate) fn show_record_path(
     state: &AppState,
     section: usize,
-    show_relative: &Path,
-) -> Option<ShowRecord> {
+    root: &Path,
+    show_directory: &Path,
+) -> Option<PathBuf> {
+    if !config_mode(state) {
+        return Some(media_show_record_path(show_directory));
+    }
+    let show_relative = show_directory.strip_prefix(root).ok()?;
     let config_dir = state.config_path.parent()?;
-    let path = object_dir(
-        config_dir,
-        "config",
-        Path::new(""),
-        &show_key(section, show_relative),
+    Some(
+        object_dir(
+            config_dir,
+            "config",
+            Path::new(""),
+            &show_key(section, show_relative),
+        )
+        .join("show.json"),
     )
-    .join("show.json");
-    ShowRecord::parse(&std::fs::read(path).ok()?)
+}
+
+static SHOW_RECORD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn show_record_lock() -> std::sync::MutexGuard<'static, ()> {
+    SHOW_RECORD_LOCK
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_show_record_unlocked(path: &Path, record: &ShowRecord) -> std::io::Result<()> {
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    let contents = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    std::fs::write(Path::new(&temporary), contents)?;
+    std::fs::rename(Path::new(&temporary), path)
 }
 
 /// Media-mode location of the show record inside a show directory.
@@ -645,31 +682,35 @@ pub(crate) fn write_show_record(
     show_directory: &Path,
     record: &ShowRecord,
 ) -> std::io::Result<()> {
-    if !config_mode(state) {
-        std::fs::create_dir_all(show_directory.join(".hbgr"))?;
-        return std::fs::write(
-            media_show_record_path(show_directory),
-            serde_json::to_vec_pretty(record)?,
-        );
+    let path = show_record_path(state, section, root, show_directory)
+        .ok_or_else(|| std::io::Error::other("missing show record path"))?;
+    let _guard = show_record_lock();
+    // Metadata writers never own skip-detection fingerprints, but they build
+    // their copy of the show record from an earlier read. Merge the stored
+    // fingerprints back under the lock so a scan or metadata refresh that
+    // raced detection cannot erase them.
+    let mut record = record.clone();
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Some(existing) = ShowRecord::parse(&bytes) {
+            for season in &mut record.seasons {
+                if let Some(stored) = existing
+                    .season_record(season.number)
+                    .and_then(|stored| stored.fingerprint.as_ref())
+                {
+                    season.fingerprint = Some(stored.clone());
+                }
+            }
+            // A stale metadata copy that never saw a season detection created
+            // must not drop that season's fingerprint (or entry) either.
+            for stored in &existing.seasons {
+                if stored.fingerprint.is_none() || record.season_record(stored.number).is_some() {
+                    continue;
+                }
+                record.seasons.push(stored.clone());
+            }
+        }
     }
-    let show_relative = show_directory
-        .strip_prefix(root)
-        .map_err(std::io::Error::other)?;
-    let config_dir = state
-        .config_path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("missing config directory"))?;
-    let directory = object_dir(
-        config_dir,
-        "config",
-        Path::new(""),
-        &show_key(section, show_relative),
-    );
-    std::fs::create_dir_all(&directory)?;
-    std::fs::write(
-        directory.join("show.json"),
-        serde_json::to_vec_pretty(record)?,
-    )
+    write_show_record_unlocked(&path, &record)
 }
 
 pub(crate) fn write_episode_record(
@@ -685,4 +726,88 @@ pub(crate) fn write_episode_record(
         std::fs::create_dir_all(directory)?;
     }
     std::fs::write(path, serde_json::to_vec_pretty(record)?)
+}
+
+/// The season's skip-detection fingerprint from the show record. Reading the
+/// record is the only way in: fingerprints live in `SeasonRecord.fingerprint`
+/// so they travel with the show and survive scan/refresh read-modify-write
+/// cycles (@rules.harbinger.media_sidecars_portable / config_storage_read_only,
+/// which `write_show_record` already honors per storage mode).
+pub(crate) fn read_season_fingerprint(
+    state: &AppState,
+    section: usize,
+    root: &Path,
+    show_directory: &Path,
+    season: u32,
+) -> Option<markers::SeasonFingerprint> {
+    read_show_record(state, section, root, show_directory)
+        .and_then(|record| {
+            record
+                .season_record(season)
+                .and_then(|season| season.fingerprint.clone())
+        })
+        .filter(|fingerprint| fingerprint.is_compatible())
+}
+
+/// Write one season's fingerprint into the show record. The update runs under
+/// the show-record lock against a fresh read so concurrent fingerprint writes
+/// for different seasons of the same show cannot lose each other. A missing
+/// record is created; an existing record that cannot be parsed is never
+/// clobbered — the write fails instead so metadata is not silently discarded.
+pub(crate) fn write_season_fingerprint(
+    state: &AppState,
+    section: usize,
+    root: &Path,
+    show_directory: &Path,
+    show_title: &str,
+    season: u32,
+    fingerprint: &markers::SeasonFingerprint,
+) -> std::io::Result<()> {
+    let show_relative = show_directory
+        .strip_prefix(root)
+        .map_err(std::io::Error::other)?;
+    let path = show_record_path(state, section, root, show_directory)
+        .ok_or_else(|| std::io::Error::other("missing show record path"))?;
+    let _guard = show_record_lock();
+    let mut record = if path.exists() {
+        let bytes = std::fs::read(&path)?;
+        ShowRecord::parse(&bytes).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "show record is unreadable; refusing to overwrite it",
+            )
+        })?
+    } else {
+        ShowRecord::new(show_id_for(section, show_relative), show_title.to_owned())
+    };
+    record.ensure_season(season).fingerprint = Some(fingerprint.clone());
+    write_show_record_unlocked(&path, &record)
+}
+
+/// Every season fingerprint stored for a show, ordered by season number, for
+/// template matching. Seasons whose files are not on disk still contribute:
+/// the show record outlives individual episodes.
+pub(crate) fn season_fingerprints(
+    state: &AppState,
+    section: usize,
+    root: &Path,
+    show_directory: &Path,
+) -> Vec<(u32, markers::SeasonFingerprint)> {
+    let mut fingerprints = read_show_record(state, section, root, show_directory)
+        .map(|record| {
+            record
+                .seasons
+                .iter()
+                .filter_map(|season| {
+                    season
+                        .fingerprint
+                        .clone()
+                        .filter(|fingerprint| fingerprint.is_compatible())
+                        .map(|fingerprint| (season.number, fingerprint))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    fingerprints.sort_by_key(|(season, _)| *season);
+    fingerprints
 }

@@ -229,11 +229,11 @@ fn http_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            crate::http::client_builder()
                 .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(60))
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
+                .unwrap_or_else(|_| crate::http::client())
         })
         .clone()
 }

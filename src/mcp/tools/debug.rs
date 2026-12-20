@@ -31,11 +31,29 @@ pub(crate) async fn server_logs(
             ..Default::default()
         });
         let trace = matched.iter().find(|trace| trace.id == request_id).cloned();
+        let needle = format!("id={request_id}");
         let (lines, _) = query_log_lines(LogQueryFilter {
-            contains: Some(&format!("id={request_id}")),
+            contains: Some(&needle),
             levels: &[],
             limit: 50,
         });
+        // `contains` is a substring match: `id=12` also matches lines of
+        // requests 120, 1234, … Keep only the lines whose id ends at a
+        // non-digit boundary (or the end of the line).
+        let lines: Vec<String> = lines
+            .into_iter()
+            .filter(|line| {
+                let mut search_from = 0;
+                while let Some(offset) = line[search_from..].find(&needle) {
+                    let end = search_from + offset + needle.len();
+                    if line.as_bytes().get(end).is_none_or(|byte| !byte.is_ascii_digit()) {
+                        return true;
+                    }
+                    search_from = end;
+                }
+                false
+            })
+            .collect();
         return section(
             json!({
                 "trace": trace,
@@ -59,6 +77,7 @@ pub(crate) async fn server_logs(
         limit,
         ..Default::default()
     });
+    let (file_logging, file_logging_path, file_logging_errors) = crate::harbinger::log_file_state();
     section(
         json!({
             "lines": lines,
@@ -72,12 +91,18 @@ pub(crate) async fn server_logs(
             "uiErrors": super::super::uerrors::query(limit),
             "oldestRetainedId": oldest,
             "retained": retained,
-            "fileLogging": false,
+            // The ring dies with the process; the file keeps the history alive
+            // across restarts and is seeded into the query window at startup.
+            "fileLogging": {
+                "enabled": file_logging,
+                "path": file_logging_path,
+                "writeErrors": file_logging_errors,
+            },
         }),
         vec![
             omitted(
                 "structured levels",
-                "log lines are stored as formatted text, so level filtering matches the level token in the line",
+                "log lines are stored as display-formatted text, so level filtering matches the bracketed level token in the line",
             ),
             omitted(
                 "request and response bodies",
@@ -153,8 +178,8 @@ async fn library_coverage(state: &AppState, library: usize) -> Value {
     })
 }
 
-/// What is wrong with one item, from cached state only: no file reads, no
-/// provider calls, no scan lock.
+/// What is wrong with one item, from stored records and local state only:
+/// no provider calls and no scan lock. Record reads run off the async worker.
 pub(crate) async fn diagnose_item(state: &AppState, id: &str) -> Value {
     let info = {
         let query = WebPath {
@@ -210,14 +235,30 @@ pub(crate) async fn diagnose_item(state: &AppState, id: &str) -> Value {
         levels: &[],
         limit: 50,
     });
+    let record_state = {
+        let state = state.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || item_record_state(&state, &id))
+            .await
+            .unwrap_or_else(|_| {
+                json!({
+                    "metadata": null,
+                    "skipMarkers": null,
+                    "seasonFingerprint": null,
+                })
+            })
+    };
+    let mut object = serde_json::Map::new();
+    if let Value::Object(fields) = record_state {
+        object.extend(fields);
+    }
+    object.insert("id".to_owned(), json!(id));
+    object.insert("info".to_owned(), info);
+    object.insert("crossReferences".to_owned(), related);
+    object.insert("recentRequests".to_owned(), json!(touching));
+    object.insert("recentLogLines".to_owned(), json!(lines));
     section(
-        json!({
-            "id": id,
-            "info": info,
-            "crossReferences": related,
-            "recentRequests": touching,
-            "recentLogLines": lines,
-        }),
+        Value::Object(object),
         vec![
             omitted(
                 "metadata provenance",
@@ -227,12 +268,141 @@ pub(crate) async fn diagnose_item(state: &AppState, id: &str) -> Value {
                 "cover state",
                 "pending, ready, and fallback artwork state is not exposed yet",
             ),
-            omitted(
-                "skip markers",
-                "per-episode marker state is not exposed yet",
-            ),
         ],
     )
+}
+
+/// The stored metadata record, skip markers, and season fingerprint for one
+/// item. Read from the record files and local database only: no provider
+/// calls and no scan lock.
+fn item_record_state(state: &AppState, id: &str) -> Value {
+    let Some(media) = crate::harbinger::api::media_for_nav_id(state, id) else {
+        return json!({
+            "metadata": null,
+            "skipMarkers": null,
+            "seasonFingerprint": null,
+        });
+    };
+    let skip_markers = state
+        .db
+        .lock()
+        .ok()
+        .map(|db| {
+            crate::harbinger::markers::markers_for_media(&db, &media.id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|marker| {
+                    json!({
+                        "type": marker.kind,
+                        "startMs": marker.start_ms,
+                        "endMs": marker.end_ms,
+                        "final": marker.final_marker,
+                        "source": marker.source,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .map(Value::Array)
+        .unwrap_or(Value::Null);
+    let (metadata, season_fingerprint) = tv_record_state(state, &media)
+        .map(|(metadata, fingerprint)| (metadata, fingerprint))
+        .unwrap_or((Value::Null, Value::Null));
+    json!({
+        "metadata": metadata,
+        "skipMarkers": skip_markers,
+        "seasonFingerprint": season_fingerprint,
+    })
+}
+
+/// Metadata and fingerprint facts for a TV episode file, or `None` for other
+/// media kinds or when no show record exists yet.
+fn tv_record_state(
+    state: &AppState,
+    media: &crate::harbinger::Media,
+) -> Option<(Value, Value)> {
+    let (section, library) = crate::harbinger::media_library(state, media)?;
+    if library.kind != "tv" {
+        return None;
+    }
+    let root = library
+        .folders
+        .iter()
+        .find(|folder| media.path.starts_with(*folder))?
+        .clone();
+    let episode = crate::harbinger::tv_episode_info(&root, &media.path)?;
+    let show_directory =
+        crate::harbinger::metadata_records::show_directory_for_media(&root, &media.path)?;
+    let record = crate::harbinger::metadata_records::read_show_record(
+        state,
+        section,
+        &root,
+        &show_directory,
+    )?;
+    let overrides = crate::harbinger::metadata_records::read_episode_record(
+        state,
+        section,
+        &root,
+        media,
+    )
+    .and_then(|episode_record| episode_record.overrides);
+    let metadata = json!({
+        "kind": "episode",
+        "showTitle": record.title,
+        "tmdbId": record.tmdb_id,
+        "season": record.season_record(episode.season).map(|season| {
+            json!({
+                "number": season.number,
+                "episodeCount": season.episode_count,
+                "fetched": season.fetched,
+                "episodesComplete": season.episodes_complete,
+            })
+        }),
+        "episode": record.episode(episode.season, episode.episode).map(|fact| {
+            json!({
+                "season": fact.season,
+                "number": fact.number,
+                "title": fact.title.clone(),
+                "overview": fact.overview.clone(),
+                "airDate": fact.air_date.clone(),
+                "runtime": fact.runtime,
+                "fetched": fact.fetched,
+                "notFound": fact.not_found,
+                "stillPath": fact.still_path.clone(),
+                "files": fact.files.clone(),
+            })
+        }),
+        "overrides": overrides.map(|overrides| {
+            json!({
+                "title": overrides.title,
+                "overview": overrides.overview,
+            })
+        }),
+    });
+    let season_fingerprint = record
+        .season_record(episode.season)
+        .and_then(|season| season.fingerprint.as_ref())
+        .map(|fingerprint| {
+            let slot = |kind| {
+                fingerprint.slot(kind).map(|slot| {
+                    json!({
+                        "state": slot.state,
+                        "inheritedFrom": slot.inherited_from,
+                        "sourceEpisode": slot.source_episode.clone(),
+                        "builtFrom": slot.built_from.clone(),
+                        "failures": slot.failures,
+                        "failedEpisodes": slot.failed_episodes.clone(),
+                        "unmatchedEpisodes": slot.unmatched_episodes.clone(),
+                    })
+                })
+            };
+            json!({
+                "compatible": fingerprint.is_compatible(),
+                "intro": slot(crate::harbinger::markers::MarkerKind::Intro),
+                "credits": slot(crate::harbinger::markers::MarkerKind::Credits),
+            })
+        })
+        .unwrap_or(Value::Null);
+    Some((metadata, season_fingerprint))
 }
 
 pub(crate) async fn diagnose_library(state: &AppState, library: usize) -> Value {

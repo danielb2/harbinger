@@ -40,7 +40,7 @@ pub(crate) async fn match_library(
     if pending.is_empty() {
         return 0;
     }
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::http::client_builder()
         .timeout(REQUEST_TIMEOUT)
         .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -151,7 +151,7 @@ pub(crate) async fn rematch_library(
     if pending.is_empty() {
         return 0;
     }
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::http::client_builder()
         .timeout(REQUEST_TIMEOUT)
         .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
         .build()

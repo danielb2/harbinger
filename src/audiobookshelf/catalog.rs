@@ -1098,6 +1098,18 @@ pub(crate) fn item_sidecar_dir(state: &AppState, source_index: usize, item: &Ite
     )
 }
 
+/// The item's cover file when one exists right now: the catalog's resolved
+/// cover path while that file is present, else the cover stored in the
+/// item's sidecar directory (extracted embedded art or a kept cover). One
+/// implementation so every surface that serves or advertises a cover
+/// resolves it identically (@rules.dry, @rules.audiobookshelf.cover_precedence).
+pub(crate) fn existing_cover(item: &Item, sidecar: &Path) -> Option<PathBuf> {
+    item.cover_path
+        .clone()
+        .filter(|path| path.is_file())
+        .or_else(|| scanner::stored_cover(sidecar))
+}
+
 pub(crate) fn write_cover_file(directory: &Path, bytes: &[u8], extension: &str) -> Option<PathBuf> {
     fs::create_dir_all(directory).ok()?;
     for existing in ["jpg", "jpeg", "png", "webp"] {

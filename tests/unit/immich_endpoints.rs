@@ -145,6 +145,12 @@ fn fixture() -> Fixture {
         mcp_enabled: true,
         mcp_allowed_hosts: Vec::new(),
         opds_enabled: true,
+        plex_enabled: true,
+        audiobookshelf_enabled: true,
+        immich_enabled: true,
+        web_port: 4826,
+        audiobookshelf_port: 13378,
+        immich_port: 2283,
         plex_account_preferences: BTreeMap::new(),
     };
     let (plex_notifications, _) = tokio::sync::broadcast::channel(64);
@@ -161,7 +167,6 @@ fn fixture() -> Fixture {
     };
     let state = AppState {
         config: Arc::new(Mutex::new(config)),
-        subtitle_checkpoints_dir: Arc::new(config_dir.join("translated_subtitles")),
         config_path: Arc::new(config_dir.join("config.toml")),
         db: Arc::new(Mutex::new(db)),
         server_name: Arc::new(RwLock::new("harbinger".to_owned())),
@@ -182,6 +187,9 @@ fn fixture() -> Fixture {
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: metrics::Metrics::new(),
         updates: crate::harbinger::update::UpdateManager::new(),
+        web_port: Arc::new(std::sync::atomic::AtomicU16::new(
+            crate::harbinger::WEB_UI_PORT,
+        )),
         plex_tls: PlexTls::load(config_dir.join("certs")).unwrap(),
     };
     Fixture {

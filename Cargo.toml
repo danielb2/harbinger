@@ -1,6 +1,6 @@
 [package]
 name = "harbinger"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 description = "A Rust Plex Media Server replacement"
 
@@ -13,11 +13,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 get_if_addrs = "0.5"
 isolang = { version = "2.4", features = ["lowercase_names"] }
+whatlang = "0.18"
 libc = "0.2"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "http1", "tokio"] }
-rcgen = { version = "0.13", features = ["aws_lc_rs"] }
-rustls = "0.23"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,12 +26,12 @@ form_urlencoded = "1.2"
 serde_urlencoded = "0.7"
 toml = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
-reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "multipart", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "multipart", "rustls-tls-webpki-roots-no-provider"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
 sysinfo = "0.40.4"
 tokio = { version = "1", features = ["full"] }
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 tokio-util = { version = "0.7", features = ["io"] }
 webpki-roots = "1"
 tower = { version = "0.5", features = ["util"] }
@@ -38,7 +39,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 vuio-media-info = "0.1.8"
 bytes = "1"
-broadcast-common = "11.0.0"
 matroska-demuxer = "0.8.1"
 mp4 = "0.14"
 transmux = { version = "=0.30.0", default-features = false, features = ["std"] }
@@ -50,12 +50,12 @@ rusty_aac = { version = "=2.0.1", default-features = false }
 rust_h265 = "=0.4.1"
 rusty_h264-common = "=0.16.1"
 rusty_h264-encoder = "=0.16.1"
+rusty-chromaprint = "=0.3.0"
 ammonia = "4.2.5"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 unpdf = { version = "0.51", default-features = false, features = ["fast-parse", "refine"] }
 quick-xml = "0.42"
 ebook-rs = { version = "=0.20.0", default-features = false, features = ["pdf"] }
-kindling-mobi = "=0.46.3"
 mobi = "0.8.0"
 imagesize = "0.15"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
@@ -68,6 +68,12 @@ rmcp = { version = "3.12.1", default-features = false, features = ["server", "ma
 http-body-util = "0.1"
 wiremock = "0.6.5"
 zip = { version = "9.1", default-features = false, features = ["deflate-flate2"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 [profile.dev]
 opt-level = 3

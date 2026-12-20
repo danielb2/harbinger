@@ -14,25 +14,22 @@ pub(crate) mod markers;
 pub(crate) mod metadata_records;
 pub(crate) mod metrics;
 mod subtitles;
+pub(crate) mod subtitle_language;
 pub(crate) mod subtitle_provider;
 pub(crate) mod update;
 
 pub(crate) use api::{
-    admin_password_valid, app_shell_script, app_shell_style, audiobook_item_cover,
-    audiobook_item_matches, book_cover_dialog_markup, clean_relative_path, description_html,
-    episode_artwork_url, fix_match_dialog_markup, global_topbar_markup, image_response,
-    is_hidden_path, item_artwork_url_with_version, library_page_bounds, media_card_action_script,
-    media_cover_url, media_progress_markup, settings_error, sidebar_nav_for, spa_navigation_script,
-    stream_for_id, web_auth_gate, web_title_sort_key, with_full_query,
+    admin_password_valid, audiobook_item_cover, audiobook_item_matches, clean_relative_path,
+    description_html, image_response, is_hidden_path, item_artwork_url_with_version,
+    settings_error, stream_for_id, web_auth_gate, web_title_sort_key, with_full_query,
 };
 #[cfg(test)]
 pub(crate) use api::{
-    contains_hidden_component, folder_card_json, folder_card_with_badge, item_artwork_url,
-    item_cover_full_url, item_cover_full_url_with_version, manual_search_author, media_card,
-    ordered_continue_paths, render_metadata_info_panel, render_season_description_panel,
-    render_toml_details, render_tv_show_metadata_details, schedule_tv_show_recovery,
-    show_page_rematch_attempts, show_page_rematch_in_flight, sidebar_nav_with_library_links,
-    sidebar_nav_with_settings, unwatched_episode_count, SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
+    contains_hidden_component, episode_artwork_url, folder_card_json, item_artwork_url,
+    item_cover_full_url, item_cover_full_url_with_version, manual_search_author,
+    media_card_json, ordered_continue_paths,
+    schedule_tv_show_recovery, show_page_rematch_attempts, show_page_rematch_in_flight,
+    unwatched_episode_count, SHOW_PAGE_REMATCH_MAX_ATTEMPTS,
 };
 
 pub(crate) use crate::plex::api::{
@@ -101,13 +98,13 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::{self, Write},
     net::SocketAddr,
     path::{Component, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -136,14 +133,13 @@ use tracing_subscriber::{
     Layer,
 };
 
-const POSTER_CARD_MIN_WIDTH: usize = 140;
 pub(crate) const WEB_LIBRARY_PAGE_SIZE: usize = 60;
 
 /// Per-shelf cap for /api/web/home. The client carousels the shelf in
 /// windows of 8 (continue watching) and 10 (recently added), so the server
 /// returns enough items to page through.
 pub(crate) const WEB_HOME_SHELF_LIMIT: usize = 40;
-const WEB_UI_PORT: u16 = 4826;
+pub(crate) const WEB_UI_PORT: u16 = 4826;
 const ABS_PORT: u16 = 13378;
 /// The Immich-compatible listener uses Immich's conventional port so an
 /// Immich phone client only needs the host address.
@@ -284,6 +280,25 @@ pub(crate) struct Config {
     /// a live gate on a shared listener rather than a startup-only bind.
     #[serde(default = "default_true")]
     pub(crate) opds_enabled: bool,
+    /// Whether the Plex API listener binds. `--no-api` turns it off for one
+    /// run; GDM discovery and plex.tv publication follow the listener.
+    #[serde(default = "default_true")]
+    pub(crate) plex_enabled: bool,
+    /// Whether the Audiobookshelf compatibility listener binds.
+    #[serde(default = "default_true")]
+    pub(crate) audiobookshelf_enabled: bool,
+    /// Whether the Immich compatibility listener binds.
+    #[serde(default = "default_true")]
+    pub(crate) immich_enabled: bool,
+    /// Port for the Harbinger web UI. `--port` overrides it for one run.
+    #[serde(default = "default_web_port")]
+    pub(crate) web_port: u16,
+    /// Port for the Audiobookshelf compatibility listener.
+    #[serde(default = "default_audiobookshelf_port")]
+    pub(crate) audiobookshelf_port: u16,
+    /// Port for the Immich compatibility listener.
+    #[serde(default = "default_immich_port")]
+    pub(crate) immich_port: u16,
     #[serde(default)]
     pub(crate) plex_account_preferences: BTreeMap<String, String>,
 }
@@ -446,6 +461,15 @@ fn default_metadata_storage() -> String {
 fn default_true() -> bool {
     true
 }
+fn default_web_port() -> u16 {
+    WEB_UI_PORT
+}
+fn default_audiobookshelf_port() -> u16 {
+    ABS_PORT
+}
+fn default_immich_port() -> u16 {
+    IMMICH_PORT
+}
 
 pub(crate) fn default_scan_interval_value() -> u32 {
     5
@@ -459,7 +483,6 @@ pub(crate) fn default_scan_interval_unit() -> String {
 pub(crate) struct AppState {
     pub(crate) config: Arc<Mutex<Config>>,
     pub(crate) config_path: Arc<PathBuf>,
-    pub(crate) subtitle_checkpoints_dir: Arc<PathBuf>,
     pub(crate) db: Arc<Mutex<Connection>>,
     pub(crate) server_name: Arc<RwLock<String>>,
     pub(crate) machine_identifier: Arc<str>,
@@ -479,6 +502,11 @@ pub(crate) struct AppState {
     pub(crate) plex_webhook_delivery_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) metrics: metrics::Metrics,
     pub(crate) updates: Arc<update::UpdateManager>,
+    /// The port the web UI listener bound, so surfaces that hand out web
+    /// URLs (the cross-surface redirect) name the real port. Shared because
+    /// the listener binds after `AppState` is cloned out, and an ephemeral
+    /// port (0) only resolves to its real value at bind time.
+    pub(crate) web_port: Arc<std::sync::atomic::AtomicU16>,
 
     pub(crate) plex_tls: PlexTls,
 }
@@ -913,9 +941,54 @@ const MAX_LOG_LINES: usize = 1000;
 /// a slow startup is still available after the live buffer has rolled over.
 const MAX_LOG_HISTORY_LINES: usize = 20_000;
 const MAX_LOG_LINE_BYTES: usize = 4096;
+/// The ring dies with the process, so lines before a crash or a restart would
+/// be lost. A log file beside the config keeps the retained history alive
+/// across restarts; startup seeds the ring from it, so a log query right
+/// after a crash still shows what killed the previous process. The cap bounds
+/// the file: past it the oldest lines are dropped, keeping the retained tail.
+const DEFAULT_LOG_FILE_CAP: u64 = 8 * 1024 * 1024;
 static LOG_BUFFER: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static LOG_HISTORY: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// Commands for the one writer thread that owns the log file. Log appends
+/// and the byte-cap rotation are blocking filesystem work, so they never run
+/// on a Tokio worker (@rules.harbinger.no_request_storms): the emitting
+/// thread only queues the payload.
+enum LogWriterCommand {
+    /// Open `path` for appending and report the result to the caller.
+    Init {
+        path: PathBuf,
+        reply: std::sync::mpsc::Sender<Option<std::io::Error>>,
+    },
+    Append(Vec<u8>),
+    /// Forget the file's lines: truncate it and reset the byte counter.
+    Clear,
+    /// Answer once every queued command has been processed; tests use it to
+    /// observe the file after pushing lines.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Sync(std::sync::mpsc::Sender<()>),
+}
+/// Bounded so a wedged disk cannot grow the queue without limit; a full
+/// queue drops the line (the in-memory ring still holds it).
+const LOG_WRITER_QUEUE_CAPACITY: usize = 4096;
+static LOG_WRITER: OnceLock<std::sync::mpsc::SyncSender<LogWriterCommand>> = OnceLock::new();
+/// Whether the writer thread currently holds a live log file.
+static LOG_FILE_AVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LOG_FILE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Bytes currently in the file, tracked in-process so rotation needs no stat.
+static LOG_FILE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Write failures since init; file persistence is disabled after the first.
+static LOG_FILE_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
+static LOG_FILE_CAP: AtomicU64 = AtomicU64::new(DEFAULT_LOG_FILE_CAP);
+/// Serializes tests that touch the process-wide log state — the in-memory
+/// ring, the broadcast, and the log-file slot — so one test's pushes, init,
+/// rotation, or clear cannot interleave with another's assertions. The log
+/// file keeps the retained history alive across restarts: startup seeds the
+/// ring from the file's tail, pushes append to it, rotation keeps the tail
+/// bounded, and a failed file never blocks logging.
+#[cfg(test)]
+pub(crate) static LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static HTTP_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static LOG_BROADCAST: OnceLock<tokio::sync::broadcast::Sender<LogEvent>> = OnceLock::new();
 
@@ -1021,24 +1094,292 @@ pub(crate) fn push_log_line(line: String) {
         .chars()
         .take(MAX_LOG_LINE_BYTES)
         .collect::<String>();
-    let mut logs = LOG_BUFFER
-        .get_or_init(|| Mutex::new(VecDeque::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if logs.len() == MAX_LOG_LINES {
-        logs.pop_front();
+    {
+        let mut logs = LOG_BUFFER
+            .get_or_init(|| Mutex::new(VecDeque::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if logs.len() == MAX_LOG_LINES {
+            logs.pop_front();
+        }
+        logs.push_back(line.clone());
     }
-    logs.push_back(line.clone());
-    let mut history = LOG_HISTORY
-        .get_or_init(|| Mutex::new(VecDeque::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if history.len() == MAX_LOG_HISTORY_LINES {
-        history.pop_front();
+    {
+        let mut history = LOG_HISTORY
+            .get_or_init(|| Mutex::new(VecDeque::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if history.len() == MAX_LOG_HISTORY_LINES {
+            history.pop_front();
+        }
+        history.push_back(line.clone());
     }
-    history.push_back(line.clone());
     let sequence = LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
-    let _ = log_broadcast().send(LogEvent::Entry(sequence, line));
+    let _ = log_broadcast().send(LogEvent::Entry(sequence, line.clone()));
+    // No ring lock is held here: a failed append warns through tracing, and
+    // the nested line re-enters this function.
+    append_log_file(&line);
+}
+
+/// The log file path for a config path: beside config.toml.
+pub(crate) fn log_file_path_for(config_path: &std::path::Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("harbinger.log")
+}
+
+/// Start persisting log lines at `path` and seed the retained history from
+/// the file's tail, so a restart — or a crash followed by one — still answers
+/// log queries with what the previous process recorded. A failure disables
+/// file persistence; logging itself must never wedge the server.
+/// The writer thread that owns the log file: opens it, appends queued
+/// lines, rotates past the byte cap, and truncates on clear — all blocking
+/// filesystem work confined to this one thread, never a Tokio worker.
+fn log_writer() -> &'static std::sync::mpsc::SyncSender<LogWriterCommand> {
+    LOG_WRITER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(LOG_WRITER_QUEUE_CAPACITY);
+        std::thread::Builder::new()
+            .name("harbinger-log-writer".to_owned())
+            .spawn(move || log_writer_thread(receiver))
+            .expect("spawn the log writer thread");
+        sender
+    })
+}
+
+fn log_writer_thread(receiver: std::sync::mpsc::Receiver<LogWriterCommand>) {
+    let mut file: Option<std::fs::File> = None;
+    let mut path: Option<PathBuf> = None;
+    while let Ok(command) = receiver.recv() {
+        match command {
+            LogWriterCommand::Init { path: next, reply } => {
+                file = None;
+                match std::fs::OpenOptions::new().append(true).create(true).open(&next) {
+                    Ok(handle) => {
+                        let bytes = std::fs::metadata(&next).map(|meta| meta.len()).unwrap_or(0);
+                        LOG_FILE_BYTES.store(bytes, Ordering::Relaxed);
+                        LOG_FILE_AVAILABLE.store(true, Ordering::Relaxed);
+                        file = Some(handle);
+                        path = Some(next.clone());
+                        if let Ok(mut slot) = LOG_FILE_PATH.lock() {
+                            *slot = Some(next);
+                        }
+                        let _ = reply.send(None);
+                    }
+                    Err(error) => {
+                        LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
+                        let _ = reply.send(Some(error));
+                    }
+                }
+            }
+            LogWriterCommand::Append(payload) => {
+                let Some(handle) = file.as_mut() else {
+                    continue;
+                };
+                match handle.write_all(&payload) {
+                    Ok(()) => {
+                        let total =
+                            LOG_FILE_BYTES.fetch_add(payload.len() as u64, Ordering::Relaxed)
+                                + payload.len() as u64;
+                        if total >= LOG_FILE_CAP.load(Ordering::Relaxed) {
+                            if !rotate_log_file(path.as_ref()) {
+                                // A rotation that cannot read or rewrite the
+                                // file would retry a full-file rewrite on
+                                // every later line (the cap stays crossed):
+                                // disable persistence like a write failure.
+                                file = None;
+                                LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
+                                LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!("log rotation failed; keeping logs in memory only");
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // One failure is enough: keep logging in memory,
+                        // report the file state through the log query.
+                        file = None;
+                        LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
+                        LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!("log file write failed; keeping logs in memory only");
+                    }
+                }
+            }
+            LogWriterCommand::Clear => {
+                if let Some(path) = path.as_ref() {
+                    match std::fs::File::create(path) {
+                        Ok(_) => LOG_FILE_BYTES.store(0, Ordering::Relaxed),
+                        Err(_) => {
+                            // A clear that cannot truncate is a failure the
+                            // operator must see: the old lines survive in the
+                            // file and would re-seed the ring on restart.
+                            LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            LogWriterCommand::Sync(reply) => {
+                let _ = reply.send(());
+            }
+        }
+    }
+}
+
+/// Wait until every queued log write has landed, so a test can read the file
+/// right after pushing lines.
+#[cfg(test)]
+pub(crate) fn log_file_sync_for_test() {
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+    if log_writer().send(LogWriterCommand::Sync(reply_sender)).is_ok() {
+        let _ = reply_receiver.recv();
+    }
+}
+
+pub(crate) fn init_log_file(path: PathBuf) {
+    let seeded = read_log_tail(&path, MAX_LOG_HISTORY_LINES);
+    if !seeded.is_empty() {
+        seed_log_history(seeded);
+    }
+    // The writer thread opens the file; wait for its result so availability
+    // is reported synchronously, exactly as the inline open used to be.
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+    if log_writer()
+        .send(LogWriterCommand::Init {
+            path: path.clone(),
+            reply: reply_sender,
+        })
+        .is_err()
+    {
+        LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            path = %path.display(),
+            "log writer unavailable; keeping logs in memory only"
+        );
+        return;
+    }
+    match reply_receiver.recv() {
+        Ok(None) => {}
+        Ok(Some(error)) => {
+            LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "log file unavailable; keeping logs in memory only"
+            );
+        }
+        Err(_) => {
+            LOG_FILE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                path = %path.display(),
+                "log writer died before reporting; keeping logs in memory only"
+            );
+        }
+    }
+}
+
+/// The last `limit` lines of a log file, oldest first. A missing or unreadable
+/// file is an empty tail.
+fn read_log_tail(path: &std::path::Path, limit: usize) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(limit);
+    lines[start..].iter().map(|line| (*line).to_owned()).collect()
+}
+
+/// Seed the retained history without broadcasting or re-appending: these
+/// lines already live in the file.
+fn seed_log_history(lines: Vec<String>) {
+    let history = LOG_HISTORY.get_or_init(|| Mutex::new(VecDeque::new()));
+    let Ok(mut history) = history.lock() else {
+        return;
+    };
+    for line in lines {
+        if history.len() == MAX_LOG_HISTORY_LINES {
+            history.pop_front();
+        }
+        history.push_back(line);
+    }
+}
+
+fn append_log_file(line: &str) {
+    if !LOG_FILE_AVAILABLE.load(Ordering::Relaxed) {
+        return;
+    }
+    // Non-blocking queue: the emitting worker never waits on the disk, and a
+    // full queue drops the line (the in-memory ring still holds it).
+    let _ = log_writer().try_send(LogWriterCommand::Append(format!("{line}\n").into_bytes()));
+}
+
+/// Bound the file by its byte tail: keep the last half of the cap, dropping
+/// the first partial line. Runs on the writer thread; the append handle keeps
+/// writing at the new end of file (O_APPEND). Returns whether the rotation
+/// completed — a failure means the byte cap stays crossed, so the caller
+/// disables persistence instead of retrying a full-file rewrite per line.
+fn rotate_log_file(path: Option<&PathBuf>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let keep = (LOG_FILE_CAP.load(Ordering::Relaxed) / 2) as usize;
+    let start = content.len().saturating_sub(keep);
+    // Never slice mid-character: a log line carrying non-ASCII text (titles,
+    // messages) can put the raw byte offset inside a multi-byte character,
+    // and slicing there panics — on the writer thread that would kill file
+    // persistence for the process.
+    let start = content.floor_char_boundary(start);
+    let tail = &content[start..];
+    // Drop the first partial line so the file stays line-aligned.
+    let tail = match tail.find('\n') {
+        Some(index) => &tail[index + 1..],
+        None => tail,
+    };
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+    {
+        Ok(mut file) => match file.write_all(tail.as_bytes()) {
+            Ok(()) => {
+                LOG_FILE_BYTES.store(tail.len() as u64, Ordering::Relaxed);
+                true
+            }
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// The persisted log state for the log query: whether the file is live, where
+/// it is, and how many writes failed.
+pub(crate) fn log_file_state() -> (bool, Option<String>, u64) {
+    let enabled = LOG_FILE_AVAILABLE.load(Ordering::Relaxed);
+    let path = LOG_FILE_PATH
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|path| path.display().to_string()));
+    (enabled, path, LOG_FILE_WRITE_ERRORS.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+pub(crate) fn set_log_file_cap_for_test(bytes: u64) {
+    LOG_FILE_CAP.store(bytes, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_log_file_for_test() {
+    LOG_FILE_AVAILABLE.store(false, Ordering::Relaxed);
+    LOG_FILE_BYTES.store(0, Ordering::Relaxed);
+    LOG_FILE_WRITE_ERRORS.store(0, Ordering::Relaxed);
+    LOG_FILE_CAP.store(DEFAULT_LOG_FILE_CAP, Ordering::Relaxed);
+    if let Ok(mut slot) = LOG_FILE_PATH.lock() {
+        *slot = None;
+    }
+    // Drain the queue so the next test starts with no pending writes; the
+    // writer thread drops its handle on the next Init.
+    log_file_sync_for_test();
 }
 
 pub(crate) fn clear_log_lines() {
@@ -1053,6 +1394,14 @@ pub(crate) fn clear_log_lines() {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
+    // The file is the durable copy: a clear forgets the lines everywhere, so
+    // a restart does not re-seed what the operator cleared. The writer thread
+    // truncates it — queued behind pending appends, so those land first and
+    // are forgotten with everything else. A line pushed in the instant between
+    // this function clearing the ring and the writer truncating can still
+    // survive in the file (it was logged while the operator cleared); the
+    // window is the microseconds between the ring push and the queue send.
+    let _ = log_writer().try_send(LogWriterCommand::Clear);
     let sequence = LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let _ = log_broadcast().send(LogEvent::Cleared(sequence));
 }
@@ -1074,6 +1423,20 @@ pub(crate) struct LogQueryFilter<'a> {
     pub(crate) limit: usize,
 }
 
+/// The retained lines are display-formatted, so a level name matches its
+/// bracketed token (`info` → `[INF]`). An unrecognized token falls back to a
+/// raw substring match, so an explicitly passed token still filters.
+fn log_level_token(level: &str) -> String {
+    match level.trim().to_lowercase().as_str() {
+        "error" | "err" => "[ERR]".to_owned(),
+        "warn" | "warning" | "wrn" => "[WRN]".to_owned(),
+        "info" => "[INF]".to_owned(),
+        "debug" | "dbg" => "[DBG]".to_owned(),
+        "trace" | "trc" => "[TRC]".to_owned(),
+        other => other.trim().to_owned(),
+    }
+}
+
 /// Newest first. Returns the matching lines and how many were scanned.
 pub(crate) fn query_log_lines(filter: LogQueryFilter<'_>) -> (Vec<String>, usize) {
     let limit = filter.limit.clamp(1, 200);
@@ -1084,11 +1447,7 @@ pub(crate) fn query_log_lines(filter: LogQueryFilter<'_>) -> (Vec<String>, usize
         return (Vec::new(), 0);
     };
     let needle = filter.contains.map(|contains| contains.to_lowercase());
-    let levels: Vec<String> = filter
-        .levels
-        .iter()
-        .map(|level| format!("level={}", level.trim().to_lowercase()))
-        .collect();
+    let levels: Vec<String> = filter.levels.iter().map(|level| log_level_token(level)).collect();
     let mut matched = Vec::new();
     let mut scanned = 0usize;
     for line in history.iter().rev() {
@@ -1312,15 +1671,26 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         };
         config_path_in_dir(&config_dir)?
     };
+    // Persist log lines beside the config from the first line onward, and
+    // seed the ring from the previous process's tail so a crash survives its
+    // own restart in the log query.
+    init_log_file(log_file_path_for(&config_path));
     let mut config = load_config(&config_path)?;
     if let Some(bind) = args.bind {
         config.bind = bind.to_string();
     }
-    // `--port` is Harbinger's own web UI port, not the Plex API port, and
-    // `--no-api` turns the compatibility listeners off entirely. Both are
-    // process-local overrides: they are never written back to config.toml.
-    let web_port = args.port.unwrap_or(WEB_UI_PORT);
+    // Which compatibility listeners bind, and where, is config: `bind`
+    // (host and port) for the Plex API, the `*_enabled` toggles and
+    // `*_port` fields for the rest. `--no-api` turns all three listeners
+    // off and `--port` overrides the web UI port, both for one run only;
+    // the flags win over the config and are never written back to it.
+    let web_port = args.port.unwrap_or(config.web_port);
+    let abs_port = config.audiobookshelf_port;
+    let immich_port = config.immich_port;
     let no_api = args.no_api;
+    let plex_disabled = no_api || !config.plex_enabled;
+    let abs_disabled = no_api || !config.audiobookshelf_enabled;
+    let immich_disabled = no_api || !config.immich_enabled;
     let (db, machine_identifier) = open_database(&config_path)?;
     apply_stored_settings(&db, &mut config);
     if let Some(level) = explicit_setting_from_db(&db, "log_level") {
@@ -1360,15 +1730,9 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         .join("certs");
     let plex_tls = PlexTls::load(cert_dir).map_err(std::io::Error::other)?;
     let (plex_notifications, _) = tokio::sync::broadcast::channel(64);
+    let web_port_cell = Arc::new(AtomicU16::new(web_port));
     let state = AppState {
         config: Arc::new(Mutex::new(config.clone())),
-        subtitle_checkpoints_dir: Arc::new(
-            config_path
-                .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join("data")
-                .join("subtitles"),
-        ),
         config_path: Arc::new(config_path),
         db: Arc::new(Mutex::new(db)),
         server_name: Arc::new(RwLock::new(server_name.clone())),
@@ -1389,6 +1753,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: metrics::Metrics::new(),
         updates: update::UpdateManager::new(),
+        web_port: web_port_cell.clone(),
 
         plex_tls,
     };
@@ -1433,7 +1798,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let server_tls = state.plex_tls.clone();
     let publication_state = state.clone();
     let startup_server_name = server_name.clone();
-    let publication_task = (!no_api).then(|| tokio::spawn(async move {
+    let publication_task = (!plex_disabled).then(|| tokio::spawn(async move {
         let saved_registration = publication_state
             .db
             .lock()
@@ -1443,7 +1808,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             if !was_claimed {
                 info!("retrying Plex server registration with the saved server token");
             }
-            let client = reqwest::Client::new();
+            let client = crate::http::client();
             if let Err(error) = publication_state
                 .plex_tls
                 .ensure_certificate(
@@ -1514,9 +1879,9 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let abs_app = crate::audiobookshelf::router(state.clone());
     let immich_app = crate::immich::router(state.clone());
     let bind_address = config.bind.parse::<SocketAddr>()?;
-    // `--no-api` serves only the Harbinger web UI: no Plex, Audiobookshelf,
-    // or Immich listener, so none of their ports are occupied.
-    let plex_listener = if no_api {
+    // A compatibility listener turned off by `--no-api` or its config
+    // toggle leaves none of its ports occupied.
+    let plex_listener = if plex_disabled {
         None
     } else {
         Some(tokio::net::TcpListener::bind(bind_address).await?)
@@ -1529,8 +1894,11 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let web_address = SocketAddr::new(bind_ip, web_port);
     let web_listener = tokio::net::TcpListener::bind(web_address).await?;
     let web_address = web_listener.local_addr()?;
-    let abs_address = SocketAddr::new(bind_ip, ABS_PORT);
-    let abs_listener = if no_api {
+    // An ephemeral web port only resolves to its real value here; hand it
+    // to the surfaces that name the web UI.
+    web_port_cell.store(web_address.port(), Ordering::Relaxed);
+    let abs_address = SocketAddr::new(bind_ip, abs_port);
+    let abs_listener = if abs_disabled {
         None
     } else {
         match tokio::net::TcpListener::bind(abs_address).await {
@@ -1541,8 +1909,8 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             }
         }
     };
-    let immich_address = SocketAddr::new(bind_ip, IMMICH_PORT);
-    let immich_listener = if no_api {
+    let immich_address = SocketAddr::new(bind_ip, immich_port);
+    let immich_listener = if immich_disabled {
         None
     } else {
         match tokio::net::TcpListener::bind(immich_address).await {
@@ -1575,21 +1943,34 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             "harbinger Plex API: http://{host}:{}/\n",
             address.port()
         ));
+    } else {
+        banner.push_str("Harbinger Plex API is disabled\n");
     }
     banner.push_str(&format!(
         "Harbinger web UI: http://{host}:{}/\n",
         web_address.port()
     ));
-    if no_api {
-        banner.push_str("(Plex, Audiobookshelf, and Immich APIs are disabled by --no-api)\n");
+    if abs_disabled {
+        banner.push_str("Harbinger Audiobookshelf API is disabled\n");
     } else {
+        // Name the port the listener actually bound, not the requested one.
+        let port = abs_listener
+            .as_ref()
+            .and_then(|listener| listener.local_addr().ok())
+            .map_or(abs_address.port(), |address| address.port());
         banner.push_str(&format!(
-            "Harbinger Audiobookshelf API: http://{host}:{}/\n",
-            abs_address.port()
+            "Harbinger Audiobookshelf API: http://{host}:{port}/\n"
         ));
+    }
+    if immich_disabled {
+        banner.push_str("Harbinger Immich API is disabled\n");
+    } else {
+        let port = immich_listener
+            .as_ref()
+            .and_then(|listener| listener.local_addr().ok())
+            .map_or(immich_address.port(), |address| address.port());
         banner.push_str(&format!(
-            "Harbinger Immich API: http://{host}:{}/\n",
-            immich_address.port()
+            "Harbinger Immich API: http://{host}:{port}/\n"
         ));
     }
     print!("\n");
@@ -3101,6 +3482,12 @@ fn load_config(path: &std::path::Path) -> Result<Config, Box<dyn std::error::Err
             mcp_enabled: default_true(),
             mcp_allowed_hosts: Vec::new(),
             opds_enabled: default_true(),
+            plex_enabled: default_true(),
+            audiobookshelf_enabled: default_true(),
+            immich_enabled: default_true(),
+            web_port: default_web_port(),
+            audiobookshelf_port: default_audiobookshelf_port(),
+            immich_port: default_immich_port(),
             plex_account_preferences: BTreeMap::new(),
         });
     }
@@ -4353,7 +4740,7 @@ fn translation_http_client() -> Result<reqwest::Client, String> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols.clear();
-    reqwest::Client::builder()
+    crate::http::client_builder()
         .use_preconfigured_tls(tls)
         .timeout(Duration::from_secs(45))
         .build()
@@ -5225,7 +5612,7 @@ pub(crate) async fn claim_and_publish_plex_server(
     account_token: &str,
 ) -> Result<(String, bool, Option<String>), String> {
     let configured_server_name = server_name(state);
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|error| format!("could not initialize Plex server claim: {error}"))?;
@@ -5830,11 +6217,11 @@ const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn metadata_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::http::client_builder()
         .connect_timeout(METADATA_CONNECT_TIMEOUT)
         .timeout(METADATA_REQUEST_TIMEOUT)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .unwrap_or_else(|_| crate::http::client())
 }
 
 #[axum::debug_handler]
@@ -7030,6 +7417,61 @@ fn write_config_metadata(state: &AppState, media_key: &str, metadata: &serde_jso
         .is_some_and(|contents| std::fs::write(path, contents).is_ok())
 }
 
+/// True when any translatable embedded text track still lacks a language —
+/// no container tag, no track name, and no stored detection.
+fn needs_subtitle_detection(info: &serde_json::Value) -> bool {
+    technical_tracks(info)
+        .iter()
+        .any(|track| is_translatable_embedded_track(track) && plex_track_language(track).0 == "und")
+}
+
+/// Embed content-based language detections into the technical info's text
+/// tracks that carry no language. Detections only fill gaps: a track with a
+/// container language tag, a track name, or an existing detection is left
+/// alone (`@rules.harbinger.embedded_metadata_first`). Extraction failures and
+/// low-confidence results leave the track Unknown rather than guessing.
+async fn embed_subtitle_languages(
+    media: &Media,
+    mut info: serde_json::Value,
+) -> serde_json::Value {
+    if !supports_embedded_subtitle_extraction(media) {
+        return info;
+    }
+    // Snapshot the tracks that need a detection so the info can be mutated
+    // while each track is extracted and detected.
+    let pending: Vec<(usize, serde_json::Value)> = technical_tracks(&info)
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| {
+            is_translatable_embedded_track(track) && plex_track_language(track).0 == "und"
+        })
+        .map(|(index, track)| (index, track.clone()))
+        .collect();
+    for (index, track) in pending {
+        let Ok(srt) = extract_embedded_subtitle_text(media, &track).await else {
+            continue;
+        };
+        let Some(detected) = subtitle_language::detect_from_subtitle_text(&srt) else {
+            continue;
+        };
+        if let Some(track_obj) = info
+            .pointer_mut("/media/track")
+            .and_then(|tracks| tracks.get_mut(index))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            track_obj.insert(
+                "DetectedLanguage".to_owned(),
+                serde_json::json!({
+                    "code": detected.code,
+                    "confidence": detected.confidence,
+                    "method": detected.method,
+                }),
+            );
+        }
+    }
+    info
+}
+
 async fn persist_media_technical_info(
     state: &AppState,
     section: usize,
@@ -7037,12 +7479,14 @@ async fn persist_media_technical_info(
     kind: &str,
     media: &Media,
 ) -> Result<bool, String> {
-    if cached_media_info(state, media).await.is_some() {
-        return Ok(false);
-    }
-    let technical = inspect_media(&media.path)
-        .await
-        .ok_or_else(|| format!("Could not inspect {}", media.path.display()))?;
+    let technical = match cached_media_info(state, media).await {
+        Some(info) if !needs_subtitle_detection(&info) => return Ok(false),
+        Some(info) => info,
+        None => inspect_media(&media.path)
+            .await
+            .ok_or_else(|| format!("Could not inspect {}", media.path.display()))?,
+    };
+    let technical = embed_subtitle_languages(media, technical).await;
     if kind == "tv" {
         // TV episodes carry only file-scoped facts: the probe result lands in
         // the episode record, never in an echo of the show metadata.
@@ -8546,6 +8990,16 @@ fn apply_plex_technical_metadata(
             "forced": false
         }));
     }
+    // Bilingual subtitle first among subtitle streams: Plex clients list
+    // streams in array order. The same shared key orders the web track list.
+    plex_streams.sort_by_key(|stream| {
+        if !plex_stream_is_subtitle(stream) {
+            return (0u8, (false, String::new()));
+        }
+        let bilingual = stream["bilingual"] == serde_json::Value::Bool(true);
+        let label = stream["displayTitle"].as_str().unwrap_or_default();
+        (1, subtitle_order_key(bilingual, label))
+    });
     let saved_subtitle_stream_id = selection.and_then(|selection| selection.subtitle_stream_id);
     let selected_subtitle_stream_id = match saved_subtitle_stream_id {
         Some(0) => None,
@@ -8750,6 +9204,49 @@ static SEASON_404_ATTEMPTS: OnceLock<Mutex<HashMap<(i64, u32), u32>>> = OnceLock
 
 fn season_404_attempts() -> &'static Mutex<HashMap<(i64, u32), u32>> {
     SEASON_404_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// How often a season whose stored episode list does not cover the episode
+/// files on disk (an airing show whose new episode arrived after the season
+/// was first fetched) is re-requested before automatic scans stop trying for
+/// the life of the process. A restart or a manual scan starts the budget
+/// over, like `SEASON_404_MAX_ATTEMPTS`.
+const SEASON_COVERAGE_MAX_ATTEMPTS: u32 = 5;
+
+static SEASON_COVERAGE_ATTEMPTS: OnceLock<Mutex<HashMap<(i64, u32, u32), u32>>> =
+    OnceLock::new();
+
+fn season_coverage_attempts() -> &'static Mutex<HashMap<(i64, u32, u32), u32>> {
+    SEASON_COVERAGE_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// On-disk episodes of one season that have no canonical fact yet (an airing
+/// show's newly arrived file). Absolute-numbered files keep the per-episode
+/// path because their filename coordinates do not match TMDB's.
+fn tv_season_uncovered_episodes(
+    record: &crate::harbinger::metadata_records::ShowRecord,
+    folder: &PathBuf,
+    episodes: &[&Media],
+    season: u32,
+) -> Vec<u32> {
+    let mut uncovered = Vec::new();
+    for media in episodes {
+        let Some(info) = tv_episode_info(folder, &media.path) else {
+            continue;
+        };
+        if info.season != season || !tv_episode_has_explicit_season(folder, &media.path) {
+            continue;
+        }
+        let covered = record
+            .episode(info.season, info.episode)
+            .is_some_and(|fact| fact.fetched || fact.not_found);
+        if !covered {
+            uncovered.push(info.episode);
+        }
+    }
+    uncovered.sort_unstable();
+    uncovered.dedup();
+    uncovered
 }
 
 /// Fetch one season's own info (description, air date, episode count, poster
@@ -9352,11 +9849,46 @@ async fn ensure_tv_season_metadata(
         let season_complete = record
             .season_record(season)
             .is_some_and(|season| season.fetched && season.episodes_complete);
-        if (replace_existing || !season_complete)
+        // An airing show's new episode file outgrows the stored episode list
+        // fetched earlier: refresh the season (bounded) so the new episode
+        // gets its canonical facts instead of staying without a description.
+        let uncovered = tv_season_uncovered_episodes(record, folder, &episodes, season);
+        if manual {
+            if let Ok(mut attempts) = season_coverage_attempts().lock() {
+                for episode in &uncovered {
+                    attempts.remove(&(show_id, season, *episode));
+                }
+            }
+        }
+        let coverage_needs_refresh = uncovered.iter().any(|episode| {
+            season_coverage_attempts()
+                .lock()
+                .ok()
+                .map_or(true, |attempts| {
+                    attempts
+                        .get(&(show_id, season, *episode))
+                        .copied()
+                        .unwrap_or(0)
+                        < SEASON_COVERAGE_MAX_ATTEMPTS
+                })
+        });
+        if (replace_existing || !season_complete || coverage_needs_refresh)
             && fetch_tv_season_details(client, token, show_id, season, record, folder, &episodes, manual)
                 .await?
         {
             dirty = true;
+            if !uncovered.is_empty() {
+                let remaining = tv_season_uncovered_episodes(record, folder, &episodes, season);
+                if let Ok(mut attempts) = season_coverage_attempts().lock() {
+                    for episode in &uncovered {
+                        if remaining.contains(episode) {
+                            *attempts.entry((show_id, season, *episode)).or_insert(0) += 1;
+                        } else {
+                            attempts.remove(&(show_id, season, *episode));
+                        }
+                    }
+                }
+            }
         }
         if sidecar_mode {
             let season_directory = tv_season_directory(show_directory, season, episode_path);
@@ -9407,7 +9939,6 @@ async fn ensure_tv_season_metadata(
 
 #[derive(Deserialize, Default, Clone)]
 pub(crate) struct WebPath {
-    pub(crate) search: Option<String>,
     pub(crate) id: Option<String>,
     pub(crate) path: Option<String>,
     pub(crate) library: Option<usize>,
@@ -9646,35 +10177,26 @@ pub(crate) async fn external_subtitle_files(video: &std::path::Path) -> Vec<Path
     tracks
 }
 
-async fn embedded_subtitle_source(
-    state: &AppState,
+const EMBEDDED_SUBTITLE_UNSUPPORTED: &str =
+    "Embedded subtitle extraction supports Matroska text tracks and MP4 mov_text tracks";
+const EMBEDDED_SUBTITLE_IMAGE_BASED: &str =
+    "This embedded subtitle is image based and cannot be translated as text";
+
+/// Extract an embedded subtitle track's text as SRT. Shared by subtitle
+/// serving (bilingual translation) and scan-time language detection.
+async fn extract_embedded_subtitle_text(
     media: &Media,
-    stream_id: u64,
-) -> Result<(String, String), String> {
+    track: &serde_json::Value,
+) -> Result<String, String> {
     if !supports_embedded_subtitle_extraction(media) {
-        return Err(
-            "Embedded subtitle extraction supports Matroska text tracks and MP4 mov_text tracks"
-                .to_owned(),
-        );
+        return Err(EMBEDDED_SUBTITLE_UNSUPPORTED.to_owned());
     }
-    let info = ensure_media_info(state, media)
-        .await
-        .ok_or_else(|| "Embedded subtitle metadata is unavailable".to_owned())?;
-    let track = technical_tracks(&info)
-        .into_iter()
-        .find(|track| {
-            technical_text(track, "@type") == Some("Text")
-                && technical_track_id(track).saturating_add(1) == stream_id
-        })
-        .ok_or_else(|| "The selected subtitle stream was not found".to_owned())?;
     let codec = technical_text(track, "Format")
         .or_else(|| technical_text(track, "CodecID"))
         .unwrap_or_default()
         .to_ascii_lowercase();
     if !is_translatable_text_codec(&codec) {
-        return Err(
-            "This embedded subtitle is image based and cannot be translated as text".to_owned(),
-        );
+        return Err(EMBEDDED_SUBTITLE_IMAGE_BASED.to_owned());
     }
     let stream_order =
         technical_text(track, "StreamOrder").and_then(|value| value.parse::<u64>().ok());
@@ -9690,7 +10212,7 @@ async fn embedded_subtitle_source(
         .to_owned();
     let path = media.path.clone();
     let mp4_text = is_mov_text_codec(&track_codec);
-    let srt = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         if mp4_text {
             extract_mp4_mov_text_subtitle(&path, container_track_id)
         } else {
@@ -9705,7 +10227,28 @@ async fn embedded_subtitle_source(
         }
     })
     .await
-    .map_err(|_| "Embedded subtitle extraction failed".to_owned())??;
+    .map_err(|_| "Embedded subtitle extraction failed".to_owned())?
+}
+
+async fn embedded_subtitle_source(
+    state: &AppState,
+    media: &Media,
+    stream_id: u64,
+) -> Result<(String, String), String> {
+    if !supports_embedded_subtitle_extraction(media) {
+        return Err(EMBEDDED_SUBTITLE_UNSUPPORTED.to_owned());
+    }
+    let info = ensure_media_info(state, media)
+        .await
+        .ok_or_else(|| "Embedded subtitle metadata is unavailable".to_owned())?;
+    let track = technical_tracks(&info)
+        .into_iter()
+        .find(|track| {
+            technical_text(track, "@type") == Some("Text")
+                && technical_track_id(track).saturating_add(1) == stream_id
+        })
+        .ok_or_else(|| "The selected subtitle stream was not found".to_owned())?;
+    let srt = extract_embedded_subtitle_text(media, track).await?;
     let language = plex_track_language(track).0.to_owned();
     Ok((srt, language))
 }
@@ -10483,6 +11026,12 @@ pub(crate) async fn web_audio_tracks(state: &AppState, media: &Media) -> Vec<Aud
         .collect()
 }
 
+/// Shared subtitle display order: bilingual entries first, then alphabetical
+/// by label. Used by both the web track list and the Plex stream list.
+pub(crate) fn subtitle_order_key(is_bilingual: bool, label: &str) -> (bool, String) {
+    (!is_bilingual, label.to_ascii_lowercase())
+}
+
 pub(crate) async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<SubtitleTrack> {
     let started = Instant::now();
     let mut tracks = Vec::new();
@@ -10652,7 +11201,12 @@ pub(crate) async fn subtitle_tracks(state: &AppState, media: &Media) -> Vec<Subt
             }
         }
     }
-    tracks.sort_by_key(|track| track.label.to_ascii_lowercase());
+    tracks.sort_by_key(|track| {
+        subtitle_order_key(
+            track.bilingual || track.pending_bilingual || track.generating,
+            &track.label,
+        )
+    });
     let elapsed_ms = started.elapsed().as_millis();
     if elapsed_ms > 250 {
         info!(
@@ -10796,329 +11350,6 @@ pub(crate) fn library_artwork_work_active(state: &AppState, library_index: usize
         .any_scan(|scan| scan.key == metadata || scan.key == images || scan.key == covers)
 }
 
-fn media_cover_card(
-    state: Option<&AppState>,
-    media_id: Option<&str>,
-    href: &str,
-    title: &str,
-    subtitle: Option<&str>,
-    details: Option<&str>,
-    progress: f64,
-    unwatched: Option<usize>,
-    media_path: &std::path::Path,
-    library: usize,
-    tv_card: bool,
-    allow_metadata_actions: bool,
-    watch_scope: &str,
-    show_remove_from_continue: bool,
-    allow_cover_upload: bool,
-    episode_card: bool,
-) -> String {
-    let background_work = state
-        .map(|state| library_artwork_work_active(state, library))
-        .unwrap_or(false);
-    media_card_with_options(
-        media_id,
-        href,
-        title,
-        subtitle,
-        details,
-        progress,
-        unwatched,
-        media_path,
-        library,
-        background_work,
-        tv_card,
-        allow_metadata_actions,
-        watch_scope,
-        show_remove_from_continue,
-        None,
-        None,
-        allow_cover_upload,
-        None,
-        "",
-        episode_card,
-    )
-}
-
-pub(crate) fn media_cover_card_with_related(
-    state: Option<&AppState>,
-    media_id: Option<&str>,
-    href: &str,
-    title: &str,
-    subtitle: Option<&str>,
-    details: Option<&str>,
-    progress: f64,
-    unwatched: Option<usize>,
-    media_path: &std::path::Path,
-    library: usize,
-    tv_card: bool,
-    allow_metadata_actions: bool,
-    watch_scope: &str,
-    show_remove_from_continue: bool,
-    allow_cover_upload: bool,
-    related: &str,
-    episode_card: bool,
-) -> String {
-    let background_work = state
-        .map(|state| library_artwork_work_active(state, library))
-        .unwrap_or(false);
-    media_card_with_options(
-        media_id,
-        href,
-        title,
-        subtitle,
-        details,
-        progress,
-        unwatched,
-        media_path,
-        library,
-        background_work,
-        tv_card,
-        allow_metadata_actions,
-        watch_scope,
-        show_remove_from_continue,
-        None,
-        None,
-        allow_cover_upload,
-        None,
-        related,
-        episode_card,
-    )
-}
-
-/// The single "file information" button icon (a rounded square with an i),
-/// shared by every info button so all surfaces show the same glyph.
-pub(crate) fn info_button_icon(size: usize) -> String {
-    format!(
-        r#"<svg viewBox="0 0 24 24" width="{size}" height="{size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 8h.01"/><path d="M12 12v4"/></svg>"#
-    )
-}
-
-pub(crate) fn media_card_with_options(
-    media_id: Option<&str>,
-    href: &str,
-    title: &str,
-    subtitle: Option<&str>,
-    details: Option<&str>,
-    progress: f64,
-    unwatched: Option<usize>,
-    media_path: &std::path::Path,
-    library: usize,
-    background_work: bool,
-    tv_card: bool,
-    allow_metadata_actions: bool,
-    watch_scope: &str,
-    show_remove_from_continue: bool,
-    cover_url: Option<&str>,
-    watch_key: Option<&str>,
-    allow_cover_upload: bool,
-    item_id: Option<&str>,
-    related: &str,
-    episode_card: bool,
-) -> String {
-    let subtitle = subtitle
-        .map(|value| format!("<span class=\"media-card-subtitle\">{}</span>", html(value)))
-        .unwrap_or_default();
-    let details = details
-        .map(|value| {
-            format!(
-                "<span class=\"media-card-details\" title=\"{}\">{}</span>",
-                html(value),
-                html(value)
-            )
-        })
-        .unwrap_or_default();
-    let cover = if let Some(url) = cover_url {
-        format!(
-            r#"<img src="{}" alt="Cover for {}" loading="lazy">"#,
-            html(url),
-            html(title)
-        )
-    } else if let Some(id) = media_id {
-        format!(
-            r#"<img src="{}" alt="Cover for {}" loading="lazy">"#,
-            html(&if episode_card {
-                episode_artwork_url(id)
-            } else {
-                media_cover_url(id)
-            }),
-            html(title)
-        )
-    } else {
-        // While the library's artwork work is running a missing cover is
-        // "fetching", not "unavailable" — the user watches the pull happen
-        // (@rules.harbinger.cover_display_state_machine).
-        let (aria, text) = if background_work {
-            (
-                format!("No cover for {title}, fetching metadata"),
-                "No cover, fetching metadata",
-            )
-        } else {
-            (
-                format!("Cover unavailable for {title}"),
-                "No cover available",
-            )
-        };
-        format!(
-            r#"<div class="media-cover-placeholder" role="img" aria-label="{aria}">{text}</div>"#
-        )
-    };
-    let path = html(&media_path.to_string_lossy());
-    // Card ids use the 7-char media id (@rules.harbinger.media_id_format), not
-    // the internal `<library>-<sequence>` id or a filesystem path.
-    let card_key = media_id
-        .filter(|value| !value.is_empty())
-        .or_else(|| item_id.filter(|value| !value.is_empty()))
-        .map(|value| crate::media_store::short_id(value))
-        .unwrap_or_else(|| crate::media_store::short_id(&format!("{library}-{}", media_path.to_string_lossy())));
-    let folder_index = href
-        .split('&')
-        .find_map(|part| part.strip_prefix("folder="))
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or_default();
-    let watch_key = watch_key.map(html).unwrap_or_else(|| {
-        if watch_scope == "show" {
-            media_path
-                .components()
-                .next()
-                .map(|component| html(&component.as_os_str().to_string_lossy()))
-                .unwrap_or_else(|| path.clone())
-        } else {
-            path.clone()
-        }
-    });
-    let book_card = matches!(watch_scope, "audiobook" | "book" | "ebook");
-    let ebook_card = watch_scope == "ebook";
-    let card_class = if episode_card {
-        "media-card media-card-tv media-card-episode"
-    } else if tv_card {
-        "media-card media-card-tv"
-    } else if ebook_card {
-        "media-card media-card-book media-card-ebook"
-    } else if book_card {
-        "media-card media-card-book"
-    } else {
-        "media-card"
-    };
-    let unwatched_badge = unwatched
-        .map(|count| {
-            let (label, aria) = if count == 0 {
-                (
-                    "✓".to_owned(),
-                    if book_card {
-                        "Read".to_owned()
-                    } else {
-                        "No unwatched episodes".to_owned()
-                    },
-                )
-            } else {
-                (
-                    count.to_string(),
-                    format!(
-                        "{count} unwatched episode{}",
-                        if count == 1 { "" } else { "s" }
-                    ),
-                )
-            };
-            format!(
-                r#"<span class="media-card-unwatched" aria-label="{}" style="position:absolute;right:0;top:0;z-index:2;min-width:1.5rem;padding:.2rem .4rem;border-radius:0 0 0 .35rem;color:#fff;background:rgba(17,24,39,.8);font-size:.85rem;font-weight:700;line-height:1;text-align:center">{}</span>"#,
-                html(&aria),
-                html(&label)
-            )
-        })
-        .unwrap_or_default();
-    let card_style = "align-self:start;background:rgba(31,41,55,.3);padding:.7rem";
-    let card_info_style = " style=\"box-sizing:border-box;height:4rem;padding-top:0;gap:0;grid-template-rows:1rem 1rem 1rem 1rem\"";
-    let title_style = " style=\"height:auto;margin:0;white-space:nowrap;text-overflow:ellipsis\"";
-    let remove_label = match watch_scope {
-        "audiobook" => "Remove from Continue Listening",
-        "book" | "ebook" => "Remove from Continue Reading",
-        _ => "Remove from Continue Watching",
-    };
-    let remove_action = format!(
-        r#"<button type="button" data-watch-action="remove_from_continue" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{remove_label}</button>"#
-    );
-    let fix_match_action = if allow_metadata_actions {
-        let action_path = if tv_card || watch_scope == "show" {
-            media_path
-                .components()
-                .next()
-                .map(|component| PathBuf::from(component.as_os_str()))
-                .unwrap_or_default()
-        } else {
-            media_path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| media_path.to_path_buf())
-        };
-        let action_path = html(&action_path.to_string_lossy());
-        format!(
-            "<button type=\"button\" data-refresh-metadata data-library=\"{library}\" data-path=\"{action_path}\">Refresh metadata</button><button type=\"button\" data-fix-match data-library=\"{library}\" data-path=\"{action_path}\">Fix Match</button>"
-        )
-    } else {
-        String::new()
-    };
-    let (watched_label, unwatched_label) = if book_card {
-        ("Mark as read", "Mark as unread")
-    } else {
-        ("Mark as watched", "Mark as unwatched")
-    };
-    let set_cover_action = if watch_scope == "audiobook" {
-        r#"<button type="button" data-set-cover>Set cover image</button><button type="button" data-book-match>Match audiobook</button>"#
-    } else if matches!(watch_scope, "book" | "ebook") {
-        r#"<button type="button" data-set-cover>Set cover image</button><button type="button" data-ebook-match>Match book</button>"#
-    } else if allow_cover_upload {
-        r#"<button type="button" data-set-cover>Set cover image</button>"#
-    } else {
-        ""
-    };
-    let info_item = item_id
-        .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
-        .unwrap_or_default();
-    let info_icon = info_button_icon(14);
-    let info_action = format!(
-        r#"<button type="button" data-media-info data-path="{path}" data-library="{library}" data-folder="{folder_index}"{info_item} id="media-card-info-{card_key}" aria-label="File information" title="File information">{info_icon}</button>"#
-    );
-    let menu = format!(
-        r#"<details class="media-card-menu" id="media-card-menu-{card_key}"><summary aria-label="More options" title="More options">⋮</summary><div class="media-card-menu-items">{info_action}<button type="button" data-watch-action="watched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{watched_label}</button><button type="button" data-watch-action="unwatched" data-path="{path}" data-library="{library}" data-watch-scope="{watch_scope}" data-watch-key="{watch_key}">{unwatched_label}</button>{set_cover_action}{remove_action}{fix_match_action}</div></details>"#
-    );
-    let item_id_attr = item_id
-        .map(|item_id| format!(r#" data-item-id="{}""#, html(item_id)))
-        .unwrap_or_default();
-    let cover_refreshing = if background_work { "1" } else { "0" };
-    let card = format!(
-        r#"<div class="{}" style="{}" data-media-id="{}"{} data-cover-refreshing="{cover_refreshing}" data-media-path="{}" data-library="{}" data-folder="{}" data-watch-scope="{}" data-watch-key="{}" id="media-card-{card_key}"><div class="media-card-artwork"><a class="media-card-cover" data-spa-link href="{}" id="media-card-cover-{card_key}">{}{}</a>{}</div><a class="media-card-info" data-spa-link href="{}"{}><span class="media-card-title" title="{}"{} id="media-card-title-{card_key}">{}</span>{}{}{}</a>{related}</div>"#,
-        card_class,
-        card_style,
-        html(media_id.map(crate::media_store::short_id).as_deref().unwrap_or_default()),
-        item_id_attr,
-        path,
-        library,
-        folder_index,
-        watch_scope,
-        watch_key,
-        html(href),
-        cover,
-        unwatched_badge,
-        menu,
-        html(href),
-        card_info_style,
-        html(title),
-        title_style,
-        html(title),
-        subtitle,
-        details,
-        media_progress_markup(progress),
-    );
-    if show_remove_from_continue {
-        card
-    } else {
-        card.replace(&remove_action, "")
-    }
-}
-
 /// Subtitle URLs address the media item by the same 7-char id as every other
 /// web item URL (@rules.harbinger.media_artwork_ids). External and embedded
 /// tracks are selected by stream id; bilingual tracks by the flag.
@@ -11151,12 +11382,24 @@ pub(crate) fn url_encode(value: &str) -> String {
 }
 
 pub(crate) fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            // XML 1.0 forbids C0 controls other than tab/LF/CR and the two
+            // noncharacters; a strict reader rejects the whole feed over one.
+            '\t' | '\n' | '\r'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}' => escaped.push(character),
+            _ => {}
+        }
+    }
+    escaped
 }
 
 async fn log_not_found(State(state): State<AppState>, req: Request<Body>) -> Response {
@@ -11366,7 +11609,7 @@ async fn deliver_plex_webhook(
         );
         return;
     };
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::http::client_builder()
         .timeout(Duration::from_secs(5))
         .build()
     else {
@@ -11726,7 +11969,25 @@ struct SeasonFingerprintKey {
     season: u32,
 }
 
-type SeasonFingerprintCache = HashMap<SeasonFingerprintKey, HashMap<String, (String, String)>>;
+#[derive(Hash, Eq, PartialEq)]
+struct SeasonFingerprintRecordKey {
+    library: usize,
+    root: PathBuf,
+    show_directory: PathBuf,
+    season: u32,
+}
+
+#[derive(Default)]
+struct SeasonFingerprintCache {
+    records: HashMap<SeasonFingerprintRecordKey, Option<String>>,
+    legacy: HashMap<SeasonFingerprintKey, HashMap<String, (String, String)>>,
+}
+
+impl SeasonFingerprintCache {
+    fn new() -> Self {
+        Self::default()
+    }
+}
 
 fn season_fingerprints(
     state: &AppState,
@@ -11774,17 +12035,43 @@ fn stable_marker_fingerprints(
         return None;
     }
     let info = tv_episode_info(&root.to_path_buf(), &media.path)?;
+    let show_directory = metadata_records::show_directory_for_media(root, &media.path)
+        .unwrap_or_else(|| root.to_path_buf());
+    let record_key = SeasonFingerprintRecordKey {
+        library: library_key,
+        root: root.to_path_buf(),
+        show_directory: show_directory.clone(),
+        season: info.season,
+    };
+    let record_id = if let Some(cached) = cache.records.get(&record_key) {
+        cached.clone()
+    } else {
+        let id = metadata_records::read_season_fingerprint(
+            state,
+            library_key,
+            root,
+            &show_directory,
+            info.season,
+        )
+        .filter(markers::SeasonFingerprint::is_compatible)
+        .map(|record| markers::season_fingerprint_id(&record));
+        cache.records.insert(record_key, id.clone());
+        id
+    };
+    if let Some(group_id) = record_id {
+        return Some((media_fingerprint(root, media), group_id));
+    }
     let key = SeasonFingerprintKey {
         library: library_key,
         root: root.to_path_buf(),
         show_title: tv_show_title(&root.to_path_buf(), &media.path),
         season: info.season,
     };
-    let fingerprints = if let Some(cached) = cache.get(&key) {
+    let fingerprints = if let Some(cached) = cache.legacy.get(&key) {
         cached
     } else {
         let computed = season_fingerprints(state, library, root, &key.show_title, key.season);
-        cache.entry(key).or_insert(computed)
+        cache.legacy.entry(key).or_insert(computed)
     };
     fingerprints.get(&media.id).cloned()
 }
@@ -12484,6 +12771,14 @@ fn media_tmdb_id(state: &AppState, media: &Media) -> Option<i64> {
         .folders
         .iter()
         .find(|folder| media.path.starts_with(folder))?;
+    if library.kind == "tv" {
+        // TV's TMDB identity lives in the show record; the old per-group
+        // metadata sidecar is no longer written for shows.
+        let show_directory = metadata_records::show_directory_for_media(root, &media.path)?;
+        return metadata_records::read_show_record(state, section, root, &show_directory)
+            .and_then(|record| record.tmdb_id)
+            .filter(|id| *id > 0);
+    }
     let media_key = database_media_key(section, &media.id);
     let group_path = metadata_group_path(root, &media.path, &library.kind);
     read_metadata_sidecar(state, &media_key, &group_path)?
@@ -12709,9 +13004,9 @@ async fn detect_introdb_markers_for_episode(
     episode: u32,
     kinds: &[markers::MarkerKind],
     force: bool,
-) -> Result<usize, String> {
+) -> Result<(usize, bool), String> {
     let Some(representative) = files.first() else {
-        return Ok(0);
+        return Ok((0, false));
     };
     let fingerprints = files
         .iter()
@@ -12733,14 +13028,14 @@ async fn detect_introdb_markers_for_episode(
         })
         .collect::<Vec<_>>();
     if needed.is_empty() {
-        return Ok(0);
+        return Ok((0, false));
     }
     let Some(tmdb_id) = media_tmdb_id(state, representative) else {
         debug!(tag = "mark",
             path = %representative.path.display(),
             "TheIntroDB fallback skipped because the episode has no TMDB show match"
         );
-        return Ok(0);
+        return Ok((0, false));
     };
     let duration = media_duration_from_cache(state, representative).await;
     let started = Instant::now();
@@ -12766,7 +13061,7 @@ async fn detect_introdb_markers_for_episode(
                 elapsed_ms = started.elapsed().as_millis(),
                 "TheIntroDB single-episode marker lookup finished"
             );
-            Ok(updated)
+            Ok((updated, true))
         }
         Err(introdb::LookupError::Missing) => {
             store_missing_introdb_lookup(state, files, &fingerprints, &group_fingerprint, &needed)?;
@@ -12776,7 +13071,7 @@ async fn detect_introdb_markers_for_episode(
                 elapsed_ms = started.elapsed().as_millis(),
                 "TheIntroDB has no timestamps for this episode"
             );
-            Ok(0)
+            Ok((0, true))
         }
         Err(error) => Err(error.to_string()),
     }
@@ -12889,7 +13184,7 @@ pub(crate) async fn detect_markers_for_media(
     media: Media,
     kind: markers::MarkerKind,
     force: bool,
-    threshold: f32,
+    threshold: f64,
 ) -> Result<usize, String> {
     let library_kind = media_library(&state, &media)
         .map(|(_, library)| library.kind)
@@ -12906,24 +13201,733 @@ pub(crate) async fn detect_markers_for_episode(
     media: Media,
     kind: markers::MarkerKind,
     force: bool,
-    threshold: f32,
+    threshold: f64,
 ) -> Result<usize, String> {
-    detect_markers_for_episode_kinds(state, media, &[kind], force, threshold).await
+    detect_markers_for_episode_with_budget(state, media, kind, force, threshold, None).await
 }
 
-/// `kinds` is a single type for the audio path. A single-episode season
-/// resolves every requested type from one TheIntroDB lookup, so the automatic
-/// scan passes both.
+async fn detect_markers_for_episode_with_budget(
+    state: AppState,
+    media: Media,
+    kind: markers::MarkerKind,
+    force: bool,
+    threshold: f64,
+    introdb_budget: Option<&mut usize>,
+) -> Result<usize, String> {
+    detect_markers_for_episode_kinds(state, media, &[kind], force, threshold, introdb_budget).await
+}
+
+struct SeasonDetection<'a> {
+    state: &'a AppState,
+    section: usize,
+    root: PathBuf,
+    show_directory: PathBuf,
+    show_title: String,
+    season: u32,
+    episode_groups: BTreeMap<u32, Vec<Media>>,
+    record: Option<markers::SeasonFingerprint>,
+    windows: HashMap<u32, Option<markers::WindowFingerprint>>,
+    kinds: &'a [markers::MarkerKind],
+    force: bool,
+    max_distance: f64,
+    kind: markers::MarkerKind,
+    introdb_budget: Option<&'a mut usize>,
+}
+
+impl SeasonDetection<'_> {
+    fn episode_label(&self, episode: u32) -> String {
+        format!("S{:02}E{:02}", self.season, episode)
+    }
+
+    fn ensure_record(&mut self) {
+        if self.record.is_none() {
+            self.record = Some(markers::SeasonFingerprint::new());
+        }
+    }
+
+    fn save_record(&mut self) -> Result<Option<String>, String> {
+        let Some(record) = self.record.as_mut() else {
+            return Ok(None);
+        };
+        if !record.has_slots() {
+            return Ok(None);
+        }
+        let config = markers::fingerprint_config();
+        record.version = markers::SEASON_FINGERPRINT_VERSION;
+        record.config_id = config.id();
+        record.sample_rate = config.sample_rate();
+        record.item_ms = f64::from(config.item_duration_in_seconds()) * 1000.0;
+        record.updated_at = crate::clock::now_seconds();
+        let id = markers::season_fingerprint_id(record);
+        let title = self.show_title.clone();
+        metadata_records::write_season_fingerprint(
+            self.state,
+            self.section,
+            &self.root,
+            &self.show_directory,
+            &title,
+            self.season,
+            record,
+        )
+        .map_err(|error| format!("could not write season fingerprint: {error}"))?;
+        Ok(Some(id))
+    }
+
+    async fn window_for(&mut self, episode: u32) -> Option<markers::WindowFingerprint> {
+        if let Some(cached) = self.windows.get(&episode) {
+            return cached.clone();
+        }
+        let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
+        let mut window = None;
+        for file in files {
+            let duration = media_duration_from_cache(self.state, &file).await;
+            if self.kind == markers::MarkerKind::Credits && duration.is_none() {
+                warn!(
+                    tag = "mark",
+                    path = %file.path.display(),
+                    "skipping credits fingerprint: duration is unknown"
+                );
+                continue;
+            }
+            match markers::fingerprint_audio_window(&file.path, self.kind, duration).await {
+                Ok(result) => {
+                    window = Some(result);
+                    break;
+                }
+                Err(error) => warn!(
+                    tag = "mark",
+                    path = %file.path.display(),
+                    %error,
+                    "skipping episode in marker detection"
+                ),
+            }
+        }
+        self.windows.insert(episode, window.clone());
+        window
+    }
+
+    fn templates(&self, kind: markers::MarkerKind) -> Vec<(u32, markers::FingerprintSlot)> {
+        metadata_records::season_fingerprints(self.state, self.section, &self.root, &self.show_directory)
+            .into_iter()
+            .filter(|(season, _)| *season != self.season)
+            .filter_map(|(season, record)| {
+                let slot = record.slot(kind)?;
+                (slot.state == markers::SlotState::Built && slot.frames.is_some())
+                    .then(|| (season, slot.clone()))
+            })
+            .collect()
+    }
+
+    fn best_template_match(
+        &self,
+        templates: &[(u32, markers::FingerprintSlot)],
+        window: &markers::WindowFingerprint,
+    ) -> Option<(u32, markers::FingerprintSlot)> {
+        let mut best: Option<(u32, markers::FingerprintSlot, f64)> = None;
+        for (season, slot) in templates {
+            let Some(matched) =
+                markers::match_slot_against_window(slot, window, markers::TEMPLATE_DISTANCE)
+            else {
+                continue;
+            };
+            let better = match &best {
+                None => true,
+                Some((best_season, _, best_score)) => {
+                    if matched.score != *best_score {
+                        matched.score < *best_score
+                    } else {
+                        let earlier = *season < self.season && *best_season >= self.season;
+                        let both_earlier = *season < self.season && *best_season < self.season;
+                        let both_later = *season > self.season && *best_season > self.season;
+                        earlier
+                            || (both_earlier
+                                && season.abs_diff(self.season)
+                                    < best_season.abs_diff(self.season))
+                            || (both_later
+                                && season.abs_diff(self.season)
+                                    < best_season.abs_diff(self.season))
+                    }
+                }
+            };
+            if better {
+                best = Some((*season, slot.clone(), matched.score));
+            }
+        }
+        best.map(|(season, slot, _)| (season, slot))
+    }
+
+    fn marker_fingerprint_current(
+        &self,
+        file: &Media,
+        kind: markers::MarkerKind,
+        group_id: &str,
+    ) -> bool {
+        let expected_media = media_fingerprint(&self.root, file);
+        let locations = marker_record_locations(self.state, file);
+        let from_record = locations.as_ref().and_then(|locations| {
+            std::iter::once(locations.primary.clone())
+                .chain(locations.fallback.clone())
+                .find_map(|path| markers::marker_fingerprint_from_record(&path, kind))
+        });
+        let from_database = self
+            .state
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| markers::marker_fingerprints(&db, &file.id, kind).ok().flatten());
+        [from_record, from_database]
+            .into_iter()
+            .flatten()
+            .any(|(media, group)| media == expected_media && group == group_id)
+    }
+
+    async fn introdb_fallback_for_episode(
+        &mut self,
+        files: &[Media],
+        episode: u32,
+        kinds: &[markers::MarkerKind],
+    ) -> Result<(usize, bool), String> {
+        detect_introdb_markers_for_episode(
+            self.state,
+            &self.root,
+            files,
+            self.season,
+            episode,
+            kinds,
+            self.force,
+        )
+        .await
+    }
+
+    /// Attempt to inherit this season's slice from another season's built
+    /// slice. Pure verdict pass: persists inheritance, pending counters, or
+    /// refutation and never calls TheIntroDB. `detect_kind` runs the
+    /// per-episode fallback afterwards whenever the slot is still not built,
+    /// so a failed lookup is retried on the next scan without special-casing
+    /// failed episodes here.
+    async fn attempt_template_pass(&mut self, kind: markers::MarkerKind) -> Result<(), String> {
+        let templates = self.templates(kind);
+        if templates.is_empty() {
+            self.try_build(kind).await?;
+            return Ok(());
+        }
+        let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
+        for episode in episode_numbers {
+            let label = self.episode_label(episode);
+            let (failures, failed_episodes) = match self.record.as_ref().and_then(|r| r.slot(kind)) {
+                Some(slot) => match slot.state {
+                    markers::SlotState::Built | markers::SlotState::Refuted => return Ok(()),
+                    markers::SlotState::Pending => (slot.failures, slot.failed_episodes.clone()),
+                },
+                None => (0, Vec::new()),
+            };
+            if failed_episodes.contains(&label) && !self.force {
+                continue;
+            }
+            let Some(window) = self.window_for(episode).await else {
+                continue;
+            };
+            if let Some((source_season, template_slot)) = self.best_template_match(&templates, &window) {
+                self.ensure_record();
+                let inherited = markers::FingerprintSlot::inherited(&template_slot, source_season);
+                if let Some(record) = self.record.as_mut() {
+                    record.set_slot(kind, Some(inherited));
+                }
+                self.save_record()?;
+                info!(tag = "mark",
+                    marker_type = kind.as_str(),
+                    show = %self.show_title,
+                    season = self.season,
+                    episode = %label,
+                    source_season,
+                    "season fingerprint inherited from another season"
+                );
+                return Ok(());
+            }
+            let mut failed = failed_episodes;
+            if !failed.contains(&label) {
+                failed.push(label.clone());
+            }
+            let failures = failures + 1;
+            self.ensure_record();
+            if failures >= markers::TEMPLATE_MAX_FAILURES {
+                if let Some(record) = self.record.as_mut() {
+                    record.set_slot(kind, Some(markers::FingerprintSlot::refuted(failures, failed)));
+                }
+                self.save_record()?;
+                info!(tag = "mark",
+                    marker_type = kind.as_str(),
+                    show = %self.show_title,
+                    season = self.season,
+                    failures,
+                    "season fingerprint template refuted"
+                );
+                self.try_build(kind).await?;
+                return Ok(());
+            }
+            if let Some(record) = self.record.as_mut() {
+                record.set_slot(kind, Some(markers::FingerprintSlot::pending(failures, failed)));
+            }
+            self.save_record()?;
+            info!(tag = "mark",
+                marker_type = kind.as_str(),
+                show = %self.show_title,
+                season = self.season,
+                episode = %label,
+                failures,
+                "season fingerprint template did not match; keeping pending state"
+            );
+        }
+        Ok(())
+    }
+
+    /// Build this season's slice from two or more episodes on disk, if
+    /// possible. Returns whether a built slot now exists.
+    async fn try_build(&mut self, kind: markers::MarkerKind) -> Result<bool, String> {
+        if self.episode_groups.len() < 2 {
+            return Ok(false);
+        }
+        let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
+        let mut episodes = Vec::new();
+        for episode in &episode_numbers {
+            let Some(window) = self.window_for(*episode).await else {
+                continue;
+            };
+            episodes.push(markers::EpisodeAudioWindow {
+                episode_label: self.episode_label(*episode),
+                window,
+            });
+        }
+        if episodes.len() >= 2 {
+            if let Some((frames, source_episode, score)) =
+                markers::build_slot_frames(&episodes, kind, self.max_distance)
+            {
+                let ms = markers::frames_duration_ms(frames.len());
+                let built_from = episodes
+                    .iter()
+                    .map(|episode| episode.episode_label.clone())
+                    .collect::<Vec<_>>();
+                self.ensure_record();
+                if let Some(record) = self.record.as_mut() {
+                    record.set_slot(
+                        kind,
+                        Some(markers::FingerprintSlot::built(
+                            frames,
+                            ms,
+                            source_episode,
+                            score,
+                            built_from,
+                        )),
+                    );
+                }
+                self.save_record()?;
+                info!(tag = "mark",
+                    marker_type = kind.as_str(),
+                    show = %self.show_title,
+                    season = self.season,
+                    score,
+                    episodes = episodes.len(),
+                    "season fingerprint built"
+                );
+                return Ok(true);
+            }
+        }
+        // Fail closed. Remember the attempted episodes on a refuted slot so a
+        // later scan does not rebuild on every pass; a new episode retries.
+        // Only episodes that produced a window are recorded: one whose decode
+        // failed stays eligible for the next scan's retry.
+        let attempted = episodes
+            .iter()
+            .map(|episode| episode.episode_label.clone())
+            .collect::<Vec<_>>();
+        if !attempted.is_empty() {
+            info!(tag = "mark",
+                marker_type = kind.as_str(),
+                show = %self.show_title,
+                season = self.season,
+                episodes = attempted.len(),
+                "season fingerprint build failed; the slot is refuted so later scans skip the rebuild"
+            );
+            // A first failed build must record the refutation even when the
+            // season record does not exist yet: create it, so the detection
+            // gate skips rebuilds instead of re-decoding every window on
+            // every scan.
+            self.ensure_record();
+            if let Some(record) = self.record.as_mut() {
+                match record.slot(kind).cloned() {
+                    Some(mut slot) if slot.state == markers::SlotState::Refuted => {
+                        for label in &attempted {
+                            if !slot.failed_episodes.contains(label) {
+                                slot.failed_episodes.push(label.clone());
+                            }
+                        }
+                        record.set_slot(kind, Some(slot));
+                    }
+                    Some(slot) if slot.state == markers::SlotState::Pending => {
+                        record.set_slot(
+                            kind,
+                            Some(markers::FingerprintSlot::refuted(
+                                slot.failures.saturating_add(1),
+                                attempted,
+                            )),
+                        );
+                    }
+                    // A Built slot never reaches the fail path; leave it alone.
+                    Some(_) => {}
+                    None => {
+                        record.set_slot(
+                            kind,
+                            Some(markers::FingerprintSlot::refuted(1, attempted)),
+                        );
+                    }
+                }
+            }
+        }
+        self.save_record()?;
+        Ok(false)
+    }
+
+    fn fallback_lookup_needed(&self, files: &[Media], kind: markers::MarkerKind) -> bool {
+        let Some(representative) = files.first() else {
+            return false;
+        };
+        let fingerprints = files
+            .iter()
+            .map(|file| media_fingerprint(&self.root, file))
+            .collect::<Vec<_>>();
+        let group = group_fingerprint(&self.root, std::slice::from_ref(representative));
+        introdb_lookup_needed(
+            self.state,
+            files,
+            &fingerprints,
+            &group,
+            kind,
+            self.force,
+        )
+    }
+
+    /// Key a recorded fingerprint miss to the episode's exact file set and
+    /// the threshold it was matched with: changing either must retry the
+    /// window instead of trusting the old miss.
+    fn unmatched_key(&self, files: &[Media]) -> String {
+        format!(
+            "{}:{:x}",
+            group_fingerprint(&self.root, files),
+            self.max_distance.to_bits()
+        )
+    }
+
+    /// Mark every episode whose audio window matches the season fingerprint,
+    /// returning the episodes that produced a window but did not match (the
+    /// candidates for TheIntroDB fallback).
+    async fn mark_episodes(
+        &mut self,
+        kind: markers::MarkerKind,
+        slot: &markers::FingerprintSlot,
+        group_id: &str,
+    ) -> Result<(usize, Vec<u32>, Vec<u32>), String> {
+        let mut updated = 0usize;
+        let mut missed = Vec::new();
+        let mut matched = Vec::new();
+        let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
+        let mut records = MarkerRecordBatch::default();
+        for episode in episode_numbers {
+            let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
+            let needs_work = self.force
+                || files
+                    .iter()
+                    .any(|file| !self.marker_fingerprint_current(file, kind, group_id));
+            if !needs_work {
+                continue;
+            }
+            // A miss recorded against this exact episode file set and
+            // threshold is settled: do not decode the same window again on
+            // every scan.
+            if !self.force
+                && slot.unmatched_episodes.get(&self.episode_label(episode))
+                    == Some(&self.unmatched_key(&files))
+            {
+                continue;
+            }
+            let Some(window) = self.window_for(episode).await else {
+                continue;
+            };
+            let range = markers::match_slot_against_window(slot, &window, self.max_distance)
+                .map(|matched| markers::DetectedRange {
+                    start_ms: matched.start_ms,
+                    end_ms: matched.end_ms,
+                });
+            if range.is_none() {
+                missed.push(episode);
+            } else {
+                matched.push(episode);
+            }
+            let duration_ms = window.duration_ms;
+            let mut exports = Vec::new();
+            {
+                let db = self
+                    .state
+                    .db
+                    .lock()
+                    .map_err(|_| "marker database is unavailable".to_owned())?;
+                for file in &files {
+                    if range.is_none()
+                        && !self.force
+                        && markers::marker_fingerprints(&db, &file.id, kind)
+                            .ok()
+                            .flatten()
+                            .is_none()
+                    {
+                        // No theme match and the episode has no detected markers
+                        // to clear: keep any user/TheIntroDB marker rather than
+                        // treating a missed fingerprint as a deletion.
+                        continue;
+                    }
+                    let file_fingerprint = media_fingerprint(&self.root, file);
+                    match markers::replace_detected_markers(
+                        &db,
+                        &file.id,
+                        kind,
+                        range.as_ref(),
+                        &file_fingerprint,
+                        group_id,
+                        duration_ms,
+                    ) {
+                        Ok(()) => {
+                            updated += 1;
+                            let database_markers =
+                                markers::database_markers_for_sidecar(&db, &file.id).map_err(
+                                    |error| format!("could not read markers from database: {error}"),
+                                )?;
+                            exports.push((file.clone(), database_markers, file_fingerprint));
+                        }
+                        Err(error) => warn!(tag = "mark",
+                            path = %file.path.display(),
+                            %error,
+                            "could not persist detected marker"
+                        ),
+                    }
+                }
+            }
+            for (file, database_markers, file_fingerprint) in &exports {
+                records.stage(
+                    self.state,
+                    file,
+                    database_markers,
+                    Some((kind, file_fingerprint, group_id)),
+                )?;
+            }
+        }
+        records.flush()?;
+        Ok((updated, missed, matched))
+    }
+
+    async fn detect_kind(&mut self, kind: markers::MarkerKind) -> Result<usize, String> {
+        let mut updated = 0usize;
+        let slot_state = self
+            .record
+            .as_ref()
+            .and_then(|record| record.slot(kind))
+            .map(|slot| slot.state);
+        match slot_state {
+            Some(markers::SlotState::Built) => {}
+            Some(markers::SlotState::Pending) | None => {
+                self.attempt_template_pass(kind).await?;
+            }
+            Some(markers::SlotState::Refuted) => {
+                let has_new_episode = self.force
+                    || self
+                        .record
+                        .as_ref()
+                        .and_then(|record| record.slot(kind))
+                        .is_some_and(|slot| {
+                            self.episode_groups.keys().any(|episode| {
+                                !slot.failed_episodes.contains(&self.episode_label(*episode))
+                            })
+                        });
+                if has_new_episode {
+                    self.try_build(kind).await?;
+                }
+            }
+        }
+        let slot_state = self
+            .record
+            .as_ref()
+            .and_then(|record| record.slot(kind))
+            .map(|slot| slot.state);
+        if slot_state != Some(markers::SlotState::Built) {
+            // Any season without a built fingerprint (pending, refuted, or
+            // absent) resolves its episodes from TheIntroDB: a refuted season
+            // whose episodes share no detectable theme still deserves the
+            // published timestamps instead of no markers at all.
+            let fallback_kinds: Vec<markers::MarkerKind> = self
+                .kinds
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    self.record
+                        .as_ref()
+                        .and_then(|record| record.slot(*candidate))
+                        .map(|slot| slot.state)
+                        != Some(markers::SlotState::Built)
+                })
+                .collect();
+            if fallback_kinds.contains(&kind) {
+                let episode_numbers: Vec<u32> = self.episode_groups.keys().copied().collect();
+                for episode in episode_numbers {
+                    if self.introdb_budget.as_deref() == Some(&0) {
+                        debug!(tag = "mark",
+                            marker_type = kind.as_str(),
+                            "TheIntroDB lookup budget for this pass is exhausted; remaining episodes resume on the next scan"
+                        );
+                        break;
+                    }
+                    let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
+                    match self
+                        .introdb_fallback_for_episode(&files, episode, &fallback_kinds)
+                        .await
+                    {
+                        Ok((count, lookup_attempted)) => {
+                            updated += count;
+                            if lookup_attempted {
+                                if let Some(remaining) = self.introdb_budget.as_deref_mut() {
+                                    *remaining = remaining.saturating_sub(1);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            // The lookup request was attempted before failing;
+                            // count it against the pass budget.
+                            if let Some(remaining) = self.introdb_budget.as_deref_mut() {
+                                *remaining = remaining.saturating_sub(1);
+                            }
+                            warn!(tag = "mark",
+                                marker_type = kind.as_str(),
+                                episode = %self.episode_label(episode),
+                                %error,
+                                "TheIntroDB fallback failed; a later scan retries it"
+                            );
+                            // A transport or rate-limit failure would repeat
+                            // for the remaining episodes, so stop this season
+                            // instead of hammering.
+                            break;
+                        }
+                    }
+                }
+            }
+            return Ok(updated);
+        }
+        let Some(record) = self.record.as_ref() else {
+            return Ok(updated);
+        };
+        let Some(slot) = record.slot(kind) else {
+            return Ok(updated);
+        };
+        let slot = slot.clone();
+        let group_id = markers::season_fingerprint_id(record);
+        let (marked, missed, matched) = self.mark_episodes(kind, &slot, &group_id).await?;
+        updated += marked;
+
+        // Episodes whose audio did not match the season fingerprint fall back
+        // to TheIntroDB: the fingerprint is authoritative for what it matches,
+        // not a veto over an episode with a different theme (for example a
+        // special opening). An episode this fingerprint already missed is
+        // revisited only while its fallback lookup is still outstanding, so
+        // steady-state scans neither re-decode nor re-query.
+        let mut candidates = missed;
+        for episode in self.episode_groups.keys() {
+            if candidates.contains(episode) {
+                continue;
+            }
+            let label = self.episode_label(*episode);
+            let files = self.episode_groups.get(episode).cloned().unwrap_or_default();
+            let unmatched_current = slot.unmatched_episodes.get(&label)
+                == Some(&self.unmatched_key(&files));
+            if unmatched_current && self.fallback_lookup_needed(&files, kind) {
+                candidates.push(*episode);
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut newly_unmatched = Vec::new();
+        for episode in candidates {
+            let files = self.episode_groups.get(&episode).cloned().unwrap_or_default();
+            let episode_key = self.unmatched_key(&files);
+            if self.introdb_budget.as_deref() == Some(&0) {
+                debug!(tag = "mark",
+                    marker_type = kind.as_str(),
+                    "TheIntroDB lookup budget for this pass is exhausted; remaining episodes resume on the next scan"
+                );
+                newly_unmatched.push((self.episode_label(episode), episode_key));
+                break;
+            }
+            match self.introdb_fallback_for_episode(&files, episode, &[kind]).await {
+                Ok((count, lookup_attempted)) => {
+                    updated += count;
+                    if lookup_attempted {
+                        if let Some(remaining) = self.introdb_budget.as_deref_mut() {
+                            *remaining = remaining.saturating_sub(1);
+                        }
+                    }
+                    newly_unmatched.push((self.episode_label(episode), episode_key));
+                }
+                Err(error) => {
+                    if let Some(remaining) = self.introdb_budget.as_deref_mut() {
+                        *remaining = remaining.saturating_sub(1);
+                    }
+                    warn!(tag = "mark",
+                        marker_type = kind.as_str(),
+                        episode = %self.episode_label(episode),
+                        %error,
+                        "TheIntroDB fallback failed for an episode that missed the season fingerprint; a later scan retries it"
+                    );
+                    // Still record the miss so later scans skip the expensive
+                    // window decode and only retry the lookup.
+                    newly_unmatched.push((self.episode_label(episode), episode_key));
+                    break;
+                }
+            }
+        }
+        let matched_labels: Vec<String> = matched
+            .into_iter()
+            .map(|episode| self.episode_label(episode))
+            .collect();
+        if !newly_unmatched.is_empty() || !matched_labels.is_empty() {
+            let mut dirty = false;
+            if let Some(record) = self.record.as_mut() {
+                if let Some(mut updated_slot) = record.slot(kind).cloned() {
+                    for label in matched_labels {
+                        if updated_slot.unmatched_episodes.remove(&label).is_some() {
+                            dirty = true;
+                        }
+                    }
+                    for (label, fingerprint) in newly_unmatched {
+                        if updated_slot.unmatched_episodes.get(&label) != Some(&fingerprint) {
+                            updated_slot.unmatched_episodes.insert(label, fingerprint);
+                            dirty = true;
+                        }
+                    }
+                    record.set_slot(kind, Some(updated_slot));
+                }
+            }
+            if dirty {
+                self.save_record()?;
+            }
+        }
+        Ok(updated)
+    }
+}
+
 async fn detect_markers_for_episode_kinds(
     state: AppState,
     media: Media,
     kinds: &[markers::MarkerKind],
     force: bool,
-    threshold: f32,
+    threshold: f64,
+    introdb_budget: Option<&mut usize>,
 ) -> Result<usize, String> {
-    let kind = kinds.first().copied().unwrap_or(markers::MarkerKind::Intro);
     let detection_started = Instant::now();
-    let (_, library) = media_library(&state, &media)
+    let (section, library) = media_library(&state, &media)
         .ok_or_else(|| "media item is not in a configured library".to_owned())?;
     if library.kind != "tv" {
         return Err("marker detection is only available for TV episodes".to_owned());
@@ -12937,6 +13941,8 @@ async fn detect_markers_for_episode_kinds(
     let episode_info = tv_episode_info(&root, &media.path)
         .ok_or_else(|| "media item is not a recognizable TV episode".to_owned())?;
     let show_title = tv_show_title(&root, &media.path);
+    let show_directory = metadata_records::show_directory_for_media(&root, &media.path)
+        .unwrap_or_else(|| root.clone());
     let episode_groups = season_episode_candidates_by_number(
         &state,
         &library,
@@ -12944,185 +13950,49 @@ async fn detect_markers_for_episode_kinds(
         &show_title,
         episode_info.season,
     );
-    if episode_groups.len() < 2 {
-        let Some(files) = episode_groups.values().next() else {
-            return Ok(0);
-        };
-        return detect_introdb_markers_for_episode(
-            &state,
-            &root,
-            files,
-            episode_info.season,
-            episode_info.episode,
-            kinds,
-            force,
-        )
-        .await;
+    if episode_groups.is_empty() {
+        return Ok(0);
     }
-    let episodes = episode_groups
-        .values()
-        .filter_map(|files| files.first().cloned())
-        .collect::<Vec<_>>();
-    let all_episode_files = episode_groups.values().flatten().collect::<Vec<_>>();
-
-    let group_fingerprint = group_fingerprint(&root, &episodes);
+    let record = metadata_records::read_season_fingerprint(
+        &state,
+        section,
+        &root,
+        &show_directory,
+        episode_info.season,
+    )
+    .filter(markers::SeasonFingerprint::is_compatible);
+    let mut detection = SeasonDetection {
+        state: &state,
+        section,
+        root,
+        show_directory,
+        show_title: show_title.clone(),
+        season: episode_info.season,
+        episode_groups,
+        record,
+        windows: HashMap::new(),
+        kinds,
+        force,
+        max_distance: threshold,
+        kind: kinds.first().copied().unwrap_or(markers::MarkerKind::Intro),
+        introdb_budget,
+    };
     info!(tag = "mark",
-        marker_type = kind.as_str(),
+        marker_type = ?kinds,
         show = %show_title,
         season = episode_info.season,
+        episodes = detection.episode_groups.len(),
         force,
         threshold,
-        episodes = episodes.len(),
-        all_files = all_episode_files.len(),
         "marker detection started"
     );
-    if !force {
-        let Ok(db) = state.db.lock() else {
-            return Err("marker database is unavailable".to_owned());
-        };
-        let mut files_checked = 0usize;
-        let mut record_fingerprints = 0usize;
-        let mut database_fingerprints = 0usize;
-        let fresh = all_episode_files.iter().all(|episode| {
-            files_checked += 1;
-            let expected_media = media_fingerprint(&root, episode);
-            let locations = marker_record_locations(&state, episode);
-            let from_record = locations.as_ref().and_then(|locations| {
-                std::iter::once(locations.primary.clone())
-                    .chain(locations.fallback.clone())
-                    .find_map(|path| markers::marker_fingerprint_from_record(&path, kind))
-            });
-            let from_database = markers::marker_fingerprints(&db, &episode.id, kind)
-                .ok()
-                .flatten();
-            if from_record.is_some() {
-                record_fingerprints += 1;
-            }
-            if from_database.is_some() {
-                database_fingerprints += 1;
-            }
-            [from_record, from_database]
-                .into_iter()
-                .flatten()
-                .any(|(media, group)| media == expected_media && group == group_fingerprint)
-        });
-        if fresh {
-            info!(tag = "mark",
-                marker_type = kind.as_str(),
-                show = %show_title,
-                season = episode_info.season,
-                files_checked,
-                record_fingerprints,
-                database_fingerprints,
-                "marker detection skipped because every episode has a current fingerprint"
-            );
-            return Ok(0);
-        }
-        info!(tag = "mark",
-            marker_type = kind.as_str(),
-            show = %show_title,
-            season = episode_info.season,
-            files_checked,
-            record_fingerprints,
-            database_fingerprints,
-            "marker detection fingerprint check found stale or missing markers"
-        );
-    }
-
-    let mut decoded = Vec::new();
-    for episode in &episodes {
-        let Some(episode_number) = tv_episode_info(&root, &episode.path).map(|info| info.episode)
-        else {
-            warn!(tag = "mark", path = %episode.path.display(), "skipping episode without a number in marker detection");
-            continue;
-        };
-        let duration = media_duration_from_cache(&state, episode).await;
-        if kind == markers::MarkerKind::Credits && duration.is_none() {
-            warn!(path = %episode.path.display(), "skipping credits detection: duration is unknown");
-            continue;
-        }
-        match markers::decode_audio_window(&episode.path, kind, duration).await {
-            Ok(audio) => decoded.push((
-                episode.clone(),
-                episode_number,
-                duration.unwrap_or(i64::MAX),
-                audio,
-            )),
-            Err(error) => warn!(tag = "mark",
-                path = %episode.path.display(),
-                %error,
-                "skipping episode in marker detection"
-            ),
-        }
-    }
-    info!(
-        tag = "mark",
-        marker_type = kind.as_str(),
-        episodes = episodes.len(),
-        decoded = decoded.len(),
-        "marker detection audio decoding finished"
-    );
-    if decoded.len() < 2 {
-        return Err("fewer than two episodes had decodable audio".to_owned());
-    }
-
-    let episode_audio = decoded
-        .iter()
-        .map(|(_, _, _, audio)| audio.clone())
-        .collect::<Vec<_>>();
-    let ranges =
-        markers::run_low_priority(move || markers::detect_shared_ranges(&episode_audio, threshold))
-            .await?;
     let mut updated = 0usize;
-    let mut records = MarkerRecordBatch::default();
-    let mut exports = Vec::<(Media, Vec<markers::PortableMarker>, String)>::new();
-    let Ok(db) = state.db.lock() else {
-        return Err("marker database is unavailable".to_owned());
-    };
-    for (index, (episode, episode_number, duration, _)) in decoded.iter().enumerate() {
-        let files = episode_groups
-            .get(episode_number)
-            .map(Vec::as_slice)
-            .unwrap_or(std::slice::from_ref(episode));
-        for file in files {
-            let file_fingerprint = media_fingerprint(&root, file);
-            match markers::replace_detected_markers(
-                &db,
-                &file.id,
-                kind,
-                ranges[index].as_ref(),
-                &file_fingerprint,
-                &group_fingerprint,
-                *duration,
-            ) {
-                Ok(()) => {
-                    updated += 1;
-                    let database_markers = markers::database_markers_for_sidecar(&db, &file.id)
-                        .map_err(|error| {
-                            format!("could not read markers from database: {error}")
-                        })?;
-                    exports.push(((*file).clone(), database_markers, file_fingerprint));
-                }
-                Err(error) => warn!(tag = "mark",
-                    path = %file.path.display(),
-                    %error,
-                    "could not persist detected marker"
-                ),
-            }
-        }
+    for &kind in kinds {
+        detection.kind = kind;
+        detection.windows.clear();
+        updated += detection.detect_kind(kind).await?;
     }
-    drop(db);
-    for (file, database_markers, file_fingerprint) in &exports {
-        records.stage(
-            &state,
-            file,
-            database_markers,
-            Some((kind, file_fingerprint, &group_fingerprint)),
-        )?;
-    }
-    records.flush()?;
     info!(tag = "mark",
-        marker_type = kind.as_str(),
         show = %show_title,
         season = episode_info.season,
         rows_updated = updated,
@@ -13140,7 +14010,7 @@ pub(crate) async fn detect_markers_for_library(
     state: AppState,
     library_id: usize,
     force: bool,
-    threshold: f32,
+    threshold: f64,
     manual: bool,
 ) -> Result<usize, String> {
     let (marker_detection_enabled, library) = {
@@ -13267,17 +14137,52 @@ pub(crate) async fn detect_markers_for_library(
             else {
                 continue;
             };
-            if !episode_introdb_lookup_needed(&state, root, &files, force) {
+            let show_directory = metadata_records::show_directory_for_media(root, &media.path)
+                .unwrap_or_else(|| root.clone());
+            let season_record = metadata_records::read_season_fingerprint(
+                &state,
+                library_id,
+                root,
+                &show_directory,
+                season,
+            )
+            .filter(markers::SeasonFingerprint::is_compatible);
+            let template_available =
+                metadata_records::season_fingerprints(&state, library_id, root, &show_directory)
+                    .iter()
+                    .any(|(other, record)| {
+                        *other != season
+                            && [markers::MarkerKind::Intro, markers::MarkerKind::Credits]
+                                .iter()
+                                .any(|kind| {
+                                    record.slot(*kind).is_some_and(|slot| {
+                                        slot.state == markers::SlotState::Built
+                                            && slot.frames.is_some()
+                                    })
+                                })
+                    });
+            let fingerprint_work = season_record.is_some() || template_available;
+            let needs_introdb = episode_introdb_lookup_needed(&state, root, &files, force)
+                || season_record.as_ref().is_some_and(|record| {
+                    [markers::MarkerKind::Intro, markers::MarkerKind::Credits]
+                        .iter()
+                        .any(|kind| {
+                            record
+                                .slot(*kind)
+                                .map_or(true, |slot| slot.state != markers::SlotState::Built)
+                        })
+                })
+                || (season_record.is_none() && template_available);
+            if !fingerprint_work && !needs_introdb {
                 continue;
             }
-            if introdb_lookups_remaining == 0 {
+            if needs_introdb && introdb_lookups_remaining == 0 {
                 debug!(tag = "mark",
                     library_id,
                     "TheIntroDB lookup budget for this pass is exhausted; remaining items resume on the next scan"
                 );
                 break;
             }
-            introdb_lookups_remaining -= 1;
             let key = format!("{}|{}|{}|intro", library_id, show, season);
             let Some(_detection_activity) = begin_marker_detection_group(
                 &state,
@@ -13295,6 +14200,7 @@ pub(crate) async fn detect_markers_for_library(
                 &[markers::MarkerKind::Intro, markers::MarkerKind::Credits],
                 force,
                 threshold,
+                Some(&mut introdb_lookups_remaining),
             )
             .await
             {
@@ -13322,8 +14228,15 @@ pub(crate) async fn detect_markers_for_library(
             ) else {
                 continue;
             };
-            match detect_markers_for_episode(state.clone(), media.clone(), kind, force, threshold)
-                .await
+            match detect_markers_for_episode_with_budget(
+                state.clone(),
+                media.clone(),
+                kind,
+                force,
+                threshold,
+                Some(&mut introdb_lookups_remaining),
+            )
+            .await
             {
                 Ok(count) => updated += count,
                 Err(error) => warn!(tag = "mark",
@@ -13653,15 +14566,6 @@ fn parse_range(value: Option<&str>, size: u64) -> Result<(u64, u64), ()> {
     Ok((start, end))
 }
 
-pub(crate) fn html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
 fn add_build_info_footer(mut document: String) -> String {
     let footer = format!(
         r#"<aside class="harbinger-build-info" aria-label="Harbinger version and commit">Harbinger v{} · commit {}</aside><style>.harbinger-build-info{{position:fixed;left:.75rem;bottom:.65rem;z-index:30;padding:.35rem .55rem;border:1px solid rgba(148,163,184,.18);border-radius:.45rem;color:#9ca3af;background:rgba(11,16,32,.88);backdrop-filter:blur(8px);font:500 .68rem/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap}}html{{scrollbar-gutter:stable}}.media-card-cover{{display:block;box-sizing:border-box;width:100%;aspect-ratio:2/3}}.media-card-cover img{{display:block;box-sizing:border-box;width:100%;height:100%;object-fit:cover;border-radius:.35rem;background:#111827}}.media-card-book .media-card-cover{{aspect-ratio:1/1}}.media-card-ebook .media-card-cover{{aspect-ratio:2/3}}.media-cover-placeholder{{display:grid;box-sizing:border-box;width:100%;height:100%;place-items:center;border-radius:.35rem;color:#bfdbfe;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827);font-size:.9rem;padding:.7rem;text-align:center;overflow-wrap:anywhere}}@media(max-width:700px){{.harbinger-build-info{{display:none}}}}</style>"#,
@@ -13724,4 +14628,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/plex_endpoints.rs"]
-mod plex_endpoint_tests;
+pub(crate) mod plex_endpoint_tests;

@@ -10,7 +10,7 @@ pub(crate) async fn match_library(
     manual: bool,
 ) -> usize {
     let catalog = Catalog::load_async(state).await;
-    let Some(client) = reqwest::Client::builder()
+    let Some(client) = crate::http::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -126,7 +126,7 @@ pub(crate) async fn rematch_library(
     provider: Provider,
 ) -> usize {
     let catalog = Catalog::load_async(state).await;
-    let Some(client) = reqwest::Client::builder()
+    let Some(client) = crate::http::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .user_agent(format!("harbinger/{}", env!("CARGO_PKG_VERSION")))
         .build()

@@ -114,11 +114,16 @@ fn fixture() -> Fixture {
         mcp_enabled: true,
         mcp_allowed_hosts: Vec::new(),
         opds_enabled: true,
+        plex_enabled: true,
+        audiobookshelf_enabled: true,
+        immich_enabled: true,
+        web_port: 4826,
+        audiobookshelf_port: 13378,
+        immich_port: 2283,
         plex_account_preferences: BTreeMap::new(),
     };
     let state = AppState {
         config: Arc::new(Mutex::new(config)),
-        subtitle_checkpoints_dir: Arc::new(root.join("config/translated_subtitles")),
         config_path: Arc::new(config_path),
         db: Arc::new(Mutex::new(db)),
         server_name: Arc::new(RwLock::new("harbinger".to_owned())),
@@ -142,6 +147,9 @@ fn fixture() -> Fixture {
         plex_webhook_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
         metrics: metrics::Metrics::new(),
         updates: crate::harbinger::update::UpdateManager::new(),
+        web_port: Arc::new(std::sync::atomic::AtomicU16::new(
+            crate::harbinger::WEB_UI_PORT,
+        )),
         plex_tls: PlexTls::load(root.join("config/certs")).unwrap(),
     };
     // One web account, the way Settings → Users creates it: OPDS Basic auth
@@ -267,7 +275,7 @@ async fn root_document_lists_only_enabled_books_and_audiobook_libraries() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers().get(header::CONTENT_TYPE).unwrap(),
-        "application/atom+xml;profile=opds-catalog"
+        "application/atom+xml;profile=opds-catalog;kind=navigation"
     );
     let body = body_text(response).await;
     assert!(body.contains("<title>harbinger</title>"));
@@ -301,6 +309,11 @@ async fn book_feed_lists_works_with_epub_acquisition_links() {
 #[tokio::test]
 async fn audiobook_feed_lists_tracks_as_acquisition_links() {
     let _gate = CATALOG_GATE.lock().await;
+    // The audiobook catalog cache is one process-wide slot: a parallel web
+    // test's fixture can replace its entry mid-test, and the feed answers an
+    // empty page for a cold key. Serialize on the shared audiobook lock.
+    let _audiobook_gate =
+        crate::harbinger::plex_endpoint_tests::AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = fixture();
     let (_, audiobook_mid) = seed_library_files(&fixture).await;
     let response = router(fixture.state.clone())
@@ -311,6 +324,70 @@ async fn audiobook_feed_lists_tracks_as_acquisition_links() {
     let body = body_text(response).await;
     assert!(body.contains("Dune"));
     assert!(body.contains(&format!("href=\"/opds/acquire/{audiobook_mid}/1\"")));
+}
+
+#[tokio::test]
+async fn acquisition_feeds_paginate_for_low_memory_readers() {
+    let _gate = CATALOG_GATE.lock().await;
+    let fixture = fixture();
+    let book_dir = fixture.root.join("media/books/Pagination Author");
+    std::fs::create_dir_all(&book_dir).unwrap();
+    let words = [
+        "Alpha", "Bravo", "Charlie", "Delta", "India", "Lima", "Oscar", "Papa", "Sierra",
+        "Tango", "Xray", "Yankee", "Amber", "Cedar", "Dahlia", "Fable", "Garden", "Harbor",
+        "Island", "Jasper", "Karma", "Maple", "Peach", "Quartz", "Raven", "Saffron", "Umbra",
+        "Yarrow", "Acorn", "Bamboo",
+    ];
+    for word in words {
+        let title = format!("Zed {word}");
+        std::fs::write(
+            book_dir.join(format!("{title}.epub")),
+            format!("not a real epub {word}"),
+        )
+        .unwrap();
+    }
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    assert_eq!(catalog.works_for_library(0).len(), 30);
+
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/0", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/atom+xml;profile=opds-catalog;kind=acquisition"
+    );
+    let first_page = body_text(response).await;
+    assert_eq!(first_page.matches("<entry>").count(), 25);
+    assert!(first_page.contains("rel=\"next\""));
+    assert!(first_page.contains("href=\"/opds/library/0?page=2\""));
+    assert!(!first_page.contains("rel=\"previous\""));
+
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/0?page=2", Some(authed())))
+        .await
+        .unwrap();
+    let second_page = body_text(response).await;
+    assert_eq!(second_page.matches("<entry>").count(), 5);
+    assert!(second_page.contains("rel=\"previous\""));
+    assert!(second_page.contains("href=\"/opds/library/0\""));
+    assert!(!second_page.contains("rel=\"next\""));
+
+    // Search pagination keeps the query in its page links.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/search?q=a", Some(authed())))
+        .await
+        .unwrap();
+    let search_first = body_text(response).await;
+    assert_eq!(search_first.matches("<entry>").count(), 25);
+    assert!(search_first.contains("href=\"/opds/search?q=a&amp;page=2\""));
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/search?q=a&page=2", Some(authed())))
+        .await
+        .unwrap();
+    let search_second = body_text(response).await;
+    assert_eq!(search_second.matches("<entry>").count(), 5);
+    assert!(search_second.contains("href=\"/opds/search?q=a\""));
 }
 
 #[tokio::test]
@@ -376,6 +453,14 @@ async fn acquire_and_cover_routes_resolve_items_and_reject_unknown_ids() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
     }
+}
+
+#[test]
+fn xml_escape_drops_characters_invalid_in_xml() {
+    assert_eq!(
+        crate::harbinger::xml_escape("A\u{0001}B & < > \" ' \u{FFFE}"),
+        "AB &amp; &lt; &gt; &quot; &apos; "
+    );
 }
 
 #[tokio::test]

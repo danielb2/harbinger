@@ -5,10 +5,17 @@
 // (home, library grid, books) shares one implementation of cards, the Fix
 // Match / cover picker / media info dialogs, and their behaviors.
 
+// The one escape for every client-rendered value. The DOM round-trip escapes
+// `&`, `<`, `>`; the replaceAll calls add the quotes the serializer leaves
+// raw, because esc() output is interpolated into double- (and sometimes
+// single-) quoted HTML attributes (alt=, title=, data-path=, href=) where a
+// bare quote would break out of the attribute and inject markup. Entities
+// decode back to the literal character in text positions, so text rendering
+// is unchanged.
 export const esc = (value) => {
   const div = document.createElement("div");
   div.textContent = value ?? "";
-  return div.innerHTML;
+  return div.innerHTML.replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 };
 
 // The single "file information" icon shared by every info button — the
@@ -1135,10 +1142,10 @@ export function bindCardActions() {
       addMediaInfoRow(parent, kind, source ? `${timing} · ${source}` : timing);
     });
   };
-  // One renderer for every media information payload: nested objects flatten
+  // The renderer for every media information payload: nested objects flatten
   // into rows, a `Chapters` array becomes a collapsible section, and video
-  // watch pages add their skip markers (data-skip-markers) below. Mirrors the
-  // server-side media_card_action_script implementation.
+  // watch pages put their skip markers first (near the top, before the file
+  // details) via data-skip-markers. Mirrors the server-side media_card_action_script implementation.
   const renderMediaInfoValue = (parent, value) => {
     if (value && typeof value === "object" && Array.isArray(value.Chapters)) {
       const { Chapters, ...rest } = value;
@@ -1179,8 +1186,9 @@ export function bindCardActions() {
     try {
       const value = await response.json();
       mediaInfoContent.replaceChildren();
-      renderMediaInfoValue(mediaInfoContent, value);
+      // Marker data is the first thing a TV/movie info dialog shows.
       if (button.hasAttribute("data-skip-markers")) renderMarkerInfo(mediaInfoContent, button);
+      renderMediaInfoValue(mediaInfoContent, value);
     } catch (_) {
       mediaInfoContent.replaceChildren();
       const row = document.createElement("div");
@@ -1191,6 +1199,9 @@ export function bindCardActions() {
   };
   bindCardAction(mediaInfoDialog, "keydown", (event) => {
     if (event.key === "Escape") mediaInfoDialog.close();
+  });
+  bindCardAction(mediaInfoDialog, "click", (event) => {
+    if (event.target === mediaInfoDialog) mediaInfoDialog.close();
   });
   bindCardAction(document, "click", (event) => {
     const button = event.target.closest?.("[data-media-info]");

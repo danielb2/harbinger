@@ -10,6 +10,8 @@ pub(crate) mod catalog_cache;
 pub(crate) mod clock;
 #[path = "harbinger/main.rs"]
 mod harbinger;
+#[path = "http.rs"]
+pub(crate) mod http;
 #[path = "immich/main.rs"]
 mod immich;
 #[path = "mcp/mod.rs"]

@@ -509,7 +509,7 @@ pub(crate) async fn plex_auth_status_for(state: AppState, requested_id: Option<i
         return Json(serde_json::json!({"authorized": false})).into_response();
     };
     let device_jwt = plex_device_jwt(&signing_key, &kid, &plex_auth_client_identifier(&state));
-    let client = match reqwest::Client::builder()
+    let client = match crate::http::client_builder()
         .timeout(Duration::from_secs(2))
         .build()
     {
@@ -578,7 +578,7 @@ pub(crate) async fn plex_auth_status_for(state: AppState, requested_id: Option<i
     if claimed {
         let presence_state = state.clone();
         tokio::spawn(async move {
-            let client = reqwest::Client::new();
+            let client = crate::http::client();
             run_plex_presence(&client, &presence_state, &server_token).await;
         });
     }
@@ -1235,7 +1235,19 @@ pub(crate) fn plex_track_language(track: &serde_json::Value) -> (&'static str, &
         .split(|character: char| !character.is_ascii_alphabetic())
         .next()
         .unwrap_or_default();
-    plex_language(title_language)
+    let from_title = plex_language(title_language);
+    if from_title.0 != "und" {
+        return from_title;
+    }
+
+    // Content-based detection stored during the scan is the last resort; it
+    // only ever fills a gap the container left empty.
+    let detected = track
+        .get("DetectedLanguage")
+        .and_then(|value| value.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    plex_language(detected)
 }
 
 pub(crate) fn plex_video_resolution(height: u64) -> &'static str {
@@ -2194,9 +2206,6 @@ pub(crate) fn plex_timeline(
     let position = query.time.unwrap_or_default().max(0);
     let duration = query.duration.filter(|duration| *duration > 0);
     let updated_at = crate::clock::now_seconds();
-    let watched =
-        duration.is_some_and(|duration| plex_scrobble_threshold_reached(position, duration));
-    let stored_position = if watched { 0 } else { position };
     let Some(media) = find_media(state, &media_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -2206,6 +2215,11 @@ pub(crate) fn plex_timeline(
         };
         crate::progress::index_get(&db, USER_ID, &path).unwrap_or_default()
     };
+    // A playback report only upgrades progress: once watched, an item stays
+    // watched. Un-watching is an explicit client action (/:/unscrobble).
+    let watched = existing.watched
+        || duration.is_some_and(|duration| plex_scrobble_threshold_reached(position, duration));
+    let stored_position = if watched { 0 } else { position };
     // The shared save writes the sidecar record first (the durable home),
     // then the index row (@rules.harbinger.media_progress_portable). The
     // timeline never touched finished_at, so it stays as it was.
@@ -2397,7 +2411,7 @@ pub(crate) async fn plex_user_avatar(state: &AppState, user_id: &str) -> Respons
     let Some(token) = token else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let response = match reqwest::Client::new()
+    let response = match crate::http::client()
         .get(format!("https://plex.tv/users/{user_id}/avatar"))
         .header("Accept", "image/*")
         .header("X-Plex-Product", "Plex Media Server")
@@ -3331,7 +3345,7 @@ pub(crate) async fn plex_myplex_claim(
     let claim_result = if let Some(claim_token) =
         plex_query_value(&uri, "token").filter(|token| !token.is_empty())
     {
-        match reqwest::Client::builder()
+        match crate::http::client_builder()
             .timeout(Duration::from_secs(10))
             .build()
         {
@@ -3392,7 +3406,7 @@ pub(crate) async fn plex_refresh_reachability(State(state): State<AppState>) -> 
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if let Err(error) =
-        plex_connectivity_check(&reqwest::Client::new(), &state, &server_token).await
+        plex_connectivity_check(&crate::http::client(), &state, &server_token).await
     {
         warn!(error = %error, "Plex reachability refresh failed");
         return StatusCode::BAD_GATEWAY.into_response();
@@ -3483,7 +3497,7 @@ pub(crate) async fn plex_cloud_profile(state: &AppState) -> Option<(String, Opti
             .ok()
             .flatten()
     })?;
-    let response = reqwest::Client::new()
+    let response = crate::http::client()
         .get("https://plex.tv/api/v2/user")
         .header("Accept", "application/json")
         .header("X-Plex-Product", "Plex Media Server")
@@ -3958,6 +3972,13 @@ pub(crate) async fn plex_continue_watching_hub(
     let mut metadata = Vec::new();
     for (media_id, position, duration, _, _) in items.into_iter().take(count) {
         if let Some(mut item) = plex_metadata_item_json(&state, &media_id).await {
+            // Home Continue Watching cards show the series poster for an
+            // episode; the per-episode still stays on the season listing.
+            if item["type"] == "episode" {
+                if let Some(show_thumb) = item.get("grandparentThumb").cloned() {
+                    item["thumb"] = show_thumb;
+                }
+            }
             item["viewOffset"] = serde_json::json!(position);
             if let Some(duration) = duration {
                 item["duration"] = serde_json::json!(duration);
@@ -9204,7 +9225,7 @@ pub(crate) async fn plex_subtitle_search(
     };
     let hearing_impaired = preference("hearingImpaired");
     let forced = preference("forced");
-    let client = reqwest::Client::new();
+    let client = crate::http::client();
     let outcome =
         subtitle_provider::search_subtitle_candidates(&client, &settings, &request).await;
     let mut candidates = outcome.candidates;

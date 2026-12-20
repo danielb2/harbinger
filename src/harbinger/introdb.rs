@@ -71,11 +71,11 @@ fn http_client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            crate::http::client_builder()
                 .timeout(REQUEST_TIMEOUT)
                 .user_agent(concat!("Harbinger/", env!("CARGO_PKG_VERSION")))
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
+                .unwrap_or_else(|_| crate::http::client())
         })
         .clone()
 }
@@ -137,7 +137,12 @@ pub(crate) async fn lookup(
     if tmdb_id <= 0 {
         return Err(LookupError::Missing);
     }
-    let url = media_query(&base_url(), tmdb_id, season_episode, duration_ms);
+    let url = crate::net::endpoint(&media_query(
+        &base_url(),
+        tmdb_id,
+        season_episode,
+        duration_ms,
+    ));
     fetch_segments(&url, duration_ms).await
 }
 

@@ -2,7 +2,8 @@ use super::{
     apply_plex_technical_metadata, ass_to_vtt, contains_hidden_component, copy_sidecar_tree,
     default_log_tag, external_subtitle_content, external_subtitle_label,
     external_subtitle_language_token, external_subtitle_pair, extract_xml_token, extract_xml_value,
-    html, logfmt_value, next_tv_episode_paths, ordered_continue_paths, parse_range,
+    logfmt_value, needs_subtitle_detection, next_tv_episode_paths, ordered_continue_paths,
+    parse_range,
     parse_sidecar_metadata, parse_tv_episode_marker, parse_tv_season_directory, plex_children_json,
     plex_codec, plex_connectivity_url, plex_device_announce_query, plex_device_announce_url,
     plex_direct_play_decision_response, plex_empty_extras_response, plex_external_subtitle_id,
@@ -14,16 +15,15 @@ use super::{
     plex_rating_key, plex_rating_key_from_source, plex_request_token, plex_safe_numeric_id,
     plex_scrobble_threshold_reached, plex_search_hubs, plex_search_rank,
     plex_search_result_entries, plex_search_type_matches, plex_stream_id,
-    plex_stream_id_and_format, plex_track_label, plex_tv_episode_parents, plex_tv_season_groups,
+    plex_stream_id_and_format, plex_track_label, plex_track_language, plex_tv_episode_parents,
+    plex_tv_season_groups,
     plex_tv_season_json, plex_tv_show_groups, plex_tv_show_json, plex_user_avatar_source,
     plex_video_json, plex_video_resolution, plex_webhook_account_from_access_tokens,
     plex_webhook_destinations_for_account, plex_webhook_destinations_from_response,
-    plex_webhook_event_for_transition, render_metadata_info_panel, render_season_description_panel,
-    render_toml_details, render_tv_show_metadata_details, sidebar_nav_with_library_links,
-    sidebar_nav_with_settings, srt_to_vtt, technical_duration_ms, technical_tracks,
+    plex_webhook_event_for_transition, srt_to_vtt, technical_duration_ms, technical_tracks,
     tmdb_season_episode_for_absolute, tv_show_title, unwatched_episode_count, vtt_to_srt,
     web_title_sort_key, ConfigLibrary, HeaderMap, HeaderValue, Media, PathBuf, PlexBilingualStream,
-    PlexStreamSelection, TvEpisodeInfo, Uri,
+    PlexStreamSelection, Uri,
 };
 #[test]
 fn plex_request_token_reads_header_or_query_parameter() {
@@ -138,6 +138,62 @@ fn media_info_json_duration_and_tracks_map_to_plex_fields() {
     assert_eq!(plex_video_resolution(1080), "1080");
     assert_eq!(plex_codec("AC-3"), "ac3");
     assert_eq!(plex_track_label(&tracks[2], 2), "English (AC3 5.1)");
+}
+#[test]
+fn plex_track_language_uses_detected_language_only_as_last_fallback() {
+    // No container tag and no track name: the scan-time content detection is
+    // the only signal, so it is used.
+    let detected = serde_json::json!({
+        "@type": "Text",
+        "Format": "ASS",
+        "DetectedLanguage": { "code": "jpn", "confidence": 0.99, "method": "script" }
+    });
+    assert_eq!(plex_track_language(&detected), ("ja", "Japanese"));
+
+    // An embedded container language tag outranks the detection.
+    let tagged = serde_json::json!({
+        "Language": "eng",
+        "DetectedLanguage": { "code": "jpn" }
+    });
+    assert_eq!(plex_track_language(&tagged), ("en", "English"));
+
+    // A Matroska track name outranks the detection too.
+    let named = serde_json::json!({
+        "Title": "Spanish",
+        "DetectedLanguage": { "code": "jpn" }
+    });
+    assert_eq!(plex_track_language(&named), ("es", "Spanish"));
+
+    // With no signal at all the track stays Unknown.
+    let bare = serde_json::json!({ "@type": "Text", "Format": "ASS" });
+    assert_eq!(plex_track_language(&bare), ("und", "Unknown"));
+}
+#[test]
+fn plex_track_label_shows_detected_subtitle_language() {
+    let track = serde_json::json!({
+        "@type": "Text",
+        "Format": "ASS",
+        "DetectedLanguage": { "code": "kor", "confidence": 0.99, "method": "script" }
+    });
+    assert_eq!(plex_track_label(&track, 3), "Korean (ASS)");
+}
+#[test]
+fn needs_subtitle_detection_only_flags_unlabeled_text_tracks() {
+    let unlabeled = serde_json::json!({
+        "media": {"track": [
+            {"@type":"Text", "Format":"ASS"},
+            {"@type":"Text", "Format":"ASS", "Language":"eng"},
+            {"@type":"Audio", "Format":"AC-3"}
+        ]}
+    });
+    assert!(needs_subtitle_detection(&unlabeled));
+
+    let labeled = serde_json::json!({
+        "media": {"track": [
+            {"@type":"Text", "Format":"ASS", "Language":"eng"}
+        ]}
+    });
+    assert!(!needs_subtitle_detection(&labeled));
 }
 #[test]
 fn plex_media_advertises_playable_part_audio_video_and_external_subtitle() {
@@ -362,6 +418,14 @@ fn plex_metadata_can_advertise_one_generated_bilingual_track() {
         format!("/library/streams/{}", generated["id"])
     );
     assert_eq!(generated["external"], true);
+    let first_subtitle = streams
+        .iter()
+        .find(|stream| stream["streamType"] == 3)
+        .unwrap();
+    assert_eq!(
+        first_subtitle["bilingual"], true,
+        "the bilingual subtitle stream must be listed first"
+    );
 }
 
 #[test]
@@ -428,6 +492,14 @@ fn plex_metadata_advertises_translation_for_embedded_text_subtitles() {
     assert_eq!(
         generated["key"],
         format!("/library/streams/{}", generated["id"])
+    );
+    let first_subtitle = streams
+        .iter()
+        .find(|stream| stream["streamType"] == 3)
+        .unwrap();
+    assert_eq!(
+        first_subtitle["bilingual"], true,
+        "the bilingual subtitle stream must precede embedded subtitles"
     );
 }
 
@@ -579,11 +651,6 @@ fn unsatisfiable_range() {
     assert!(parse_range(Some("bytes=10-"), 10).is_err());
 }
 #[test]
-fn html_escapes_titles() {
-    assert_eq!(html("A & <B>"), "A &amp; &lt;B&gt;");
-}
-
-#[test]
 fn metadata_search_title_removes_years_and_release_tags() {
     assert_eq!(
         super::metadata_search_title("The.Matrix.1999.1080p.BluRay.x264-GROUP"),
@@ -687,111 +754,6 @@ fn show_record_applies_tmdb_details_and_episode_overrides() {
 }
 
 #[test]
-fn missing_cover_markup_uses_a_readable_fallback() {
-    let card = super::media_cover_card(
-        None,
-        None,
-        "/web?library=0",
-        "Missing Artwork",
-        None,
-        None,
-        0.0,
-        None,
-        std::path::Path::new("Missing Show/Episode.mkv"),
-        0,
-        true,
-        true,
-        "show",
-        false,
-        false,
-        false,
-    );
-    assert!(card.contains("No cover available"));
-    assert!(card.contains("Cover unavailable for Missing Artwork"));
-    assert!(!card.contains("<img"));
-    assert!(super::media_card_action_script().contains("image.replaceWith(placeholder)"));
-    assert!(super::media_card_action_script().contains("info-path-relative"));
-    assert!(super::media_card_action_script().contains("addMediaInfoRow"));
-}
-
-#[test]
-fn sidecar_metadata_renders_movie_and_episode_information() {
-    let movie = serde_json::json!({
-        "title": "A <Film>",
-        "overview": "A & good story",
-        "release_date": "2024-03-14",
-        "vote_average": 8.2
-    });
-    let movie_panel = render_metadata_info_panel(&movie, None);
-    assert!(movie_panel.contains("A &lt;Film&gt;"));
-    assert!(movie_panel.contains("A &amp; good story"));
-    assert!(movie_panel.contains("2024-03-14"));
-    assert!(movie_panel.contains("8.2"));
-
-    let episode = serde_json::json!({
-        "name": "Example Show",
-        "overview": "Series summary",
-        "mplex_episode_title": "Pilot",
-        "mplex_episode_metadata": {
-            "name": "Pilot",
-            "overview": "Episode summary",
-            "air_date": "2025-01-02",
-            "runtime": 42
-        }
-    });
-    let episode_info = TvEpisodeInfo {
-        season: 1,
-        episode: 1,
-        episode_end: None,
-        episode_title: Some("Pilot".to_owned()),
-    };
-    let episode_panel = render_metadata_info_panel(&episode, Some(&episode_info));
-    assert!(episode_panel.contains("<h2>Pilot</h2>"));
-    assert!(episode_panel.contains("<p class=\"metadata-description\">Episode summary</p>"));
-    assert!(episode_panel.contains("Episode summary"));
-    assert!(episode_panel.contains("season</strong><span>1"));
-    assert!(!episode_panel.contains("Series summary"));
-
-    let season_fallback = serde_json::json!({
-        "name": "Example Show",
-        "mplex_show_description": "Show summary",
-        "mplex_season_description": "Season summary",
-        "mplex_episode_metadata": {"name": "Pilot", "overview": ""}
-    });
-    let season_panel = render_metadata_info_panel(&season_fallback, Some(&episode_info));
-    assert!(season_panel.contains("<p class=\"metadata-description\">Season summary</p>"));
-    assert!(season_panel.contains("Season summary"));
-    assert!(!season_panel.contains("Show summary"));
-
-    let show_fallback = serde_json::json!({
-        "name": "Example Show",
-        "mplex_show_description": "Show summary",
-        "mplex_episode_title": "Pilot",
-        "mplex_episode_metadata": {"name": "Pilot", "overview": ""}
-    });
-    let show_panel = render_metadata_info_panel(&show_fallback, Some(&episode_info));
-    assert!(show_panel.contains("<p class=\"metadata-description\">Show summary</p>"));
-    assert!(show_panel.contains("Show summary"));
-    let show_view_metadata = serde_json::json!({
-        "name": "Example Show",
-        "overview": "Show summary",
-        "mplex_season_description": "Season summary",
-        "mplex_episode_title": "Pilot"
-    });
-    let show_view_panel = render_metadata_info_panel(&show_view_metadata, None);
-    assert!(show_view_panel.contains("<h2>Example Show</h2>"));
-    assert!(show_view_panel.contains("Show summary"));
-    assert!(!show_view_panel.contains("Season summary"));
-    assert!(!show_view_panel.contains("<h2>Pilot</h2>"));
-
-    let show_metadata = serde_json::json!({"overview": "Show summary"});
-    let empty_season = serde_json::json!({"name": "Season One", "overview": ""});
-    let season_panel = render_season_description_panel(&empty_season, 1, Some(&show_metadata));
-    assert!(season_panel.contains("<p class=\"metadata-description\">Show summary</p>"));
-    assert!(season_panel.contains("Show summary"));
-}
-
-#[test]
 fn absolute_episode_numbers_map_onto_tmdb_season_counts() {
     use crate::harbinger::metadata_records::ShowRecord;
     let mut record = ShowRecord::new("abc1234".to_owned(), "Example Show".to_owned());
@@ -808,40 +770,6 @@ fn absolute_episode_numbers_map_onto_tmdb_season_counts() {
     assert_eq!(tmdb_season_episode_for_absolute(&record, 0), None);
     let empty = ShowRecord::new("abc1234".to_owned(), "Example Show".to_owned());
     assert_eq!(tmdb_season_episode_for_absolute(&empty, 1), None);
-}
-
-#[test]
-fn overview_details_hide_media_path_and_episode_numbers() {
-    let details = "title = \"ThunderCats\"\nmedia_path = \"ThunderCats/season.01/ThunderCats.s01e01.Exodus.mkv\"\nseason = 1\nepisode = 1\nepisode_title = \"Exodus\"\nnext_episode = \"S01E02\"\n\nruntime = 42"
-        .parse::<toml::Value>()
-        .unwrap();
-    let table = details.as_table().unwrap();
-    let overview = render_toml_details(table, true);
-    assert!(overview.contains("ThunderCats"));
-    assert!(overview.contains("42"));
-    assert!(overview.contains("next episode</strong><span>S01E02"));
-    assert!(!overview.contains("media path"));
-    assert!(!overview.contains("season</strong>"));
-    assert!(!overview.contains("<strong>episode</strong>"));
-    assert!(!overview.contains("Exodus"));
-    assert!(!overview.contains("ThunderCats/season.01/ThunderCats.s01e01.Exodus.mkv"));
-
-    let season_view = render_toml_details(table, false);
-    assert!(season_view.contains("season</strong><span>1"));
-    assert!(season_view.contains("episode</strong><span>1"));
-}
-
-#[test]
-fn tv_show_details_render_genres_and_content_rating() {
-    let metadata = serde_json::json!({
-        "genres": [{"name": "Adventure"}, {"name": "Fantasy"}],
-        "content_ratings": {"results": [
-            {"iso_3166_1": "US", "rating": "TV-PG"}
-        ]}
-    });
-    let rendered = render_tv_show_metadata_details(&metadata);
-    assert!(rendered.contains("Adventure, Fantasy"));
-    assert!(rendered.contains("TV-PG"));
 }
 
 #[test]
@@ -1072,41 +1000,6 @@ fn web_paths_hide_dotfiles() {
     assert!(!contains_hidden_component(std::path::Path::new(
         "folder/video.mp4"
     )));
-}
-#[test]
-fn sidebar_lists_libraries_directly_without_generic_library_item() {
-    let library_links = r#"<a class="sidebar-link sidebar-library active" data-spa-link href="/?library=0"><span class="sidebar-icon">▤</span>Movies</a>"#;
-    let sidebar = sidebar_nav_with_library_links(false, false, library_links);
-    assert!(sidebar.contains("href=\"/\""));
-    assert!(sidebar.contains("href=\"/?library=0\""));
-    assert!(!sidebar.contains("href=\"/library\""));
-    assert!(!sidebar.contains(">Library</a>"));
-    let home = sidebar_nav_with_library_links(true, false, library_links);
-    assert!(home.contains(
-        "<a class=\"sidebar-link active\" id=\"sidebar-home-link\" data-spa-link href=\"/\""
-    ));
-    assert!(sidebar.contains("sidebar-toggle"));
-    let settings = sidebar_nav_with_settings(true);
-    assert!(settings.contains("class=\"sidebar-settings-group\" open"));
-    assert!(settings.contains("aria-label=\"Settings\" title=\"Settings\""));
-    assert!(settings.contains(
-        "<span class=\"sidebar-icon\" id=\"sidebar-settings-icon\"><svg class=\"sidebar-icon-svg\""
-    ));
-    assert!(settings.contains(
-        "<span class=\"sidebar-settings-label\" id=\"sidebar-settings-label\">Settings</span>"
-    ));
-    assert!(settings.contains("class=\"sidebar-sublink active\" href=\"/settings\">General</a>"));
-    assert!(settings.contains("href=\"/settings?tab=logs\""));
-    // Integrations lives with the other settings subtabs, not in Browse.
-    assert!(settings.contains("href=\"/settings?tab=integrations\""));
-    assert!(!settings.contains("id=\"sidebar-integrations-link\""));
-    assert!(!settings.contains("href=\"/settings#plex-heading\""));
-    assert!(!settings.contains("href=\"/settings#metadata-heading\""));
-    assert!(settings.contains("class=\"sidebar-chevron\""));
-    assert!(settings.contains("sidebar-mobile-toggle"));
-    assert!(settings.contains("id=\"app-sidebar-panel\""));
-    assert!(settings.contains("nav-js"));
-    assert!(!settings.contains("<a class=\"sidebar-link active\" href=\"/\""));
 }
 #[test]
 fn parses_plex_season_and_episode_names() {
@@ -1864,44 +1757,6 @@ fn unwatched_episode_count_deduplicates_episode_files_and_tracks_progress() {
 }
 
 #[test]
-fn tv_show_cover_badge_shows_unwatched_count_or_checkmark() {
-    let card = |unwatched| {
-        super::media_cover_card(
-            None,
-            None,
-            "/web?library=0",
-            "Badge Show",
-            None,
-            None,
-            0.0,
-            Some(unwatched),
-            std::path::Path::new("Badge Show/Episode.mkv"),
-            0,
-            true,
-            true,
-            "show",
-            false,
-            false,
-            false,
-        )
-    };
-
-    let counted = card(3);
-    assert!(counted.contains("media-card-unwatched"));
-    assert!(counted.contains(">3</span>"));
-    assert!(counted.contains("3 unwatched episodes"));
-    assert!(counted.contains("right:0;top:0"));
-    assert!(counted.contains("background:rgba(17,24,39,.8)"));
-    assert!(counted.contains("color:#fff"));
-    assert!(!counted.contains("opacity:.8"));
-
-    let watched = card(0);
-    assert!(watched.contains(">✓</span>"));
-    assert!(watched.contains("No unwatched episodes"));
-    assert!(!watched.contains(">0</span>"));
-}
-
-#[test]
 fn logfmt_values_are_quoted_only_when_required() {
     assert_eq!(logfmt_value("plex"), "plex");
     assert_eq!(logfmt_value("GET"), "GET");
@@ -2062,4 +1917,111 @@ fn panics_are_captured_as_log_events() {
         "{line}"
     );
     assert!(line.contains("msg=\"panic captured\""), "{line}");
+}
+
+#[test]
+fn client_cover_placeholder_and_unwatched_badge_are_client_rendered() {
+    // The client card renderer owns the cover placeholder and the unwatched
+    // badge (web/views/cards.js + web/styles.css): no cover shows the
+    // readable placeholder, and the TV show badge shows the count or a check.
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    assert!(cards.contains("No cover available"));
+    assert!(cards.contains("No cover, fetching metadata"));
+    assert!(cards.contains("No unwatched episodes"));
+    assert!(cards.contains("unwatched episode"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+    assert!(styles.contains(".media-card-unwatched { position: absolute; right: 0; top: 0; z-index: 2;"));
+    assert!(styles.contains("background: rgba(17, 24, 39, .8)"));
+    assert!(styles.contains("color: #fff"));
+}
+
+#[test]
+fn client_shell_sidebar_lists_libraries_directly_without_generic_library_item() {
+    // The static shell (web/index.html) + web/app.js populate the sidebar:
+    // libraries link directly, Home keeps its own link, and Settings exposes
+    // the General/Logs/Integrations sublinks.
+    let index = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/index.html"));
+    let app = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+    assert!(index.contains("id=\"sidebar-home-link\""));
+    assert!(index.contains("id=\"sidebar-library-links\""));
+    assert!(index.contains("id=\"sidebar-settings-summary\""));
+    assert!(index.contains("sidebar-sublink"));
+    assert!(index.contains("settings?tab=logs"));
+    assert!(index.contains("settings?tab=integrations"));
+    assert!(!index.contains("href=\"/library\""));
+    assert!(!index.contains(">Library</a>"));
+    assert!(!index.contains("id=\"sidebar-integrations-link\""));
+    assert!(app.contains("sidebar-library"));
+    assert!(app.contains("library.href"));
+}
+
+#[test]
+fn client_fix_match_and_info_dialogs_own_the_action_script() {
+    // The card action script moved to web/views/cards.js with the shared
+    // dialogs; the server no longer emits per-page dialog markup or scripts.
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    assert!(cards.contains("image.replaceWith(placeholder)"));
+    assert!(cards.contains("info-path-relative"));
+    assert!(cards.contains("addMediaInfoRow"));
+}
+
+#[test]
+fn auth_page_shows_exactly_one_form() {
+    // The auth page toggles its two forms through the hidden attribute; the
+    // stylesheet's display rules must not override it, or the sign-in and
+    // create-admin forms show at once regardless of the server state.
+    let html = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/auth.html"));
+    assert!(
+        html.contains("id=\"auth-setup-form\" hidden"),
+        "the setup form starts hidden until /auth/state says otherwise"
+    );
+    let css = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/auth.css"));
+    assert!(
+        css.contains("[hidden] { display: none"),
+        "auth.css must keep the hidden attribute authoritative over its display rules"
+    );
+}
+
+#[test]
+fn client_view_lifecycle_guards_own_their_cleanup() {
+    // The client views own their teardown: an item URL probes the claiming
+    // views' endpoints in parallel (one round-trip, not one per view), the
+    // watch view stops its subtitle-download poll on cleanup, and the auth
+    // page never swaps its form under a user who has started typing.
+    let app = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+    assert!(
+        app.contains("Promise.allSettled"),
+        "item URLs must probe the claiming views in parallel"
+    );
+    let watch = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    assert!(watch.contains("subtitleDownloadPollActive"));
+    assert!(watch.contains("cleanupTasks.push"));
+    let auth = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/auth.js"));
+    assert!(auth.contains("userEngaged"));
+    assert!(auth.contains("if (userEngaged) return;"));
+}
+
+#[test]
+fn client_esc_escapes_quotes_for_attribute_contexts() {
+    // esc() output is interpolated into double-quoted HTML attributes
+    // (alt=, title=, data-path=, href=); the DOM text round-trip escapes
+    // only `&`, `<`, `>`, so esc must escape the quotes itself or a title
+    // containing a quote breaks out of the attribute and injects markup.
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    assert!(
+        cards.contains("div.innerHTML.replaceAll('\"', \"&quot;\").replaceAll(\"'\", \"&#39;\")"),
+        "esc must escape both quote kinds after the DOM round-trip"
+    );
+    // One escape implementation for every client view that renders
+    // user-controlled values: they import esc from cards.js rather than
+    // carrying their own copy.
+    let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/views");
+    for name in ["books.js", "settings.js", "show.js", "watch.js"] {
+        let source = std::fs::read_to_string(views.join(name)).unwrap();
+        assert!(source.contains("esc"), "{name} must keep using the shared esc");
+        assert!(
+            !source.contains("const esc =") && !source.contains("function esc"),
+            "{name} must not define its own esc"
+        );
+    }
 }

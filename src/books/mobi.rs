@@ -3,8 +3,9 @@
 //! `ebook-rs` reads PalmDOC-compressed MOBI, but not the HUFF/CDIC variant
 //! used by many Kindle books. This module normalizes HUFF/CDIC text records to
 //! uncompressed MOBI records in memory before handing the file to `ebook-rs`.
-//! The decompressor itself comes from the maintained pure-Rust `kindling`
-//! crate. EXTH metadata and cover extraction use the `mobi` crate because
+//! The decompressor lives in `super::huffcdic` (vendored from kindling-mobi so
+//! the rest of that crate's build/EPUB dependency tree is not linked).
+//! EXTH metadata and cover extraction use the `mobi` crate because
 //! `ebook-rs` only exposes a small subset of MOBI metadata.
 
 use ebook_rs::Book as EbookBook;
@@ -153,12 +154,12 @@ fn normalize_huffcdic(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
         0
     };
     let records: Vec<&[u8]> = (0..num_records).map(record).collect();
-    let model = kindling::huffcdic::Huffdic::load(&records, 0)
+    let model = super::huffcdic::Huffdic::load(&records, 0)
         .map_err(|error| format!("MOBI HUFF/CDIC model could not be read: {error}"))?
         .ok_or_else(|| "MOBI HUFF/CDIC records are missing.".to_owned())?;
     let mut text = Vec::new();
     for index in 1..=text_count {
-        let body = kindling::huffcdic::text_body(records[index], extra_flags);
+        let body = super::huffcdic::text_body(records[index], extra_flags);
         let decompressed = model
             .decompress(body)
             .map_err(|error| format!("MOBI HUFF/CDIC text could not be decompressed: {error}"))?;

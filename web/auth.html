@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <title>Sign in · harbinger</title>
+  <link rel="stylesheet" href="/web/auth.css">
+</head>
+<body>
+  <main id="auth-page">
+    <form method="post" action="/auth/login" id="auth-login-form">
+      <h1 id="auth-title">Sign in</h1>
+      <p id="auth-description">Sign in to manage your Harbinger server.</p>
+      <label>Administrator password<input id="auth-password" name="password" type="password" minlength="8" autocomplete="current-password" required></label>
+      <button type="submit" id="auth-submit">Sign in</button>
+    </form>
+    <form method="post" action="/auth/setup" id="auth-setup-form" hidden>
+      <h1 id="auth-setup-title">Create administrator login</h1>
+      <p id="auth-setup-description">Set a password for the Harbinger web interface.</p>
+      <label>Administrator password<input id="auth-setup-password" name="password" type="password" minlength="8" autocomplete="new-password" required></label>
+      <label>Confirm password<input id="auth-setup-confirm" name="confirm_password" type="password" autocomplete="new-password" required></label>
+      <button type="submit" id="auth-setup-submit">Create login</button>
+    </form>
+    <p id="auth-status" role="alert" aria-live="assertive"></p>
+    <p class="auth-reset" id="auth-reset">Forgot the password? Reset it in <code>config/state.sqlite</code>: <code>DELETE FROM web_admin WHERE id = 1;</code> then reload this page.</p>
+  </main>
+  <script type="module" src="/web/auth.js"></script>
+</body>
+</html>
