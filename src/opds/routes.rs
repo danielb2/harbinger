@@ -23,12 +23,17 @@ use axum::{
 const FEED_PAGE_SIZE: usize = 25;
 
 fn feed_response(body: String, mime: &'static str) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, header::HeaderValue::from_static(mime))],
-        body,
-    )
-        .into_response()
+    // Declare the charset explicitly on the header: readers that infer the
+    // encoding from Content-Type instead of reading the XML declaration
+    // otherwise fall back to a single-byte default and fail to parse feeds
+    // whose metadata contains multi-byte UTF-8 characters. The link `type`
+    // attributes keep the exact OPDS 1.2 media types (§7.1.3), which readers
+    // match as strings; only the response header carries the parameter.
+    let content_type = match header::HeaderValue::from_str(&format!("{mime};charset=utf-8")) {
+        Ok(value) => value,
+        Err(_) => header::HeaderValue::from_static(mime),
+    };
+    (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
 #[derive(serde::Deserialize, Default)]

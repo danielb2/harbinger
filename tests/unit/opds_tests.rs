@@ -275,7 +275,7 @@ async fn root_document_lists_only_enabled_books_and_audiobook_libraries() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers().get(header::CONTENT_TYPE).unwrap(),
-        "application/atom+xml;profile=opds-catalog;kind=navigation"
+        "application/atom+xml;profile=opds-catalog;kind=navigation;charset=utf-8"
     );
     let body = body_text(response).await;
     assert!(body.contains("<title>harbinger</title>"));
@@ -288,6 +288,11 @@ async fn root_document_lists_only_enabled_books_and_audiobook_libraries() {
     assert!(!body.contains("/opds/library/2"));
     // Readers get a search template.
     assert!(body.contains("href=\"/opds/search?q={searchTerms}\""));
+    // The charset parameter belongs on the response header only: the link
+    // `type` attributes keep the exact OPDS 1.2 media types (§7.1.3), which
+    // readers match as strings.
+    assert!(body.contains(r#"type="application/atom+xml;profile=opds-catalog;kind=acquisition""#));
+    assert!(!body.contains("charset=utf-8"));
 }
 
 #[tokio::test]
@@ -355,7 +360,7 @@ async fn acquisition_feeds_paginate_for_low_memory_readers() {
         .unwrap();
     assert_eq!(
         response.headers().get(header::CONTENT_TYPE).unwrap(),
-        "application/atom+xml;profile=opds-catalog;kind=acquisition"
+        "application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8"
     );
     let first_page = body_text(response).await;
     assert_eq!(first_page.matches("<entry>").count(), 25);
