@@ -479,3 +479,382 @@ async fn management_routes_report_and_toggle_the_live_gate() {
     assert!(!web::panel_value(&fixture.state)["enabled"].as_bool().unwrap());
     assert!(!auth::enabled(&fixture.state));
 }
+
+struct SeedBook {
+    file: String,
+    title: String,
+    authors: Vec<String>,
+    series: Option<String>,
+    genres: Vec<String>,
+    mtime: Option<u64>,
+}
+
+fn set_mtime(path: &std::path::Path, seconds: u64) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+        .unwrap();
+}
+
+/// Write dummy ebooks and give each a stored sidecar record with taxonomy
+/// metadata, the way a match or user edit would.
+async fn seed_books(fixture: &Fixture, specs: &[SeedBook]) {
+    for spec in specs {
+        let path = fixture.root.join("media/books").join(&spec.file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("not a real epub {}", spec.file)).unwrap();
+        if let Some(mtime) = spec.mtime {
+            set_mtime(&path, mtime);
+        }
+    }
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let config_dir = fixture
+        .state
+        .config_path
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let storage = fixture
+        .state
+        .config
+        .lock()
+        .unwrap()
+        .metadata_storage
+        .clone();
+    for spec in specs {
+        let book = catalog
+            .find(0, &spec.file)
+            .unwrap_or_else(|| panic!("book {} missing", spec.file));
+        let sidecar = crate::books::metadata::sidecar_dir_for(
+            &config_dir,
+            &storage,
+            &book.path,
+            &book.content_id(),
+        );
+        let record = serde_json::json!({
+            "id": book.content_id(),
+            "contentHash": book.content_hash,
+            "title": spec.title,
+            "authors": spec.authors,
+            "series": spec.series.iter().cloned().collect::<Vec<_>>(),
+            "genres": spec.genres,
+            "source": "extracted",
+            "chapters": [],
+        });
+        crate::books::metadata::write(&sidecar, &record).unwrap();
+    }
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    for spec in specs {
+        let book = catalog
+            .find(0, &spec.file)
+            .unwrap_or_else(|| panic!("book {} missing after reload", spec.file));
+        assert_eq!(book.title, spec.title);
+    }
+}
+
+/// Seed one audiobook with stored taxonomy metadata and return its MID.
+async fn seed_taxonomy_audiobook(fixture: &Fixture) -> String {
+    let album_dir = fixture
+        .root
+        .join("media/audiobooks/Frank Herbert/Dune Messiah");
+    std::fs::create_dir_all(&album_dir).unwrap();
+    std::fs::write(album_dir.join("Track 01.mp3"), b"not a real track").unwrap();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog
+        .libraries
+        .iter()
+        .flat_map(|library| &library.items)
+        .find(|item| item.title.contains("Dune Messiah"))
+        .expect("audiobook seeded");
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 1, item);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    let record = serde_json::json!({
+        "title": "Dune Messiah",
+        "authors": ["Frank Herbert"],
+        "series": ["Dune Chronicles #3"],
+        "genres": ["Science Fiction"],
+    });
+    std::fs::write(
+        sidecar.join("metadata.json"),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+    .unwrap();
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.find_item(&item.id).expect("audiobook reloaded");
+    assert_eq!(item.title, "Dune Messiah");
+    crate::media_store::short_id(&item.id)
+}
+
+#[tokio::test]
+async fn root_document_links_the_taxonomy_recent_and_random_feeds() {
+    let fixture = fixture();
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    for title in ["All Books", "Recent Books", "Random Books", "Authors", "Series", "Genres"] {
+        assert!(body.contains(&format!("<title>{title}</title>")), "{title}");
+    }
+    for href in [
+        "/opds/catalog",
+        "/opds/recent",
+        "/opds/random",
+        "/opds/authors",
+        "/opds/series",
+        "/opds/genres",
+    ] {
+        assert!(body.contains(&format!("href=\"{href}\"")), "{href}");
+    }
+}
+
+#[tokio::test]
+async fn empty_catalog_still_answers_every_opds_browse_feed() {
+    let _gate = CATALOG_GATE.lock().await;
+    let _audiobook_gate =
+        crate::harbinger::plex_endpoint_tests::AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    for uri in [
+        "/opds/catalog",
+        "/opds/authors",
+        "/opds/series",
+        "/opds/genres",
+        "/opds/recent",
+        "/opds/random",
+    ] {
+        let response = router(fixture.state.clone())
+            .oneshot(get(uri, Some(authed())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .ends_with(";charset=utf-8"),
+            "{uri}"
+        );
+        let body = body_text(response).await;
+        assert!(!body.contains("<entry>"), "{uri} should be empty");
+    }
+}
+
+#[tokio::test]
+async fn taxonomy_feeds_and_catalog_filters_cover_books_and_audiobooks() {
+    let _gate = CATALOG_GATE.lock().await;
+    let _audiobook_gate =
+        crate::harbinger::plex_endpoint_tests::AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let specs = vec![
+        SeedBook {
+            file: "Taxonomy/Alpha.epub".to_owned(),
+            title: "Alpha".to_owned(),
+            authors: vec!["Frank Herbert".to_owned()],
+            series: Some("Dune Chronicles #1".to_owned()),
+            genres: vec!["Science Fiction".to_owned(), "Adventure".to_owned()],
+            mtime: Some(1_700_000_001),
+        },
+        SeedBook {
+            file: "Taxonomy/Beta.epub".to_owned(),
+            title: "Beta".to_owned(),
+            authors: vec!["Frank Herbert".to_owned()],
+            series: Some("Dune Chronicles #2".to_owned()),
+            genres: vec!["Science Fiction".to_owned()],
+            mtime: Some(1_700_000_002),
+        },
+        SeedBook {
+            file: "Taxonomy/Gamma.epub".to_owned(),
+            title: "Gamma".to_owned(),
+            authors: vec!["Ursula K. Le Guin".to_owned()],
+            series: Some("Earthsea #1".to_owned()),
+            genres: vec!["Fantasy".to_owned()],
+            mtime: Some(1_700_000_003),
+        },
+        SeedBook {
+            file: "Taxonomy/Delta.epub".to_owned(),
+            title: "Delta".to_owned(),
+            authors: vec!["Frank Herbert".to_owned()],
+            series: None,
+            genres: vec!["Science Fiction".to_owned()],
+            mtime: Some(1_700_000_004),
+        },
+    ];
+    seed_books(&fixture, &specs).await;
+    let audiobook_mid = seed_taxonomy_audiobook(&fixture).await;
+
+    // Authors navigation: every author with its catalog count and filter link.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/authors", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert!(body.contains("<title>Frank Herbert</title>"));
+    assert!(body.contains("<content type=\"text\">4 books</content>"));
+    assert!(body.contains("href=\"/opds/catalog?author=Frank%20Herbert\""));
+    assert!(body.contains("<title>Ursula K. Le Guin</title>"));
+    assert!(body.contains("<content type=\"text\">1 book</content>"));
+    assert!(body.contains("href=\"/opds/catalog?author=Ursula%20K.%20Le%20Guin\""));
+
+    // Series navigation groups numbered volumes under the normalized base.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/series", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert!(body.contains("<title>Dune Chronicles</title>"));
+    assert!(body.contains("<content type=\"text\">3 books</content>"));
+    assert!(body.contains("href=\"/opds/catalog?series=Dune%20Chronicles\""));
+    assert!(body.contains("<title>Earthsea</title>"));
+    assert!(body.contains("href=\"/opds/catalog?series=Earthsea\""));
+    assert!(!body.contains("#1</title>"));
+
+    // Genres navigation lists each genre with its count.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/genres", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert!(body.contains("<title>Science Fiction</title>"));
+    assert!(body.contains("<content type=\"text\">4 books</content>"));
+    assert!(body.contains("href=\"/opds/catalog?genre=Science%20Fiction\""));
+    assert!(body.contains("<title>Adventure</title>"));
+    assert!(body.contains("<title>Fantasy</title>"));
+
+    // A series filter returns its works in series order, with series links
+    // on both the ebook and audiobook entries.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/catalog?series=Dune%20Chronicles", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 3);
+    let alpha = body.find("<title>Alpha</title>").unwrap();
+    let beta = body.find("<title>Beta</title>").unwrap();
+    let messiah = body.find("<title>Dune Messiah</title>").unwrap();
+    assert!(alpha < beta && beta < messiah, "series order wrong: {body}");
+    assert!(!body.contains("<title>Gamma</title>"));
+    assert!(body.contains("rel=\"http://opds-spec.org/sort/series\""));
+    assert!(body.contains("href=\"/opds/catalog?series=Dune%20Chronicles\""));
+    assert!(body.contains("title=\"Dune Chronicles #1\""));
+    assert!(body.contains("title=\"Dune Chronicles #3\""));
+    assert!(body.contains(&format!("href=\"/opds/acquire/{audiobook_mid}/1\"")));
+
+    // Author and genre filters narrow the same catalog.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/catalog?author=Frank%20Herbert", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 4);
+    assert!(body.contains("<title>Alpha</title>"));
+    assert!(body.contains("<title>Dune Messiah</title>"));
+    assert!(!body.contains("<title>Gamma</title>"));
+
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/catalog?genre=Fantasy", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 1);
+    assert!(body.contains("<title>Gamma</title>"));
+
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/catalog?series=No%20Such%20Series", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!body_text(response).await.contains("<entry>"));
+
+    // Library feeds carry the series sort link too.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/0", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert!(body.contains("rel=\"http://opds-spec.org/sort/series\""));
+    assert!(body.contains("href=\"/opds/catalog?series=Dune%20Chronicles\""));
+    assert!(body.contains("title=\"Dune Chronicles #1\""));
+}
+
+#[tokio::test]
+async fn recent_orders_newest_first_and_catalog_pagination_keeps_filters() {
+    let _gate = CATALOG_GATE.lock().await;
+    let _audiobook_gate =
+        crate::harbinger::plex_endpoint_tests::AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let mut specs = Vec::new();
+    for index in 1..=27 {
+        specs.push(SeedBook {
+            file: format!("Pagination/Book {index:02}.epub"),
+            title: format!("Book {index:02}"),
+            authors: vec!["Pagination Author".to_owned()],
+            series: None,
+            genres: vec!["Test Genre".to_owned()],
+            mtime: Some(1_700_000_000 + index as u64),
+        });
+    }
+    seed_books(&fixture, &specs).await;
+
+    // Recent: newest mtime first.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/recent", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 25);
+    let newest = body.find("<title>Book 27</title>").unwrap();
+    let second = body.find("<title>Book 26</title>").unwrap();
+    assert!(newest < second);
+    assert!(body.contains("rel=\"next\""));
+    assert!(body.contains("href=\"/opds/recent?page=2\""));
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/recent?page=2", Some(authed())))
+        .await
+        .unwrap();
+    let second_page = body_text(response).await;
+    assert_eq!(second_page.matches("<entry>").count(), 2);
+    assert!(second_page.contains("rel=\"previous\""));
+    assert!(second_page.contains("href=\"/opds/recent\""));
+
+    // Filtered catalog pagination keeps the filter in its page links.
+    let response = router(fixture.state.clone())
+        .oneshot(get(
+            "/opds/catalog?author=Pagination%20Author",
+            Some(authed()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 25);
+    assert!(body.contains("href=\"/opds/catalog?author=Pagination%20Author&amp;page=2\""));
+    let response = router(fixture.state.clone())
+        .oneshot(get(
+            "/opds/catalog?author=Pagination%20Author&page=2",
+            Some(authed()),
+        ))
+        .await
+        .unwrap();
+    let second_page = body_text(response).await;
+    assert_eq!(second_page.matches("<entry>").count(), 2);
+    assert!(second_page.contains("href=\"/opds/catalog?author=Pagination%20Author\""));
+
+    // Random returns at most one bounded sample of unique entries.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/random", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 25);
+    assert_eq!(body.matches("<id>urn:uuid:").count(), 26);
+    assert!(body.contains("href=\"/opds/acquire/"));
+}
