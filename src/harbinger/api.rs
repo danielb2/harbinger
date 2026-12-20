@@ -10533,35 +10533,17 @@ async fn api_web_book_grid(
             {
                 return false;
             }
-            if let Some(author) = author {
-                if !crate::books::catalog::authors_compatible(
-                    book.author.as_deref(),
-                    Some(author),
-                ) {
-                    return false;
-                }
-            }
-            if let Some(series) = series {
-                let Some(book_series) = book.series.as_deref() else {
-                    return false;
-                };
-                let needle = crate::harbinger::library_sort::series_base(series).to_lowercase();
-                if !crate::harbinger::library_sort::series_base(book_series)
-                    .to_lowercase()
-                    .contains(&needle)
-                {
-                    return false;
-                }
-            }
-            if let Some(genre) = genre {
-                let needle = genre.to_lowercase();
-                if !book
-                    .genres
-                    .iter()
-                    .any(|value| value.to_lowercase().contains(&needle))
-                {
-                    return false;
-                }
+            if !crate::harbinger::library_sort::author_filter_matches(
+                book.author.as_deref(),
+                author,
+            ) || !crate::harbinger::library_sort::series_filter_matches(
+                book.series.as_deref().into_iter(),
+                series,
+            ) || !crate::harbinger::library_sort::genre_filter_matches(
+                book.genres.iter().map(String::as_str),
+                genre,
+            ) {
+                return false;
             }
             true
         })
@@ -10637,23 +10619,19 @@ async fn api_web_audiobook_grid(
         .items
         .iter()
         .filter(|item| {
-            let author_ok = author.is_none_or(|author| {
-                crate::books::catalog::authors_compatible(Some(&item.author), Some(author))
-            });
-            let series_ok = series.is_none_or(|series| {
-                item.metadata.series.iter().any(|value| {
-                    crate::harbinger::library_sort::series_base(value)
-                        .to_lowercase()
-                        .contains(&crate::harbinger::library_sort::series_base(series).to_lowercase())
-                })
-            });
-            let genre_ok = genre.is_none_or(|genre| {
-                let needle = genre.to_lowercase();
-                item.metadata.genres.iter().any(|value| {
-                    value.to_lowercase().contains(&needle)
-                }) || item.metadata.tags.iter().any(|value| value.to_lowercase().contains(&needle))
-            });
-            author_ok && series_ok && genre_ok
+            crate::harbinger::library_sort::author_filter_matches(Some(&item.author), author)
+                && crate::harbinger::library_sort::series_filter_matches(
+                    item.metadata.series.iter().map(String::as_str),
+                    series,
+                )
+                && crate::harbinger::library_sort::genre_filter_matches(
+                    item.metadata
+                        .genres
+                        .iter()
+                        .chain(item.metadata.tags.iter())
+                        .map(String::as_str),
+                    genre,
+                )
         })
         .collect();
     crate::harbinger::library_sort::sort_series_grid(&mut items, series, sort_mode, |item, series| {

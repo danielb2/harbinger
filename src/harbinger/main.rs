@@ -744,8 +744,21 @@ fn default_log_tag(target: &str) -> &'static str {
         "abs"
     } else if target.starts_with("harbinger::plex") {
         "plex"
+    } else if target.starts_with("harbinger::opds") {
+        "opds"
     } else {
         "hb"
+    }
+}
+
+/// The effective surface tag for an HTTP request. The web listener carries the
+/// admin API and SPA as `hb`, but OPDS is its own catalog surface on the same
+/// listener: tag its requests `opds` so traces and logs filter cleanly.
+fn http_request_tag(listener: &'static str, path: &str) -> &'static str {
+    if listener == "hb" && (path == "/opds" || path.starts_with("/opds/")) {
+        "opds"
+    } else {
+        listener
     }
 }
 
@@ -2233,6 +2246,7 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
         .unwrap_or_else(|| "unknown".to_owned());
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    let tag = http_request_tag(tag, &path);
     let query = sanitized_query(request.uri());
     let accept = request.headers().get(header::ACCEPT).cloned();
     let user_agent = request

@@ -177,6 +177,45 @@ pub(crate) fn series_base(value: &str) -> String {
     base.trim().to_owned()
 }
 
+/// Author filter match shared by the web grids and the OPDS catalog. A blank
+/// or absent filter matches everything; otherwise compare through the shared
+/// compatible-author key.
+pub(crate) fn author_filter_matches(value: Option<&str>, filter: Option<&str>) -> bool {
+    let Some(filter) = filter.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    crate::books::catalog::authors_compatible(value, Some(filter))
+}
+
+/// Series filter match shared by the web grids and the OPDS catalog: compare
+/// normalized series bases so `"Name #2"` and `"Name"` match.
+pub(crate) fn series_filter_matches<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    filter: Option<&str>,
+) -> bool {
+    let Some(filter) = filter.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    let needle = series_base(filter).to_lowercase();
+    values
+        .into_iter()
+        .any(|value| series_base(value).to_lowercase().contains(&needle))
+}
+
+/// Genre filter match shared by the web grids and the OPDS catalog.
+pub(crate) fn genre_filter_matches<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    filter: Option<&str>,
+) -> bool {
+    let Some(filter) = filter.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    let needle = filter.to_lowercase();
+    values
+        .into_iter()
+        .any(|value| value.to_lowercase().contains(&needle))
+}
+
 /// Sort a library grid so a series-filtered view shows the books in series
 /// order: numbered entries ascending by their position (#1 first), unnumbered
 /// last, falling back to the regular sort key for ties. A series view is

@@ -158,7 +158,7 @@ struct LogsParams {
     /// Only traces whose path starts with this prefix.
     #[serde(default)]
     path_prefix: Option<String>,
-    /// Only traces on this surface: hb, plex, abs, or immich.
+    /// Only traces on this surface: hb, plex, abs, immich, or opds.
     #[serde(default)]
     surface: Option<String>,
     /// Only traces at or above this status.
