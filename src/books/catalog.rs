@@ -315,6 +315,14 @@ pub(crate) async fn extract_pending_books(state: &AppState, catalog: &Catalog) {
         sweep.spawn(async move {
             let _permit = permit;
             let _ = tokio::task::spawn_blocking(move || {
+                // A catalog snapshot can go stale between the folder scan and
+                // this queued extraction (a rename or move). Never parse the
+                // missing old path or write its I/O failure into the
+                // content-keyed sidecar: the next catalog build finds the file
+                // at its current path.
+                if !target.path.is_file() {
+                    return;
+                }
                 let sidecar =
                     super::metadata::sidecar_dir_for(&config_dir, &storage, &target.path, &target.id);
                 let stored = super::metadata::read(&sidecar);
@@ -330,6 +338,9 @@ pub(crate) async fn extract_pending_books(state: &AppState, catalog: &Catalog) {
                 let extract_cover = super::metadata::cover(&sidecar).is_none();
                 let parsed =
                     parse_book_file(&target.path, &target.format, &sidecar, extract_cover);
+                if parsed.embedded.error.is_some() && !target.path.is_file() {
+                    return;
+                }
                 write_extracted_record(
                     &sidecar,
                     &parsed.embedded,
@@ -879,8 +890,9 @@ fn load_book(
         )
         .unwrap_or_default();
         let title_series = series_with_index_from_title(&book.title);
-        book.series = merge_series(None, stored_series, filename_series.or(title_series));
-        book.error = super::metadata::text(Some(record), "error");
+        book.series = merge_series(None, stored_series, filename_series.or(title_series))
+            .map(|series| crate::harbinger::library_sort::series_link_title(&series));
+        book.error = stored_book_error(Some(record), path);
     } else {
         // First build, or a legacy record written before extraction existed:
         // publish the filename-derived entry above immediately and let the
@@ -892,6 +904,24 @@ fn load_book(
     }
     book.cover_modified = cover_version(book.cover_path.as_ref());
     book
+}
+
+/// Ignore an extraction error that names a different filesystem path when the
+/// book exists at its current path: a rename leaves the content-derived record
+/// and its old path error behind.
+pub(crate) fn stored_book_error(
+    record: Option<&serde_json::Value>,
+    current_path: &Path,
+) -> Option<String> {
+    let error = super::metadata::text(record, "error")?;
+    if let Some(rest) = error.strip_prefix("Failed to read ebook file ") {
+        if let Some((recorded_path, _)) = rest.split_once(": ") {
+            if Path::new(recorded_path) != current_path && current_path.is_file() {
+                return None;
+            }
+        }
+    }
+    Some(error)
 }
 
 pub(crate) fn extract_document_cover(document: &EbookBook, directory: &Path) -> Option<PathBuf> {
@@ -1328,7 +1358,24 @@ fn series_from_filename(path: &Path) -> Option<String> {
     let stem = path.file_stem().and_then(|stem| stem.to_str())?;
     if let Some(start) = stem.find('[') {
         if let Some(end) = stem[start + 1..].find(']') {
-            if let Some(series) = parse_series_text(&stem[start + 1..start + 1 + end]) {
+            let bracket = stem[start + 1..start + 1 + end].trim();
+            let sequence = bracket.trim_start_matches('#');
+            if !sequence.is_empty()
+                && sequence
+                    .chars()
+                    .all(|character| character.is_ascii_digit() || character == '.')
+            {
+                let prefix = stem[..start]
+                    .trim()
+                    .trim_end_matches(['-', '_', ',', ':', ' ']);
+                if !prefix.is_empty() {
+                    return Some(format!(
+                        "{prefix} #{}",
+                        normalize_series_number(sequence)
+                    ));
+                }
+            }
+            if let Some(series) = parse_series_text(bracket) {
                 return Some(series);
             }
         }
@@ -1360,13 +1407,19 @@ fn series_with_index_from_title(value: &str) -> Option<String> {
         .unwrap_or_default()
         .trim_end_matches([',', ' ']);
     let sequence = last.trim_start_matches('#');
-    if name.split_whitespace().count() >= 2
-        && !sequence.is_empty()
-        && sequence.chars().all(|character| character.is_ascii_digit())
-    {
+    if name.split_whitespace().count() >= 2 && is_series_number(sequence) {
         return Some(format!("{name} #{}", normalize_series_number(sequence)));
     }
     None
+}
+
+fn is_series_number(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().any(|character| character.is_ascii_digit())
+        && value
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
+        && value.matches('.').count() <= 1
 }
 
 fn parse_series_text(value: &str) -> Option<String> {
@@ -1374,15 +1427,26 @@ fn parse_series_text(value: &str) -> Option<String> {
     if value.is_empty() {
         return None;
     }
+    // `[Discworld 30 - Tiffany Aching 01]`: the leading label carries the
+    // primary series and number; the trailing part names a subseries.
+    if let Some((primary, _subseries)) = value.split_once(" - ") {
+        let primary = primary.trim();
+        if let Some(series) = parse_series_with_sequence(primary) {
+            return Some(series);
+        }
+    }
+    if let Some(series) = parse_series_with_sequence(value) {
+        return Some(series);
+    }
+    Some(value.to_owned())
+}
+
+fn parse_series_with_sequence(value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
     if let Some(index) = lower.rfind(" book ") {
         let name = value[..index].trim_end_matches([',', ' ']);
-        let sequence = value[index + 6..].trim();
-        if !name.is_empty()
-            && sequence
-                .chars()
-                .all(|character| character.is_ascii_digit() || character == '#')
-        {
+        let sequence = value[index + 6..].trim().trim_start_matches('#');
+        if !name.is_empty() && is_series_number(sequence) {
             return Some(format!("{name} #{}", normalize_series_number(sequence)));
         }
     }
@@ -1393,13 +1457,10 @@ fn parse_series_text(value: &str) -> Option<String> {
         .unwrap_or_default()
         .trim_end_matches([',', ' ']);
     let sequence = last.trim_start_matches('#');
-    if !name.is_empty()
-        && !sequence.is_empty()
-        && sequence.chars().all(|character| character.is_ascii_digit())
-    {
+    if !name.is_empty() && is_series_number(sequence) {
         return Some(format!("{name} #{}", normalize_series_number(sequence)));
     }
-    Some(value.to_owned())
+    None
 }
 
 fn normalize_series_number(value: &str) -> String {
@@ -1418,19 +1479,29 @@ pub(crate) fn merge_series(
     filename: Option<String>,
 ) -> Option<String> {
     let with_missing_index = |base: String, extra: Option<String>| {
-        let (name, sequence) = crate::audiobookshelf::scanner::split_series_label(&base);
-        if sequence.is_some() {
-            return base;
+        // Normalize with the shared parser (@rules.dry): a malformed base such
+        // as `Discworld (10` or `Discworld -- 13` already carries its sequence,
+        // so it is normalized directly instead of being treated as index-less
+        // and given a second `#N` suffix appended to the raw base.
+        let (clean_base, existing) = crate::harbinger::library_sort::series_parts(&base);
+        if existing.is_some() {
+            return crate::harbinger::library_sort::series_link_title(&base);
         }
         let Some(extra) = extra else {
             return base;
         };
-        let (extra_name, extra_sequence) =
-            crate::audiobookshelf::scanner::split_series_label(&extra);
-        if extra_sequence.is_none() || !same_series_name(name, extra_name) {
+        let (extra_name, extra_index) = crate::harbinger::library_sort::series_parts(&extra);
+        let Some(extra_index) = extra_index else {
+            return base;
+        };
+        if !same_series_name(&clean_base, &extra_name) {
             return base;
         }
-        format!("{name} #{}", extra_sequence.unwrap_or_default())
+        format!(
+            "{} #{}",
+            clean_base,
+            crate::harbinger::library_sort::format_series_number(extra_index)
+        )
     };
     if let Some(embedded) = embedded {
         return Some(with_missing_index(embedded, stored.or(filename)));

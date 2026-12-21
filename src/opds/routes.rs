@@ -8,7 +8,7 @@
 
 use super::feeds::{
     self, ACQUISITION_MIME, ACQUISITION_REL, IMAGE_REL, IMAGE_THUMBNAIL_REL, NAVIGATION_MIME,
-    OpdsEntry, OpdsLink, SUBSECTION_REL,
+    OpdsCategory, OpdsEntry, OpdsLink, SUBSECTION_REL,
 };
 use crate::harbinger::{
     AppState, is_audiobook_library, is_book_library, url_encode, web_title_sort_key,
@@ -153,19 +153,22 @@ fn series_refs(labels: impl IntoIterator<Item = String>) -> Vec<SeriesRef> {
     let mut refs = Vec::new();
     let mut seen = HashSet::new();
     for label in labels {
-        let label = label.trim();
-        if label.is_empty() {
-            continue;
+        for label in label.split(" · ") {
+            let label = label.trim();
+            if label.is_empty() {
+                continue;
+            }
+            let (base, index) = crate::harbinger::library_sort::series_parts(label);
+            let base = base.trim().to_owned();
+            if base.is_empty() || !seen.insert(base.to_lowercase()) {
+                continue;
+            }
+            refs.push(SeriesRef {
+                base,
+                label: crate::harbinger::library_sort::series_link_title(label),
+                index,
+            });
         }
-        let base = crate::harbinger::library_sort::series_base(label);
-        if base.is_empty() || !seen.insert(base.to_lowercase()) {
-            continue;
-        }
-        refs.push(SeriesRef {
-            base,
-            label: label.to_owned(),
-            index: crate::harbinger::library_sort::series_index(label),
-        });
     }
     refs
 }
@@ -178,6 +181,49 @@ fn push_series_links(links: &mut Vec<OpdsLink>, series: &[SeriesRef]) {
             href: catalog_href("series", &reference.base),
             title: Some(reference.label.clone()),
         });
+    }
+}
+
+fn entry_categories(series: &[SeriesRef], genres: &[String]) -> Vec<OpdsCategory> {
+    let mut categories = Vec::new();
+    for reference in series {
+        categories.push(OpdsCategory {
+            term: reference.base.clone(),
+            label: reference.label.clone(),
+            scheme: Some(SERIES_SORT_REL),
+        });
+    }
+    for genre in genres {
+        categories.push(OpdsCategory {
+            term: genre.clone(),
+            label: genre.clone(),
+            scheme: None,
+        });
+    }
+    categories
+}
+
+/// A compact summary line readers can show in list views, where Atom has no
+/// dedicated series element. The machine-readable value is also emitted as a
+/// `<category>` with the series sort scheme.
+fn series_summary(series: &[SeriesRef]) -> Option<String> {
+    let labels = series
+        .iter()
+        .map(|reference| reference.label.as_str())
+        .collect::<Vec<_>>();
+    (!labels.is_empty()).then(|| format!("Series: {}", labels.join(", ")))
+}
+
+/// Combine the series line with the item description: readers that render
+/// `<content>` when present otherwise `<summary>` would hide the series on
+/// described items. The series stays first so list snippets show it.
+fn entry_content(summary: &Option<String>, description: Option<&str>) -> Option<String> {
+    let description = description.map(str::trim).filter(|value| !value.is_empty());
+    match (summary, description) {
+        (Some(summary), Some(description)) => Some(format!("{summary}\n\n{description}")),
+        (Some(summary), None) => Some(summary.clone()),
+        (None, Some(description)) => Some(description.to_owned()),
+        (None, None) => None,
     }
 }
 
@@ -205,6 +251,8 @@ fn navigation_entry(
         updated: None,
         author: None,
         content: Some(content.to_owned()),
+        summary: None,
+        categories: Vec::new(),
         language: None,
         links: vec![OpdsLink {
             rel: SUBSECTION_REL,
@@ -272,6 +320,8 @@ fn navigation_feed(
                 "{count} {}",
                 if count == 1 { "book" } else { "books" }
             )),
+            summary: None,
+            categories: Vec::new(),
             language: None,
             links: vec![OpdsLink {
                 rel: SUBSECTION_REL,
@@ -557,13 +607,25 @@ fn book_work_entry(
     }
     let series = series_refs(preferred.series.iter().cloned());
     push_series_links(&mut links, &series);
+    let genres = crate::harbinger::library_sort::genre_terms(
+        preferred
+            .genres
+            .iter()
+            .chain(preferred.tags.iter())
+            .map(String::as_str),
+    );
+    let categories = entry_categories(&series, &genres);
+    let summary = series_summary(&series);
+    let content = entry_content(&summary, preferred.description.as_deref());
     let authors = author_names(preferred.author.as_deref());
     let entry = OpdsEntry {
         id_key: preferred.id.clone(),
         title: preferred.title.clone(),
         updated: Some(preferred.modified),
         author: preferred.author.clone(),
-        content: preferred.description.clone(),
+        content,
+        summary,
+        categories,
         language: None,
         links,
     };
@@ -572,7 +634,7 @@ fn book_work_entry(
         author_text: preferred.author.clone(),
         authors,
         series,
-        genres: preferred.genres.clone(),
+        genres,
         updated: preferred.modified,
         entry,
     }
@@ -637,6 +699,15 @@ fn audiobook_catalog_entry(item: &crate::audiobookshelf::catalog::Item) -> Catal
     }
     let series = series_refs(item.metadata.series.iter().cloned());
     push_series_links(&mut links, &series);
+    let genres = crate::harbinger::library_sort::genre_terms(
+        item.metadata
+            .genres
+            .iter()
+            .chain(item.metadata.tags.iter())
+            .map(String::as_str),
+    );
+    let categories = entry_categories(&series, &genres);
+    let summary = series_summary(&series);
     let author_text = if item.metadata.authors.is_empty() {
         Some(item.author.clone())
     } else {
@@ -650,12 +721,15 @@ fn audiobook_catalog_entry(item: &crate::audiobookshelf::catalog::Item) -> Catal
         Some(item.metadata.language.clone())
     };
     let updated = u64::try_from(item.updated_ms / 1000).ok();
+    let content = entry_content(&summary, Some(item.metadata.description.as_str()));
     let entry = OpdsEntry {
         id_key: mid,
         title: audiobook_title(item),
         updated,
         author: author_text.clone(),
-        content: Some(item.metadata.description.clone()),
+        content,
+        summary,
+        categories,
         language,
         links,
     };
@@ -664,7 +738,7 @@ fn audiobook_catalog_entry(item: &crate::audiobookshelf::catalog::Item) -> Catal
         author_text,
         authors,
         series,
-        genres: item.metadata.genres.clone(),
+        genres,
         updated: updated.unwrap_or_default(),
         entry,
     }
@@ -714,7 +788,7 @@ fn matching_series_index(entry: &CatalogEntry, filter: &str) -> Option<f64> {
     entry
         .series
         .iter()
-        .find(|series| series.base.to_lowercase().contains(&needle))
+        .find(|series| series.base.to_lowercase() == needle)
         .and_then(|series| series.index)
 }
 

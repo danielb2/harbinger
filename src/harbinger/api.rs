@@ -10540,7 +10540,10 @@ async fn api_web_book_grid(
                 book.series.as_deref().into_iter(),
                 series,
             ) || !crate::harbinger::library_sort::genre_filter_matches(
-                book.genres.iter().map(String::as_str),
+                book.genres
+                    .iter()
+                    .chain(book.tags.iter())
+                    .map(String::as_str),
                 genre,
             ) {
                 return false;

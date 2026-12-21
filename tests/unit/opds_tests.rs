@@ -571,8 +571,10 @@ async fn seed_taxonomy_audiobook(fixture: &Fixture) -> String {
     let record = serde_json::json!({
         "title": "Dune Messiah",
         "authors": ["Frank Herbert"],
+        "description": "A harsh desert world.",
         "series": ["Dune Chronicles #3"],
         "genres": ["Science Fiction"],
+        "tags": ["Space Opera"],
     });
     std::fs::write(
         sidecar.join("metadata.json"),
@@ -745,6 +747,17 @@ async fn taxonomy_feeds_and_catalog_filters_cover_books_and_audiobooks() {
     assert!(body.contains("title=\"Dune Chronicles #1\""));
     assert!(body.contains("title=\"Dune Chronicles #3\""));
     assert!(body.contains(&format!("href=\"/opds/acquire/{audiobook_mid}/1\"")));
+    // List views get the series as a summary line and an Atom category as
+    // well as the sort link, so every reader has a displayable series field.
+    assert!(body.contains("<summary type=\"text\">Series: Dune Chronicles #1</summary>"));
+    assert!(body.contains("<summary type=\"text\">Series: Dune Chronicles #3</summary>"));
+    assert!(body.contains(
+        "<content type=\"text\">Series: Dune Chronicles #3\n\nA harsh desert world.</content>"
+    ));
+    assert!(body.contains(
+        "<category term=\"Dune Chronicles\" label=\"Dune Chronicles #1\" scheme=\"http://opds-spec.org/sort/series\"/>"
+    ));
+    assert!(body.contains("<category term=\"Science Fiction\" label=\"Science Fiction\"/>"));
 
     // Author and genre filters narrow the same catalog.
     let response = router(fixture.state.clone())
@@ -781,6 +794,132 @@ async fn taxonomy_feeds_and_catalog_filters_cover_books_and_audiobooks() {
     assert!(body.contains("rel=\"http://opds-spec.org/sort/series\""));
     assert!(body.contains("href=\"/opds/catalog?series=Dune%20Chronicles\""));
     assert!(body.contains("title=\"Dune Chronicles #1\""));
+
+    // Audiobook tags are exposed as genres too, and filtering one never
+    // yields an empty feed.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/catalog?genre=Space%20Opera", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 1);
+    assert!(body.contains("<title>Dune Messiah</title>"));
+}
+
+#[tokio::test]
+async fn genre_and_series_taxonomy_normalize_messy_labels() {
+    let _gate = CATALOG_GATE.lock().await;
+    let _audiobook_gate =
+        crate::harbinger::plex_endpoint_tests::AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let specs = vec![
+        SeedBook {
+            file: "MythAdventures/MythAdventures [04] Hit Or Myth.epub".to_owned(),
+            title: "Hit Or Myth".to_owned(),
+            authors: vec!["Robert Asprin".to_owned()],
+            series: None,
+            genres: vec!["Science Fiction & Fantasy".to_owned()],
+            mtime: Some(1_700_000_001),
+        },
+        SeedBook {
+            file: "Discworld/Guards! Guards!.epub".to_owned(),
+            title: "Guards! Guards!".to_owned(),
+            authors: vec!["Terry Pratchett".to_owned()],
+            series: Some("Discworld (18".to_owned()),
+            genres: vec![],
+            mtime: Some(1_700_000_002),
+        },
+        SeedBook {
+            file: "Discworld/Mort.epub".to_owned(),
+            title: "Mort".to_owned(),
+            authors: vec!["Terry Pratchett".to_owned()],
+            series: Some("Discworld #4".to_owned()),
+            genres: vec![],
+            mtime: Some(1_700_000_003),
+        },
+        SeedBook {
+            file: "Discworld/Mrs Bradshaw's Handbook [Discworld 40.5].epub".to_owned(),
+            title: "Mrs Bradshaw's Handbook".to_owned(),
+            authors: vec!["Terry Pratchett".to_owned()],
+            series: None,
+            genres: vec![],
+            mtime: Some(1_700_000_004),
+        },
+        SeedBook {
+            file: "Discworld/The Wee Free Men [Discworld 30 - Tiffany Aching 01].epub".to_owned(),
+            title: "The Wee Free Men".to_owned(),
+            authors: vec!["Terry Pratchett".to_owned()],
+            series: None,
+            genres: vec![],
+            mtime: Some(1_700_000_005),
+        },
+    ];
+    seed_books(&fixture, &specs).await;
+
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/series", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert!(body.contains("<title>Discworld</title>"));
+    assert!(body.contains("<content type=\"text\">4 books</content>"));
+    assert!(body.contains("<title>MythAdventures</title>"));
+    assert!(!body.contains("<title>04</title>"));
+    assert!(!body.contains("<title>18</title>"));
+    assert!(!body.contains("Discworld (18"));
+
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/catalog?series=Discworld", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 4);
+    let mort = body.find("<title>Mort</title>").unwrap();
+    let guards = body.find("<title>Guards! Guards!</title>").unwrap();
+    let wee = body.find("The Wee Free Men").unwrap();
+    let bradshaw = body.find("Bradshaw").unwrap();
+    assert!(
+        mort < guards && guards < wee && wee < bradshaw,
+        "series order wrong: {body}"
+    );
+    assert!(body.contains("title=\"Discworld #4\""));
+    assert!(body.contains("title=\"Discworld #18\""));
+    assert!(body.contains("title=\"Discworld #30\""));
+    assert!(body.contains("title=\"Discworld #40.5\""));
+    assert!(!body.contains("Tiffany Aching"));
+    assert!(body.contains("<summary type=\"text\">Series: Discworld #40.5</summary>"));
+    assert!(body.contains(
+        "<category term=\"Discworld\" label=\"Discworld #40.5\" scheme=\"http://opds-spec.org/sort/series\"/>"
+    ));
+
+    let response = router(fixture.state.clone())
+        .oneshot(get(
+            "/opds/catalog?series=MythAdventures",
+            Some(authed()),
+        ))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 1);
+    assert!(body.contains("<title>Hit Or Myth</title>"));
+    assert!(body.contains("title=\"MythAdventures #4\""));
+
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/genres", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert!(body.contains("<title>Science Fiction &amp; Fantasy</title>"));
+    let response = router(fixture.state.clone())
+        .oneshot(get(
+            "/opds/catalog?genre=Science%20Fiction%20%26%20Fantasy",
+            Some(authed()),
+        ))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 1);
+    assert!(body.contains("<title>Hit Or Myth</title>"));
 }
 
 #[tokio::test]

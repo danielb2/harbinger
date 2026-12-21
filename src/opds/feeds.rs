@@ -15,6 +15,13 @@ pub(crate) struct OpdsLink {
     pub(crate) title: Option<String>,
 }
 
+/// One Atom `<category>` taxonomy value on an entry.
+pub(crate) struct OpdsCategory {
+    pub(crate) term: String,
+    pub(crate) label: String,
+    pub(crate) scheme: Option<&'static str>,
+}
+
 /// One `<entry>` (or navigation `<entry>`) in a feed.
 pub(crate) struct OpdsEntry {
     /// Stable key the entry's `urn:uuid` is derived from (usually the MID).
@@ -24,6 +31,8 @@ pub(crate) struct OpdsEntry {
     pub(crate) updated: Option<u64>,
     pub(crate) author: Option<String>,
     pub(crate) content: Option<String>,
+    pub(crate) summary: Option<String>,
+    pub(crate) categories: Vec<OpdsCategory>,
     pub(crate) language: Option<String>,
     pub(crate) links: Vec<OpdsLink>,
 }
@@ -89,6 +98,15 @@ fn render_entry(entry: &OpdsEntry) -> String {
             xml_escape(language)
         ));
     }
+    if let Some(summary) = &entry.summary {
+        let trimmed = summary.trim();
+        if !trimmed.is_empty() {
+            rendered.push_str(&format!(
+                "\n    <summary type=\"text\">{}</summary>",
+                xml_escape(trimmed)
+            ));
+        }
+    }
     if let Some(content) = &entry.content {
         let trimmed = content.trim();
         if !trimmed.is_empty() {
@@ -97,6 +115,18 @@ fn render_entry(entry: &OpdsEntry) -> String {
                 xml_escape(trimmed)
             ));
         }
+    }
+    for category in &entry.categories {
+        let mut element = format!(
+            "\n    <category term=\"{}\" label=\"{}\"",
+            xml_escape(&category.term),
+            xml_escape(&category.label),
+        );
+        if let Some(scheme) = category.scheme {
+            element.push_str(&format!(r#" scheme="{}""#, xml_escape(scheme)));
+        }
+        element.push_str("/>");
+        rendered.push_str(&element);
     }
     for link in &entry.links {
         rendered.push_str(&format!("\n    {}", render_link(link)));

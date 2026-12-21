@@ -150,6 +150,11 @@ pub(crate) fn query_terms(title: &str, author: &str) -> Vec<(String, String)> {
     if let Some((main, _subtitle)) = title.split_once(':') {
         push(main, author);
     }
+    if title.contains(['(', '[', '{']) {
+        let stripped = without_bracket_tags(title);
+        let stripped = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+        push(&stripped, author);
+    }
     if !author.is_empty() {
         if let Some((main, _subtitle)) = title.split_once(" - ") {
             push(main, author);

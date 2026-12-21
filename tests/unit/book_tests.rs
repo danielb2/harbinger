@@ -66,10 +66,35 @@ fn library_title_sort_uses_normalized_author_as_a_tiebreaker() {
 
 #[test]
 fn series_index_orders_series_views_numerically() {
-    use crate::harbinger::library_sort::{compare_series, series_index};
+    use crate::harbinger::library_sort::{
+        compare_series, series_base, series_index, series_label, series_link_title,
+    };
     assert_eq!(series_index("Dungeon Crawler Carl #3"), Some(3.0));
     assert_eq!(series_index("The First Law, Book 2"), Some(2.0));
     assert_eq!(series_index("The First Law"), None);
+    for (label, base, index) in [
+        ("Discworld (18", "Discworld", Some(18.0)),
+        ("Discworld (3", "Discworld", Some(3.0)),
+        ("Discworld, 28", "Discworld", Some(28.0)),
+        ("Discworld -- 13", "Discworld", Some(13.0)),
+        ("Discworld, 28", "Discworld", Some(28.0)),
+        ("Discworld -- 13", "Discworld", Some(13.0)),
+        ("The Rigante -- bk. 4", "The Rigante", Some(4.0)),
+        ("Xanth series -- 34", "Xanth", Some(34.0)),
+        ("Dragon Gate Book #3", "Dragon Gate", Some(3.0)),
+        ("The Dresden Files Series #17", "The Dresden Files", Some(17.0)),
+        ("Faithful &amp; the Fallen #3", "Faithful & the Fallen", Some(3.0)),
+        ("Discworld 40.0", "Discworld", Some(40.0)),
+        ("Discworld 41 - Tiffany Aching", "Discworld", Some(41.0)),
+        ("The Empire Trilogy (#1), Riftwar Cycle (#5", "The Empire Trilogy", Some(1.0)),
+        ("The faithful and the fallen series --", "The faithful and the fallen", None),
+    ] {
+        assert_eq!(series_base(label), base, "{label}");
+        assert_eq!(series_index(label), index, "{label}");
+    }
+    assert_eq!(series_label("Stormbound #2"), "#2 · Stormbound");
+    assert_eq!(series_link_title("Dune Chronicles #1"), "Dune Chronicles #1");
+    assert_eq!(series_link_title("Dungeon Crawler Carl #1.0"), "Dungeon Crawler Carl #1");
     let mut values = vec![Some(10.0), None, Some(2.5), Some(1.0)];
     values.sort_by(|left, right| compare_series(*left, *right));
     assert_eq!(values, vec![Some(1.0), Some(2.5), Some(10.0), None]);
@@ -109,6 +134,34 @@ fn embedded_series_wins_and_missing_index_is_filled() {
 }
 
 #[test]
+fn malformed_series_bases_normalize_to_clean_labels() {
+    use super::catalog::merge_series;
+    // A stored base such as `Discworld (10` already carries its sequence, so it
+    // normalizes instead of having a second `#N` appended to the raw base.
+    // Regression: OPDS served `Discworld (10 #10` and `Discworld -- 13 #13`.
+    assert_eq!(
+        merge_series(
+            None,
+            Some("Discworld (10".to_owned()),
+            Some("Discworld #10".to_owned())
+        ),
+        Some("Discworld #10".to_owned())
+    );
+    assert_eq!(
+        merge_series(None, Some("Discworld -- 13".to_owned()), None),
+        Some("Discworld #13".to_owned())
+    );
+    assert_eq!(
+        merge_series(None, Some("Discworld (30".to_owned()), None),
+        Some("Discworld #30".to_owned())
+    );
+    assert_eq!(
+        merge_series(None, Some("Xanth series -- 34".to_owned()), None),
+        Some("Xanth #34".to_owned())
+    );
+}
+
+#[test]
 fn manual_book_search_author_is_optional() {
     assert_eq!(crate::harbinger::manual_search_author(None), "");
     assert_eq!(crate::harbinger::manual_search_author(Some("  ")), "");
@@ -130,6 +183,31 @@ fn provider_queries_try_the_main_title_without_a_subtitle() {
             .any(|(title, author)| title == "He Who Fights with Monsters 11"
                 && author == "Shirtaloon")
     );
+    let terms = crate::audiobookshelf::providers::query_terms(
+        "Mrs Bradshaw's Handbook (Discworld Novels)",
+        "Terry Pratchett",
+    );
+    assert!(terms.iter().any(|(title, author)| {
+        title == "Mrs Bradshaw's Handbook" && author == "Terry Pratchett"
+    }));
+}
+
+#[test]
+fn stale_rename_error_is_ignored_at_the_current_path() {
+    let dir = std::env::temp_dir().join(format!("hb-stale-error-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let current = dir.join("Renamed.epub");
+    std::fs::write(&current, b"not a real epub").unwrap();
+    let old = dir.join("Old.epub");
+    let record = serde_json::json!({
+        "error": format!("Failed to read ebook file {}: No such file or directory (os error 2)", old.display()),
+    });
+    assert_eq!(catalog::stored_book_error(Some(&record), &current), None);
+    let current_record = serde_json::json!({
+        "error": format!("Failed to read ebook file {}: No such file or directory (os error 2)", current.display()),
+    });
+    assert!(catalog::stored_book_error(Some(&current_record), &current).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -161,6 +239,11 @@ fn author_names_are_order_insensitive() {
         catalog::work_key("It", Some("Stephen King")),
         catalog::work_key("It", Some("King, Stephen"))
     );
+    use crate::harbinger::library_sort::author_filter_matches;
+    assert!(author_filter_matches(Some("John Gwynne"), Some("John Gwynne")));
+    assert!(!author_filter_matches(Some("M.L. Wang"), Some("John Gwynne")));
+    assert!(!author_filter_matches(None, Some("John Gwynne")));
+    assert!(!author_filter_matches(Some("  "), Some("John Gwynne")));
 }
 
 #[test]

@@ -1350,7 +1350,11 @@ fn read_book_metadata(path: &Path) -> BookMetadata {
         subtitle: string("subtitle"),
         authors: string_array("authors"),
         narrators: string_array("narrators"),
-        series: string_array("series"),
+        series: string_array("series")
+            .iter()
+            .map(|series| crate::harbinger::library_sort::series_link_title(series))
+            .filter(|series| !series.trim().is_empty())
+            .collect(),
         genres: string_array("genres"),
         tags: string_array("tags"),
         published_year: string("publishedYear"),
@@ -1714,6 +1718,33 @@ mod tests {
         assert!(metadata.narrators.is_empty());
         assert!(metadata.chapters.is_empty());
         assert!(metadata.description.is_empty());
+    }
+
+    #[test]
+    fn stored_series_labels_are_normalized_on_every_read() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "mplex-series-normalize-{}-{nonce}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            serde_json::json!({
+                "title": "Monstrous Regiment",
+                "series": ["Discworld (30", "The Dresden Files Series #17"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let metadata = read_book_metadata(&path);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            metadata.series,
+            vec!["Discworld #30".to_owned(), "The Dresden Files #17".to_owned()]
+        );
     }
 
     #[test]
