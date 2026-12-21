@@ -2,6 +2,28 @@
 
 Notable changes are summarized by release. Versions match the repository tags.
 
+## 0.11.0 - 2026-12-21
+
+### Features
+- OPDS browse navigation: the catalog root links All Books, Recent, Random, Authors, Series, and Genres; the catalog feed filters by author, series, or genre and paginates, series-filtered views sort by series sequence, and entries carry series sort links.
+- The video player's control bar is a compact translucent overlay on the video stage, with subtitles/captions and player settings tucked behind CC and Settings dialogs; the info dialog lists skip markers first.
+- Embedded subtitle tracks without a language tag get their language detected during the scan (writing-system tier, then statistical detection), so Plex clients and the web UI label them with real languages instead of "Unknown".
+- Compatibility services can be toggled off and their ports moved in config.toml (plex_enabled, audiobookshelf_enabled, immich_enabled, web_port, audiobookshelf_port, immich_port); disabled listeners never bind, and the startup banner reports each listener's actually-bound port.
+
+### Fixes
+- OPDS series labels are normalized on every read, so readers see real series names and numbers instead of malformed labels (for example "Discworld (30" now shows as "Discworld #30"); genres fold in tags and never render empty, series filters match on the normalized base, and filtered views no longer show wrong authors for items with an empty author.
+- OPDS feeds declare charset=utf-8, so readers no longer fail to parse libraries whose metadata contains multi-byte characters.
+- Episodes with special openings fall back to TheIntroDB when a season's fingerprint is already built, seasons refresh when new episode files outgrow the stored episode list, and item diagnosis exposes stored metadata, skip markers, and fingerprint state.
+- The media info dialog closes on backdrop click, and player controls hide on pointer leave even while a control holds focus.
+- Ebook cards render at the 2:3 poster ratio; only audiobooks stay square.
+- OPDS requests are logged and traced under their own surface tag (tag=opds) instead of the generic web tag.
+
+### Performance
+- The release binary is roughly half the size (about -52% on macOS arm64) via a size-optimized release profile and dependency cleanup: one TLS stack and a vendored MOBI decompressor.
+
+### Tooling
+- The release CI job checks out the repository, so GitHub releases carry the curated CHANGELOG notes instead of the auto-generated compare link.
+
 ## 0.10.0 - 2026-12-18
 
 ### Features
