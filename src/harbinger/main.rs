@@ -10,6 +10,7 @@ pub(crate) mod images;
 pub(crate) mod introdb;
 #[path = "library_sort.rs"]
 pub(crate) mod library_sort;
+pub(crate) mod listener;
 pub(crate) mod markers;
 pub(crate) mod metadata_records;
 pub(crate) mod metrics;
@@ -1897,7 +1898,12 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     let plex_listener = if plex_disabled {
         None
     } else {
-        Some(tokio::net::TcpListener::bind(bind_address).await?)
+        match tokio::net::TcpListener::bind(bind_address).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                return Err(listener::bind_error("Plex API listener", bind_address, &error));
+            }
+        }
     };
     let plex_address = match &plex_listener {
         Some(listener) => Some(listener.local_addr()?),
@@ -1905,7 +1911,12 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     };
     let bind_ip = plex_address.map_or(bind_address.ip(), |address| address.ip());
     let web_address = SocketAddr::new(bind_ip, web_port);
-    let web_listener = tokio::net::TcpListener::bind(web_address).await?;
+    let web_listener = match tokio::net::TcpListener::bind(web_address).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            return Err(listener::bind_error("web UI listener", web_address, &error));
+        }
+    };
     let web_address = web_listener.local_addr()?;
     // An ephemeral web port only resolves to its real value here; hand it
     // to the surfaces that name the web UI.
