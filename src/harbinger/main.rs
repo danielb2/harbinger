@@ -2690,6 +2690,8 @@ fn media_type(path: &std::path::Path) -> Option<(&'static str, &'static str)> {
         Some("mkv") => Some(("mkv", "video/x-matroska")),
         Some("webm") => Some(("webm", "video/webm")),
         Some("avi") => Some(("avi", "video/x-msvideo")),
+        Some("flv") => Some(("flv", "video/x-flv")),
+        Some("wmv") => Some(("wmv", "video/x-ms-wmv")),
         _ => None,
     }
 }

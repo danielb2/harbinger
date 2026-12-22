@@ -11,11 +11,12 @@ automatic matching does not resolve.
 
 ## Movies
 
-Harbinger accepts `mp4`, `m4v`, `mkv`, `webm`, and `avi` video files. AVI
-files rely on direct play: clients with their own decoder (for example Plezy
-via mpv) can play them, while the built-in web player and Harbinger's
-server-side remux/transcoding do not support AVI. Convert AVI to `mkv` or
-`mp4` if your client needs server-side playback.
+Harbinger accepts `mp4`, `m4v`, `mkv`, `webm`, `avi`, `flv`, and `wmv`
+video files. AVI, FLV, and WMV rely on direct play: clients with their own
+decoder (for example Plezy via mpv) can play them, while the built-in web
+player and Harbinger's server-side remux/transcoding do not support them.
+Convert those files to `mkv` or `mp4` if your client needs server-side
+playback.
 
 - A video at the library root is one movie.
 - All videos inside one subfolder are treated as one movie (for example a
@@ -42,11 +43,12 @@ Movies/The.Movie.2020.1080p.BluRay.x264.mkv
 
 ## TV shows
 
-Harbinger accepts `mp4`, `m4v`, `mkv`, `webm`, and `avi` video files. AVI
-files rely on direct play: clients with their own decoder (for example Plezy
-via mpv) can play them, while the built-in web player and Harbinger's
-server-side remux/transcoding do not support AVI. Convert AVI to `mkv` or
-`mp4` if your client needs server-side playback. Folder and file
+Harbinger accepts `mp4`, `m4v`, `mkv`, `webm`, `avi`, `flv`, and `wmv`
+video files. AVI, FLV, and WMV rely on direct play: clients with their own
+decoder (for example Plezy via mpv) can play them, while the built-in web
+player and Harbinger's server-side remux/transcoding do not support them.
+Convert those files to `mkv` or `mp4` if your client needs server-side
+playback. Folder and file
 names drive show grouping and episode numbers, so follow these patterns.
 
 Recommended layout:
