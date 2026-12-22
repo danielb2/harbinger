@@ -3802,7 +3802,7 @@ pub(crate) async fn plex_global_hubs(
     State(state): State<AppState>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
-    plex_hubs_response(&state, None, query.get("count"), None).await
+    plex_hubs_response(&state, None, query.get("count"), None, 0).await
 }
 
 pub(crate) async fn plex_continue_watching_hub(
@@ -4070,7 +4070,7 @@ pub(crate) async fn plex_section_hubs(
     Path(section): Path<usize>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
-    plex_hubs_response(&state, Some(section), query.get("count"), None).await
+    plex_hubs_response(&state, Some(section), query.get("count"), None, 0).await
 }
 
 pub(crate) async fn plex_section_hub(
@@ -4085,7 +4085,7 @@ pub(crate) async fn plex_section_hub(
     if !matches!(hub.as_str(), "recommended" | "recentlyAdded") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    plex_hubs_response(&state, Some(section), query.get("count"), Some(&hub)).await
+    plex_hubs_response(&state, Some(section), query.get("count"), Some(&hub), 0).await
 }
 
 pub(crate) async fn plex_hub_items(
@@ -4120,8 +4120,22 @@ pub(crate) async fn plex_hub_items(
     if plex_kind(&library.kind) != kind {
         return StatusCode::NOT_FOUND.into_response();
     }
+    // Plex clients page a hub with `X-Plex-Container-Start`/`-Size` (Plex Web
+    // also sends `count`); honoring only the first page makes clients ask for
+    // the next offset forever and leaves the remaining shelf items blank.
+    let offset = query
+        .get("X-Plex-Container-Start")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_default();
+    let requested_count = query
+        .get("X-Plex-Container-Size")
+        .or_else(|| query.get("count"))
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(10)
+        .clamp(1, 50);
+    let count = requested_count.to_string();
     let hub_response =
-        plex_hubs_response(&state, Some(section), query.get("count"), Some(category)).await;
+        plex_hubs_response(&state, Some(section), Some(&count), Some(category), offset).await;
     if !hub_response.status().is_success() {
         return hub_response;
     }
@@ -4148,11 +4162,12 @@ pub(crate) async fn plex_hub_items(
         }));
     };
     let metadata = hub["Metadata"].as_array().cloned().unwrap_or_default();
-    plex_json(serde_json::json!({
-        "MediaContainer": {
+    let total = hub["size"].as_u64().unwrap_or_default() as usize;
+    plex_paged_response(
+        serde_json::json!({
             "size": metadata.len(),
-            "totalSize": hub["size"],
-            "offset": 0,
+            "totalSize": total,
+            "offset": offset,
             "allowSync": false,
             "identifier": "com.plexapp.plugins.library",
             "librarySectionID": section,
@@ -4160,8 +4175,10 @@ pub(crate) async fn plex_hub_items(
             "title1": library.name,
             "title2": hub["title"],
             "Metadata": metadata
-        }
-    }))
+        }),
+        offset,
+        total,
+    )
 }
 
 pub(crate) async fn plex_section_continue_watching_items(
@@ -4239,6 +4256,7 @@ pub(crate) async fn plex_hubs_response(
     only_section: Option<usize>,
     count: Option<&String>,
     only_hub: Option<&str>,
+    offset: usize,
 ) -> Response {
     let count = count
         .and_then(|value| value.parse::<usize>().ok())
@@ -4313,6 +4331,7 @@ pub(crate) async fn plex_hubs_response(
                         recommendation,
                         &metadata,
                         count,
+                        offset,
                         rated_count > 0,
                         true,
                     )
@@ -4327,6 +4346,7 @@ pub(crate) async fn plex_hubs_response(
                         &recently_added,
                         &metadata,
                         count,
+                        offset,
                         false,
                         false,
                     )
@@ -4414,6 +4434,7 @@ pub(crate) async fn plex_recommendation_hub(
     media: &[&Media],
     metadata: &HashMap<String, serde_json::Value>,
     count: usize,
+    offset: usize,
     rank_by_rating: bool,
     recommended: bool,
 ) -> serde_json::Value {
@@ -4452,6 +4473,7 @@ pub(crate) async fn plex_recommendation_hub(
         let ranked_shows = plex_ranked_tv_shows(media, tv_shows);
         let items = ranked_shows
             .iter()
+            .skip(offset)
             .take(count)
             .map(|show| plex_tv_show_json(show, section, library, metadata))
             .collect::<Vec<_>>();
@@ -4463,14 +4485,14 @@ pub(crate) async fn plex_recommendation_hub(
             "hubIdentifier": identifier,
             "context": format!("hub.{kind}.{category}"),
             "size": ranked_shows.len(),
-            "more": ranked_shows.len() > count,
+            "more": ranked_shows.len() > offset.saturating_add(count),
             "style": "shelf",
             "promoted": true,
             "Metadata": items
         });
     }
     let mut items = Vec::new();
-    for item in media.iter().take(count) {
+    for item in media.iter().skip(offset).take(count) {
         let mut video = plex_video_json(item, section, library, metadata.get(&item.id));
         add_plex_technical_metadata(state, &mut video, item).await;
         items.push(video);
@@ -4483,7 +4505,7 @@ pub(crate) async fn plex_recommendation_hub(
         "hubIdentifier": identifier,
         "context": format!("hub.{kind}.{category}"),
         "size": media.len(),
-        "more": media.len() > count,
+        "more": media.len() > offset.saturating_add(count),
         "style": "shelf",
         "promoted": true,
         "Metadata": items

@@ -5936,6 +5936,100 @@ async fn plex_continue_watching_hub_tracks_progress_and_remove_action() {
 }
 
 #[tokio::test]
+async fn plex_hub_items_honor_container_pagination() {
+    let fixture = fixture();
+    let media_dir = fixture.root.join("media");
+    let items = (0..15)
+        .map(|index| {
+            let path = media_dir.join(format!("Movie {index:02}.mkv"));
+            std::fs::write(&path, b"0123456789abcdef").unwrap();
+            Media {
+                id: format!("1-{}", index + 1),
+                title: format!("Movie {index:02}"),
+                path,
+                size: 16,
+                container: "mkv".to_owned(),
+                mime: "video/x-matroska".to_owned(),
+                metadata_revision: 0,
+                modified_at: index as u64 + 1,
+            }
+        })
+        .collect::<Vec<_>>();
+    *fixture.state.media.write().unwrap() = Arc::new(items);
+
+    let all = send(
+        &fixture.app,
+        Method::GET,
+        "/hubs/items?identifier=movie.recommended.1&X-Plex-Container-Size=50",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(all.status(), StatusCode::OK);
+    let all: serde_json::Value =
+        serde_json::from_slice(&to_bytes(all.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(all["MediaContainer"]["size"], 15);
+    assert_eq!(all["MediaContainer"]["totalSize"], 15);
+    assert_eq!(all["MediaContainer"]["offset"], 0);
+    let all_keys = all["MediaContainer"]["Metadata"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["ratingKey"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+
+    let tail = send(
+        &fixture.app,
+        Method::GET,
+        "/hubs/items?identifier=movie.recommended.1&X-Plex-Container-Start=12&X-Plex-Container-Size=42",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(tail.status(), StatusCode::OK);
+    assert_eq!(
+        tail.headers()
+            .get("X-Plex-Container-Start")
+            .and_then(|value| value.to_str().ok()),
+        Some("12")
+    );
+    assert_eq!(
+        tail.headers()
+            .get("X-Plex-Container-Total-Size")
+            .and_then(|value| value.to_str().ok()),
+        Some("15")
+    );
+    let tail: serde_json::Value =
+        serde_json::from_slice(&to_bytes(tail.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(tail["MediaContainer"]["size"], 3);
+    assert_eq!(tail["MediaContainer"]["totalSize"], 15);
+    assert_eq!(tail["MediaContainer"]["offset"], 12);
+    let tail_keys = tail["MediaContainer"]["Metadata"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["ratingKey"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(tail_keys, all_keys[12..15]);
+    assert!(tail["MediaContainer"]["Metadata"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| !item["title"].as_str().unwrap_or_default().is_empty()));
+
+    let counted = send(
+        &fixture.app,
+        Method::GET,
+        "/hubs/items?identifier=movie.recommended.1&count=5",
+        Body::empty(),
+    )
+    .await;
+    let counted: serde_json::Value =
+        serde_json::from_slice(&to_bytes(counted.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(counted["MediaContainer"]["size"], 5);
+    assert_eq!(counted["MediaContainer"]["totalSize"], 15);
+    assert_eq!(counted["MediaContainer"]["offset"], 0);
+}
+
+#[tokio::test]
 async fn library_home_visibility_flags_hide_plex_continue_watching_and_recently_added() {
     let fixture = fixture();
     {
