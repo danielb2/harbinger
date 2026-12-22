@@ -6,12 +6,13 @@
 //! routes (`@rules.protocol_isolation`).
 //!
 //! The catalog exposes the ebook and audiobook libraries to OPDS reader apps
-//! as Atom feeds: a root navigation document, the full catalog with author,
-//! series, and genre filters, taxonomy navigation feeds (authors, series,
-//! genres), recent and random acquisition feeds, one acquisition feed per
-//! books or audiobooks library, a search feed, and cover/acquisition routes
-//! that serve the same stored files the web UI serves. Readers authenticate with
-//! HTTP Basic using their Harbinger web account.
+//! as Atom feeds. The first level groups by library: the root navigation
+//! document lists the enabled libraries, and each library's landing offers
+//! All, Recent, Random, Authors, Series, and Genres scoped to that library.
+//! The global catalog, taxonomy, recent, and random feeds remain reachable
+//! for existing readers. A search feed and cover/acquisition routes serve the
+//! same stored files the web UI serves. Readers authenticate with HTTP Basic
+//! using their Harbinger web account.
 
 pub(crate) mod auth;
 pub(crate) mod feeds;
@@ -38,6 +39,12 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/opds/random", get(routes::random_feed))
         .route("/opds/search", get(routes::search_feed))
         .route("/opds/library/:section", get(routes::library_feed))
+        .route("/opds/library/:section/all", get(routes::library_catalog_feed))
+        .route("/opds/library/:section/recent", get(routes::library_recent_feed))
+        .route("/opds/library/:section/random", get(routes::library_random_feed))
+        .route("/opds/library/:section/authors", get(routes::library_authors_feed))
+        .route("/opds/library/:section/series", get(routes::library_series_feed))
+        .route("/opds/library/:section/genres", get(routes::library_genres_feed))
         .route("/opds/cover/:id", get(routes::cover))
         .route("/opds/acquire/:id", get(routes::acquire_book))
         .route("/opds/acquire/:id/:track", get(routes::acquire_track))

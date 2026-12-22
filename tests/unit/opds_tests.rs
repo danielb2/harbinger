@@ -301,7 +301,7 @@ async fn book_feed_lists_works_with_epub_acquisition_links() {
     let fixture = fixture();
     let (book_mid, _) = seed_library_files(&fixture).await;
     let response = router(fixture.state.clone())
-        .oneshot(get("/opds/library/0", Some(authed())))
+        .oneshot(get("/opds/library/0/all", Some(authed())))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -322,7 +322,7 @@ async fn audiobook_feed_lists_tracks_as_acquisition_links() {
     let fixture = fixture();
     let (_, audiobook_mid) = seed_library_files(&fixture).await;
     let response = router(fixture.state.clone())
-        .oneshot(get("/opds/library/1", Some(authed())))
+        .oneshot(get("/opds/library/1/all", Some(authed())))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -355,7 +355,7 @@ async fn acquisition_feeds_paginate_for_low_memory_readers() {
     assert_eq!(catalog.works_for_library(0).len(), 30);
 
     let response = router(fixture.state.clone())
-        .oneshot(get("/opds/library/0", Some(authed())))
+        .oneshot(get("/opds/library/0/all", Some(authed())))
         .await
         .unwrap();
     assert_eq!(
@@ -365,17 +365,17 @@ async fn acquisition_feeds_paginate_for_low_memory_readers() {
     let first_page = body_text(response).await;
     assert_eq!(first_page.matches("<entry>").count(), 25);
     assert!(first_page.contains("rel=\"next\""));
-    assert!(first_page.contains("href=\"/opds/library/0?page=2\""));
+    assert!(first_page.contains("href=\"/opds/library/0/all?page=2\""));
     assert!(!first_page.contains("rel=\"previous\""));
 
     let response = router(fixture.state.clone())
-        .oneshot(get("/opds/library/0?page=2", Some(authed())))
+        .oneshot(get("/opds/library/0/all?page=2", Some(authed())))
         .await
         .unwrap();
     let second_page = body_text(response).await;
     assert_eq!(second_page.matches("<entry>").count(), 5);
     assert!(second_page.contains("rel=\"previous\""));
-    assert!(second_page.contains("href=\"/opds/library/0\""));
+    assert!(second_page.contains("href=\"/opds/library/0/all\""));
     assert!(!second_page.contains("rel=\"next\""));
 
     // Search pagination keeps the query in its page links.
@@ -589,16 +589,22 @@ async fn seed_taxonomy_audiobook(fixture: &Fixture) -> String {
 }
 
 #[tokio::test]
-async fn root_document_links_the_taxonomy_recent_and_random_feeds() {
+async fn root_lists_only_libraries_and_each_landing_offers_the_browse_options() {
     let fixture = fixture();
+    // Level 1: the root groups by library; the global feeds are no longer
+    // linked from the root.
     let response = router(fixture.state.clone())
         .oneshot(get("/opds", Some(authed())))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_text(response).await;
+    assert!(body.contains("Books"));
+    assert!(body.contains("Audiobooks"));
+    assert!(body.contains("href=\"/opds/library/0\""));
+    assert!(body.contains("href=\"/opds/library/1\""));
     for title in ["All Books", "Recent Books", "Random Books", "Authors", "Series", "Genres"] {
-        assert!(body.contains(&format!("<title>{title}</title>")), "{title}");
+        assert!(!body.contains(&format!("<title>{title}</title>")), "{title}");
     }
     for href in [
         "/opds/catalog",
@@ -608,8 +614,91 @@ async fn root_document_links_the_taxonomy_recent_and_random_feeds() {
         "/opds/series",
         "/opds/genres",
     ] {
-        assert!(body.contains(&format!("href=\"{href}\"")), "{href}");
+        assert!(!body.contains(&format!("href=\"{href}\"")), "{href}");
     }
+    // Level 2: each library landing offers the six browse options scoped to
+    // that library.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/0", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    for title in ["All", "Recent", "Random", "Authors", "Series", "Genres"] {
+        assert!(body.contains(&format!("<title>{title}</title>")), "{title}");
+    }
+    for suffix in ["all", "recent", "random", "authors", "series", "genres"] {
+        assert!(
+            body.contains(&format!("href=\"/opds/library/0/{suffix}\"")),
+            "{suffix}"
+        );
+    }
+    // A non-OPDS library (movies) is not servable.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/2", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn library_scoped_recent_and_random_stay_inside_the_library() {
+    let _gate = CATALOG_GATE.lock().await;
+    let _audiobook_gate =
+        crate::harbinger::plex_endpoint_tests::AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let specs = vec![
+        SeedBook {
+            file: "Scoped/Older.epub".to_owned(),
+            title: "Older".to_owned(),
+            authors: vec!["Scoped Author".to_owned()],
+            series: None,
+            genres: Vec::new(),
+            mtime: Some(1_700_000_010),
+        },
+        SeedBook {
+            file: "Scoped/Newer.epub".to_owned(),
+            title: "Newer".to_owned(),
+            authors: vec!["Scoped Author".to_owned()],
+            series: None,
+            genres: Vec::new(),
+            mtime: Some(1_700_000_020),
+        },
+    ];
+    seed_books(&fixture, &specs).await;
+    seed_taxonomy_audiobook(&fixture).await;
+
+    // The library's recent feed lists only that library, newest first.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/0/recent", Some(authed())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 2);
+    let newer = body.find("<title>Newer</title>").unwrap();
+    let older = body.find("<title>Older</title>").unwrap();
+    assert!(newer < older);
+    assert!(!body.contains("Dune Messiah"));
+
+    // The other library's recent feed sees only its own audiobook.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/1/recent", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 1);
+    assert!(body.contains("<title>Dune Messiah</title>"));
+
+    // Random is bounded and scoped to the library.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/0/random", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 2);
+    assert!(body.contains("<title>Older</title>"));
+    assert!(body.contains("<title>Newer</title>"));
 }
 
 #[tokio::test]
@@ -625,6 +714,13 @@ async fn empty_catalog_still_answers_every_opds_browse_feed() {
         "/opds/genres",
         "/opds/recent",
         "/opds/random",
+        "/opds/library/0",
+        "/opds/library/0/all",
+        "/opds/library/0/recent",
+        "/opds/library/0/random",
+        "/opds/library/0/authors",
+        "/opds/library/0/series",
+        "/opds/library/0/genres",
     ] {
         let response = router(fixture.state.clone())
             .oneshot(get(uri, Some(authed())))
@@ -642,7 +738,15 @@ async fn empty_catalog_still_answers_every_opds_browse_feed() {
             "{uri}"
         );
         let body = body_text(response).await;
-        assert!(!body.contains("<entry>"), "{uri} should be empty");
+        if uri == "/opds/library/0" {
+            // The landing is pure navigation: it always lists its six
+            // options even while the catalogs are cold.
+            for title in ["All", "Recent", "Random", "Authors", "Series", "Genres"] {
+                assert!(body.contains(&format!("<title>{title}</title>")), "{uri}");
+            }
+        } else {
+            assert!(!body.contains("<entry>"), "{uri} should be empty");
+        }
     }
 }
 
@@ -785,15 +889,50 @@ async fn taxonomy_feeds_and_catalog_filters_cover_books_and_audiobooks() {
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!body_text(response).await.contains("<entry>"));
 
-    // Library feeds carry the series sort link too.
+    // The library feed carries the series sort link too, scoped to the
+    // library so browsing never jumps to the global catalog.
     let response = router(fixture.state.clone())
-        .oneshot(get("/opds/library/0", Some(authed())))
+        .oneshot(get("/opds/library/0/all", Some(authed())))
         .await
         .unwrap();
     let body = body_text(response).await;
     assert!(body.contains("rel=\"http://opds-spec.org/sort/series\""));
-    assert!(body.contains("href=\"/opds/catalog?series=Dune%20Chronicles\""));
+    assert!(
+        body.contains("href=\"/opds/library/0/all?series=Dune%20Chronicles\""),
+        "{body}"
+    );
     assert!(body.contains("title=\"Dune Chronicles #1\""));
+
+    // Taxonomy counts stay inside each library: the books library counts
+    // only its own entries, and its filter links address its own feed.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/0/authors", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert!(body.contains("<title>Frank Herbert</title>"));
+    assert!(body.contains("<content type=\"text\">3 books</content>"));
+    assert!(body.contains("href=\"/opds/library/0/all?author=Frank%20Herbert\""));
+    assert!(body.contains("<title>Ursula K. Le Guin</title>"));
+    assert!(!body.contains("Dune Messiah"));
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/1/authors", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert!(body.contains("<title>Frank Herbert</title>"));
+    assert!(body.contains("<content type=\"text\">1 book</content>"));
+    assert!(body.contains("href=\"/opds/library/1/all?author=Frank%20Herbert\""));
+
+    // A filtered library feed stays inside the library as well.
+    let response = router(fixture.state.clone())
+        .oneshot(get("/opds/library/0/all?author=Frank%20Herbert", Some(authed())))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert_eq!(body.matches("<entry>").count(), 3);
+    assert!(body.contains("<title>Alpha</title>"));
+    assert!(!body.contains("<title>Dune Messiah</title>"));
 
     // Audiobook tags are exposed as genres too, and filtering one never
     // yields an empty feed.

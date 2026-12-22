@@ -1,5 +1,8 @@
-//! OPDS route handlers: the root navigation document, one acquisition feed
-//! per books/audiobooks library, search, and the cover/acquisition routes.
+//! OPDS route handlers: the root navigation document (one subsection per
+//! enabled library), each library's landing with All/Recent/Random/Authors/
+//! Series/Genres scoped to that library, the global catalog/taxonomy/recent/
+//! random feeds, search, and the cover/acquisition routes. The scoped and
+//! global feeds share one implementation parameterized by scope.
 //!
 //! Feeds render from the cached catalogs and never wait on a cold build
 //! (`@rules.harbinger.interactive_priority`): a warming catalog answers an
@@ -102,6 +105,7 @@ fn paged_feed_response(
     title: &str,
     id_key: &str,
     base_href: &str,
+    start_href: &str,
     query: &[(&str, &str)],
     requested_page: Option<usize>,
     entries: Vec<OpdsEntry>,
@@ -119,7 +123,7 @@ fn paged_feed_response(
         id_key,
         ACQUISITION_MIME,
         &self_href,
-        base_href,
+        start_href,
         &links,
         &page_entries,
     );
@@ -236,6 +240,10 @@ struct CatalogEntry {
     series: Vec<SeriesRef>,
     genres: Vec<String>,
     updated: u64,
+    /// The config library section this entry belongs to. The library-scoped
+    /// feeds retain exactly the entries of their section, so one entry
+    /// builder serves both the global and the per-library surfaces.
+    library: usize,
 }
 
 fn navigation_entry(
@@ -306,6 +314,8 @@ fn navigation_feed(
     title: &str,
     id_key: &str,
     self_href: &str,
+    filter_base: &str,
+    start_href: &str,
     values: Vec<(String, usize)>,
     param: &str,
 ) -> Response {
@@ -326,7 +336,7 @@ fn navigation_feed(
             links: vec![OpdsLink {
                 rel: SUBSECTION_REL,
                 mime: ACQUISITION_MIME.to_owned(),
-                href: catalog_href(param, &name),
+                href: format!("{filter_base}?{param}={}", url_encode(&name)),
                 title: None,
             }],
         })
@@ -343,7 +353,7 @@ fn navigation_feed(
             id_key,
             NAVIGATION_MIME,
             self_href,
-            "/opds",
+            start_href,
             &[search],
             &entries,
         ),
@@ -352,34 +362,14 @@ fn navigation_feed(
 }
 
 /// `GET /opds` — the root navigation document: one subsection per enabled
-/// books or audiobooks library, plus the search template.
+/// books or audiobooks library. The first level groups by library; each
+/// library's landing offers All, Recent, Random, Authors, Series, and Genres
+/// scoped to that library.
 pub(crate) async fn root_document(State(state): State<AppState>) -> Response {
     let Ok(config) = state.config.lock().map(|config| config.clone()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let mut entries = vec![
-        navigation_entry(
-            "catalog",
-            "All Books",
-            "Browse the full catalog",
-            "/opds/catalog",
-            ACQUISITION_MIME,
-        ),
-        navigation_entry(
-            "recent",
-            "Recent Books",
-            "Recently added books",
-            "/opds/recent",
-            ACQUISITION_MIME,
-        ),
-        navigation_entry(
-            "random",
-            "Random Books",
-            "25 random picks",
-            "/opds/random",
-            ACQUISITION_MIME,
-        ),
-    ];
+    let mut entries = Vec::new();
     for (index, library) in config.libraries.iter().enumerate() {
         if !library.enabled || (!is_book_library(&library.kind) && !is_audiobook_library(&library.kind)) {
             continue;
@@ -389,30 +379,9 @@ pub(crate) async fn root_document(State(state): State<AppState>) -> Response {
             &library.name,
             "",
             &format!("/opds/library/{index}"),
-            ACQUISITION_MIME,
+            NAVIGATION_MIME,
         ));
     }
-    entries.push(navigation_entry(
-        "authors",
-        "Authors",
-        "Browse by author",
-        "/opds/authors",
-        NAVIGATION_MIME,
-    ));
-    entries.push(navigation_entry(
-        "series",
-        "Series",
-        "Browse by series",
-        "/opds/series",
-        NAVIGATION_MIME,
-    ));
-    entries.push(navigation_entry(
-        "genres",
-        "Genres",
-        "Browse by genre",
-        "/opds/genres",
-        NAVIGATION_MIME,
-    ));
     let search = OpdsLink {
         rel: "search",
         mime: ACQUISITION_MIME.to_owned(),
@@ -438,70 +407,168 @@ pub(crate) async fn root_document(State(state): State<AppState>) -> Response {
     )
 }
 
-/// `GET /opds/library/:section` — the acquisition feed for one configured
-/// library, addressed by its index in the server configuration.
+/// `GET /opds/library/:section` — the library's navigation landing: the six
+/// browse options (All, Recent, Random, Authors, Series, Genres) scoped to
+/// this library. Pure navigation rendered from the configuration, so it
+/// answers even while the catalogs are still warming.
 pub(crate) async fn library_feed(
+    State(state): State<AppState>,
+    Path(section): Path<usize>,
+) -> Response {
+    let Some(name) = configured_library(&state, section) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let base = format!("/opds/library/{section}");
+    let entries = vec![
+        navigation_entry(
+            &format!("library:{section}:all"),
+            "All",
+            "Every item in this library",
+            &format!("{base}/all"),
+            ACQUISITION_MIME,
+        ),
+        navigation_entry(
+            &format!("library:{section}:recent"),
+            "Recent",
+            "Recently added items",
+            &format!("{base}/recent"),
+            ACQUISITION_MIME,
+        ),
+        navigation_entry(
+            &format!("library:{section}:random"),
+            "Random",
+            "25 random picks",
+            &format!("{base}/random"),
+            ACQUISITION_MIME,
+        ),
+        navigation_entry(
+            &format!("library:{section}:authors"),
+            "Authors",
+            "Browse by author",
+            &format!("{base}/authors"),
+            NAVIGATION_MIME,
+        ),
+        navigation_entry(
+            &format!("library:{section}:series"),
+            "Series",
+            "Browse by series",
+            &format!("{base}/series"),
+            NAVIGATION_MIME,
+        ),
+        navigation_entry(
+            &format!("library:{section}:genres"),
+            "Genres",
+            "Browse by genre",
+            &format!("{base}/genres"),
+            NAVIGATION_MIME,
+        ),
+    ];
+    let body = feeds::render_feed(
+        &name,
+        &format!("library:{section}"),
+        NAVIGATION_MIME,
+        &base,
+        "/opds",
+        &[],
+        &entries,
+    );
+    feed_response(body, NAVIGATION_MIME)
+}
+
+/// The display name of a configured library servable by OPDS, or `None` when
+/// the section is unknown, disabled, or not a books/audiobooks library.
+fn configured_library(state: &AppState, section: usize) -> Option<String> {
+    let config = state.config.lock().ok()?;
+    let library = config.libraries.get(section)?;
+    if !library.enabled || (!is_book_library(&library.kind) && !is_audiobook_library(&library.kind)) {
+        return None;
+    }
+    Some(library.name.clone())
+}
+
+/// `GET /opds/library/:section/all` — the acquisition feed of one library.
+pub(crate) async fn library_catalog_feed(
+    State(state): State<AppState>,
+    Path(section): Path<usize>,
+    Query(query): Query<CatalogQuery>,
+) -> Response {
+    let Some(name) = configured_library(&state, section) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    catalog_response(
+        &state,
+        Some(section),
+        Some(&name),
+        &query,
+        &format!("/opds/library/{section}/all"),
+    )
+    .await
+}
+
+/// `GET /opds/library/:section/recent` — the library's recently changed
+/// items, newest first.
+pub(crate) async fn library_recent_feed(
     State(state): State<AppState>,
     Path(section): Path<usize>,
     Query(query): Query<PageQuery>,
 ) -> Response {
-    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let Some(library) = config.libraries.get(section) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if !library.enabled {
+    if configured_library(&state, section).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if is_book_library(&library.kind) {
-        return book_library_feed(&state, section, &library.name, query.page).await;
-    }
-    if is_audiobook_library(&library.kind) {
-        return audiobook_library_feed(&state, section, &library.name, query.page).await;
-    }
-    StatusCode::NOT_FOUND.into_response()
+    recent_response(
+        &state,
+        Some(section),
+        "Recent",
+        &format!("library:{section}:recent"),
+        &format!("/opds/library/{section}/recent"),
+        &format!("/opds/library/{section}"),
+        query.page,
+    )
+    .await
 }
 
-async fn book_library_feed(
-    state: &AppState,
-    section: usize,
-    name: &str,
-    page: Option<usize>,
+/// `GET /opds/library/:section/random` — a fresh bounded random sample of
+/// one library.
+pub(crate) async fn library_random_feed(
+    State(state): State<AppState>,
+    Path(section): Path<usize>,
 ) -> Response {
-    let base_href = format!("/opds/library/{section}");
-    let id_key = format!("library:{section}");
-    let Some(catalog) = crate::books::catalog::Catalog::cached_or_refresh(state).await else {
-        // The catalog is still warming: an empty feed answers immediately and
-        // the reader retries, never blocking on the cold build.
-        return paged_feed_response(name, &id_key, &base_href, &[], page, Vec::new());
-    };
-    let entries = work_entries(&catalog, catalog.works_for_library(section));
-    paged_feed_response(name, &id_key, &base_href, &[], page, entries)
+    if configured_library(&state, section).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    random_response(
+        &state,
+        Some(section),
+        "Random",
+        &format!("library:{section}:random"),
+        &format!("/opds/library/{section}/random"),
+        &format!("/opds/library/{section}"),
+    )
+    .await
 }
 
-async fn audiobook_library_feed(
-    state: &AppState,
-    section: usize,
-    name: &str,
-    page: Option<usize>,
+/// `GET /opds/library/:section/authors` — the library's author navigation.
+pub(crate) async fn library_authors_feed(
+    State(state): State<AppState>,
+    Path(section): Path<usize>,
 ) -> Response {
-    let base_href = format!("/opds/library/{section}");
-    let id_key = format!("library:{section}");
-    let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(state).await
-    else {
-        return paged_feed_response(name, &id_key, &base_href, &[], page, Vec::new());
-    };
-    let Some(library) = catalog.libraries.iter().find(|library| library.source_index == section)
-    else {
-        return paged_feed_response(name, &id_key, &base_href, &[], page, Vec::new());
-    };
-    let entries = library
-        .items
-        .iter()
-        .map(audiobook_entry)
-        .collect::<Vec<_>>();
-    paged_feed_response(name, &id_key, &base_href, &[], page, entries)
+    taxonomy_response(&state, Some(section), Taxonomy::Authors).await
+}
+
+/// `GET /opds/library/:section/series` — the library's series navigation.
+pub(crate) async fn library_series_feed(
+    State(state): State<AppState>,
+    Path(section): Path<usize>,
+) -> Response {
+    taxonomy_response(&state, Some(section), Taxonomy::Series).await
+}
+
+/// `GET /opds/library/:section/genres` — the library's genre navigation.
+pub(crate) async fn library_genres_feed(
+    State(state): State<AppState>,
+    Path(section): Path<usize>,
+) -> Response {
+    taxonomy_response(&state, Some(section), Taxonomy::Genres).await
 }
 
 /// `GET /opds/search?q=` — books first, then audiobooks, each in title order
@@ -515,6 +582,7 @@ pub(crate) async fn search_feed(
         return paged_feed_response(
             "Search",
             "search",
+            "/opds/search",
             "/opds/search",
             &[],
             query.page,
@@ -531,22 +599,31 @@ pub(crate) async fn search_feed(
         entries.extend(work_entries(&catalog, catalog.works(matches.into_iter())));
     }
     if let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(&state).await {
-        let mut matches = catalog
-            .libraries
-            .iter()
-            .flat_map(|library| &library.items)
-            .filter(|item| crate::harbinger::audiobook_item_matches(item, &needle))
-            .collect::<Vec<_>>();
+        let mut matches: Vec<(usize, &crate::audiobookshelf::catalog::Item)> = Vec::new();
+        for library in &catalog.libraries {
+            matches.extend(
+                library
+                    .items
+                    .iter()
+                    .filter(|item| crate::harbinger::audiobook_item_matches(item, &needle))
+                    .map(|item| (library.source_index, item)),
+            );
+        }
         matches.sort_by(|left, right| {
-            crate::harbinger::web_title_sort_key(&audiobook_title(left))
-                .cmp(&crate::harbinger::web_title_sort_key(&audiobook_title(right)))
-                .then_with(|| left.path.cmp(&right.path))
+            crate::harbinger::web_title_sort_key(&audiobook_title(left.1))
+                .cmp(&crate::harbinger::web_title_sort_key(&audiobook_title(right.1)))
+                .then_with(|| left.1.path.cmp(&right.1.path))
         });
-        entries.extend(matches.iter().map(|item| audiobook_entry(item)));
+        entries.extend(
+            matches
+                .iter()
+                .map(|(source_index, item)| audiobook_entry(*source_index, item)),
+        );
     }
     paged_feed_response(
         "Search",
         "search",
+        "/opds/search",
         "/opds/search",
         &[("q", query.q.as_str())],
         query.page,
@@ -636,6 +713,7 @@ fn book_work_entry(
         series,
         genres,
         updated: preferred.modified,
+        library: preferred.library_index,
         entry,
     }
 }
@@ -665,7 +743,10 @@ fn audiobook_title(item: &crate::audiobookshelf::catalog::Item) -> String {
         .unwrap_or_else(|| item.title.clone())
 }
 
-fn audiobook_catalog_entry(item: &crate::audiobookshelf::catalog::Item) -> CatalogEntry {
+fn audiobook_catalog_entry(
+    source_index: usize,
+    item: &crate::audiobookshelf::catalog::Item,
+) -> CatalogEntry {
     // The acquisition and cover links address the item by its MID, the one
     // canonical client-visible id (@rules.harbinger.media_id_format).
     let mid = crate::media_store::short_id(&item.id);
@@ -740,33 +821,55 @@ fn audiobook_catalog_entry(item: &crate::audiobookshelf::catalog::Item) -> Catal
         series,
         genres,
         updated: updated.unwrap_or_default(),
+        library: source_index,
         entry,
     }
 }
 
-fn audiobook_entry(item: &crate::audiobookshelf::catalog::Item) -> OpdsEntry {
-    audiobook_catalog_entry(item).entry
+fn audiobook_entry(source_index: usize, item: &crate::audiobookshelf::catalog::Item) -> OpdsEntry {
+    audiobook_catalog_entry(source_index, item).entry
 }
 
 fn audiobook_catalog_entries(catalog: &crate::audiobookshelf::catalog::Catalog) -> Vec<CatalogEntry> {
     catalog
         .libraries
         .iter()
-        .flat_map(|library| &library.items)
-        .map(audiobook_catalog_entry)
+        .flat_map(|library| {
+            library
+                .items
+                .iter()
+                .map(move |item| audiobook_catalog_entry(library.source_index, item))
+        })
         .collect()
 }
 
-/// Every catalog entry across enabled ebook and audiobook libraries, from the
-/// already-built catalogs; a warming catalog contributes nothing so the feed
-/// still answers immediately (`@rules.harbinger.interactive_priority`).
-async fn all_catalog_entries(state: &AppState) -> Vec<CatalogEntry> {
+/// Catalog entries across enabled ebook and audiobook libraries, from the
+/// already-built catalogs; `scope` retains only the entries of one library
+/// section. A warming catalog contributes nothing so the feed still answers
+/// immediately (`@rules.harbinger.interactive_priority`).
+async fn catalog_entries(state: &AppState, scope: Option<usize>) -> Vec<CatalogEntry> {
     let mut entries = Vec::new();
     if let Some(catalog) = crate::books::catalog::Catalog::cached_or_refresh(state).await {
         entries.extend(book_catalog_entries(&catalog));
     }
     if let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached_or_refresh(state).await {
         entries.extend(audiobook_catalog_entries(&catalog));
+    }
+    if let Some(section) = scope {
+        entries.retain(|entry| entry.library == section);
+        // Keep the entry's series sort link inside the scoped feed: browsing
+        // one library must not jump to the global catalog. The prefix matches
+        // catalog_href("series", …); an unmatched href degrades safely to the
+        // global link.
+        for entry in &mut entries {
+            for link in &mut entry.entry.links {
+                if link.rel == SERIES_SORT_REL {
+                    if let Some(value) = link.href.strip_prefix("/opds/catalog?series=") {
+                        link.href = format!("/opds/library/{section}/all?series={value}");
+                    }
+                }
+            }
+        }
     }
     entries
 }
@@ -792,11 +895,17 @@ fn matching_series_index(entry: &CatalogEntry, filter: &str) -> Option<f64> {
         .and_then(|series| series.index)
 }
 
-/// `GET /opds/catalog` — the full ebook and audiobook catalog, optionally
-/// filtered by author, series, or genre (the targets of the taxonomy links).
-pub(crate) async fn catalog_feed(
-    State(state): State<AppState>,
-    Query(query): Query<CatalogQuery>,
+/// The catalog feed core shared by the global and library-scoped catalog:
+/// optional author, series, or genre filters (the targets of the taxonomy
+/// links), series-ordered sorting when a series filter is present, and
+/// pagination. `library_name` titles an unfiltered scoped feed after its
+/// library; the global feed titles it "All Books".
+async fn catalog_response(
+    state: &AppState,
+    scope: Option<usize>,
+    library_name: Option<&str>,
+    query: &CatalogQuery,
+    base_href: &str,
 ) -> Response {
     let author = query
         .author
@@ -813,7 +922,7 @@ pub(crate) async fn catalog_feed(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let mut entries = all_catalog_entries(&state).await;
+    let mut entries = catalog_entries(state, scope).await;
     entries.retain(|entry| {
         crate::harbinger::library_sort::author_filter_matches(entry.author_text.as_deref(), author)
             && crate::harbinger::library_sort::series_filter_matches(
@@ -853,9 +962,15 @@ pub(crate) async fn catalog_feed(
             format!("Series: {}", crate::harbinger::library_sort::series_base(series))
         }
         (None, None, Some(genre)) => format!("Genre: {genre}"),
-        _ => "All Books".to_owned(),
+        _ => match library_name {
+            Some(name) => name.to_owned(),
+            None => "All Books".to_owned(),
+        },
     };
-    let mut id_key = "catalog".to_owned();
+    let mut id_key = match scope {
+        Some(section) => format!("library:{section}:all"),
+        None => "catalog".to_owned(),
+    };
     for (name, value) in &params {
         id_key.push(':');
         id_key.push_str(name);
@@ -865,47 +980,127 @@ pub(crate) async fn catalog_feed(
     paged_feed_response(
         &title,
         &id_key,
-        "/opds/catalog",
+        base_href,
+        base_href,
         &params,
         query.page,
         entries.into_iter().map(|entry| entry.entry).collect(),
     )
 }
 
+/// `GET /opds/catalog` — the full ebook and audiobook catalog, optionally
+/// filtered by author, series, or genre (the targets of the taxonomy links).
+pub(crate) async fn catalog_feed(
+    State(state): State<AppState>,
+    Query(query): Query<CatalogQuery>,
+) -> Response {
+    catalog_response(&state, None, None, &query, "/opds/catalog").await
+}
+
+/// The taxonomy a navigation feed groups by: the counted values, the filter
+/// parameter, and the feed titles and slugs.
+#[derive(Clone, Copy)]
+enum Taxonomy {
+    Authors,
+    Series,
+    Genres,
+}
+
+impl Taxonomy {
+    fn title(self) -> &'static str {
+        match self {
+            Taxonomy::Authors => "Authors",
+            Taxonomy::Series => "Series",
+            Taxonomy::Genres => "Genres",
+        }
+    }
+
+    fn param(self) -> &'static str {
+        match self {
+            Taxonomy::Authors => "author",
+            Taxonomy::Series => "series",
+            Taxonomy::Genres => "genre",
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            Taxonomy::Authors => "authors",
+            Taxonomy::Series => "series",
+            Taxonomy::Genres => "genres",
+        }
+    }
+
+    fn values(self, entry: &CatalogEntry) -> Vec<String> {
+        match self {
+            Taxonomy::Authors => entry.authors.clone(),
+            Taxonomy::Series => entry
+                .series
+                .iter()
+                .map(|series| series.base.clone())
+                .collect(),
+            Taxonomy::Genres => entry.genres.clone(),
+        }
+    }
+}
+
+/// The taxonomy navigation feed core shared by the global and library-scoped
+/// authors, series, and genres feeds. A scoped feed counts only its library's
+/// entries and its filter links stay inside the library.
+async fn taxonomy_response(state: &AppState, scope: Option<usize>, taxonomy: Taxonomy) -> Response {
+    let entries = catalog_entries(state, scope).await;
+    let values = counted_values(&entries, |entry| taxonomy.values(entry));
+    let (self_href, filter_base, start_href, id_key) = match scope {
+        Some(section) => (
+            format!("/opds/library/{section}/{}", taxonomy.slug()),
+            format!("/opds/library/{section}/all"),
+            format!("/opds/library/{section}"),
+            format!("library:{section}:{}", taxonomy.slug()),
+        ),
+        None => (
+            format!("/opds/{}", taxonomy.slug()),
+            "/opds/catalog".to_owned(),
+            "/opds".to_owned(),
+            taxonomy.slug().to_owned(),
+        ),
+    };
+    navigation_feed(
+        taxonomy.title(),
+        &id_key,
+        &self_href,
+        &filter_base,
+        &start_href,
+        values,
+        taxonomy.param(),
+    )
+}
+
 /// `GET /opds/authors` — navigation feed of catalog authors.
 pub(crate) async fn authors_feed(State(state): State<AppState>) -> Response {
-    let entries = all_catalog_entries(&state).await;
-    let values = counted_values(&entries, |entry| entry.authors.clone());
-    navigation_feed("Authors", "authors", "/opds/authors", values, "author")
+    taxonomy_response(&state, None, Taxonomy::Authors).await
 }
 
 /// `GET /opds/series` — navigation feed of series bases.
 pub(crate) async fn series_feed(State(state): State<AppState>) -> Response {
-    let entries = all_catalog_entries(&state).await;
-    let values = counted_values(&entries, |entry| {
-        entry
-            .series
-            .iter()
-            .map(|series| series.base.clone())
-            .collect()
-    });
-    navigation_feed("Series", "series", "/opds/series", values, "series")
+    taxonomy_response(&state, None, Taxonomy::Series).await
 }
 
 /// `GET /opds/genres` — navigation feed of catalog genres.
 pub(crate) async fn genres_feed(State(state): State<AppState>) -> Response {
-    let entries = all_catalog_entries(&state).await;
-    let values = counted_values(&entries, |entry| entry.genres.clone());
-    navigation_feed("Genres", "genres", "/opds/genres", values, "genre")
+    taxonomy_response(&state, None, Taxonomy::Genres).await
 }
 
-/// `GET /opds/recent` — acquisition feed of recently changed items, newest
-/// first.
-pub(crate) async fn recent_feed(
-    State(state): State<AppState>,
-    Query(query): Query<PageQuery>,
+/// The recent-feed core shared by the global and library-scoped feeds.
+async fn recent_response(
+    state: &AppState,
+    scope: Option<usize>,
+    title: &str,
+    id_key: &str,
+    base_href: &str,
+    start_href: &str,
+    page: Option<usize>,
 ) -> Response {
-    let mut entries = all_catalog_entries(&state).await;
+    let mut entries = catalog_entries(state, scope).await;
     entries.sort_by(|left, right| {
         right
             .updated
@@ -914,18 +1109,45 @@ pub(crate) async fn recent_feed(
             .then_with(|| left.entry.id_key.cmp(&right.entry.id_key))
     });
     paged_feed_response(
-        "Recent Books",
-        "recent",
-        "/opds/recent",
+        title,
+        id_key,
+        base_href,
+        start_href,
         &[],
-        query.page,
+        page,
         entries.into_iter().map(|entry| entry.entry).collect(),
     )
 }
 
-/// `GET /opds/random` — a fresh set of random picks across the whole catalog.
-pub(crate) async fn random_feed(State(state): State<AppState>) -> Response {
-    let mut entries = all_catalog_entries(&state).await;
+/// `GET /opds/recent` — acquisition feed of recently changed items, newest
+/// first.
+pub(crate) async fn recent_feed(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> Response {
+    recent_response(
+        &state,
+        None,
+        "Recent Books",
+        "recent",
+        "/opds/recent",
+        "/opds",
+        query.page,
+    )
+    .await
+}
+
+/// The random-feed core shared by the global and library-scoped feeds: a
+/// fresh bounded sample of unique entries.
+async fn random_response(
+    state: &AppState,
+    scope: Option<usize>,
+    title: &str,
+    id_key: &str,
+    self_href: &str,
+    start_href: &str,
+) -> Response {
+    let mut entries = catalog_entries(state, scope).await;
     let count = entries.len().min(RANDOM_FEED_SIZE);
     for index in 0..count {
         let remaining = entries.len() - index;
@@ -938,15 +1160,20 @@ pub(crate) async fn random_feed(State(state): State<AppState>) -> Response {
         .map(|entry| entry.entry)
         .collect::<Vec<_>>();
     let body = feeds::render_feed(
-        "Random Books",
-        "random",
+        title,
+        id_key,
         ACQUISITION_MIME,
-        "/opds/random",
-        "/opds",
+        self_href,
+        start_href,
         &[],
         &page_entries,
     );
     feed_response(body, ACQUISITION_MIME)
+}
+
+/// `GET /opds/random` — a fresh set of random picks across the whole catalog.
+pub(crate) async fn random_feed(State(state): State<AppState>) -> Response {
+    random_response(&state, None, "Random Books", "random", "/opds/random", "/opds").await
 }
 
 /// `GET /opds/cover/:id` — the item's stored cover, the same bytes the web
