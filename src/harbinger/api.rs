@@ -2661,7 +2661,7 @@ pub(crate) async fn book_match_search(
             "Ebook match search finished"
         );
         return Json(serde_json::json!({
-            "results": results,
+            "results": crate::audiobookshelf::providers::match_results_json(&results),
             "provider": provider.key(),
             "warning": warning
         }))
@@ -2725,7 +2725,10 @@ async fn audiobook_match_search_response(
         result_count = results.len(),
         "Book match search finished"
     );
-    Json(serde_json::json!({ "results": results })).into_response()
+    Json(
+        serde_json::json!({ "results": crate::audiobookshelf::providers::match_results_json(&results) }),
+    )
+    .into_response()
 }
 
 pub(crate) async fn book_match_select(
@@ -9264,12 +9267,19 @@ pub(crate) async fn api_web_audiobook(
             let provider_name = crate::audiobookshelf::providers::Provider::from_key(provider)
                 .map(|provider| provider.display_name())
                 .unwrap_or(provider);
+            let provider_id = book
+                .match_provider_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty());
+            let entry_url = provider_id
+                .and_then(|id| crate::audiobookshelf::providers::provider_entry_url(provider, id));
             serde_json::json!({
                 "providerName": provider_name,
                 "matchedTitle": book.title.as_deref().unwrap_or(&item.title),
                 "mode": if book.match_manual { "Manual match" } else { "Automatic match" },
                 "cover": if book.cover_kept { "Kept current cover" } else { "Replaced with matched cover" },
-                "providerId": book.match_provider_id.as_deref().filter(|id| !id.trim().is_empty()),
+                "providerId": provider_id,
+                "entryUrl": entry_url,
             })
         });
 

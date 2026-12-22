@@ -4415,6 +4415,10 @@ async fn web_audiobook_detail_shows_provider_match_indicator() {
     let matched = &payload["audiobook"]["match"];
     assert_eq!(matched["providerName"], "Audible");
     assert_eq!(matched["providerId"], "B002V0QK4C");
+    assert_eq!(
+        matched["entryUrl"],
+        "https://www.audible.com/pd/B002V0QK4C"
+    );
     assert_eq!(matched["matchedTitle"], "The Silent Harbor");
     assert_eq!(matched["mode"], "Manual match");
     assert_eq!(matched["cover"], "Kept current cover");
@@ -13996,6 +14000,16 @@ fn write_test_epub_with_series(
     author: &str,
     series: Option<(&str, &str)>,
 ) {
+    write_test_epub_with_metadata(path, title, author, series, &[]);
+}
+
+fn write_test_epub_with_metadata(
+    path: &Path,
+    title: &str,
+    author: &str,
+    series: Option<(&str, &str)>,
+    subjects: &[&str],
+) {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
@@ -14016,6 +14030,10 @@ fn write_test_epub_with_series(
             )
         })
         .unwrap_or_default();
+    let subject_meta = subjects
+        .iter()
+        .map(|subject| format!("<dc:subject>{}</dc:subject>", xml(subject)))
+        .collect::<String>();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let file = std::fs::File::create(path).unwrap();
     let mut zip = ZipWriter::new(file);
@@ -14039,7 +14057,7 @@ fn write_test_epub_with_series(
     <dc:title>{title}</dc:title>
     <dc:creator>{author}</dc:creator>
     <dc:language>en</dc:language>
-    {series_meta}
+    {series_meta}{subject_meta}
   </metadata>
   <manifest>
     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
@@ -14317,6 +14335,90 @@ async fn book_metadata_is_extracted_once_into_the_sidecar() {
         Some("Sidecar Title"),
         "the build re-derived metadata from the file instead of reading the stored record"
     );
+}
+
+#[tokio::test]
+async fn book_refresh_metadata_reextracts_embedded_series_and_genres() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = fixture();
+    let books_dir = fixture.root.join("rescan-books");
+    std::fs::create_dir_all(books_dir.join("Author")).unwrap();
+    write_test_epub_with_metadata(
+        &books_dir.join("Author/Book.epub"),
+        "The Shadow of the Gods",
+        "John Gwynne",
+        Some(("Bloodsworn", "1")),
+        &["Fantasy", "High Fantasy", "FIC009000"],
+    );
+    add_books_library(&fixture, "Ebooks", &books_dir);
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(1, "Author/Book.epub")
+        .expect("book missing")
+        .clone();
+    let record_path = book_record_path(&fixture, &book);
+    let original = read_book_record(&record_path).expect("sidecar missing");
+    assert_eq!(original["series"], serde_json::json!(["Bloodsworn #1"]));
+    assert_eq!(
+        original["genres"],
+        serde_json::json!(["Fantasy", "High Fantasy"]),
+        "embedded subjects must be extracted as genres, minus BISAC codes"
+    );
+
+    // A stale auto-matched record: fetched series, no genres, a stale parse
+    // error from an old path. The card action must offer Refresh metadata for
+    // books, and it re-extracts the file with embedded precedence.
+    let mut stale = original.clone();
+    stale["series"] = serde_json::json!(["The Bloodsworn Saga"]);
+    stale["genres"] = serde_json::json!([]);
+    stale["source"] = serde_json::json!("matched");
+    stale["matchProvider"] = serde_json::json!("openlibrary");
+    stale["matchProviderId"] = serde_json::json!("/works/OL24243445W");
+    stale["matchManual"] = serde_json::json!(false);
+    stale["error"] = serde_json::json!("i/o error: missing old path");
+    std::fs::write(&record_path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
+    crate::books::catalog::clear_cache();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/api/web/library?library=1",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2_000_000).await.unwrap()).unwrap();
+    let item = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["title"] == "The Shadow of the Gods")
+        .expect("book card missing");
+    assert_eq!(item["actions"]["metadata"]["library"], 1);
+    assert_eq!(item["actions"]["metadata"]["path"], "Author/Book.epub");
+
+    let response = send(
+        &fixture.app,
+        Method::POST,
+        "/settings/libraries/1/scan?path=Author%2FBook.epub&refresh=true",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/settings?metadata_matched=1"
+    );
+
+    let record = read_book_record(&record_path).expect("sidecar missing after refresh");
+    assert_eq!(record["series"], serde_json::json!(["Bloodsworn #1"]));
+    assert_eq!(
+        record["genres"],
+        serde_json::json!(["Fantasy", "High Fantasy"])
+    );
+    assert!(record.get("error").is_none(), "stale error survived: {record}");
+    assert_eq!(record["matchProvider"], "openlibrary");
 }
 
 #[tokio::test]
@@ -15108,6 +15210,10 @@ async fn web_book_library_reader_progress_and_bookmarks_round_trip() {
     assert!(payload["series"].to_string().contains("Matched Series"));
     assert_eq!(payload["matched"]["providerLabel"], "Google Books");
     assert_eq!(payload["matched"]["providerId"], "google-book-1");
+    assert_eq!(
+        payload["matched"]["entryUrl"],
+        "https://books.google.com/books?id=google-book-1"
+    );
     assert_eq!(payload["matched"]["manual"], false);
     assert_eq!(payload["matched"]["coverKept"], false);
     let genres = payload["genres"].as_array().unwrap();
@@ -17740,6 +17846,12 @@ async fn web_view_modules_are_served_as_javascript() {
             assert!(
                 body.contains("https://www.themoviedb.org/tv/"),
                 "matched show chip must link to TMDB"
+            );
+        }
+        if path == "/web/views/books.js" {
+            assert!(
+                body.contains("json.matched.entryUrl"),
+                "book overview must link the matched provider entry"
             );
         }
     }
@@ -21063,6 +21175,10 @@ async fn book_match_search_maps_mocked_audible_results() {
     assert_eq!(results[0]["title"], "The Mocked Tide");
     assert_eq!(results[0]["provider"], "audible");
     assert_eq!(results[0]["provider_id"], "B0MOCKBOOK");
+    assert_eq!(
+        results[0]["provider_url"],
+        "https://www.audible.com/pd/B0MOCKBOOK"
+    );
     assert_eq!(results[0]["authors"][0], "Iris Vale");
     assert_eq!(results[0]["narrators"][0], "Nora Quinn");
     assert_eq!(results[0]["published_year"], "2024");
@@ -21348,6 +21464,136 @@ async fn book_match_select_saves_a_mocked_ebook_match() {
     assert_eq!(saved["matchManual"], true);
     assert_eq!(saved["matchProvider"], "google");
     assert_eq!(saved["matchProviderId"], "MOCKVOL1");
+}
+
+#[tokio::test]
+async fn book_match_select_keeps_embedded_author_when_provider_has_none() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let _guard = provider_mock_context().await;
+    let (fixture, _books_dir) = books_match_fixture("match-books-keep-embedded-author");
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(1, "Author/First Book.epub")
+        .expect("book in catalog")
+        .clone();
+    let sidecar =
+        crate::books::metadata::sidecar_dir(&fixture.state, &book).join("metadata.json");
+    let before: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+    assert_eq!(before["authors"], serde_json::json!(["Author One"]));
+
+    // The provider record supplies a title but no authors (the Open Library
+    // lookup bug that wiped embedded authors): the manual match must keep the
+    // EPUB's author while overriding the title it does provide.
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/books/v1/volumes/MOCKVOL_NOAUTHOR"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "MOCKVOL_NOAUTHOR",
+            "volumeInfo": {
+                "title": "The Mocked Harbor"
+            }
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://www.googleapis.com", &server.uri());
+    let body = serde_json::json!({
+        "item_id": book.id,
+        "provider": "google",
+        "id": "MOCKVOL_NOAUTHOR",
+    });
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/web/book-match/select")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&sidecar).expect("sidecar metadata.json written"),
+    )
+    .unwrap();
+    assert_eq!(saved["title"], "The Mocked Harbor");
+    assert_eq!(
+        saved["authors"],
+        serde_json::json!(["Author One"]),
+        "manual match erased the EPUB's embedded author"
+    );
+    assert_eq!(saved["matchManual"], true);
+    assert_eq!(saved["matchProvider"], "google");
+}
+
+#[tokio::test]
+async fn book_match_select_saves_openlibrary_authors_and_genres() {
+    let _book_guard = BOOK_TEST_LOCK.lock().await;
+    let _guard = provider_mock_context().await;
+    let (fixture, _books_dir) = books_match_fixture("match-books-openlibrary-select");
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/works/OL453670W.json"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "title": "The Mocked Rites",
+            "authors": [{ "author": { "key": "/authors/OL25712A" } }],
+            "subjects": ["Fantasy", "series:The Mocked Saga"],
+            "first_publish_date": "1987",
+            "description": "A mocked Open Library work."
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/works/OL453670W/editions.json"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/authors/OL25712A.json"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "Terry Pratchett"
+        })))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://openlibrary.org", &server.uri());
+    let catalog = crate::books::catalog::Catalog::load_async(&fixture.state).await;
+    let book = catalog
+        .find(1, "Author/First Book.epub")
+        .expect("book in catalog");
+    let body = serde_json::json!({
+        "item_id": book.id,
+        "provider": "openlibrary",
+        "id": "/works/OL453670W",
+    });
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/web/book-match/select")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, &book).join("metadata.json");
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&sidecar).expect("sidecar metadata.json written"),
+    )
+    .unwrap();
+    assert_eq!(saved["authors"], serde_json::json!(["Terry Pratchett"]));
+    assert_eq!(saved["genres"], serde_json::json!(["Fantasy"]));
+    assert_eq!(saved["matchProvider"], "openlibrary");
+    assert_eq!(saved["matchManual"], true);
 }
 
 // ---------------------------------------------------------------------------

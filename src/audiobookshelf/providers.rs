@@ -97,6 +97,51 @@ impl Provider {
     }
 }
 
+/// The public web page for a matched provider entry, or `None` when the
+/// provider or its id is unknown. Shared by the overview JSON and the match
+/// search results so every surface links to the same entry.
+pub(crate) fn provider_entry_url(provider: &str, provider_id: &str) -> Option<String> {
+    let id = provider_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let encode = |value: &str| crate::harbinger::url_encode(value);
+    match provider.trim() {
+        "openlibrary" => {
+            if id.starts_with("http://") || id.starts_with("https://") {
+                Some(id.to_owned())
+            } else if id.starts_with('/') {
+                Some(format!("https://openlibrary.org{id}"))
+            } else {
+                Some(format!("https://openlibrary.org/works/{}", encode(id)))
+            }
+        }
+        "google" => Some(format!("https://books.google.com/books?id={}", encode(id))),
+        "audible" => Some(format!("https://www.audible.com/pd/{}", encode(id))),
+        "itunes" => Some(format!(
+            "https://books.apple.com/us/audiobook/id{}",
+            encode(id)
+        )),
+        "fantlab" => Some(format!("https://fantlab.ru/work{}", encode(id))),
+        _ => None,
+    }
+}
+
+/// Match search results as JSON, with the provider entry URL attached to
+/// each result so the match dialog can link out to the candidate's entry.
+pub(crate) fn match_results_json(results: &[MatchedBook]) -> Vec<serde_json::Value> {
+    results
+        .iter()
+        .filter_map(|result| {
+            let mut value = serde_json::to_value(result).ok()?;
+            if let Some(url) = provider_entry_url(&result.provider, &result.provider_id) {
+                value["provider_url"] = serde_json::Value::String(url);
+            }
+            Some(value)
+        })
+        .collect()
+}
+
 pub(crate) async fn search(
     provider: Provider,
     client: &reqwest::Client,
@@ -837,10 +882,21 @@ async fn open_library_search(
     title: &str,
     author: &str,
 ) -> Vec<MatchedBook> {
-    let mut query = vec![("title", title.to_owned()), ("limit", "10".to_owned())];
-    if !author.trim().is_empty() {
-        query.push(("author", author.to_owned()));
-    }
+    let query = {
+        let mut query = vec![
+            ("title", title.to_owned()),
+            ("limit", "10".to_owned()),
+            (
+                "fields",
+                "key,title,author_name,first_publish_year,cover_edition_key,cover_i,isbn,publisher,subject,series"
+                    .to_owned(),
+            ),
+        ];
+        if !author.trim().is_empty() {
+            query.push(("author", author.to_owned()));
+        }
+        query
+    };
     let response = match client
         .get(endpoint("https://openlibrary.org/search.json").as_str())
         .query(&query)
@@ -864,6 +920,24 @@ async fn open_library_search(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// OpenLibrary `subjects` as genre names: trimmed, non-empty, and dropping
+/// the `series:<name>` entries OpenLibrary mixes into the subject list.
+fn open_library_genres(subjects: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut genres = Vec::new();
+    for subject in subjects {
+        let subject = subject.trim();
+        if subject.is_empty()
+            || subject.to_ascii_lowercase().starts_with("series:")
+            || !seen.insert(subject.to_ascii_lowercase())
+        {
+            continue;
+        }
+        genres.push(subject.to_owned());
+    }
+    genres
 }
 
 async fn open_library_lookup(client: &reqwest::Client, id: &str) -> Option<MatchedBook> {
@@ -915,17 +989,67 @@ async fn open_library_lookup(client: &reqwest::Client, id: &str) -> Option<Match
     };
     let mut series_labels = open_library_edition_series(client, &key).await;
     series_labels.extend(strings("series"));
+    // A work record references its authors by key; resolve their names so a
+    // manual Open Library match doesn't save an empty author. Bound the
+    // lookups so a work with many contributors stays cheap.
+    let author_keys = value
+        .get("authors")
+        .and_then(serde_json::Value::as_array)
+        .map(|authors| {
+            authors
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .get("author")
+                        .and_then(|author| author.get("key"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .take(5)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut authors = Vec::new();
+    for author_key in author_keys {
+        if let Some(name) = open_library_author_name(client, &author_key).await {
+            authors.push(name);
+        }
+    }
     Some(MatchedBook {
         provider: Provider::OpenLibrary.key().to_owned(),
         provider_id: key,
         title,
         description,
-        genres: strings("subjects"),
+        authors,
+        genres: open_library_genres(strings("subjects")),
         series: consensus_series_labels(&series_labels),
         published_year,
         cover_url,
         ..Default::default()
     })
+}
+
+async fn open_library_author_name(client: &reqwest::Client, key: &str) -> Option<String> {
+    let key = if key.starts_with('/') {
+        key.to_owned()
+    } else {
+        format!("/authors/{key}")
+    };
+    let response = client
+        .get(endpoint(&format!("https://openlibrary.org{key}.json")).as_str())
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let value = response.json::<serde_json::Value>().await.ok()?;
+    value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
 }
 
 async fn open_library_edition_series(client: &reqwest::Client, work_key: &str) -> Vec<String> {
@@ -1130,7 +1254,7 @@ fn open_library_book(doc: OpenLibraryDoc) -> Option<MatchedBook> {
         provider_id: key,
         title,
         authors: doc.author_name.unwrap_or_default(),
-        genres: doc.subject,
+        genres: open_library_genres(doc.subject),
         series: consensus_series_labels(&doc.series),
         published_year: doc.first_publish_year.map(|year| year.to_string()),
         isbn: doc.isbn.and_then(|isbn| isbn.into_iter().next()),
@@ -1316,6 +1440,26 @@ mod tests {
         ] {
             assert_eq!(Provider::from_key(provider.key()), Some(provider));
         }
+    }
+
+    #[test]
+    fn open_library_subjects_become_genres_without_series_pseudo_entries() {
+        let matched = open_library_book(OpenLibraryDoc {
+            key: Some("/works/OL24243445W".to_owned()),
+            title: Some("The Shadow of the Gods".to_owned()),
+            subject: vec![
+                "Fantasy".to_owned(),
+                "series:The Bloodsworn Saga".to_owned(),
+                "fantasy".to_owned(),
+                "  Epic Fantasy  ".to_owned(),
+            ],
+            ..Default::default()
+        })
+        .expect("matched book");
+        assert_eq!(
+            matched.genres,
+            vec!["Fantasy".to_owned(), "Epic Fantasy".to_owned()]
+        );
     }
 
     #[test]
@@ -1523,5 +1667,49 @@ mod tests {
             &["Piers Anthony".to_owned()],
             &[],
         ));
+    }
+
+    #[test]
+    fn provider_entry_urls_point_at_each_provider_entry() {
+        assert_eq!(
+            provider_entry_url("openlibrary", "/works/OL24243445W").as_deref(),
+            Some("https://openlibrary.org/works/OL24243445W")
+        );
+        assert_eq!(
+            provider_entry_url("openlibrary", "OL1W").as_deref(),
+            Some("https://openlibrary.org/works/OL1W")
+        );
+        assert_eq!(
+            provider_entry_url("google", "abc 1").as_deref(),
+            Some("https://books.google.com/books?id=abc%201")
+        );
+        assert_eq!(
+            provider_entry_url("audible", "B002V0QK4C").as_deref(),
+            Some("https://www.audible.com/pd/B002V0QK4C")
+        );
+        assert_eq!(
+            provider_entry_url("itunes", "1442046673").as_deref(),
+            Some("https://books.apple.com/us/audiobook/id1442046673")
+        );
+        assert_eq!(
+            provider_entry_url("fantlab", "1234").as_deref(),
+            Some("https://fantlab.ru/work1234")
+        );
+        assert_eq!(provider_entry_url("openlibrary", "  "), None);
+        assert_eq!(provider_entry_url("unknown", "1"), None);
+    }
+
+    #[test]
+    fn match_results_carry_the_provider_entry_url() {
+        let results = vec![MatchedBook {
+            provider: "openlibrary".to_owned(),
+            provider_id: "/works/OL1W".to_owned(),
+            ..Default::default()
+        }];
+        let json = match_results_json(&results);
+        assert_eq!(
+            json[0]["provider_url"],
+            "https://openlibrary.org/works/OL1W"
+        );
     }
 }

@@ -110,15 +110,20 @@ window.__harbingerRegisterView(
       const detail = document.createElement("div");
       detail.className = "book-match-detail";
       const dl = document.createElement("dl");
+      const entryUrl = json.matched.entryUrl || "";
+      const entryLink = entryUrl
+        ? `<a class="book-matched-entry" href="${esc(entryUrl)}" target="_blank" rel="noopener" title="Open this book's entry on ${esc(json.matched.providerLabel || "the provider")}">Open on ${esc(json.matched.providerLabel || "provider")} ↗</a>`
+        : "";
       const rows = [
-        ["Provider", json.matched.providerLabel || ""],
-        ["Provider ID", json.matched.providerId || ""],
-        ["Matched title", json.matched.title || ""],
+        ["Provider", esc(json.matched.providerLabel || "")],
+        ["Provider ID", esc(json.matched.providerId || "")],
+        ["Entry", entryLink],
+        ["Matched title", esc(json.matched.title || "")],
         ["Match", json.matched.manual ? "Manual match" : "Automatic match"],
         ["Cover", json.matched.coverKept ? "Kept current cover" : "Replaced with matched cover"],
       ]
         .filter(([, value]) => value)
-        .map(([key, value]) => `<div><dt>${esc(key)}</dt><dd>${esc(value)}</dd></div>`);
+        .map(([key, value]) => `<div><dt>${esc(key)}</dt><dd>${value}</dd></div>`);
       dl.innerHTML = rows.join("");
       detail.append(dl);
       matched.append(summary, detail);

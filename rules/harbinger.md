@@ -64,8 +64,8 @@
 
 ## metadata
 
-- embedded_metadata_first: when a media file carries embedded metadata, that metadata outranks automatically discovered or provider metadata and filename/folder guesses for the same field. This applies across ebooks, audiobooks, and other embedded-metadata media. A user-confirmed manual match is the only thing that may override embedded values, because the user explicitly selected it. Discovered metadata fills fields the file does not provide, and a missing embedded series sequence may be completed from matched or filename evidence without replacing the embedded series name.
-  - Verify: an automatically matched title, author, series, publisher, or description never replaces an embedded value; a manual match can; missing embedded fields are filled from the match; filename data supplies a field only when embedded and matched data are absent.
+- embedded_metadata_first: when a media file carries embedded metadata, that metadata outranks automatically discovered or provider metadata and filename/folder guesses for the same field. This applies across ebooks, audiobooks, and other embedded-metadata media. A user-confirmed manual match is the only thing that may override embedded values, because the user explicitly selected it, and it overrides only the fields the provider actually provides — a field the provider lacks keeps the embedded value. Discovered metadata fills fields the file does not provide, and a missing embedded series sequence may be completed from matched or filename evidence without replacing the embedded series name.
+  - Verify: an automatically matched title, author, series, publisher, or description never replaces an embedded value; a manual match can, and a manual match whose provider has no author keeps the EPUB's embedded author; a manual match without a value never erases a stored/embedded field; missing embedded fields are filled from the match; filename data supplies a field only when embedded and matched data are absent.
 
 ## discovery
 

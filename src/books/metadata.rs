@@ -232,6 +232,19 @@ pub(crate) fn cover(dir: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Whether a provider value is meaningful enough to write: absent/null,
+/// blank strings, and empty arrays/objects mean "not provided" so a match
+/// never erases stored or embedded values.
+fn has_match_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(text) => !text.trim().is_empty(),
+        serde_json::Value::Array(values) => !values.is_empty(),
+        serde_json::Value::Object(map) => !map.is_empty(),
+        _ => true,
+    }
+}
+
 pub(crate) async fn persist_match(
     state: &AppState,
     book: &Book,
@@ -285,34 +298,34 @@ pub(crate) async fn persist_match(
             }
         }
     }
-    // A merge (automatic matching) starts from the stored record so extracted
-    // fields and chapters survive and fills only the fields the record does
-    // not provide (@rules.harbinger.embedded_metadata_first). A manual match
-    // or a wholesale re-match is the user's explicit choice and replaces the
-    // stored values.
-    let mut record = if merge {
-        let mut base = existing.unwrap_or_else(|| matched.metadata_json());
-        if let (Some(base), Some(incoming)) =
-            (base.as_object_mut(), matched.metadata_json().as_object())
-        {
-            for (key, value) in incoming {
-                if value.is_null() {
-                    continue;
+    // Both paths start from the stored record so embedded fields and chapters
+    // survive (`@rules.harbinger.embedded_metadata_first`): an automatic match
+    // fills only fields the record does not provide, while a manual match or
+    // wholesale re-match replaces fields the provider provides but keeps the
+    // stored values for fields the provider is missing (an Open Library match
+    // without an author must not erase the EPUB's embedded author).
+    let mut record = match existing {
+        Some(mut base) => {
+            if let (Some(object), Some(incoming)) =
+                (base.as_object_mut(), matched.metadata_json().as_object())
+            {
+                for (key, value) in incoming {
+                    if !has_match_value(value) {
+                        continue;
+                    }
+                    let replace = !merge
+                        || object.get(key).is_none_or(|current| !has_match_value(current));
+                    if replace {
+                        object.insert(key.clone(), value.clone());
+                    }
                 }
-                let missing = base.get(key).map_or(true, |current| {
-                    current.is_null()
-                        || current
-                            .as_str()
-                            .is_some_and(|text| text.trim().is_empty())
-                });
-                if missing {
-                    base.insert(key.clone(), value.clone());
+                if !merge {
+                    object.remove("error");
                 }
             }
+            base
         }
-        base
-    } else {
-        matched.metadata_json()
+        None => matched.metadata_json(),
     };
     if let Some(object) = record.as_object_mut() {
         if let Some(chapters) = existing_chapters {

@@ -6296,6 +6296,43 @@ pub(crate) async fn scan_library_metadata_locked(
         // in-process callers keep their cooldown semantics.
         let forced = scan_query.force.unwrap_or(false);
         let manual = scan_query.manual.unwrap_or(false) || forced;
+        // A per-book Refresh metadata on a book re-reads the file's embedded
+        // metadata into its sidecar: embedded values replace fetched or
+        // filename values unless the user manually matched the book
+        // (@rules.harbinger.embedded_metadata_first). Provider matching only
+        // runs for items without a stored record, so this is the one path
+        // that refreshes an existing book sidecar from the file.
+        if !audiobooks && scan_query.refresh.unwrap_or(false) {
+            let Some(relative_path) = scan_query
+                .path
+                .as_deref()
+                .and_then(clean_relative_path)
+            else {
+                return settings_error("Media path is invalid");
+            };
+            let Some(relative) = relative_path.to_str() else {
+                return settings_error("Media path is invalid");
+            };
+            let _match_guard = metadata_match_lock().lock().await;
+            return match crate::books::catalog::rescan_book(&state, library_id, relative).await {
+                Ok(()) => {
+                    crate::books::catalog::invalidate_cache();
+                    crate::books::catalog::refresh_in_background(state.clone());
+                    info!(
+                        tag = "match",
+                        library = %library.name,
+                        path = %relative,
+                        "book metadata rescanned from the file"
+                    );
+                    crate::harbinger::api::settings_action_message(
+                        &headers,
+                        "/settings?metadata_matched=1",
+                        &format!("{}: book metadata rescanned from the file.", library.name),
+                    )
+                }
+                Err(error) => settings_error(&error),
+            };
+        }
         let _match_guard = metadata_match_lock().lock().await;
         let matched = if audiobooks {
             crate::audiobookshelf::matching::match_library(&state, library_id, library, manual)

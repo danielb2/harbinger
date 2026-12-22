@@ -355,6 +355,57 @@ pub(crate) async fn extract_pending_books(state: &AppState, catalog: &Catalog) {
     while sweep.join_next().await.is_some() {}
 }
 
+/// Re-read one book's embedded metadata into its sidecar at the user's
+/// request (the card's Refresh metadata action). This is the same parse the
+/// first build performs, applied again explicitly: embedded fields replace
+/// fetched or filename values unless the user manually matched the book, a
+/// previously recorded parse error is cleared when the file now parses, and
+/// fields the file does not provide stay as stored
+/// (`@rules.harbinger.embedded_metadata_first`,
+/// `@rules.bookorbit.book_metadata_extraction`).
+pub(crate) async fn rescan_book(
+    state: &AppState,
+    library_index: usize,
+    relative_path: &str,
+) -> Result<(), String> {
+    let catalog = load_async_catalog(state).await;
+    let Some(book) = catalog.find(library_index, relative_path).cloned() else {
+        return Err("Book not found in the library".to_owned());
+    };
+    let Some((config, config_dir)) = build_inputs(state) else {
+        return Err("Configuration is unavailable".to_owned());
+    };
+    let storage = config.metadata_storage.clone();
+    let path = book.path.clone();
+    let format = book.format.clone();
+    let id = book.content_id();
+    let rel_path = book.rel_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if !path.is_file() {
+            return Err("The book file is missing".to_owned());
+        }
+        let sidecar = super::metadata::sidecar_dir_for(&config_dir, &storage, &path, &id);
+        let stored = super::metadata::read(&sidecar);
+        let content_hash =
+            file_content_hash(&path).unwrap_or_else(|| fallback_content_hash(&rel_path));
+        let extract_cover = super::metadata::cover(&sidecar).is_none();
+        let parsed = parse_book_file(&path, &format, &sidecar, extract_cover);
+        if let Some(error) = &parsed.embedded.error {
+            return Err(error.clone());
+        }
+        write_extracted_record(
+            &sidecar,
+            &parsed.embedded,
+            stored.as_ref(),
+            &id,
+            &content_hash,
+        );
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Rebuild the catalog off the request path so the next request hits a fresh
 /// cache; the primitive coalesces so at most one refresh runs at a time. Call
 /// this right after a user-initiated change (cover upload, match save, scan)
@@ -556,8 +607,29 @@ struct EmbeddedMetadata {
     isbn: Option<String>,
     year: Option<String>,
     series: Option<String>,
+    genres: Vec<String>,
     chapters: Vec<Chapter>,
     error: Option<String>,
+}
+
+/// Embedded subject metadata becomes genres, skipping raw BISAC trade codes
+/// (e.g. `FIC009000`) which are codes rather than genre names.
+fn embedded_genres(subjects: &[String]) -> Vec<String> {
+    crate::harbinger::library_sort::genre_terms(
+        subjects
+            .iter()
+            .map(String::as_str)
+            .filter(|subject| !is_bisac_code(subject)),
+    )
+}
+
+fn is_bisac_code(value: &str) -> bool {
+    let value = value.trim();
+    let prefix_len = value.chars().take_while(|c| c.is_ascii_uppercase()).count();
+    let rest = &value[prefix_len..];
+    (2..=4).contains(&prefix_len)
+        && rest.len() == 6
+        && rest.chars().all(|c| c.is_ascii_digit())
 }
 
 /// The result of one parse: the embedded metadata. Any cover extracted
@@ -608,6 +680,7 @@ fn parse_book_file(path: &Path, format: &str, sidecar: &Path, extract_cover: boo
             } else {
                 None
             };
+            let embedded_genres = embedded_genres(&metadata.subjects);
             let chapters = document_chapters(&document, format);
             // The extracted cover is persisted into the sidecar directory as a
             // side effect; the next build reads it from there.
@@ -630,6 +703,7 @@ fn parse_book_file(path: &Path, format: &str, sidecar: &Path, extract_cover: boo
                         .as_ref()
                         .and_then(|info| info.published_year.clone()),
                     series: embedded_series,
+                    genres: embedded_genres,
                     chapters,
                     error: None,
                 },
@@ -651,6 +725,7 @@ fn parse_book_file(path: &Path, format: &str, sidecar: &Path, extract_cover: boo
                     isbn: info.and_then(|info| info.isbn.clone()),
                     year: info.and_then(|info| info.published_year.clone()),
                     series: None,
+                    genres: Vec::new(),
                     chapters: Vec::new(),
                     error: Some(error),
                 },
@@ -732,8 +807,16 @@ fn write_extracted_record(
         embedded.series.as_ref().map(|series| serde_json::json!([series])),
         overwrite,
     );
+    set(
+        object,
+        "genres",
+        (!embedded.genres.is_empty()).then(|| serde_json::json!(embedded.genres)),
+        overwrite,
+    );
     if let Some(error) = &embedded.error {
         object.insert("error".to_owned(), serde_json::json!(error));
+    } else {
+        object.remove("error");
     }
     if let Ok(chapters) = serde_json::to_value(&embedded.chapters) {
         object.insert("chapters".to_owned(), chapters);

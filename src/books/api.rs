@@ -120,7 +120,10 @@ pub(crate) fn work_card_json(
             "removeFromContinue": percent > 0.0 && !finished,
             "setCover": true,
             "match": "book",
-            "metadata": null
+            "metadata": {
+                "library": book.library_index,
+                "path": book.rel_path,
+            }
         },
         "related": crate::harbinger::cross_reference::links_json(&related),
     })
@@ -257,10 +260,15 @@ pub(crate) fn book_overview_json(
         "downloadHref": book.download_href(),
         "matched": book.provider.clone().map(|provider| {
             let provider_name = provider_label(&provider);
+            let entry_url = crate::audiobookshelf::providers::provider_entry_url(
+                &provider,
+                book.provider_id.as_deref().unwrap_or_default(),
+            );
             serde_json::json!({
                 "provider": provider,
                 "providerLabel": provider_name,
                 "providerId": book.provider_id.clone(),
+                "entryUrl": entry_url,
                 "title": book.matched_title.clone().unwrap_or_else(|| book.title.clone()),
                 "manual": book.manual_match,
                 "coverKept": book.cover_kept,

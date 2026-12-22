@@ -214,18 +214,28 @@ async fn accept_book_candidate(
                 candidate.authors.first().map(String::as_str),
             )
     })?;
-    if candidate.provider == Provider::OpenLibrary.key()
-        && candidate.series.iter().all(|series| {
-            crate::audiobookshelf::scanner::split_series_label(series)
-                .1
-                .is_none()
-        })
-    {
+    let open_library_enrichment = candidate.provider == Provider::OpenLibrary.key()
+        && (candidate.genres.is_empty()
+            || candidate.series.iter().all(|series| {
+                crate::audiobookshelf::scanner::split_series_label(series)
+                    .1
+                    .is_none()
+            }));
+    if open_library_enrichment {
         if let Some(enriched) =
             providers::lookup(Provider::OpenLibrary, client, &candidate.provider_id).await
         {
-            if !enriched.series.is_empty() {
+            if !enriched.series.is_empty()
+                && candidate.series.iter().all(|series| {
+                    crate::audiobookshelf::scanner::split_series_label(series)
+                        .1
+                        .is_none()
+                })
+            {
                 candidate.series = enriched.series;
+            }
+            if candidate.genres.is_empty() && !enriched.genres.is_empty() {
+                candidate.genres = enriched.genres;
             }
         }
     }

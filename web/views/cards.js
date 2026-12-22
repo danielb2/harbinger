@@ -591,6 +591,16 @@ export function bindCardActions() {
           select.dataset.matchBookId = result.provider_id;
           select.dataset.matchProvider = result.provider || selectedProvider;
           content.append(heading, overview, select);
+          if (result.provider_url) {
+            const entry = document.createElement("a");
+            entry.className = "fix-match-entry";
+            entry.href = result.provider_url;
+            entry.target = "_blank";
+            entry.rel = "noopener";
+            entry.title = "Open this match on the provider";
+            entry.textContent = "Open entry ↗";
+            content.append(entry);
+          }
         } else {
           if (result.poster_path) cover.src = `https://image.tmdb.org/t/p/w185${result.poster_path}`;
           const year = result.first_air_date ? ` (${result.first_air_date.slice(0, 4)})` : "";

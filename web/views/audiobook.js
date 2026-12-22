@@ -355,6 +355,21 @@ function renderAudiobook(json, url, root) {
     };
     detailList.append(detailRow("Provider", book.match.providerName));
     if (book.match.providerId) detailList.append(detailRow("Provider ID", book.match.providerId));
+    if (book.match.entryUrl) {
+      const wrapper = el("div");
+      const term = el("dt");
+      term.textContent = "Entry";
+      const description = el("dd");
+      const entryLink = el("a", "audiobook-link");
+      entryLink.href = book.match.entryUrl;
+      entryLink.target = "_blank";
+      entryLink.rel = "noopener";
+      entryLink.title = `Open this audiobook's entry on ${book.match.providerName}`;
+      entryLink.textContent = `Open on ${book.match.providerName} ↗`;
+      description.append(entryLink);
+      wrapper.append(term, description);
+      detailList.append(wrapper);
+    }
     detailList.append(detailRow("Matched title", book.match.matchedTitle));
     detailList.append(detailRow("Match", book.match.mode));
     detailList.append(detailRow("Cover", book.match.cover));
