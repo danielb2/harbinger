@@ -13,6 +13,7 @@ const VIEWS_PHOTO_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/
 const VIEWS_AUDIOBOOK_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/audiobook.js"));
 const VIEWS_READER_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/reader.js"));
 const VIEWS_WATCH_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+const HLS_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/hls.min.js"));
 const SHELL_HTML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/index.html"));
 const SHELL_CSS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
 const AUTH_HTML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/auth.html"));
@@ -60,6 +61,10 @@ async fn web_views_reader_js() -> Response {
 
 async fn web_views_watch_js() -> Response {
     js_module_response(VIEWS_WATCH_JS).await
+}
+
+async fn web_hls_js() -> Response {
+    js_module_response(HLS_JS).await
 }
 
 async fn js_module_response(source: &'static str) -> Response {
@@ -129,6 +134,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/web/views/audiobook.js", get(web_views_audiobook_js))
         .route("/web/views/reader.js", get(web_views_reader_js))
         .route("/web/views/watch.js", get(web_views_watch_js))
+        .route("/web/hls.min.js", get(web_hls_js))
         .route("/api/web/watch", get(api_web_watch))
         .route("/api/web/home", get(api_web_home))
         .route("/api/web/library", get(api_web_library))
@@ -157,6 +163,7 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/web/background", get(background_status))
         .route("/api/web/search", get(api_web_search))
         .route("/web/stream", any(web_stream))
+        .route("/web/hls", get(web_hls))
         .route("/web/index.html", get(web_index_redirect))
         .route("/web/", get(web_index_redirect))
         .route("/web/progress", get(web_progress).post(update_web_progress))
@@ -7279,6 +7286,34 @@ async fn web_stream_item(
     web_stream_audiobook_track(state, id, None, method, headers).await
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct WebHlsQuery {
+    #[serde(default)]
+    pub(crate) id: Option<String>,
+    #[serde(default)]
+    pub(crate) segment: Option<usize>,
+}
+
+/// `GET /web/hls?id=<mid>` — the on-the-fly HLS playlist for a legacy video
+/// container; `&segment=N` returns one transcoded MPEG-TS segment.
+pub(crate) async fn web_hls(
+    State(s): State<AppState>,
+    Query(query): Query<WebHlsQuery>,
+) -> Response {
+    let Some(id) = query
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(media) = media_for_nav_id(&s, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    crate::harbinger::web_transcode::hls_response(&s, &media, query.segment).await
+}
+
 /// Stream one audio track of an audiobook item (or its first track when the
 /// caller did not name one).
 async fn web_stream_audiobook_track(
@@ -10136,6 +10171,8 @@ pub(crate) async fn api_web_watch(
     let markers = watch_markers_value(&s, &media);
     let artwork = item_cover_full_url(&media.id);
     let stream_url = web_stream_url(&media.id);
+    let web_transcode = crate::harbinger::web_transcode::needs_web_transcode(&media.container);
+    let hls_url = web_transcode.then(|| format!("/web/hls?id={media_id}"));
     let info_url = web_info_url(&media.id);
     let rail = watch_rail_json(
         &s,
@@ -10234,6 +10271,8 @@ pub(crate) async fn api_web_watch(
         "player": {
             "streamUrl": stream_url,
             "mime": mime,
+            "webTranscode": web_transcode,
+            "hlsUrl": hls_url,
             "artwork": artwork,
             "title": detail.title,
             "audioTracks": audio_tracks_json,

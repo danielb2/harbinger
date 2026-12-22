@@ -1,6 +1,7 @@
 use super::{
     apply_plex_technical_metadata, ass_to_vtt, contains_hidden_component, copy_sidecar_tree,
     default_log_tag, external_subtitle_content, external_subtitle_label, http_request_tag,
+    is_noisy_http_path,
     external_subtitle_language_token, external_subtitle_pair, extract_xml_token, extract_xml_value,
     logfmt_value, needs_subtitle_detection, next_tv_episode_paths, ordered_continue_paths,
     parse_range,
@@ -1792,6 +1793,14 @@ fn opds_requests_are_tagged_as_their_own_surface() {
     // listener's tag intact even if a path were misrouted.
     assert_eq!(http_request_tag("plex", "/opds"), "plex");
     assert_eq!(http_request_tag("immich", "/opds"), "immich");
+}
+
+#[test]
+fn hls_stream_requests_are_noisy_not_info_logged() {
+    assert!(is_noisy_http_path("/web/hls"));
+    assert!(is_noisy_http_path("/api/artwork/media/1-1/cover"));
+    assert!(!is_noisy_http_path("/web/stream"));
+    assert!(!is_noisy_http_path("/api/web/watch"));
 }
 
 #[derive(Clone)]

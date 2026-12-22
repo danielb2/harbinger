@@ -18,6 +18,7 @@ mod subtitles;
 pub(crate) mod subtitle_language;
 pub(crate) mod subtitle_provider;
 pub(crate) mod update;
+pub(crate) mod web_transcode;
 
 pub(crate) use api::{
     admin_password_valid, audiobook_item_cover, audiobook_item_matches, clean_relative_path,
@@ -2289,13 +2290,7 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
         .or_else(|| plex_query_value(request.uri(), "X-Plex-Platform"))
         .map(str::to_owned);
     let token_present = plex_request_token(request.headers(), request.uri()).is_some();
-    // Artwork and favicon requests are high-volume and rarely useful at the
-    // default level; keep them available when debug logging is enabled.
-    let noisy = path == "/favicon.ico"
-        || path == "/web/artwork"
-        || path.starts_with("/web/artwork/")
-        || path.starts_with("/web/episode-artwork/")
-        || path.starts_with("/api/artwork/");
+    let noisy = is_noisy_http_path(&path);
     if noisy {
         debug!(
             tag,
@@ -2406,6 +2401,19 @@ async fn log_http_exchange(tag: &'static str, request: Request<Body>, next: Next
         }
     }
     response
+}
+
+/// High-volume playback/artwork endpoints that are rarely useful at the
+/// default log level; they are still recorded when debug logging is enabled.
+/// HLS segment requests repeat every few seconds during playback, so logging
+/// them at info spams the log for a whole movie.
+pub(crate) fn is_noisy_http_path(path: &str) -> bool {
+    path == "/favicon.ico"
+        || path == "/web/artwork"
+        || path.starts_with("/web/artwork/")
+        || path.starts_with("/web/episode-artwork/")
+        || path.starts_with("/api/artwork/")
+        || path == "/web/hls"
 }
 
 /// A request still in flight after this long is anomalous: every served

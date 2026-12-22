@@ -39,6 +39,33 @@ function languageOptions(languages, selected) {
     .join("");
 }
 
+function loadHlsJs() {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector('script[data-hls-player="true"]');
+    if (existing) {
+      existing.addEventListener("load", () =>
+        window.Hls ? resolve(window.Hls) : reject(new Error("Could not load the HLS player")),
+      );
+      existing.addEventListener("error", () =>
+        reject(new Error("Could not load the HLS player")),
+      );
+      if (window.Hls) resolve(window.Hls);
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = "/web/hls.min.js";
+    script.async = true;
+    script.dataset.hlsPlayer = "true";
+    script.addEventListener("load", () =>
+      window.Hls ? resolve(window.Hls) : reject(new Error("Could not load the HLS player")),
+    );
+    script.addEventListener("error", () =>
+      reject(new Error("Could not load the HLS player")),
+    );
+    document.head.append(script);
+  });
+}
+
 function renderPlayer(player, markersJson, mid) {
   const audioTracks = Array.isArray(player.audioTracks) ? player.audioTracks : [];
   const subtitleTracks = Array.isArray(player.subtitleTracks)
@@ -87,13 +114,18 @@ function renderPlayer(player, markersJson, mid) {
   const poster = player.artwork
     ? ` poster="${esc(player.artwork)}"`
     : "";
+  const needsTranscode = player.webTranscode === true;
+  const videoSource = needsTranscode
+    ? ""
+    : ` src="${esc(streamUrl)}"`;
   return `<article class="theatre-card" id="watch-theatre-card">
   <section class="player-card" id="player-card" aria-label="Video player">
     <div class="player-stage controls-hidden" id="player-stage">
-      <video preload="auto" playsinline data-item-id="${esc(mid)}" data-skip-markers="${esc(markersJson)}" data-skip-intro-mode="${esc(player.skipIntroMode || "manual")}" data-skip-credits-mode="${esc(player.skipCreditsMode || "manual")}"${poster} src="${esc(streamUrl)}" type="${esc(player.mime || "")}">
+      <video preload="auto" playsinline data-item-id="${esc(mid)}" data-skip-markers="${esc(markersJson)}" data-skip-intro-mode="${esc(player.skipIntroMode || "manual")}" data-skip-credits-mode="${esc(player.skipCreditsMode || "manual")}"${poster}${videoSource} type="${esc(player.mime || "")}">
       ${tracksMarkup}
       Your browser does not support HTML video. <a href="${esc(streamUrl)}">Open the stream</a>.
       </video>
+      <div class="transcode-status" id="transcode-status" role="status" aria-live="polite"${needsTranscode ? "" : " hidden"}>Loading stream…</div>
       <div class="skip-controls" role="group" aria-label="Skip controls"><button type="button" class="skip-intro-button" data-skip-kind="intro" title="Skip to two seconds before the intro ends" aria-label="Skip intro" hidden>Skip Intro</button><button type="button" class="skip-credits-button" data-skip-kind="credits" title="Skip to two seconds before the credits end" aria-label="Skip credits" hidden>Skip Credits</button></div>
       <div class="player-controls" id="player-controls">
         <div class="seek-row"><input type="range" id="seek-bar" class="seek-slider" min="0" max="1000" value="0" aria-label="Seek timeline"></div>
@@ -352,6 +384,74 @@ function wireWatchPlayer(json, root) {
 
   const video = root.querySelector("video");
   if (video) {
+    // Containers browsers cannot demux (AVI/FLV/WMV) stream as on-the-fly
+    // HLS: each 4-second segment is transcoded by the server as playback
+    // reaches it, so playback starts immediately and seeking is per segment.
+    if (player.webTranscode === true && !video.getAttribute("src")) {
+      const status = articleHost?.querySelector("#transcode-status");
+      const hlsUrl = player.hlsUrl || "";
+      let hlsInstance = null;
+      let cancelled = false;
+      cleanupTasks.push(() => {
+        cancelled = true;
+        if (hlsInstance) {
+          try {
+            hlsInstance.destroy();
+          } catch (_) {}
+          hlsInstance = null;
+        }
+      });
+      const fail = (message) => {
+        if (cancelled || !status) return;
+        status.hidden = false;
+        status.textContent = `Could not play this video: ${message}`;
+      };
+      (async () => {
+        try {
+          if (!hlsUrl) throw new Error("playback stream unavailable");
+          let Hls = window.Hls;
+          if (!Hls) {
+            try {
+              Hls = await loadHlsJs();
+            } catch (_) {
+              Hls = null;
+            }
+          }
+          if (cancelled) return;
+          if (Hls && typeof Hls.isSupported === "function" && Hls.isSupported()) {
+            hlsInstance = new Hls({
+              enableWorker: true,
+              // Keep only a short look-ahead so playback streams on the fly
+              // instead of transcoding the whole file up front.
+              maxBufferLength: 12,
+              maxMaxBufferLength: 16,
+              maxBufferSize: 16 * 1024 * 1024,
+              backBufferLength: 30,
+            });
+            hlsInstance.on(Hls.Events.ERROR, (_event, data) => {
+              if (data?.fatal) fail(data.details || "stream error");
+            });
+            hlsInstance.loadSource(hlsUrl);
+            hlsInstance.attachMedia(video);
+          } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+            video.src = hlsUrl;
+            video.load();
+          } else {
+            throw new Error("HLS playback is not supported in this browser");
+          }
+          if (status) status.hidden = false;
+          video.addEventListener(
+            "loadedmetadata",
+            () => {
+              if (status) status.hidden = true;
+            },
+            { once: true },
+          );
+        } catch (error) {
+          fail(error.message || "stream error");
+        }
+      })();
+    }
     // Hide the video overlays immediately when the pointer is not over the
     // stage; hovering (or focusing the controls / tapping on touch) brings
     // them back. No idle timer.

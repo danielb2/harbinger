@@ -12,11 +12,14 @@ automatic matching does not resolve.
 ## Movies
 
 Harbinger accepts `mp4`, `m4v`, `mkv`, `webm`, `avi`, `flv`, and `wmv`
-video files. AVI, FLV, and WMV rely on direct play: clients with their own
-decoder (for example Plezy via mpv) can play them, while the built-in web
-player and Harbinger's server-side remux/transcoding do not support them.
-Convert those files to `mkv` or `mp4` if your client needs server-side
-playback.
+video files. AVI, FLV, and WMV stream in the built-in web player as
+on-the-fly HLS: 4-second segments are transcoded to H.264/AAC as playback
+reaches them (cached under the config directory's `transcode-cache`), so
+playback starts as soon as the first segment is ready and seeking transcodes
+only the segment jumped to. Plex clients with their own decoder can
+direct-play the originals. Server-side remux/transcoding for Plex is limited
+to MP4/MKV and HEVC video conversion; convert other files to `mkv` or `mp4`
+if a Plex client needs server-side playback.
 
 - A video at the library root is one movie.
 - All videos inside one subfolder are treated as one movie (for example a
@@ -44,11 +47,14 @@ Movies/The.Movie.2020.1080p.BluRay.x264.mkv
 ## TV shows
 
 Harbinger accepts `mp4`, `m4v`, `mkv`, `webm`, `avi`, `flv`, and `wmv`
-video files. AVI, FLV, and WMV rely on direct play: clients with their own
-decoder (for example Plezy via mpv) can play them, while the built-in web
-player and Harbinger's server-side remux/transcoding do not support them.
-Convert those files to `mkv` or `mp4` if your client needs server-side
-playback. Folder and file
+video files. AVI, FLV, and WMV stream in the built-in web player as
+on-the-fly HLS: 4-second segments are transcoded to H.264/AAC as playback
+reaches them (cached under the config directory's `transcode-cache`), so
+playback starts as soon as the first segment is ready and seeking transcodes
+only the segment jumped to. Plex clients with their own decoder can
+direct-play the originals. Server-side remux/transcoding for Plex is limited
+to MP4/MKV and HEVC video conversion; convert other files to `mkv` or `mp4`
+if a Plex client needs server-side playback. Folder and file
 names drive show grouping and episode numbers, so follow these patterns.
 
 Recommended layout:

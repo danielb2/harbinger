@@ -530,6 +530,159 @@ async fn tv_episode_record_preserves_technical_across_writes() {
 }
 
 #[tokio::test]
+async fn web_watch_streams_legacy_containers_as_hls_segments() {
+    let ffmpeg_available = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let ffprobe_available = std::process::Command::new("ffprobe")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !ffmpeg_available || !ffprobe_available {
+        eprintln!("skipping HLS transcode test because ffmpeg/ffprobe are unavailable");
+        return;
+    }
+    let fixture = fixture();
+    let avi_path = fixture.root.join("media/Legacy Clip.avi");
+    let generated = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=9:size=64x48:rate=10")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=9"])
+        .args(["-c:v", "mpeg4", "-c:a", "mp3", "-shortest"])
+        .arg(&avi_path)
+        .status()
+        .unwrap();
+    assert!(generated.success(), "could not generate the sample AVI");
+    let original = std::fs::read(&avi_path).unwrap();
+    let avi = Media {
+        id: "1-2".to_owned(),
+        title: "Legacy Clip".to_owned(),
+        path: avi_path,
+        size: original.len() as u64,
+        container: "avi".to_owned(),
+        mime: "video/x-msvideo".to_owned(),
+        metadata_revision: 0,
+        modified_at: 7,
+    };
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut list = (**media).clone();
+        list.push(avi.clone());
+        *media = Arc::new(list);
+    }
+    let nav = crate::media_store::short_id(&avi.id);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/watch?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert_eq!(payload["player"]["webTranscode"], true);
+    assert_eq!(payload["player"]["hlsUrl"], format!("/web/hls?id={nav}"));
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/watch?id={}", demo_nav()),
+        Body::empty(),
+    )
+    .await;
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert_eq!(payload["player"]["webTranscode"], false);
+    assert!(payload["player"]["hlsUrl"].is_null());
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/hls?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("application/vnd.apple.mpegurl"));
+    let playlist = body_string(response).await;
+    assert!(playlist.starts_with("#EXTM3U\n"), "{playlist}");
+    assert!(playlist.contains("#EXT-X-ENDLIST"), "{playlist}");
+    for index in 0..3 {
+        assert!(
+            playlist.contains(&format!("/web/hls?id={nav}&segment={index}")),
+            "{playlist}"
+        );
+    }
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/hls?id={nav}&segment=0"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp2t");
+    let segment = to_bytes(response.into_body(), 10_000_000).await.unwrap();
+    assert!(segment.len() > 100);
+    assert_eq!(segment[0], 0x47, "segment is not MPEG-TS");
+
+    // Only the requested segment (and at most the next prefetched one) is
+    // converted; the whole movie is never transcoded up front.
+    let cache_root = fixture.root.join("config/transcode-cache");
+    let cache_dir = std::fs::read_dir(&cache_root)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .expect("HLS segment cache directory");
+    assert!(cache_dir.join("segment-00000.ts").is_file());
+    assert!(
+        !cache_dir.join("segment-00002.ts").exists(),
+        "whole file was converted instead of on-demand segments"
+    );
+
+    // Seeking to a later segment transcodes only that segment.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/hls?id={nav}&segment=2"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let seek_segment = to_bytes(response.into_body(), 10_000_000).await.unwrap();
+    assert!(seek_segment.len() > 100);
+    assert_eq!(seek_segment[0], 0x47);
+
+    // The original stream endpoint still serves the original AVI bytes.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/stream?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "video/x-msvideo");
+    assert_eq!(
+        to_bytes(response.into_body(), 20_000_000)
+            .await
+            .unwrap()
+            .to_vec(),
+        original
+    );
+}
+
+#[tokio::test]
 async fn web_page_does_not_await_media_inspection() {
     let fixture = fixture();
     fixture.state.media_info.lock().unwrap().clear();
@@ -17823,6 +17976,7 @@ async fn web_view_modules_are_served_as_javascript() {
         "/web/views/books.js",
         "/web/views/settings.js",
         "/web/views/show.js",
+        "/web/views/watch.js",
     ] {
         let response = send(&fixture.app, Method::GET, path, Body::empty()).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
@@ -17839,6 +17993,8 @@ async fn web_view_modules_are_served_as_javascript() {
         .unwrap();
         if path == "/web/views/cards.js" {
             assert!(body.contains("export function renderItems"), "{path} lost the card API");
+        } else if path == "/web/views/watch.js" {
+            assert!(body.contains("__harbingerRegisterItemView"), "{path} did not register an item view");
         } else {
             assert!(body.contains("__harbingerRegisterView"), "{path} did not register a view");
         }
@@ -17854,7 +18010,19 @@ async fn web_view_modules_are_served_as_javascript() {
                 "book overview must link the matched provider entry"
             );
         }
+        if path == "/web/views/watch.js" {
+            assert!(
+                body.contains("player.webTranscode"),
+                "watch page must attach the HLS player for legacy containers"
+            );
+        }
     }
+    let response = send(&fixture.app, Method::GET, "/web/hls.min.js", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/javascript"));
 }
 
 #[tokio::test]
