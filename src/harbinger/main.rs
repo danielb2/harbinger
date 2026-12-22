@@ -2689,6 +2689,7 @@ fn media_type(path: &std::path::Path) -> Option<(&'static str, &'static str)> {
         Some("mp4") | Some("m4v") => Some(("mp4", "video/mp4")),
         Some("mkv") => Some(("mkv", "video/x-matroska")),
         Some("webm") => Some(("webm", "video/webm")),
+        Some("avi") => Some(("avi", "video/x-msvideo")),
         _ => None,
     }
 }

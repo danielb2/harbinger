@@ -1393,6 +1393,14 @@ mod tests {
             library_item_type("movie", Path::new("a/movie.mp4")),
             Some(("mp4", "video/mp4"))
         );
+        assert_eq!(
+            library_item_type("movie", Path::new("a/movie.avi")),
+            Some(("avi", "video/x-msvideo"))
+        );
+        assert_eq!(
+            library_item_type("tv", Path::new("a/show.avi")),
+            Some(("avi", "video/x-msvideo"))
+        );
         // An `images` library also accepts video containers (a photo folder
         // commonly holds clips / Live Photos); they are handled per-item.
         assert_eq!(

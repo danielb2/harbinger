@@ -279,7 +279,7 @@ pub(crate) fn parse_book_path(rel_path: &str, parse_subtitle: bool) -> ParsedBoo
     };
     let mut authors = author_folder.map(parse_names).unwrap_or_default();
     let (title, embedded_series, embedded_sequence, embedded_author) = if series_folder.is_none() {
-        split_embedded_series(&title, &authors)
+        split_embedded_series(&title, &authors, published_year.is_some())
     } else {
         (title, None, None, None)
     };
@@ -311,9 +311,12 @@ pub(crate) fn parse_book_path(rel_path: &str, parse_subtitle: bool) -> ParsedBoo
 /// Some libraries store the author, series, and sequence in the book folder
 /// itself: `Author - Series - 01 - Title`. Treat that as series metadata only
 /// when the sequence slot is a real number and the author slot is plausible.
+/// A root book folder may also be `Author - Title` (for example
+/// `Benjamin Hoff - The Tao of Pooh`), which supplies the author and title.
 fn split_embedded_series(
     title: &str,
     authors: &[String],
+    has_published_year: bool,
 ) -> (String, Option<String>, Option<String>, Option<String>) {
     let parts = title
         .split(" - ")
@@ -359,7 +362,54 @@ fn split_embedded_series(
         }
     }
 
+    if let Some((title, author)) = split_author_title(title, authors, has_published_year) {
+        return (title, None, None, Some(author));
+    }
+
     (title.to_owned(), None, None, embedded_author)
+}
+
+/// Split a root book folder named `Author - Title` into its title and author.
+/// Only two non-empty segments are treated this way; a leading year (the
+/// documented `Year - Title` form) is already stripped, so `Title - Subtitle`
+/// folders after a year keep their title, and a segment that looks like a
+/// title phrase (a leading article) is not mistaken for a person.
+fn split_author_title(
+    value: &str,
+    authors: &[String],
+    has_published_year: bool,
+) -> Option<(String, String)> {
+    if has_published_year {
+        return None;
+    }
+    let parts = value
+        .split(" - ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if parts.len() != 2 {
+        return None;
+    }
+    let (author, title) = (parts[0], parts[1]);
+    if title.is_empty() || !title.chars().any(|character| character.is_alphabetic()) {
+        return None;
+    }
+    if !is_plausible_person(author) {
+        return None;
+    }
+    let first_word = author
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_matches(|character: char| !character.is_alphanumeric())
+        .to_ascii_lowercase();
+    if matches!(first_word.as_str(), "the" | "a" | "an") {
+        return None;
+    }
+    if !authors.is_empty() && !authors_match(author, authors) {
+        return None;
+    }
+    Some((title.to_owned(), author.to_owned()))
 }
 
 fn split_series_sequence(value: &str) -> Option<(String, String)> {
@@ -1033,6 +1083,32 @@ mod tests {
         assert_eq!(parsed.title.as_deref(), Some("Wizards First Rule"));
         assert_eq!(parsed.series.as_deref(), Some("Sword of Truth"));
         assert_eq!(parsed.sequence.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn parses_author_and_title_from_a_root_book_folder() {
+        let parsed = parse_book_path("Benjamin Hoff - The Tao of Pooh", false);
+        assert_eq!(parsed.title.as_deref(), Some("The Tao of Pooh"));
+        assert_eq!(parsed.authors, vec!["Benjamin Hoff"]);
+        assert_eq!(parsed.series, None);
+        assert_eq!(parsed.sequence, None);
+
+        let parsed = parse_book_path("Noam Chomsky - Necessary Illusions", false);
+        assert_eq!(parsed.title.as_deref(), Some("Necessary Illusions"));
+        assert_eq!(parsed.authors, vec!["Noam Chomsky"]);
+
+        let parsed = parse_book_path("Benjamin Hoff/Benjamin Hoff - The Tao of Pooh", false);
+        assert_eq!(parsed.title.as_deref(), Some("The Tao of Pooh"));
+        assert_eq!(parsed.authors, vec!["Benjamin Hoff"]);
+
+        // A leading year keeps the documented `Year - Title - Subtitle` form
+        // from being read as `Author - Title`.
+        let parsed = parse_book_path("1994 - Wizards First Rule - A Really Good Subtitle", false);
+        assert_eq!(
+            parsed.title.as_deref(),
+            Some("Wizards First Rule - A Really Good Subtitle")
+        );
+        assert!(parsed.authors.is_empty());
     }
 
     #[test]
