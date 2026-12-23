@@ -1,7 +1,6 @@
 use crate::harbinger::markers;
 use crate::harbinger::subtitle_provider;
 use crate::harbinger::*;
-use crate::plex::plex_remux;
 use axum::{
     body::Body,
     extract::{
@@ -241,18 +240,12 @@ pub(crate) fn plex_library_uuid_for_id(machine_identifier: &str, stable_id: i64)
 }
 
 pub(crate) struct PlexRemuxSession {
-    pub(crate) playback: Arc<plex_remux::RemuxedPlayback>,
-    pub(crate) source_path: PathBuf,
-    pub(crate) protocol: String,
-    pub(crate) transcode_audio: bool,
-    pub(crate) transcode_video: bool,
-    pub(crate) offset_seconds: f64,
+    pub(crate) media: Media,
+    pub(crate) mode: crate::harbinger::transcode::SegmentMode,
     pub(crate) expires_at: Instant,
 }
 
 pub(crate) const PLEX_REMUX_SESSION_TTL: Duration = Duration::from_secs(4 * 60 * 60);
-
-pub(crate) static PLEX_REMUX_BUILD_LIMITER: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
 pub(crate) fn plex_library_section_details(
     state: &AppState,
@@ -1437,160 +1430,448 @@ pub(crate) async fn plex_remux_start(
     extension: &str,
     query: &BTreeMap<String, String>,
 ) -> Response {
-    let (protocol, content_type) = if extension.eq_ignore_ascii_case("m3u8") {
-        ("hls", "application/vnd.apple.mpegurl")
-    } else if extension.eq_ignore_ascii_case("mpd") {
-        ("dash", "application/dash+xml")
-    } else {
-        return StatusCode::NOT_IMPLEMENTED.into_response();
-    };
+    let is_dash = extension.eq_ignore_ascii_case("mpd");
+    if !is_dash && !extension.eq_ignore_ascii_case("m3u8") {
+        return plex_remux_unavailable("hls");
+    }
+    let expected_protocol = if is_dash { "dash" } else { "hls" };
     let direct_stream = query.get("directStream").map(String::as_str);
     if query
         .get("protocol")
-        .is_some_and(|requested| !requested.eq_ignore_ascii_case(protocol))
+        .is_some_and(|requested| !requested.eq_ignore_ascii_case(expected_protocol))
         || !matches!(direct_stream, Some("0" | "1"))
     {
         warn!(
-            protocol,
+            protocol = expected_protocol,
             reason = "unsupported_conversion",
             "Plex remux request rejected"
         );
-        return plex_remux_unavailable(protocol);
+        return plex_remux_unavailable(expected_protocol);
     }
-    let transcode_video = direct_stream == Some("0");
-    let matroska_hls =
-        protocol == "hls" && direct_stream == Some("1") && plex_profile_requests_hls_mkv(&query);
-
-    let offset_seconds = match query.get("offset") {
+    let audio_mode = plex_remux_audio_mode(expected_protocol, query);
+    if audio_mode.is_none() {
+        warn!(
+            protocol = expected_protocol,
+            reason = "unsupported_conversion",
+            "Plex remux request rejected"
+        );
+        return plex_remux_unavailable(expected_protocol);
+    }
+    // directStream=1 is a remux: stream-copy the source into the segments,
+    // converting only the audio when the client says it cannot decode it
+    // (directStreamAudio=0). directStream=0 is the full conversion.
+    let mode = if direct_stream == Some("1") {
+        crate::harbinger::transcode::SegmentMode::Remux {
+            transcode_audio: audio_mode == Some(true),
+        }
+    } else {
+        crate::harbinger::transcode::SegmentMode::Transcode
+    };
+    match query.get("offset") {
         Some(offset) => match offset.parse::<f64>() {
-            Ok(offset) if offset.is_finite() && offset >= 0.0 => offset,
+            Ok(offset) if offset.is_finite() && offset >= 0.0 => {}
             _ => return StatusCode::BAD_REQUEST.into_response(),
         },
-        None => 0.0,
-    };
-    let Some(transcode_audio) = plex_remux_audio_mode(protocol, query) else {
-        warn!(
-            protocol,
-            reason = "unsupported_conversion",
-            "Plex remux request rejected"
-        );
-        return plex_remux_unavailable(protocol);
-    };
+        None => {}
+    }
     let Some(media) = plex_playback_media_from_query(state, query) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let path = media.path;
+    // The duration probe is the transcodability check: if ffprobe cannot read
+    // the source the core cannot serve it, and the client must not be told the
+    // conversion succeeded.
+    let duration = match crate::harbinger::transcode::media_duration(state, &media).await {
+        Ok(duration) => duration,
+        Err(reason) => {
+            warn!(%reason, protocol = expected_protocol, "Plex playback cannot be prepared");
+            return plex_remux_unavailable(expected_protocol);
+        }
+    };
+    crate::harbinger::transcode::prune_cache_for(state, &media);
+    let session_id = plex_async_identifier();
     prune_plex_remux_sessions(state);
-    let existing_session = {
+    {
+        // Scoped so the guard is released before the await below: the
+        // handler future must be Send.
         let Ok(mut sessions) = state.plex_remux_sessions.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        sessions.iter_mut().find_map(|(session_id, session)| {
-            if session.source_path == path
-                && session.protocol == protocol
-                && session.transcode_audio == transcode_audio
-                && session.transcode_video == transcode_video
-                && session.offset_seconds == offset_seconds
-                && session.playback.matroska_hls() == matroska_hls
-                && !session.playback.has_failed()
-            {
-                session.expires_at = Instant::now() + PLEX_REMUX_SESSION_TTL;
-                Some((session_id.clone(), Arc::clone(&session.playback)))
-            } else {
-                None
+        sessions.insert(
+            session_id.clone(),
+            PlexRemuxSession {
+                media: media.clone(),
+                mode,
+                expires_at: Instant::now() + PLEX_REMUX_SESSION_TTL,
+            },
+        );
+    }
+    if is_dash {
+        let (video, audio) = dash_representations(state, &media, mode).await;
+        // A remux's video cuts only at the source's keyframes, so its MPD
+        // timeline is built from the measured cut times.
+        let boundaries = if matches!(
+            mode,
+            crate::harbinger::transcode::SegmentMode::Remux { .. }
+        ) {
+            match crate::harbinger::transcode::dash_video_boundaries(&media).await {
+                Ok(boundaries) => Some(boundaries),
+                Err(reason) => {
+                    warn!(%reason, protocol = expected_protocol, "Plex remux timeline unavailable");
+                    return plex_remux_unavailable(expected_protocol);
+                }
             }
-        })
-    };
-    if let Some((session_id, playback)) = existing_session {
-        let manifest = if protocol == "hls" {
-            playback.hls_manifest(&session_id)
         } else {
-            playback.dash_manifest(&session_id)
+            None
         };
+        let mpd = plex_dash_mpd(
+            &session_id,
+            duration,
+            video.as_ref(),
+            audio.as_ref(),
+            mode,
+            boundaries.as_ref().map(|bounds| bounds.as_slice()),
+        );
         return plex_protocol_response(
             (
                 StatusCode::OK,
-                [(header::CONTENT_TYPE, content_type)],
-                manifest,
+                [(header::CONTENT_TYPE, "application/dash+xml")],
+                mpd,
             )
                 .into_response(),
         );
     }
-    let preparation_path = path.clone();
-    let playback = match tokio::task::spawn_blocking(move || {
-        plex_remux::RemuxedPlayback::prepare(
-            &preparation_path,
-            transcode_audio,
-            transcode_video,
-            protocol == "dash",
-            matroska_hls,
-            offset_seconds,
-        )
-    })
-    .await
-    {
-        Ok(Ok(playback)) => Arc::new(playback),
-        Ok(Err(reason)) => {
-            warn!(%reason, protocol, "Plex playback cannot be prepared");
-            return plex_remux_unavailable(protocol);
-        }
-        Err(error) => {
-            warn!(%error, protocol, "Plex playback preparation task failed");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-    let session_id = plex_async_identifier();
-    let manifest = if protocol == "hls" {
-        playback.hls_manifest(&session_id)
-    } else {
-        playback.dash_manifest(&session_id)
-    };
-    prune_plex_remux_sessions(state);
-    let Ok(mut sessions) = state.plex_remux_sessions.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    sessions.insert(
-        session_id,
-        PlexRemuxSession {
-            playback: Arc::clone(&playback),
-            source_path: path.clone(),
-            protocol: protocol.to_owned(),
-            transcode_audio,
-            transcode_video,
-            offset_seconds,
-            expires_at: Instant::now() + PLEX_REMUX_SESSION_TTL,
-        },
-    );
-    drop(sessions);
-
-    let worker_playback = Arc::clone(&playback);
-    let limiter = Arc::clone(
-        PLEX_REMUX_BUILD_LIMITER.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))),
-    );
-    let worker = tokio::spawn(async move {
-        let Ok(permit) = Arc::clone(&limiter).acquire_owned().await else {
-            return;
-        };
-        let build_limiter = Arc::clone(&limiter);
-        let result = tokio::task::spawn_blocking(move || {
-            worker_playback.build_with_permit(&path, build_limiter, permit)
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(reason)) => warn!(%reason, protocol, "Plex background remux failed"),
-            Err(error) => warn!(%error, protocol, "Plex background remux task failed"),
-        }
-    });
-    drop(worker);
+    let playlist = plex_hls_playlist(&session_id, duration);
     plex_protocol_response(
         (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, content_type)],
-            manifest,
+            [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+            playlist,
         )
             .into_response(),
     )
+}
+
+/// Render a VOD HLS playlist whose segments are served on demand by the shared
+/// transcode core through this session's resource route.
+fn plex_hls_playlist(session_id: &str, duration: f64) -> String {
+    use crate::harbinger::transcode::{segment_count, segment_duration, SEGMENT_SECONDS};
+    let count = segment_count(duration);
+    let target = SEGMENT_SECONDS.ceil().max(1.0) as u64;
+    let mut playlist = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+    );
+    for index in 0..count {
+        playlist.push_str(&format!(
+            "#EXTINF:{:.3},\n/video/:/transcode/universal/session/{session_id}/segment-{index}.ts\n",
+            segment_duration(duration, index)
+        ));
+    }
+    playlist.push_str("#EXT-X-ENDLIST\n");
+    playlist
+}
+
+/// Parse a MediaInfo/ffprobe frame rate, which may be a fraction ("30000/1001")
+/// or a decimal ("23.976").
+fn parse_frame_rate(value: &str) -> f64 {
+    let trimmed = value.trim();
+    if let Some((num, den)) = trimmed.split_once('/') {
+        if let (Ok(num), Ok(den)) = (num.trim().parse::<f64>(), den.trim().parse::<f64>()) {
+            if den > 0.0 {
+                return num / den;
+            }
+        }
+        return 0.0;
+    }
+    trimmed.parse::<f64>().unwrap_or(0.0)
+}
+
+/// The HEVC level_idc from a level field that may hold the level notation
+/// ("3.1") or the idc itself ("93"); ffprobe and MediaInfo disagree on which.
+fn dash_hevc_level_idc(value: &str) -> Option<u64> {
+    let cleaned = value
+        .trim()
+        .trim_start_matches('@')
+        .trim_start_matches(['L', 'l']);
+    let parsed = cleaned.parse::<f64>().ok()?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return None;
+    }
+    if parsed < 10.0 {
+        // Level notation maps to the HEVC idc table (3.1 -> 93, 4.0 -> 120).
+        Some(match (parsed * 10.0).round() as u32 {
+            30 => 90,
+            31 => 93,
+            40 => 120,
+            41 => 123,
+            50 => 150,
+            51 => 162,
+            52 => 153,
+            60 => 180,
+            61 => 186,
+            62 => 192,
+            85 => 246,
+            _ => 120,
+        })
+    } else {
+        Some(parsed as u64)
+    }
+}
+
+/// The DASH `codecs` string for the video representation, in the format the
+/// validated references emit and Plex Web's Shaka player accepts: a copied
+/// HEVC stream is `hvc1.<bit-depth>.6.L<level>.B0`, everything else is H.264
+/// `avc1.<profile>00<level>` with the profile/level of the source when copied
+/// or of the H.264 encode when converted.
+fn dash_video_codecs(
+    video_copy: bool,
+    codec: &str,
+    profile: Option<&str>,
+    level: Option<&str>,
+    bit_depth: i64,
+    width: u64,
+    height: u64,
+    frame_rate: f64,
+) -> String {
+    if video_copy && codec == "hevc" {
+        let depth = if bit_depth > 8 { 2 } else { 1 };
+        let lvl = level.and_then(dash_hevc_level_idc).unwrap_or(120).max(30);
+        return format!("hvc1.{depth}.6.L{lvl}.B0");
+    }
+    if video_copy && codec == "vp9" {
+        return "vp09.00.10.08".to_owned();
+    }
+    if video_copy && codec == "av1" {
+        return "av01.0.05M.08".to_owned();
+    }
+    let (profile_hex, lvl) = if video_copy {
+        let profile_hex = match profile.unwrap_or("high").to_ascii_lowercase().as_str() {
+            "baseline" | "constrainedbaseline" => "42",
+            "main" => "4d",
+            _ => "64",
+        };
+        (
+            profile_hex.to_owned(),
+            level.and_then(plex_video_level).unwrap_or(40).clamp(10, 62),
+        )
+    } else {
+        // A conversion re-encodes to H.264 High; the level follows the
+        // reference's resolution/frame-rate table.
+        let pixels = width.saturating_mul(height);
+        let fast = frame_rate > 31.0;
+        let lvl = if pixels > 2_228_224 {
+            51
+        } else if pixels > 921_600 && fast {
+            42
+        } else if pixels > 921_600 {
+            40
+        } else if fast {
+            32
+        } else {
+            31
+        };
+        ("64".to_owned(), lvl)
+    };
+    format!("avc1.{profile_hex}00{lvl:02x}")
+}
+
+/// The DASH `codecs` string for the audio representation.
+fn dash_audio_codecs(codec: &str) -> &'static str {
+    match codec {
+        "ac3" => "ac-3",
+        "eac3" => "ec-3",
+        "mp3" => "mp4a.40.34",
+        "opus" => "opus",
+        "flac" => "fLaC",
+        _ => "mp4a.40.2",
+    }
+}
+
+/// A track's bitrate in bits per second, from the technical metadata.
+fn track_bitrate_bps(track: &serde_json::Value) -> Option<u64> {
+    technical_text(track, "BitRate")
+        .or_else(|| technical_text(track, "BitRate_Nominal"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+}
+
+/// One DASH representation as the MPD describes it.
+struct DashVideoRep {
+    codecs: String,
+    bandwidth: u64,
+    width: u64,
+    height: u64,
+}
+
+struct DashAudioRep {
+    codecs: String,
+    bandwidth: u64,
+    channels: u64,
+    sampling_rate: u64,
+}
+
+/// Build the MPD's video and audio representations from the source's technical
+/// metadata. `mode` decides whether each stream is copied (its source codec is
+/// described) or converted (H.264/AAC is described).
+async fn dash_representations(
+    state: &AppState,
+    media: &Media,
+    mode: crate::harbinger::transcode::SegmentMode,
+) -> (Option<DashVideoRep>, Option<DashAudioRep>) {
+    use crate::harbinger::transcode::SegmentMode;
+    let video_copy = matches!(mode, SegmentMode::Remux { .. });
+    let audio_copy = matches!(mode, SegmentMode::Remux { transcode_audio: false });
+    let info = media_info_for(state, media).await.unwrap_or_default();
+    let tracks = technical_tracks(&info);
+    let video = tracks
+        .iter()
+        .find(|track| technical_text(track, "@type") == Some("Video"));
+    let audio = tracks
+        .iter()
+        .find(|track| technical_text(track, "@type") == Some("Audio"));
+    let video_rep = video.map(|track| {
+        let width = technical_text(track, "Width")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_default();
+        let height = technical_text(track, "Height")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_default();
+        let bit_depth = technical_text(track, "BitDepth")
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(8);
+        let codecs = dash_video_codecs(
+            video_copy,
+            &plex_codec(technical_text(track, "Format").unwrap_or_default()),
+            technical_text(track, "Format_Profile").map(plex_video_profile).as_deref(),
+            technical_text(track, "Format_Level"),
+            bit_depth,
+            width,
+            height,
+            technical_text(track, "FrameRate").map(parse_frame_rate).unwrap_or(0.0),
+        );
+        let bandwidth = track_bitrate_bps(track).unwrap_or(1_000_000);
+        DashVideoRep {
+            codecs,
+            bandwidth,
+            width,
+            height,
+        }
+    });
+    let audio_rep = audio.map(|track| {
+        let codecs = if audio_copy {
+            dash_audio_codecs(&plex_codec(technical_text(track, "Format").unwrap_or_default()))
+        } else {
+            // A conversion re-encodes the audio to AAC.
+            dash_audio_codecs("aac")
+        };
+        let bandwidth = track_bitrate_bps(track).unwrap_or(128_000);
+        DashAudioRep {
+            codecs: codecs.to_owned(),
+            bandwidth,
+            channels: technical_text(track, "Channels")
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(2),
+            sampling_rate: technical_text(track, "SamplingRate")
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(48_000),
+        }
+    });
+    (video_rep, audio_rep)
+}
+
+/// An ISO-8601 duration for the MPD timing attributes.
+fn dash_iso_duration(seconds: f64) -> String {
+    let total = seconds.max(0.0);
+    let hours = (total / 3600.0).floor() as u64;
+    let minutes = ((total % 3600.0) / 60.0).floor() as u64;
+    let secs = total % 60.0;
+    format!("PT{hours}H{minutes}M{secs:.3}S")
+}
+
+/// Render the static VOD DASH MPD for a session. The layout follows real PMS
+/// and the validated references: a static MPD whose SegmentTemplate points at
+/// this session's per-representation init (`header`) and numbered media
+/// segments, so a player can seek anywhere before anything is transcoded.
+/// The fixed slot length is the layout Plex Web's player accepts for both
+/// representations; a remux's video segments carry a keyframe lead-in so
+/// consecutive slots overlap instead of leaving holes, which only makes the
+/// largest segment longer than the slot.
+pub(crate) fn plex_dash_mpd(
+    session_id: &str,
+    duration: f64,
+    video: Option<&DashVideoRep>,
+    audio: Option<&DashAudioRep>,
+    mode: crate::harbinger::transcode::SegmentMode,
+    boundaries: Option<&[f64]>,
+) -> String {
+    use crate::harbinger::transcode::{DASH_AUDIO_REP, DASH_VIDEO_REP, SEGMENT_SECONDS};
+    let segment = SEGMENT_SECONDS as u64;
+    let presentation = dash_iso_duration(duration);
+    // The longest segment a remux produces: a slot plus the keyframe lead-in
+    // behind it. A fixed slot under-reporting the longest segment would skew
+    // the player's buffer estimate.
+    let max_segment = if matches!(
+        mode,
+        crate::harbinger::transcode::SegmentMode::Remux { .. }
+    ) {
+        boundaries
+            .map(|bounds| {
+                let mut longest = 0.0_f64;
+                let mut slot = 0.0_f64;
+                while slot < duration {
+                    let end = (slot + SEGMENT_SECONDS).min(duration.max(slot + 0.001));
+                    let keyframe = bounds
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|time| *time <= slot + 0.000_5)
+                        .unwrap_or(slot);
+                    longest = longest.max(end - keyframe);
+                    slot += SEGMENT_SECONDS;
+                }
+                longest.max(SEGMENT_SECONDS)
+            })
+            .unwrap_or(SEGMENT_SECONDS)
+    } else {
+        SEGMENT_SECONDS
+    };
+    let mut out = String::with_capacity(2048);
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    out.push_str("<MPD xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n\txmlns=\"urn:mpeg:dash:schema:mpd:2011\"\n\txmlns:xlink=\"http://www.w3.org/1999/xlink\"\n\txsi:schemaLocation=\"urn:mpeg:dash:schema:mpd:2011 http://standards.iso.org/ittf/PubliclyAvailableStandards/MPEG-DASH_schema_files/DASH-MPD.xsd\"\n\tprofiles=\"urn:mpeg:dash:profile:isoff-live:2011\"\n\ttype=\"static\"\n");
+    out.push_str(&format!("\tmediaPresentationDuration=\"{presentation}\"\n"));
+    // One segment of buffer: Shaka (Plex Web) starts after a single segment.
+    out.push_str(&format!(
+        "\tmaxSegmentDuration=\"PT{max_segment:.3}S\"\n\tminBufferTime=\"PT{segment}S\">\n"
+    ));
+    out.push_str(&format!("\t<Period start=\"PT0S\" id=\"0\" duration=\"{presentation}\">\n"));
+    // The media template uses the plain segment number, so a player fetches
+    // `session/<id>/<rep>/<n>.m4s` for segment n.
+    let template = format!(
+        "\t\t\t<SegmentTemplate timescale=\"1\" duration=\"{segment}\" initialization=\"session/{session_id}/$RepresentationID$/header\" media=\"session/{session_id}/$RepresentationID$/$Number$.m4s\" startNumber=\"0\">\n\t\t\t</SegmentTemplate>\n"
+    );
+    if let Some(video) = video {
+        out.push_str("\t\t<AdaptationSet segmentAlignment=\"true\" contentType=\"video\">\n");
+        out.push_str(&template);
+        out.push_str(&format!(
+            "\t\t\t<Representation id=\"{}\" mimeType=\"video/mp4\" codecs=\"{}\" bandwidth=\"{}\" width=\"{}\" height=\"{}\">\n\t\t\t</Representation>\n",
+            DASH_VIDEO_REP, video.codecs, video.bandwidth, video.width, video.height
+        ));
+        out.push_str("\t\t</AdaptationSet>\n");
+    }
+    if let Some(audio) = audio {
+        out.push_str("\t\t<AdaptationSet segmentAlignment=\"true\" contentType=\"audio\">\n");
+        out.push_str(&template);
+        out.push_str(&format!(
+            "\t\t\t<Representation id=\"{}\" mimeType=\"audio/mp4\" codecs=\"{}\" bandwidth=\"{}\" audioSamplingRate=\"{}\">\n",
+            DASH_AUDIO_REP, audio.codecs, audio.bandwidth, audio.sampling_rate
+        ));
+        out.push_str(&format!(
+            "\t\t\t\t<AudioChannelConfiguration schemeIdUri=\"urn:mpeg:dash:23003:3:audio_channel_configuration:2011\" value=\"{}\"/>\n",
+            audio.channels
+        ));
+        out.push_str("\t\t\t</Representation>\n\t\t</AdaptationSet>\n");
+    }
+    out.push_str("\t</Period>\n</MPD>\n");
+    out
 }
 
 pub(crate) fn plex_remux_audio_mode(
@@ -1659,13 +1940,42 @@ pub(crate) fn plex_remux_unavailable(protocol: &str) -> Response {
 pub(crate) async fn plex_remux_resource(
     state: &AppState,
     resource: &str,
-    method: Method,
-    headers: HeaderMap,
+    _method: Method,
+    _headers: HeaderMap,
 ) -> Response {
     let Some((session_id, name)) = resource.split_once('/') else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let playback = {
+    // The resource shape says what the client wants: a DASH init segment
+    // ("<rep>/header"), a DASH media segment ("<rep>/<n>.m4s"), or an HLS
+    // MPEG-TS segment ("segment-<n>.ts").
+    enum SegmentRequest {
+        DashInit(usize),
+        DashMedia(usize, usize),
+        Hls(usize),
+    }
+    let request = if name.ends_with("/header") {
+        name.strip_suffix("/header")
+            .and_then(|rep| rep.parse::<usize>().ok())
+            .map(SegmentRequest::DashInit)
+    } else if name.ends_with(".m4s") {
+        name.split_once('/').and_then(|(rep, num)| {
+            Some((
+                rep.parse::<usize>().ok()?,
+                num.strip_suffix(".m4s")?.parse::<usize>().ok()?,
+            ))
+        })
+        .map(|(rep, index)| SegmentRequest::DashMedia(rep, index))
+    } else {
+        name.strip_prefix("segment-")
+            .and_then(|rest| rest.strip_suffix(".ts"))
+            .and_then(|digits| digits.parse::<usize>().ok())
+            .map(SegmentRequest::Hls)
+    };
+    let Some(request) = request else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (media, mode) = {
         let Ok(mut sessions) = state.plex_remux_sessions.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
@@ -1675,47 +1985,44 @@ pub(crate) async fn plex_remux_resource(
             return StatusCode::NOT_FOUND.into_response();
         };
         session.expires_at = now + PLEX_REMUX_SESSION_TTL;
-        Arc::clone(&session.playback)
+        (session.media.clone(), session.mode)
     };
-    if playback.resource(name).is_none() {
-        return StatusCode::NOT_FOUND.into_response();
+    use crate::harbinger::transcode::{ensure_dash_init, ensure_dash_segment, ensure_segment};
+    let result = match request {
+        SegmentRequest::DashInit(rep) => ensure_dash_init(state, &media, rep, mode).await,
+        SegmentRequest::DashMedia(rep, index) => {
+            ensure_dash_segment(state, &media, rep, index, mode).await
+        }
+        SegmentRequest::Hls(index) => ensure_segment(state, &media, index, mode).await,
+    };
+    match result {
+        Ok(bytes) => {
+            // DASH segments are served as opaque octet-stream, as PMS does;
+            // HLS segments are MPEG-TS.
+            let content_type = match request {
+                SegmentRequest::DashInit(_) | SegmentRequest::DashMedia(..) => {
+                    "application/octet-stream"
+                }
+                SegmentRequest::Hls(_) => "video/mp2t",
+            };
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, "public, max-age=3600"),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(error) => {
+            warn!(
+                %error, session_id, resource = name,
+                "Plex playback segment transcode failed"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
-    let path = match playback.wait_resource(name).await {
-        Ok(path) => path,
-        Err(reason) => {
-            warn!(%reason, session_id, resource = name, "Plex playback resource not ready");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-    let Ok(metadata) = tokio::fs::metadata(&path).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let media = Media {
-        id: session_id.to_owned(),
-        title: "Plex playback segment".to_owned(),
-        path,
-        size: metadata.len(),
-        container: if playback.matroska_hls() {
-            "mkv"
-        } else {
-            "mp4"
-        }
-        .to_owned(),
-        mime: if playback.matroska_hls() {
-            "video/x-matroska"
-        } else {
-            "video/mp4"
-        }
-        .to_owned(),
-        metadata_revision: 0,
-        modified_at: metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0),
-    };
-    plex_protocol_response(stream_file(&media, method, headers, false).await)
 }
 
 pub(crate) fn plex_progress_path(state: &AppState, media_id: &str) -> Option<String> {
@@ -8698,14 +9005,16 @@ pub(crate) async fn plex_playback_decision(
     let protocol = query.get("protocol").map(String::as_str).unwrap_or("http");
     let direct_stream = query.get("directStream").map(String::as_str);
     let audio_copy_disabled = query.get("directStreamAudio").map(String::as_str) == Some("0");
-    let transcode_audio =
-        audio_copy_disabled || (protocol == "dash" && query.get("directStreamAudio").is_none());
+    let audio_copy_requested = query.get("directStreamAudio").map(String::as_str) == Some("1");
+    // The shared transcode core serves both HLS MPEG-TS and DASH fMP4, so a
+    // conversion decision serves the protocol the client asked about, and
+    // audio conversions are always to AAC.
     if direct_stream == Some("0")
         && matches!(protocol, "hls" | "dash")
         && plex_can_transcode_video(&video)
-        && (!transcode_audio || plex_can_transcode_audio(&video))
+        && plex_can_transcode_audio(&video)
     {
-        plex_mark_video_transcode_decision(&mut video, protocol, transcode_audio);
+        plex_mark_video_transcode_decision(&mut video, protocol, true);
         info!(
             media_id,
             section, protocol, "Plex video conversion decision returned"
@@ -8735,6 +9044,25 @@ pub(crate) async fn plex_playback_decision(
         info!(
             media_id,
             section, protocol, "Plex audio conversion decision returned"
+        );
+        return plex_json(plex_audio_transcode_decision_response(
+            video,
+            section,
+            &library,
+            &library_uuid,
+        ));
+    }
+    // directStream=1 with directStreamAudio=1 is a pure remux (Plex's "direct
+    // stream"): the core stream-copies every stream into the target container
+    // without re-encoding anything.
+    if direct_stream == Some("1")
+        && audio_copy_requested
+        && matches!(protocol, "hls" | "dash")
+        && plex_can_transcode_audio(&video)
+    {
+        plex_mark_remux_decision(&mut video, protocol);
+        info!(
+            media_id, section, protocol, "Plex remux decision returned"
         );
         return plex_json(plex_audio_transcode_decision_response(
             video,
@@ -8774,27 +9102,12 @@ pub(crate) fn plex_direct_play_decision_response(
 }
 
 pub(crate) fn plex_can_transcode_audio(video: &serde_json::Value) -> bool {
-    let Some(streams) = video
+    // The shared FFmpeg core converts any audio track to AAC, so the only
+    // requirement is that the media has readable streams at all.
+    video
         .pointer("/Media/0/Part/0/Stream")
         .and_then(serde_json::Value::as_array)
-    else {
-        return false;
-    };
-    let has_hevc_video = streams.iter().any(|stream| {
-        stream.get("streamType").and_then(serde_json::Value::as_i64) == Some(1)
-            && stream.get("codec").and_then(serde_json::Value::as_str) == Some("hevc")
-    });
-    let has_selected_eac3_audio = streams.iter().any(|stream| {
-        stream.get("streamType").and_then(serde_json::Value::as_i64) == Some(2)
-            && stream.get("codec").and_then(serde_json::Value::as_str) == Some("eac3")
-            && stream.get("selected").and_then(serde_json::Value::as_bool) == Some(true)
-    });
-    let has_selected_embedded_subtitle = streams.iter().any(|stream| {
-        stream.get("streamType").and_then(serde_json::Value::as_i64) == Some(3)
-            && stream.get("selected").and_then(serde_json::Value::as_bool) == Some(true)
-            && stream.get("external").and_then(serde_json::Value::as_bool) != Some(true)
-    });
-    has_hevc_video && has_selected_eac3_audio && !has_selected_embedded_subtitle
+        .is_some()
 }
 
 pub(crate) fn plex_can_transcode_video(video: &serde_json::Value) -> bool {
@@ -8804,21 +9117,13 @@ pub(crate) fn plex_can_transcode_video(video: &serde_json::Value) -> bool {
     else {
         return false;
     };
-    let has_hevc_video = streams.iter().any(|stream| {
+    // The shared FFmpeg core decodes any container and re-encodes to H.264/AAC,
+    // so the only hard requirement is that a video stream exists. Audio is
+    // always convertible and embedded subtitles are carried by the source
+    // container, neither of which blocks the conversion.
+    streams.iter().any(|stream| {
         stream.get("streamType").and_then(serde_json::Value::as_i64) == Some(1)
-            && stream.get("codec").and_then(serde_json::Value::as_str) == Some("hevc")
-    });
-    let unsupported_selected_audio = streams.iter().any(|stream| {
-        stream.get("streamType").and_then(serde_json::Value::as_i64) == Some(2)
-            && stream.get("selected").and_then(serde_json::Value::as_bool) == Some(true)
-            && stream.get("codec").and_then(serde_json::Value::as_str) != Some("eac3")
-    });
-    let has_selected_embedded_subtitle = streams.iter().any(|stream| {
-        stream.get("streamType").and_then(serde_json::Value::as_i64) == Some(3)
-            && stream.get("selected").and_then(serde_json::Value::as_bool) == Some(true)
-            && stream.get("external").and_then(serde_json::Value::as_bool) != Some(true)
-    });
-    has_hevc_video && !unsupported_selected_audio && !has_selected_embedded_subtitle
+    })
 }
 
 pub(crate) fn plex_mark_audio_transcode_decision(
@@ -8864,6 +9169,48 @@ pub(crate) fn plex_mark_audio_transcode_decision(
                     stream["codec"] = serde_json::json!("aac");
                     stream["channels"] = serde_json::json!(2);
                 }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Mark a pure remux decision. Plex calls stream copy "direct stream": the
+/// Part decision stays "transcode" (Tautulli and Plex Dashboard tell direct
+/// play from direct stream by it) while the video and audio streams are
+/// marked "copy" and keep their source codecs. The PMS docs do not document
+/// the per-stream markings, so this follows the reference servers (rex and
+/// ether agree on it). Subtitle streams keep no decision because the shared
+/// core does not carry subtitles into the segments.
+pub(crate) fn plex_mark_remux_decision(video: &mut serde_json::Value, protocol: &str) {
+    let Some(media) = video
+        .get_mut("Media")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|media| media.first_mut())
+    else {
+        return;
+    };
+    media["decision"] = serde_json::json!("transcode");
+    media["selected"] = serde_json::json!(true);
+    media["protocol"] = serde_json::json!(protocol);
+    media["container"] = serde_json::json!("mp4");
+    let Some(part) = media
+        .get_mut("Part")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|parts| parts.first_mut())
+    else {
+        return;
+    };
+    part["decision"] = serde_json::json!("transcode");
+    part["protocol"] = serde_json::json!(protocol);
+    part["container"] = serde_json::json!("mp4");
+    if let Some(streams) = part
+        .get_mut("Stream")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for stream in streams {
+            match stream.get("streamType").and_then(serde_json::Value::as_i64) {
+                Some(1) | Some(2) => stream["decision"] = serde_json::json!("copy"),
                 _ => {}
             }
         }
@@ -10433,5 +10780,59 @@ mod frame_capture_tests {
         assert!(seek < input);
 
         let _ = std::fs::remove_dir_all(&directory);
+    }
+}
+
+#[cfg(test)]
+mod dash_mpd_tests {
+    use super::*;
+    use crate::harbinger::transcode::SegmentMode;
+
+    #[test]
+    fn remux_mpd_keeps_the_fixed_slots_and_reports_the_lead_in() {
+        let video = DashVideoRep {
+            codecs: "hvc1.1.6.L93.B0".to_owned(),
+            bandwidth: 2_000_000,
+            width: 1280,
+            height: 720,
+        };
+        let audio = DashAudioRep {
+            codecs: "mp4a.40.2".to_owned(),
+            bandwidth: 128_000,
+            channels: 2,
+            sampling_rate: 44_100,
+        };
+        // Both representations keep the fixed slot template Plex Web's player
+        // accepts; a remux's video segments carry a keyframe lead-in, so the
+        // MPD reports the longest span a slot plus its lead-in reaches.
+        let boundaries = [0.0, 8.3, 16.6, 24.0];
+        let remux = plex_dash_mpd(
+            "s",
+            24.0,
+            Some(&video),
+            Some(&audio),
+            SegmentMode::Remux {
+                transcode_audio: false,
+            },
+            Some(&boundaries),
+        );
+        assert!(!remux.contains("<SegmentTimeline>"));
+        assert!(remux.contains("duration=\"4\""));
+        assert!(remux.contains("startNumber=\"0\""));
+        // Slots at 0, 4, 8, 12, 16, 20: the slot at 8 reaches back to the
+        // keyframe at 0 (the next one is at 8.3), a 12 s span.
+        assert!(remux.contains("maxSegmentDuration=\"PT12.000S\""), "{remux}");
+        let transcode = plex_dash_mpd(
+            "s",
+            24.0,
+            Some(&video),
+            Some(&audio),
+            SegmentMode::Transcode,
+            None,
+        );
+        assert!(!transcode.contains("<SegmentTimeline>"));
+        assert!(transcode.contains("duration=\"4\""));
+        assert!(transcode.contains("startNumber=\"0\""));
+        assert!(transcode.contains("maxSegmentDuration=\"PT4.000S\""));
     }
 }
