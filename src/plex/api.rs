@@ -1695,14 +1695,14 @@ fn track_bitrate_bps(track: &serde_json::Value) -> Option<u64> {
 }
 
 /// One DASH representation as the MPD describes it.
-struct DashVideoRep {
+pub(crate) struct DashVideoRep {
     codecs: String,
     bandwidth: u64,
     width: u64,
     height: u64,
 }
 
-struct DashAudioRep {
+pub(crate) struct DashAudioRep {
     codecs: String,
     bandwidth: u64,
     channels: u64,
@@ -1791,10 +1791,15 @@ fn dash_iso_duration(seconds: f64) -> String {
 /// and the validated references: a static MPD whose SegmentTemplate points at
 /// this session's per-representation init (`header`) and numbered media
 /// segments, so a player can seek anywhere before anything is transcoded.
-/// The fixed slot length is the layout Plex Web's player accepts for both
-/// representations; a remux's video segments carry a keyframe lead-in so
-/// consecutive slots overlap instead of leaving holes, which only makes the
-/// largest segment longer than the slot.
+///
+/// A conversion places a keyframe on every slot boundary, so both
+/// representations use the plain fixed-length template. A remux cannot place
+/// keyframes: its video is cut only at the source's keyframes, so the video
+/// adaptation set announces a SegmentTimeline with those measured cuts
+/// (integer milliseconds, numbered from 1) while audio keeps the fixed
+/// 4-second slots. The timeline attributes are integers because that is what
+/// the DASH schema and the Plex Web player require — fractional seconds in
+/// `S@t`/`S@d` at timescale 1 make the player drop the video set silently.
 pub(crate) fn plex_dash_mpd(
     session_id: &str,
     duration: f64,
@@ -1806,34 +1811,35 @@ pub(crate) fn plex_dash_mpd(
     use crate::harbinger::transcode::{DASH_AUDIO_REP, DASH_VIDEO_REP, SEGMENT_SECONDS};
     let segment = SEGMENT_SECONDS as u64;
     let presentation = dash_iso_duration(duration);
-    // The longest segment a remux produces: a slot plus the keyframe lead-in
-    // behind it. A fixed slot under-reporting the longest segment would skew
-    // the player's buffer estimate.
-    let max_segment = if matches!(
+    // The remux video timeline in integer milliseconds: one entry per source
+    // keyframe interval (the run's chunk), the last running to the title's end.
+    let timeline: Vec<(u64, u64)> = if matches!(
         mode,
         crate::harbinger::transcode::SegmentMode::Remux { .. }
     ) {
         boundaries
             .map(|bounds| {
-                let mut longest = 0.0_f64;
-                let mut slot = 0.0_f64;
-                while slot < duration {
-                    let end = (slot + SEGMENT_SECONDS).min(duration.max(slot + 0.001));
-                    let keyframe = bounds
-                        .iter()
-                        .rev()
-                        .copied()
-                        .find(|time| *time <= slot + 0.000_5)
-                        .unwrap_or(slot);
-                    longest = longest.max(end - keyframe);
-                    slot += SEGMENT_SECONDS;
-                }
-                longest.max(SEGMENT_SECONDS)
+                bounds
+                    .iter()
+                    .enumerate()
+                    .map(|(index, start)| {
+                        let end = bounds.get(index + 1).copied().unwrap_or(duration);
+                        let start = start.max(0.0);
+                        (
+                            (start * 1000.0).round() as u64,
+                            (((end - start).max(0.001)) * 1000.0).round().max(1.0) as u64,
+                        )
+                    })
+                    .collect()
             })
-            .unwrap_or(SEGMENT_SECONDS)
+            .unwrap_or_default()
     } else {
-        SEGMENT_SECONDS
+        Vec::new()
     };
+    let max_segment = timeline
+        .iter()
+        .map(|&(_, duration)| duration as f64 / 1000.0)
+        .fold(SEGMENT_SECONDS, f64::max);
     let mut out = String::with_capacity(2048);
     out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
     out.push_str("<MPD xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n\txmlns=\"urn:mpeg:dash:schema:mpd:2011\"\n\txmlns:xlink=\"http://www.w3.org/1999/xlink\"\n\txsi:schemaLocation=\"urn:mpeg:dash:schema:mpd:2011 http://standards.iso.org/ittf/PubliclyAvailableStandards/MPEG-DASH_schema_files/DASH-MPD.xsd\"\n\tprofiles=\"urn:mpeg:dash:profile:isoff-live:2011\"\n\ttype=\"static\"\n");
@@ -1845,12 +1851,22 @@ pub(crate) fn plex_dash_mpd(
     out.push_str(&format!("\t<Period start=\"PT0S\" id=\"0\" duration=\"{presentation}\">\n"));
     // The media template uses the plain segment number, so a player fetches
     // `session/<id>/<rep>/<n>.m4s` for segment n.
-    let template = format!(
+    let fixed_template = format!(
         "\t\t\t<SegmentTemplate timescale=\"1\" duration=\"{segment}\" initialization=\"session/{session_id}/$RepresentationID$/header\" media=\"session/{session_id}/$RepresentationID$/$Number$.m4s\" startNumber=\"0\">\n\t\t\t</SegmentTemplate>\n"
     );
     if let Some(video) = video {
         out.push_str("\t\t<AdaptationSet segmentAlignment=\"true\" contentType=\"video\">\n");
-        out.push_str(&template);
+        if timeline.is_empty() {
+            out.push_str(&fixed_template);
+        } else {
+            out.push_str(&format!(
+                "\t\t\t<SegmentTemplate timescale=\"1000\" initialization=\"session/{session_id}/$RepresentationID$/header\" media=\"session/{session_id}/$RepresentationID$/$Number$.m4s\" startNumber=\"1\">\n\t\t\t\t<SegmentTimeline>\n"
+            ));
+            for (start, length) in &timeline {
+                out.push_str(&format!("\t\t\t\t\t<S t=\"{start}\" d=\"{length}\"/>\n"));
+            }
+            out.push_str("\t\t\t\t</SegmentTimeline>\n\t\t\t</SegmentTemplate>\n");
+        }
         out.push_str(&format!(
             "\t\t\t<Representation id=\"{}\" mimeType=\"video/mp4\" codecs=\"{}\" bandwidth=\"{}\" width=\"{}\" height=\"{}\">\n\t\t\t</Representation>\n",
             DASH_VIDEO_REP, video.codecs, video.bandwidth, video.width, video.height
@@ -1859,7 +1875,7 @@ pub(crate) fn plex_dash_mpd(
     }
     if let Some(audio) = audio {
         out.push_str("\t\t<AdaptationSet segmentAlignment=\"true\" contentType=\"audio\">\n");
-        out.push_str(&template);
+        out.push_str(&fixed_template);
         out.push_str(&format!(
             "\t\t\t<Representation id=\"{}\" mimeType=\"audio/mp4\" codecs=\"{}\" bandwidth=\"{}\" audioSamplingRate=\"{}\">\n",
             DASH_AUDIO_REP, audio.codecs, audio.bandwidth, audio.sampling_rate
@@ -10789,7 +10805,7 @@ mod dash_mpd_tests {
     use crate::harbinger::transcode::SegmentMode;
 
     #[test]
-    fn remux_mpd_keeps_the_fixed_slots_and_reports_the_lead_in() {
+    fn remux_mpd_announces_the_keyframe_timeline_and_audio_slots() {
         let video = DashVideoRep {
             codecs: "hvc1.1.6.L93.B0".to_owned(),
             bandwidth: 2_000_000,
@@ -10802,9 +10818,9 @@ mod dash_mpd_tests {
             channels: 2,
             sampling_rate: 44_100,
         };
-        // Both representations keep the fixed slot template Plex Web's player
-        // accepts; a remux's video segments carry a keyframe lead-in, so the
-        // MPD reports the longest span a slot plus its lead-in reaches.
+        // A remux's video is cut only at the source's keyframes, so the video
+        // set announces the measured cuts as integer-millisecond S entries
+        // numbered from 1; audio keeps the fixed 4-second slots.
         let boundaries = [0.0, 8.3, 16.6, 24.0];
         let remux = plex_dash_mpd(
             "s",
@@ -10816,12 +10832,22 @@ mod dash_mpd_tests {
             },
             Some(&boundaries),
         );
-        assert!(!remux.contains("<SegmentTimeline>"));
-        assert!(remux.contains("duration=\"4\""));
-        assert!(remux.contains("startNumber=\"0\""));
-        // Slots at 0, 4, 8, 12, 16, 20: the slot at 8 reaches back to the
-        // keyframe at 0 (the next one is at 8.3), a 12 s span.
-        assert!(remux.contains("maxSegmentDuration=\"PT12.000S\""), "{remux}");
+        assert!(remux.contains("<SegmentTimeline>"), "{remux}");
+        assert!(remux.contains("timescale=\"1000\""), "{remux}");
+        assert_eq!(remux.matches("<S ").count(), boundaries.len());
+        assert!(remux.contains("<S t=\"0\" d=\"8300\"/>"), "{remux}");
+        assert!(remux.contains("<S t=\"8300\" d=\"8300\"/>"), "{remux}");
+        assert!(remux.contains("<S t=\"24000\" d=\"1\"/>"), "{remux}");
+        assert!(remux.contains("startNumber=\"1\""), "{remux}");
+        assert!(remux.contains("maxSegmentDuration=\"PT8.300S\""), "{remux}");
+        // Audio keeps the plain fixed slot template the player validates for
+        // seeking: 4-second slots numbered from 0.
+        let audio_set = &remux[remux.find("contentType=\"audio\"").unwrap()..];
+        assert!(!audio_set.contains("<SegmentTimeline>"));
+        assert!(audio_set.contains("duration=\"4\""), "{audio_set}");
+        assert!(audio_set.contains("startNumber=\"0\""), "{audio_set}");
+        // A conversion places a keyframe on every slot boundary: both sets
+        // keep the fixed 4-second template numbered from 0.
         let transcode = plex_dash_mpd(
             "s",
             24.0,

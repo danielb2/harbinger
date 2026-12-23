@@ -10615,7 +10615,7 @@ async fn plex_hls_start_stream_copies_the_source_when_direct_stream_is_requested
 }
 
 #[tokio::test]
-async fn plex_dash_remux_start_serves_fixed_slots_with_keyframe_lead_in() {
+async fn plex_dash_remux_start_serves_contiguous_run_chunks() {
     let ffmpeg_available = std::process::Command::new("ffmpeg")
         .arg("-version")
         .stdout(std::process::Stdio::null())
@@ -10662,8 +10662,9 @@ async fn plex_dash_remux_start_serves_fixed_slots_with_keyframe_lead_in() {
         *media = Arc::new(list);
     }
 
-    // The remux MPD keeps the fixed slot template; the keyframe lead-in lives
-    // in the segments, not the manifest.
+    // The remux MPD announces the video's measured keyframe cuts as a
+    // SegmentTimeline numbered from 1, and keeps the fixed slots for audio;
+    // the segments come from a continuous run whose chunks are contiguous.
     let response = send(
         &fixture.app,
         Method::GET,
@@ -10679,9 +10680,12 @@ async fn plex_dash_remux_start_serves_fixed_slots_with_keyframe_lead_in() {
     let mpd =
         String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec())
             .unwrap();
-    assert!(!mpd.contains("<SegmentTimeline>"), "{mpd}");
-    assert!(mpd.contains("duration=\"4\""), "{mpd}");
-    assert!(mpd.contains("startNumber=\"0\""), "{mpd}");
+    assert!(mpd.contains("<SegmentTimeline>"), "{mpd}");
+    assert!(mpd.contains("timescale=\"1000\""), "{mpd}");
+    assert!(mpd.contains("startNumber=\"1\""), "{mpd}");
+    let audio_set = &mpd[mpd.find("contentType=\"audio\"").unwrap()..];
+    assert!(!audio_set.contains("<SegmentTimeline>"), "{audio_set}");
+    assert!(audio_set.contains("duration=\"4\""), "{audio_set}");
     let session_id = fixture
         .state
         .plex_remux_sessions
@@ -10692,7 +10696,8 @@ async fn plex_dash_remux_start_serves_fixed_slots_with_keyframe_lead_in() {
         .cloned()
         .expect("remux session");
 
-    // The init and the first slots of both representations are served.
+    // The init of the video run, its first timeline chunk, and the audio's
+    // first fixed slot are served.
     let init = send(
         &fixture.app,
         Method::GET,
@@ -10705,11 +10710,11 @@ async fn plex_dash_remux_start_serves_fixed_slots_with_keyframe_lead_in() {
         init.headers()[header::CONTENT_TYPE],
         "application/octet-stream"
     );
-    for rep in [0, 1] {
+    for (rep, segment) in [(0, 1), (1, 0)] {
         let chunk = send(
             &fixture.app,
             Method::GET,
-            &format!("/video/:/transcode/universal/session/{session_id}/{rep}/0.m4s"),
+            &format!("/video/:/transcode/universal/session/{session_id}/{rep}/{segment}.m4s"),
             Body::empty(),
         )
         .await;
@@ -10719,11 +10724,89 @@ async fn plex_dash_remux_start_serves_fixed_slots_with_keyframe_lead_in() {
             "application/octet-stream"
         );
         let bytes = to_bytes(chunk.into_body(), 10_000_000).await.unwrap();
-        assert!(bytes.len() > 100, "slot {rep} is empty");
+        assert!(bytes.len() > 100, "segment {rep}/{segment} is empty");
         assert!(
             bytes.windows(4).any(|w| w == b"moof" || w == b"styp"),
-            "slot {rep} lacks fMP4 boxes"
+            "segment {rep}/{segment} lacks fMP4 boxes"
         );
+    }
+}
+
+#[tokio::test]
+async fn plex_dash_transcode_start_serves_video_and_audio_segments() {
+    let ffmpeg_available = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let ffprobe_available = std::process::Command::new("ffprobe")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !ffmpeg_available || !ffprobe_available {
+        eprintln!("skipping Plex DASH transcode test because ffmpeg/ffprobe are unavailable");
+        return;
+    }
+    let fixture = fixture();
+    let sample_path = fixture.root.join("media/Plain Clip.mp4");
+    let generated = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=6:size=64x48:rate=10")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
+        .args(["-c:v", "mpeg4", "-c:a", "mp3", "-shortest"])
+        .arg(&sample_path)
+        .status()
+        .unwrap();
+    assert!(generated.success(), "could not generate the sample MP4");
+    let sample_size = std::fs::metadata(&sample_path).unwrap().len();
+    let sample = Media {
+        id: "1-2".to_owned(),
+        title: "Plain Clip".to_owned(),
+        path: sample_path,
+        size: sample_size,
+        container: "mp4".to_owned(),
+        mime: "video/mp4".to_owned(),
+        metadata_revision: 0,
+        modified_at: 7,
+    };
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut list = (**media).clone();
+        list.push(sample);
+        *media = Arc::new(list);
+    }
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/video/:/transcode/universal/start.mpd?protocol=dash&directPlay=0&directStream=0&directStreamAudio=0&ratingKey=1-2",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session_id = fixture
+        .state
+        .plex_remux_sessions
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .cloned()
+        .expect("remux session");
+
+    // The video representation is converted per segment; the audio comes from
+    // the continuous run at its exact slot.
+    for uri in [
+        format!("/video/:/transcode/universal/session/{session_id}/0/0.m4s"),
+        format!("/video/:/transcode/universal/session/{session_id}/1/0.m4s"),
+    ] {
+        let chunk = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
+        assert_eq!(chunk.status(), StatusCode::OK);
+        let bytes = to_bytes(chunk.into_body(), 10_000_000).await.unwrap();
+        assert!(bytes.len() > 100, "{uri} is empty");
     }
 }
 

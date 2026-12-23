@@ -493,7 +493,7 @@ impl Catalog {
 
     #[cfg(test)]
     pub(crate) fn clear_cache() {
-        invalidate_cache();
+        cache().clear();
     }
 }
 

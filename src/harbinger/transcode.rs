@@ -447,6 +447,20 @@ pub(crate) async fn ensure_dash_init(
     rep: usize,
     mode: SegmentMode,
 ) -> Result<Vec<u8>, String> {
+    if rep == DASH_VIDEO_REP && matches!(mode, SegmentMode::Remux { .. }) {
+        // A remux's video cannot seek without losing time on sources whose
+        // keyfires do not line up with the slots, so it comes from the
+        // continuous run: no seek at all, chunks contiguous by construction.
+        ensure_dash_run(state, media, mode, rep).await?;
+        let directory = dash_run_dir(state, media, mode, rep);
+        return wait_for_dash_file(
+            &dash_run_init_path(state, media, mode, rep),
+            &directory.join("error"),
+            Duration::from_secs(60),
+            "DASH run init",
+        )
+        .await;
+    }
     let path = dash_init_path(state, media, mode, rep);
     if let Some(bytes) = read_segment(&path).await {
         return Ok(bytes);
@@ -478,6 +492,26 @@ pub(crate) async fn ensure_dash_segment(
 ) -> Result<Vec<u8>, String> {
     if index > 100_000 {
         return Err("segment index is out of range".to_owned());
+    }
+    if rep == DASH_VIDEO_REP && matches!(mode, SegmentMode::Remux { .. }) {
+        // The remux MPD's SegmentTimeline numbers its segments from 1, one per
+        // source keyframe interval, and the continuous run numbers its chunks
+        // from 1 at the same cuts, so segment n is chunk n. The run produces
+        // chunks in order and keeps ahead of the player, so this waits for
+        // the chunk instead of generating one per request.
+        if index == 0 {
+            return Err("segment 0 is not part of the remux timeline".to_owned());
+        }
+        ensure_dash_run(state, media, mode, rep).await?;
+        let directory = dash_run_dir(state, media, mode, rep);
+        let chunk = dash_run_chunk_path(state, media, mode, rep, index);
+        return wait_for_dash_file(
+            &chunk,
+            &directory.join("error"),
+            Duration::from_secs(120),
+            "DASH run chunk",
+        )
+        .await;
     }
     let path = dash_segment_path(state, media, mode, rep, index);
     if let Some(bytes) = read_segment(&path).await {
@@ -549,30 +583,26 @@ async fn generate_dash(
     let scratch = tempfile::tempdir_in(directory)
         .map_err(|error| format!("could not create the DASH scratch directory: {error}"))?;
     let manifest = scratch.path().join("manifest.mpd");
-    // A remux cannot place keyframes: a video segment starts at the source's
-    // keyframe at or before its slot and runs to the end of the slot, so
-    // consecutive segments overlap at their edges instead of leaving the
-    // holes a truncated segment would. The slot length stays the MPD's.
+    // Every conversion produces one slot. Video conversions decode from the
+    // keyframe and discard up to the slot, which is accurate in any container
+    // and uses the explicit segment length. Audio conversions seek differently
+    // per codec path and must NOT pass the segment length: with `-seg_duration
+    // 4` FFmpeg's DASH muxer puts a transcoded audio fragment a whole slot
+    // late (measured on a Matroska source), and without it the default
+    // segment length yields one chunk at the slot.
+    let audio = rep == DASH_AUDIO_REP;
+    let audio_copy = audio
+        && matches!(
+            mode,
+            SegmentMode::Remux {
+                transcode_audio: false
+            }
+        );
     let slot = segment_start(index);
-    let audio_remux = rep == DASH_AUDIO_REP && matches!(mode, SegmentMode::Remux { .. });
-    let (seek, length) = if audio_remux {
-        // An input seek is unreliable for this source's audio index: it lands
-        // seconds into the slot. An output seek drops packets before the slot
-        // instead, and a small lead-in closes the gap between the frame grid
-        // and the slot boundary so consecutive audio slots overlap too.
-        let start = (slot - 0.05).max(0.0);
-        (start, SEGMENT_SECONDS + 0.05)
-    } else if rep == DASH_VIDEO_REP && matches!(mode, SegmentMode::Remux { .. }) {
-        let boundaries = dash_video_boundaries(media).await?;
-        let keyframe = boundaries
-            .iter()
-            .rev()
-            .copied()
-            .find(|time| *time <= slot + 0.000_5)
-            .unwrap_or(slot);
-        (keyframe, slot + SEGMENT_SECONDS - keyframe)
+    let length = if audio {
+        SEGMENT_SECONDS + 0.05
     } else {
-        (slot, SEGMENT_SECONDS)
+        SEGMENT_SECONDS
     };
     let mut args: Vec<String> = vec![
         "-hide_banner".to_owned(),
@@ -580,46 +610,57 @@ async fn generate_dash(
         "error".to_owned(),
         "-y".to_owned(),
     ];
-    if audio_remux {
+    if audio_copy {
+        // Audio copy seeks from the output side: an input seek on a Matroska
+        // source landed almost a second after the slot (measured), while the
+        // output seek drops packets before the slot and keeps the title's
+        // clock accurate.
         args.extend(["-i".to_owned(), media.path.to_string_lossy().into_owned()]);
-        args.extend(dash_stream_args(rep, mode));
-        args.extend(["-ss".to_owned(), format!("{seek:.3}")]);
+        args.extend(["-ss".to_owned(), format!("{slot:.3}")]);
     } else {
-        args.extend(["-ss".to_owned(), format!("{seek:.3}")]);
+        // Transcode audio and video seek from the input side, then discard up
+        // to the slot.
+        args.extend(["-ss".to_owned(), format!("{slot:.3}")]);
         args.extend(["-i".to_owned(), media.path.to_string_lossy().into_owned()]);
-        args.extend(dash_stream_args(rep, mode));
     }
+    args.extend(dash_stream_args(rep, mode));
     args.extend(["-sn".to_owned(), "-dn".to_owned()]);
     args.extend(["-t".to_owned(), format!("{length:.3}")]);
     // Offset the fragment timestamps onto the title's clock so the segment
     // plays where the MPD says it does.
-    args.extend(["-output_ts_offset".to_owned(), format!("{seek:.3}")]);
+    args.extend(["-output_ts_offset".to_owned(), format!("{slot:.3}")]);
+    args.extend([
+        "-f".to_owned(),
+        "dash".to_owned(),
+        "-format_options".to_owned(),
+        "movflags=+frag_discont".to_owned(),
+    ]);
+    if !audio {
+        args.extend([
+            "-seg_duration".to_owned(),
+            format!("{length:.3}"),
+        ]);
+    }
+    args.extend([
+        "-use_template".to_owned(),
+        "1".to_owned(),
+        "-use_timeline".to_owned(),
+        "0".to_owned(),
+        "-window_size".to_owned(),
+        "0".to_owned(),
+        "-remove_at_exit".to_owned(),
+        "0".to_owned(),
+        "-dash_segment_type".to_owned(),
+        "mp4".to_owned(),
+        "-adaptation_sets".to_owned(),
+        format!("id=0,streams={}", if rep == DASH_VIDEO_REP { "v" } else { "a" }),
+        "-init_seg_name".to_owned(),
+        "init.m4s".to_owned(),
+        "-media_seg_name".to_owned(),
+        "chunk.m4s".to_owned(),
+    ]);
     let completed = tokio::process::Command::new(ffmpeg_binary())
         .args(&args)
-        .args([
-            "-f",
-            "dash",
-            "-format_options",
-            "movflags=+frag_discont",
-            "-seg_duration",
-            &format!("{length:.3}"),
-            "-use_template",
-            "1",
-            "-use_timeline",
-            "0",
-            "-window_size",
-            "0",
-            "-remove_at_exit",
-            "0",
-            "-dash_segment_type",
-            "mp4",
-            "-adaptation_sets",
-            &format!("id=0,streams={}", if rep == DASH_VIDEO_REP { "v" } else { "a" }),
-            "-init_seg_name",
-            "init.m4s",
-            "-media_seg_name",
-            "chunk.m4s",
-        ])
         .arg(&manifest)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -722,6 +763,217 @@ pub(crate) async fn dash_video_boundaries(media: &Media) -> Result<Arc<Vec<f64>>
 fn dash_boundaries_cache() -> &'static Mutex<HashMap<String, Arc<Vec<f64>>>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Arc<Vec<f64>>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The directory of one representation's continuous remux run.
+///
+/// Seeking a remux per segment is not trustworthy across containers: on some
+/// sources the input seek lands seconds off its slot, and on others the audio
+/// index is so sparse the seek misses, so the segments leave holes in the
+/// player's buffer. One continuous run per representation cuts its chunks
+/// sequentially with no seek at all — video at the source's keyframes — so
+/// the chunks are contiguous by construction and each carries its true
+/// fragment timestamp. (Audio is not run this way: transcoding a whole movie's
+/// audio takes far longer than a client will wait on the first chunk, so
+/// audio stays per-segment with its own accurate seek.)
+fn dash_run_dir(state: &AppState, media: &Media, mode: SegmentMode, rep: usize) -> PathBuf {
+    dash_dir(state, media, mode).join(format!("run-{rep}"))
+}
+
+fn dash_run_init_path(state: &AppState, media: &Media, mode: SegmentMode, rep: usize) -> PathBuf {
+    dash_run_dir(state, media, mode, rep).join("init.m4s")
+}
+
+fn dash_run_chunk_path(
+    state: &AppState,
+    media: &Media,
+    mode: SegmentMode,
+    rep: usize,
+    chunk: usize,
+) -> PathBuf {
+    dash_run_dir(state, media, mode, rep).join(format!("chunk-{chunk:05}.m4s"))
+}
+
+fn dash_run_done_path(state: &AppState, media: &Media, mode: SegmentMode, rep: usize) -> PathBuf {
+    dash_run_dir(state, media, mode, rep).join("done")
+}
+
+/// Runs currently producing a representation in this process, keyed by their
+/// run directory, so a second request joins the run instead of restarting it.
+fn dash_run_active() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static ACTIVE: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Start the continuous DASH run for one representation, detached from the
+/// request that asked for it.
+///
+/// A run muxes the whole source in one pass, and a client that gives up on a
+/// slow first chunk drops its HTTP request. Tying the encoder process to that
+/// request would kill it, leave partial chunks and restart from zero on the
+/// next attempt; instead the run owns its task and reports through files
+/// beside its chunks: `done` when complete, `error` with the reason when it
+/// fails. Waiters poll for the chunk they need.
+async fn ensure_dash_run(
+    state: &AppState,
+    media: &Media,
+    mode: SegmentMode,
+    rep: usize,
+) -> Result<(), String> {
+    let done = dash_run_done_path(state, media, mode, rep);
+    if done.is_file() {
+        return Ok(());
+    }
+    let directory = dash_run_dir(state, media, mode, rep);
+    if dash_run_active()
+        .lock()
+        .is_ok_and(|active| active.contains(&directory))
+    {
+        return Ok(());
+    }
+    let spawn_lock = segment_lock(&directory);
+    let _guard = spawn_lock.lock().await;
+    if done.is_file()
+        || dash_run_active()
+            .lock()
+            .is_ok_and(|active| active.contains(&directory))
+    {
+        return Ok(());
+    }
+    // A run from a previous server process may have died mid-flight without
+    // an outcome marker; clear its partial chunks so a retry starts clean.
+    let _ = tokio::fs::remove_dir_all(&directory).await;
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|error| format!("could not create the transcode cache: {error}"))?;
+    let mut args = vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-y".to_owned(),
+        "-i".to_owned(),
+        media.path.to_string_lossy().into_owned(),
+        "-map".to_owned(),
+        if rep == DASH_VIDEO_REP { "0:v:0" } else { "0:a:0?" }.to_owned(),
+    ];
+    match (rep, mode) {
+        (0, SegmentMode::Remux { .. }) => args.extend(["-c:v", "copy"].map(str::to_owned)),
+        (_, SegmentMode::Remux { transcode_audio: false }) => {
+            args.extend(["-c:a", "copy"].map(str::to_owned))
+        }
+        (_, SegmentMode::Remux { transcode_audio: true }) => {
+            args.extend(["-c:a", "aac", "-b:a", "128k", "-ac", "2"].map(str::to_owned))
+        }
+        (_, SegmentMode::Transcode) => args.extend(["-c:a", "aac"].map(str::to_owned)),
+    }
+    args.extend([
+        "-sn".to_owned(),
+        "-dn".to_owned(),
+        "-f".to_owned(),
+        "dash".to_owned(),
+        "-format_options".to_owned(),
+        "movflags=+frag_discont".to_owned(),
+        "-seg_duration".to_owned(),
+        format!("{:.3}", SEGMENT_SECONDS),
+        "-use_template".to_owned(),
+        "1".to_owned(),
+        "-use_timeline".to_owned(),
+        "0".to_owned(),
+        "-window_size".to_owned(),
+        "0".to_owned(),
+        "-remove_at_exit".to_owned(),
+        "0".to_owned(),
+        "-dash_segment_type".to_owned(),
+        "mp4".to_owned(),
+        "-adaptation_sets".to_owned(),
+        format!("id=0,streams={}", if rep == DASH_VIDEO_REP { "v" } else { "a" }),
+        "-init_seg_name".to_owned(),
+        "init.m4s".to_owned(),
+        "-media_seg_name".to_owned(),
+        "chunk-$Number%05d$.m4s".to_owned(),
+        directory.join("manifest.mpd").to_string_lossy().into_owned(),
+    ]);
+    if let Ok(mut active) = dash_run_active().lock() {
+        active.insert(directory.clone());
+    }
+    let init = dash_run_init_path(state, media, mode, rep);
+    let run_directory = directory.clone();
+    tokio::spawn(async move {
+        let error = run_directory.join("error");
+        let outcome = run_dash_ffmpeg(args).await;
+        match outcome {
+            Ok(()) if init.is_file() => {
+                tokio::fs::write(&done, b"1").await.ok();
+            }
+            Ok(()) => {
+                tokio::fs::write(&error, "ffmpeg produced no DASH init for the run")
+                    .await
+                    .ok();
+            }
+            Err(message) => {
+                tokio::fs::write(&error, message).await.ok();
+            }
+        }
+        if let Ok(mut active) = dash_run_active().lock() {
+            active.remove(&run_directory);
+        }
+    });
+    Ok(())
+}
+
+async fn run_dash_ffmpeg(args: Vec<String>) -> Result<(), String> {
+    let permit = limiter()
+        .acquire_owned()
+        .await
+        .map_err(|_| "transcode scheduler unavailable".to_owned())?;
+    let completed = tokio::process::Command::new(ffmpeg_binary())
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| format!("could not run ffmpeg: {error}"))?;
+    drop(permit);
+    if completed.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&completed.stderr)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("ffmpeg could not produce the DASH run")
+        .to_owned())
+}
+
+/// Wait for a file the continuous run produces, failing fast if the run
+/// recorded an error or the bounded wait expires.
+async fn wait_for_dash_file(
+    path: &Path,
+    error_path: &Path,
+    wait: Duration,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    let started = SystemTime::now();
+    loop {
+        if let Some(bytes) = read_segment(path).await {
+            return Ok(bytes);
+        }
+        if let Ok(message) = tokio::fs::read_to_string(error_path).await {
+            if !message.is_empty() {
+                return Err(message);
+            }
+        }
+        if started.elapsed().unwrap_or_default() >= wait {
+            return Err(format!(
+                "{what} did not appear at {}",
+                path.display()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Remove old cached segment folders and the obsolete whole-file MP4s from the
@@ -1005,7 +1257,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remux_dash_video_segment_carries_the_keyframe_lead_in() {
+    async fn transcode_dash_segments_start_exactly_at_their_slot() {
         let probe = std::process::Command::new("ffmpeg")
             .arg("-version")
             .stdout(Stdio::null())
@@ -1019,12 +1271,11 @@ mod tests {
         if !probe.is_ok_and(|status| status.success())
             || !ffprobe.is_ok_and(|status| status.success())
         {
-            eprintln!("skipping remux lead-in test because ffmpeg/ffprobe are unavailable");
+            eprintln!("skipping transcode DASH test because ffmpeg/ffprobe are unavailable");
             return;
         }
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("gop.mp4");
-        // A keyframe every 2.5 s: the slot [4, 8) starts back at 2.5.
         let generated = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg("testsrc=duration=12:size=64x48:rate=10")
@@ -1046,109 +1297,158 @@ mod tests {
             metadata_revision: 0,
             modified_at: 1,
         };
-        let init = directory.path().join("init.m4s");
-        let chunk = directory.path().join("chunk.m4s");
-        generate_dash(
-            &media,
-            DASH_VIDEO_REP,
-            1,
-            SegmentMode::Remux {
-                transcode_audio: false,
-            },
-            &init,
-            &chunk,
-        )
-        .await
-        .expect("remux DASH segment failed");
-        let joined = directory.path().join("joined.mp4");
-        let mut bytes = std::fs::read(&init).unwrap();
-        bytes.extend(std::fs::read(&chunk).unwrap());
-        std::fs::write(&joined, &bytes).unwrap();
-        let output = std::process::Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=start_time,duration",
-                "-of",
-                "compact",
-            ])
-            .arg(&joined)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&output.stdout).to_string();
-        // The segment starts at the keyframe behind its slot (2.5) and covers
-        // the whole slot (to 8): 5.5 s of media at least. The muxer may run
-        // past the slot end; that extra tail overlaps the next segment's
-        // lead-in instead of leaving a hole.
-        let start: f64 = text
-            .split('|')
-            .map(str::trim)
-            .find_map(|field| field.strip_prefix("start_time="))
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or_default();
-        let duration: f64 = text
-            .split('|')
-            .map(str::trim)
-            .find_map(|field| field.strip_prefix("duration="))
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or_default();
-        assert!((start - 2.5).abs() < 0.01, "segment does not start at the keyframe: {text}");
-        assert!(
-            duration >= 5.5,
-            "segment does not cover its slot: {text}"
-        );
+        // A conversion decodes from the source's keyframes and discards up to
+        // the slot, so its first frame lands exactly on the slot boundary in
+        // any container; consecutive slots tile without holes. Transcode audio
+        // must omit `-seg_duration` (see generate_dash), and copy audio seeks
+        // from the output side, so both audio paths are covered here too.
+        for rep in [DASH_VIDEO_REP, DASH_AUDIO_REP] {
+            let init = directory.path().join(format!("init-{rep}.m4s"));
+            let chunk = directory.path().join(format!("chunk-{rep}.m4s"));
+            generate_dash(
+                &media,
+                rep,
+                1,
+                SegmentMode::Transcode,
+                &init,
+                &chunk,
+            )
+            .await
+            .expect("transcode DASH segment failed");
+            let joined = directory.path().join(format!("joined-{rep}.mp4"));
+            let mut bytes = std::fs::read(&init).unwrap();
+            bytes.extend(std::fs::read(&chunk).unwrap());
+            std::fs::write(&joined, &bytes).unwrap();
+            let output = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=start_time,duration",
+                    "-of",
+                    "compact",
+                ])
+                .arg(&joined)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            let start: f64 = text
+                .split('|')
+                .map(str::trim)
+                .find_map(|field| field.strip_prefix("start_time="))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or_default();
+            let duration: f64 = text
+                .split('|')
+                .map(str::trim)
+                .find_map(|field| field.strip_prefix("duration="))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or_default();
+            assert!(
+                (3.95..4.05).contains(&start),
+                "rep {rep} does not start at its slot: {text}"
+            );
+            assert!(duration >= 3.9, "rep {rep} does not cover its slot: {text}");
+        }
+    }
 
-        // The audio representation seeks from the output side: its slot starts
-        // at the frame grid point at or behind the slot boundary and covers
-        // the whole slot.
-        let audio_chunk = directory.path().join("audio-chunk.m4s");
-        let audio_init = directory.path().join("audio-init.m4s");
-        generate_dash(
-            &media,
-            DASH_AUDIO_REP,
-            1,
-            SegmentMode::Remux {
-                transcode_audio: false,
-            },
-            &audio_init,
-            &audio_chunk,
-        )
-        .await
-        .expect("remux DASH audio segment failed");
-        let joined_audio = directory.path().join("joined-audio.mp4");
-        let mut bytes = std::fs::read(&audio_init).unwrap();
-        bytes.extend(std::fs::read(&audio_chunk).unwrap());
-        std::fs::write(&joined_audio, &bytes).unwrap();
-        let output = std::process::Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=start_time,duration",
-                "-of",
-                "compact",
-            ])
-            .arg(&joined_audio)
-            .output()
+    #[tokio::test]
+    async fn remux_dash_audio_segments_cover_their_slot() {
+        let probe = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let ffprobe = std::process::Command::new("ffprobe")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !probe.is_ok_and(|status| status.success())
+            || !ffprobe.is_ok_and(|status| status.success())
+        {
+            eprintln!("skipping remux audio DASH test because ffmpeg/ffprobe are unavailable");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("audio.mp4");
+        let generated = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc=duration=16:size=64x48:rate=10")
+            .args(["-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:duration=16")
+            .args(["-c:v", "libx264", "-g", "25", "-c:a", "aac", "-shortest"])
+            .arg(&input)
+            .status()
             .unwrap();
-        let text = String::from_utf8_lossy(&output.stdout).to_string();
-        let start: f64 = text
-            .split('|')
-            .map(str::trim)
-            .find_map(|field| field.strip_prefix("start_time="))
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or_default();
-        let duration: f64 = text
-            .split('|')
-            .map(str::trim)
-            .find_map(|field| field.strip_prefix("duration="))
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or_default();
-        assert!(
-            (3.9..4.05).contains(&start),
-            "audio segment does not start at its slot: {text}"
-        );
-        assert!(duration >= 4.0, "audio segment does not cover its slot: {text}");
+        assert!(generated.success(), "could not generate the sample MP4");
+        let size = std::fs::metadata(&input).unwrap().len();
+        let media = Media {
+            id: "1-9".to_owned(),
+            title: "Audio".to_owned(),
+            path: input,
+            size,
+            container: "mp4".to_owned(),
+            mime: "video/mp4".to_owned(),
+            metadata_revision: 0,
+            modified_at: 1,
+        };
+        for (label, mode) in [
+            (
+                "copy",
+                SegmentMode::Remux {
+                    transcode_audio: false,
+                },
+            ),
+            (
+                "aac",
+                SegmentMode::Remux {
+                    transcode_audio: true,
+                },
+            ),
+        ] {
+            let init = directory.path().join(format!("init-{label}.m4s"));
+            let chunk = directory.path().join(format!("chunk-{label}.m4s"));
+            generate_dash(&media, DASH_AUDIO_REP, 1, mode, &init, &chunk)
+                .await
+                .expect("remux DASH audio segment failed");
+            let joined = directory.path().join(format!("joined-{label}.mp4"));
+            let mut bytes = std::fs::read(&init).unwrap();
+            bytes.extend(std::fs::read(&chunk).unwrap());
+            std::fs::write(&joined, &bytes).unwrap();
+            let output = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=start_time,duration",
+                    "-of",
+                    "compact",
+                ])
+                .arg(&joined)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            let start: f64 = text
+                .split('|')
+                .map(str::trim)
+                .find_map(|field| field.strip_prefix("start_time="))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or_default();
+            let duration: f64 = text
+                .split('|')
+                .map(str::trim)
+                .find_map(|field| field.strip_prefix("duration="))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or_default();
+            assert!(
+                (3.9..4.1).contains(&start),
+                "remux audio {label} does not start at its slot: {text}"
+            );
+            assert!(
+                duration >= 3.9,
+                "remux audio {label} does not cover its slot: {text}"
+            );
+        }
     }
 }
