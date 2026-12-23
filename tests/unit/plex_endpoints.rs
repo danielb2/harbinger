@@ -636,7 +636,8 @@ async fn web_watch_streams_legacy_containers_as_hls_segments() {
     assert_eq!(segment[0], 0x47, "segment is not MPEG-TS");
 
     // Only the requested segment (and at most the next prefetched one) is
-    // converted; the whole movie is never transcoded up front.
+    // converted; the whole movie is never transcoded up front. Segments live
+    // in the mode's own cache folder under the per-media directory.
     let cache_root = fixture.root.join("config/transcode-cache");
     let cache_dir = std::fs::read_dir(&cache_root)
         .unwrap()
@@ -644,9 +645,10 @@ async fn web_watch_streams_legacy_containers_as_hls_segments() {
         .map(|entry| entry.path())
         .find(|path| path.is_dir())
         .expect("HLS segment cache directory");
-    assert!(cache_dir.join("segment-00000.ts").is_file());
+    let transcode_dir = cache_dir.join("transcode");
+    assert!(transcode_dir.join("segment-00000.ts").is_file());
     assert!(
-        !cache_dir.join("segment-00002.ts").exists(),
+        !transcode_dir.join("segment-00002.ts").exists(),
         "whole file was converted instead of on-demand segments"
     );
 
@@ -10509,6 +10511,306 @@ async fn plex_hls_start_does_not_claim_success_for_invalid_media() {
 }
 
 #[tokio::test]
+async fn plex_hls_start_stream_copies_the_source_when_direct_stream_is_requested() {
+    let ffmpeg_available = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let ffprobe_available = std::process::Command::new("ffprobe")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !ffmpeg_available || !ffprobe_available {
+        eprintln!("skipping Plex remux test because ffmpeg/ffprobe are unavailable");
+        return;
+    }
+    let fixture = fixture();
+    let avi_path = fixture.root.join("media/Legacy Clip.avi");
+    let generated = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=9:size=64x48:rate=10")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=9"])
+        .args(["-c:v", "mpeg4", "-c:a", "mp3", "-shortest"])
+        .arg(&avi_path)
+        .status()
+        .unwrap();
+    assert!(generated.success(), "could not generate the sample AVI");
+    let avi_size = std::fs::metadata(&avi_path).unwrap().len();
+    let avi = Media {
+        id: "1-2".to_owned(),
+        title: "Legacy Clip".to_owned(),
+        path: avi_path,
+        size: avi_size,
+        container: "avi".to_owned(),
+        mime: "video/x-msvideo".to_owned(),
+        metadata_revision: 0,
+        modified_at: 7,
+    };
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut list = (**media).clone();
+        list.push(avi.clone());
+        *media = Arc::new(list);
+    }
+
+    // directStream=1 asks for a remux: the playlist is served and the session
+    // records the stream-copy mode.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/video/:/transcode/universal/start.m3u8?protocol=hls&directPlay=0&directStream=1&directStreamAudio=1&ratingKey=1-2",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let playlist = body_string(response).await;
+    assert!(playlist.starts_with("#EXTM3U\n"), "{playlist}");
+    assert!(playlist.contains("#EXT-X-ENDLIST"), "{playlist}");
+    let session_id = fixture
+        .state
+        .plex_remux_sessions
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .cloned()
+        .expect("remux session");
+    assert_eq!(
+        fixture.state.plex_remux_sessions.lock().unwrap()[&session_id].mode,
+        crate::harbinger::transcode::SegmentMode::Remux {
+            transcode_audio: false
+        }
+    );
+
+    // The segment is stream-copied, not re-encoded, and cached in the remux
+    // folder rather than the transcode one.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/video/:/transcode/universal/session/{session_id}/segment-0.ts"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp2t");
+    let bytes = to_bytes(response.into_body(), 10_000_000).await.unwrap();
+    assert!(bytes.len() > 100);
+    assert_eq!(bytes[0], 0x47, "segment is not MPEG-TS");
+    let cache_root = fixture.root.join("config/transcode-cache");
+    let media_dir = std::fs::read_dir(&cache_root)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .expect("segment cache directory");
+    assert!(media_dir.join("remux").join("segment-00000.ts").is_file());
+    assert!(
+        !media_dir.join("transcode").join("segment-00000.ts").exists(),
+        "directStream=1 re-encoded instead of stream-copying"
+    );
+}
+
+#[tokio::test]
+async fn plex_dash_remux_start_serves_contiguous_run_chunks() {
+    let ffmpeg_available = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let ffprobe_available = std::process::Command::new("ffprobe")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !ffmpeg_available || !ffprobe_available {
+        eprintln!("skipping Plex DASH remux test because ffmpeg/ffprobe are unavailable");
+        return;
+    }
+    let fixture = fixture();
+    let sample_path = fixture.root.join("media/Keyframed Clip.mp4");
+    // A keyframe every second: the remux timeline's cut points.
+    let generated = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=6:size=64x48:rate=10")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
+        .args(["-c:v", "libx264", "-g", "10", "-c:a", "aac", "-shortest"])
+        .arg(&sample_path)
+        .status()
+        .unwrap();
+    assert!(generated.success(), "could not generate the sample MP4");
+    let sample_size = std::fs::metadata(&sample_path).unwrap().len();
+    let sample = Media {
+        id: "1-2".to_owned(),
+        title: "Keyframed Clip".to_owned(),
+        path: sample_path,
+        size: sample_size,
+        container: "mp4".to_owned(),
+        mime: "video/mp4".to_owned(),
+        metadata_revision: 0,
+        modified_at: 7,
+    };
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut list = (**media).clone();
+        list.push(sample);
+        *media = Arc::new(list);
+    }
+
+    // The remux MPD announces the video's measured keyframe cuts as a
+    // SegmentTimeline numbered from 1, and keeps the fixed slots for audio;
+    // the segments come from a continuous run whose chunks are contiguous.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/video/:/transcode/universal/start.mpd?protocol=dash&directPlay=0&directStream=1&directStreamAudio=1&ratingKey=1-2",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/dash+xml"
+    );
+    let mpd =
+        String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec())
+            .unwrap();
+    assert!(mpd.contains("<SegmentTimeline>"), "{mpd}");
+    assert!(mpd.contains("timescale=\"1000\""), "{mpd}");
+    assert!(mpd.contains("startNumber=\"1\""), "{mpd}");
+    let audio_set = &mpd[mpd.find("contentType=\"audio\"").unwrap()..];
+    assert!(!audio_set.contains("<SegmentTimeline>"), "{audio_set}");
+    assert!(audio_set.contains("duration=\"4\""), "{audio_set}");
+    let session_id = fixture
+        .state
+        .plex_remux_sessions
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .cloned()
+        .expect("remux session");
+
+    // The init of the video run, its first timeline chunk, and the audio's
+    // first fixed slot are served.
+    let init = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/video/:/transcode/universal/session/{session_id}/0/header"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(init.status(), StatusCode::OK);
+    assert_eq!(
+        init.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    for (rep, segment) in [(0, 1), (1, 0)] {
+        let chunk = send(
+            &fixture.app,
+            Method::GET,
+            &format!("/video/:/transcode/universal/session/{session_id}/{rep}/{segment}.m4s"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(chunk.status(), StatusCode::OK);
+        assert_eq!(
+            chunk.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        let bytes = to_bytes(chunk.into_body(), 10_000_000).await.unwrap();
+        assert!(bytes.len() > 100, "segment {rep}/{segment} is empty");
+        assert!(
+            bytes.windows(4).any(|w| w == b"moof" || w == b"styp"),
+            "segment {rep}/{segment} lacks fMP4 boxes"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plex_dash_transcode_start_serves_video_and_audio_segments() {
+    let ffmpeg_available = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let ffprobe_available = std::process::Command::new("ffprobe")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !ffmpeg_available || !ffprobe_available {
+        eprintln!("skipping Plex DASH transcode test because ffmpeg/ffprobe are unavailable");
+        return;
+    }
+    let fixture = fixture();
+    let sample_path = fixture.root.join("media/Plain Clip.mp4");
+    let generated = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=6:size=64x48:rate=10")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
+        .args(["-c:v", "mpeg4", "-c:a", "mp3", "-shortest"])
+        .arg(&sample_path)
+        .status()
+        .unwrap();
+    assert!(generated.success(), "could not generate the sample MP4");
+    let sample_size = std::fs::metadata(&sample_path).unwrap().len();
+    let sample = Media {
+        id: "1-2".to_owned(),
+        title: "Plain Clip".to_owned(),
+        path: sample_path,
+        size: sample_size,
+        container: "mp4".to_owned(),
+        mime: "video/mp4".to_owned(),
+        metadata_revision: 0,
+        modified_at: 7,
+    };
+    {
+        let mut media = fixture.state.media.write().unwrap();
+        let mut list = (**media).clone();
+        list.push(sample);
+        *media = Arc::new(list);
+    }
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/video/:/transcode/universal/start.mpd?protocol=dash&directPlay=0&directStream=0&directStreamAudio=0&ratingKey=1-2",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session_id = fixture
+        .state
+        .plex_remux_sessions
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .cloned()
+        .expect("remux session");
+
+    // The video representation is converted per segment; the audio comes from
+    // the continuous run at its exact slot.
+    for uri in [
+        format!("/video/:/transcode/universal/session/{session_id}/0/0.m4s"),
+        format!("/video/:/transcode/universal/session/{session_id}/1/0.m4s"),
+    ] {
+        let chunk = send(&fixture.app, Method::GET, &uri, Body::empty()).await;
+        assert_eq!(chunk.status(), StatusCode::OK);
+        let bytes = to_bytes(chunk.into_body(), 10_000_000).await.unwrap();
+        assert!(bytes.len() > 100, "{uri} is empty");
+    }
+}
+
+#[tokio::test]
 async fn plex_android_audio_conversion_decision_selects_aac() {
     let fixture = fixture();
     fixture.state.media_info.lock().unwrap().insert(
@@ -10616,12 +10918,120 @@ async fn plex_web_dash_video_conversion_decision_selects_h264_and_aac() {
     assert_eq!(decision["MediaContainer"]["generalDecisionCode"], 1001);
     assert_eq!(decision["MediaContainer"]["transcodeDecisionCode"], 1001);
     assert_eq!(decision["MediaContainer"]["directPlayDecisionCode"], 3000);
-    let part = &decision["MediaContainer"]["Metadata"][0]["Media"][0]["Part"][0];
+    let media = &decision["MediaContainer"]["Metadata"][0]["Media"][0];
+    // The shared core serves DASH fMP4 as well as HLS, so the decision reports
+    // the protocol the client asked about instead of steering to HLS.
+    assert_eq!(media["protocol"], "dash");
+    assert_eq!(media["container"], "mp4");
+    let part = &media["Part"][0];
     assert_eq!(part["decision"], "transcode");
+    assert_eq!(part["protocol"], "dash");
     assert_eq!(part["Stream"][0]["codec"], "h264");
     assert_eq!(part["Stream"][0]["decision"], "transcode");
     assert_eq!(part["Stream"][1]["codec"], "aac");
     assert_eq!(part["Stream"][1]["decision"], "transcode");
+}
+
+#[tokio::test]
+async fn plex_web_dash_pure_remux_decision_copies_video_and_audio() {
+    let fixture = fixture();
+    fixture.state.media_info.lock().unwrap().insert(
+        "1-1".to_owned(),
+        serde_json::json!({
+            "media": {
+                "track": [
+                    {
+                        "@type": "Video",
+                        "ID": "1",
+                        "Format": "HEVC",
+                        "Default": "Yes"
+                    },
+                    {
+                        "@type": "Audio",
+                        "ID": "2",
+                        "Format": "AAC",
+                        "Channels": "2",
+                        "SamplingRate": "44100",
+                        "Default": "Yes"
+                    }
+                ]
+            }
+        }),
+    );
+
+    // directStream=1 with directStreamAudio=1 asks for a pure remux: Plex Web
+    // sends this for items whose codecs it can decode but cannot container.
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/video/:/transcode/universal/decision?ratingKey=1-1&protocol=dash&directPlay=0&directStream=1&directStreamAudio=1",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let decision: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(decision["MediaContainer"]["generalDecisionCode"], 1001);
+    assert_eq!(decision["MediaContainer"]["transcodeDecisionCode"], 1001);
+    let media = &decision["MediaContainer"]["Metadata"][0]["Media"][0];
+    assert_eq!(media["decision"], "transcode");
+    assert_eq!(media["protocol"], "dash");
+    assert_eq!(media["container"], "mp4");
+    let part = &media["Part"][0];
+    // Plex distinguishes direct stream from direct play by Part@decision, and
+    // every stream stays "copy" with its source codec (rex and ether agree).
+    assert_eq!(part["decision"], "transcode");
+    assert_eq!(part["protocol"], "dash");
+    assert_eq!(part["Stream"][0]["codec"], "hevc");
+    assert_eq!(part["Stream"][0]["decision"], "copy");
+    assert_eq!(part["Stream"][1]["codec"], "aac");
+    assert_eq!(part["Stream"][1]["decision"], "copy");
+}
+
+#[tokio::test]
+async fn plex_hls_pure_remux_decision_copies_video_and_audio() {
+    let fixture = fixture();
+    fixture.state.media_info.lock().unwrap().insert(
+        "1-1".to_owned(),
+        serde_json::json!({
+            "media": {
+                "track": [
+                    {
+                        "@type": "Video",
+                        "ID": "1",
+                        "Format": "H264",
+                        "Default": "Yes"
+                    },
+                    {
+                        "@type": "Audio",
+                        "ID": "2",
+                        "Format": "AAC",
+                        "Channels": "2",
+                        "SamplingRate": "44100",
+                        "Default": "Yes"
+                    }
+                ]
+            }
+        }),
+    );
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        "/video/:/transcode/universal/decision?ratingKey=1-1&protocol=hls&directPlay=0&directStream=1&directStreamAudio=1",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let decision: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let media = &decision["MediaContainer"]["Metadata"][0]["Media"][0];
+    assert_eq!(media["protocol"], "hls");
+    assert_eq!(media["container"], "mp4");
+    let part = &media["Part"][0];
+    assert_eq!(part["decision"], "transcode");
+    assert_eq!(part["Stream"][0]["decision"], "copy");
+    assert_eq!(part["Stream"][1]["decision"], "copy");
 }
 
 #[tokio::test]

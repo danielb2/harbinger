@@ -17,6 +17,7 @@ pub(crate) mod metrics;
 mod subtitles;
 pub(crate) mod subtitle_language;
 pub(crate) mod subtitle_provider;
+pub(crate) mod transcode;
 pub(crate) mod update;
 pub(crate) mod web_transcode;
 
