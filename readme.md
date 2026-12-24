@@ -22,7 +22,7 @@ Open <http://localhost:4826> and add a library folder under **Settings**. To run
 
 ## Supported clients
 
-- **Movies and TV:** [Plezy](https://github.com/edde746/plezy), the only supported Plex client
+- **Movies and TV:** any Plex client — [Plezy](https://github.com/edde746/plezy) is recommended
 - **Audiobooks:** Audiobookshelf apps
 - **Photos:** Immich apps (read-only browsing)
 - **Ebooks:** built-in web client and reader
@@ -31,7 +31,7 @@ Open <http://localhost:4826> and add a library folder under **Settings**. To run
 
 - Movies, TV, audiobooks, ebooks, and photos in one library.
 - Metadata and artwork from TMDB, Audible/Audnexus, Google Books, Open Library, and FantLab.
-- Playback in Plezy for H.264 Matroska, in Audiobookshelf apps, and in the web player, with saved progress.
+- Playback in any Plex client ([Plezy](https://github.com/edde746/plezy) recommended), in Audiobookshelf apps, and in the web player, with saved progress. Video that a client cannot play directly is remuxed or transcoded on the fly.
 - A built-in reader for EPUB, PDF, MOBI/AZW/AZW3, CBZ, and FB2.
 - Photo grid with EXIF details and maps for geotagged photos.
 - Manual or scheduled scans, per-user accounts, and links between copies of the same work.
@@ -99,7 +99,6 @@ opds_enabled = true          # OPDS catalog on the web port
 
 ## Limitations
 
-- Plezy is the only supported Plex client; Plex Web, Desktop, and mobile are not supported yet.
 - CBR and CB7 files are listed but do not open in the reader yet.
 - Immich support and photo libraries are read-only: no uploads, edits, albums, or favorites.
 - Audiobookshelf administration, uploads, podcasts, and e-reader features are not implemented.
