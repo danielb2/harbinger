@@ -1505,24 +1505,24 @@ pub(crate) async fn plex_remux_start(
             },
         );
     }
+    // A remux cuts only at the source's keyframes, so its manifest/timeline
+    // is built from the measured cut times for both DASH and HLS.
+    let boundaries = if matches!(
+        mode,
+        crate::harbinger::transcode::SegmentMode::Remux { .. }
+    ) {
+        match crate::harbinger::transcode::dash_video_boundaries(&media).await {
+            Ok(boundaries) => Some(boundaries),
+            Err(reason) => {
+                warn!(%reason, protocol = expected_protocol, "Plex remux timeline unavailable");
+                return plex_remux_unavailable(expected_protocol);
+            }
+        }
+    } else {
+        None
+    };
     if is_dash {
         let (video, audio) = dash_representations(state, &media, mode).await;
-        // A remux's video cuts only at the source's keyframes, so its MPD
-        // timeline is built from the measured cut times.
-        let boundaries = if matches!(
-            mode,
-            crate::harbinger::transcode::SegmentMode::Remux { .. }
-        ) {
-            match crate::harbinger::transcode::dash_video_boundaries(&media).await {
-                Ok(boundaries) => Some(boundaries),
-                Err(reason) => {
-                    warn!(%reason, protocol = expected_protocol, "Plex remux timeline unavailable");
-                    return plex_remux_unavailable(expected_protocol);
-                }
-            }
-        } else {
-            None
-        };
         let mpd = plex_dash_mpd(
             &session_id,
             duration,
@@ -1540,7 +1540,11 @@ pub(crate) async fn plex_remux_start(
                 .into_response(),
         );
     }
-    let playlist = plex_hls_playlist(&session_id, duration);
+    let playlist = plex_hls_playlist(
+        &session_id,
+        duration,
+        boundaries.as_ref().map(|bounds| bounds.as_slice()),
+    );
     plex_protocol_response(
         (
             StatusCode::OK,
@@ -1552,18 +1556,49 @@ pub(crate) async fn plex_remux_start(
 }
 
 /// Render a VOD HLS playlist whose segments are served on demand by the shared
-/// transcode core through this session's resource route.
-fn plex_hls_playlist(session_id: &str, duration: f64) -> String {
+/// transcode core through this session's resource route. A remux lists the
+/// source's actual keyframe spans so each `EXTINF` matches the duration of the
+/// segment file (and its fragment timestamps); a conversion uses fixed slots.
+fn plex_hls_playlist(session_id: &str, duration: f64, boundaries: Option<&[f64]>) -> String {
     use crate::harbinger::transcode::{segment_count, segment_duration, SEGMENT_SECONDS};
-    let count = segment_count(duration);
-    let target = SEGMENT_SECONDS.ceil().max(1.0) as u64;
+    let (target, durations): (u64, Vec<f64>) = match boundaries {
+        Some(boundaries) if !boundaries.is_empty() => {
+            let durations: Vec<f64> = boundaries
+                .iter()
+                .enumerate()
+                .map(|(index, &start)| {
+                    let end = boundaries
+                        .get(index + 1)
+                        .copied()
+                        .unwrap_or_else(|| duration.max(start + 0.001));
+                    (end - start).max(0.001)
+                })
+                .collect();
+            let target = durations
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max)
+                .ceil()
+                .max(1.0) as u64;
+            (target, durations)
+        }
+        _ => {
+            let count = segment_count(duration);
+            let target = SEGMENT_SECONDS.ceil().max(1.0) as u64;
+            (
+                target,
+                (0..count)
+                    .map(|index| segment_duration(duration, index))
+                    .collect(),
+            )
+        }
+    };
     let mut playlist = format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
     );
-    for index in 0..count {
+    for (index, duration) in durations.iter().enumerate() {
         playlist.push_str(&format!(
-            "#EXTINF:{:.3},\n/video/:/transcode/universal/session/{session_id}/segment-{index}.ts\n",
-            segment_duration(duration, index)
+            "#EXTINF:{duration:.3},\n/video/:/transcode/universal/session/{session_id}/segment-{index}.ts\n"
         ));
     }
     playlist.push_str("#EXT-X-ENDLIST\n");

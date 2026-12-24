@@ -223,10 +223,146 @@ async fn read_segment(path: &Path) -> Option<Vec<u8>> {
     tokio::fs::read(path).await.ok()
 }
 
+/// The timeline span for an HLS conversion segment: the fixed slot, offset
+/// to the title's clock so consecutive segments are monotonic for HLS
+/// players. A remux is produced by a continuous keyframe-cut run instead.
+struct HlsSegmentSpan {
+    seek_start: f64,
+    length: f64,
+    timestamp_offset: f64,
+    output_seek: bool,
+}
+
+fn transcode_hls_span(index: usize) -> HlsSegmentSpan {
+    let start = segment_start(index);
+    HlsSegmentSpan {
+        seek_start: start,
+        length: SEGMENT_SECONDS,
+        timestamp_offset: start,
+        output_seek: false,
+    }
+}
+
+/// The directory of a continuous HLS remux run. Cuts only at the source's
+/// keyframes (segment N is keyframe span N, matching the playlist `EXTINF`
+/// entries built from the probed boundaries), so consecutive MPEG-TS segments
+/// carry monotonic timestamps and the player never jumps back.
+fn hls_run_dir(state: &AppState, media: &Media, mode: SegmentMode) -> PathBuf {
+    mode_dir(state, media, mode).join("run")
+}
+
+fn hls_run_segment_path(
+    state: &AppState,
+    media: &Media,
+    mode: SegmentMode,
+    index: usize,
+) -> PathBuf {
+    hls_run_dir(state, media, mode).join(segment_name(index))
+}
+
+fn hls_run_done_path(state: &AppState, media: &Media, mode: SegmentMode) -> PathBuf {
+    hls_run_dir(state, media, mode).join("done")
+}
+
+/// Start the continuous HLS remux run, once per cache entry and detached from
+/// the request: a client that gives up does not kill the encoder, and waiters
+/// poll for their segment (or see the run's `error` marker).
+async fn ensure_hls_run(state: &AppState, media: &Media, mode: SegmentMode) -> Result<(), String> {
+    let directory = hls_run_dir(state, media, mode);
+    let done = hls_run_done_path(state, media, mode);
+    if done.is_file() {
+        return Ok(());
+    }
+    if dash_run_active()
+        .lock()
+        .is_ok_and(|active| active.contains(&directory))
+    {
+        return Ok(());
+    }
+    let spawn_lock = segment_lock(&directory);
+    let _guard = spawn_lock.lock().await;
+    if done.is_file()
+        || dash_run_active()
+            .lock()
+            .is_ok_and(|active| active.contains(&directory))
+    {
+        return Ok(());
+    }
+    let _ = tokio::fs::remove_dir_all(&directory).await;
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|error| format!("could not create the transcode cache: {error}"))?;
+    let mut args = vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-y".to_owned(),
+        "-i".to_owned(),
+        media.path.to_string_lossy().into_owned(),
+        "-map".to_owned(),
+        "0:v:0".to_owned(),
+        "-map".to_owned(),
+        "0:a:0?".to_owned(),
+        "-sn".to_owned(),
+        "-dn".to_owned(),
+    ];
+    match mode {
+        SegmentMode::Remux {
+            transcode_audio: false,
+        } => args.extend(["-c", "copy"].map(str::to_owned)),
+        SegmentMode::Remux {
+            transcode_audio: true,
+        } => args.extend(["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-ac", "2"].map(str::to_owned)),
+        SegmentMode::Transcode => {
+            return Err("HLS conversions are generated per segment".to_owned());
+        }
+    }
+    args.extend([
+        "-muxdelay".to_owned(),
+        "0".to_owned(),
+        "-muxpreload".to_owned(),
+        "0".to_owned(),
+        "-f".to_owned(),
+        "segment".to_owned(),
+        "-segment_format".to_owned(),
+        "mpegts".to_owned(),
+        // Split at every source keyframe so segment n is keyframe span n.
+        "-segment_time".to_owned(),
+        "0".to_owned(),
+        "-reset_timestamps".to_owned(),
+        "0".to_owned(),
+        "-segment_start_number".to_owned(),
+        "0".to_owned(),
+        directory
+            .join("segment-%05d.ts")
+            .to_string_lossy()
+            .into_owned(),
+    ]);
+    if let Ok(mut active) = dash_run_active().lock() {
+        active.insert(directory.clone());
+    }
+    let run_directory = directory.clone();
+    tokio::spawn(async move {
+        let error = run_directory.join("error");
+        match run_dash_ffmpeg(args).await {
+            Ok(()) => {
+                tokio::fs::write(&done, b"1").await.ok();
+            }
+            Err(message) => {
+                tokio::fs::write(&error, message).await.ok();
+            }
+        }
+        if let Ok(mut active) = dash_run_active().lock() {
+            active.remove(&run_directory);
+        }
+    });
+    Ok(())
+}
+
 /// The MPEG-TS bytes for segment `index`, produced on demand in `mode` and
 /// cached. The next segment is warmed in the background while this one is
 /// served so playback stays ahead of the player without converting the whole
-/// file.
+/// file. Remux modes come from the continuous keyframe-cut run instead.
 pub(crate) async fn ensure_segment(
     state: &AppState,
     media: &Media,
@@ -235,6 +371,21 @@ pub(crate) async fn ensure_segment(
 ) -> Result<Vec<u8>, String> {
     if index > 100_000 {
         return Err("segment index is out of range".to_owned());
+    }
+    if matches!(mode, SegmentMode::Remux { .. }) {
+        if index > 100_000 {
+            return Err("segment index is out of range".to_owned());
+        }
+        ensure_hls_run(state, media, mode).await?;
+        let directory = hls_run_dir(state, media, mode);
+        let path = hls_run_segment_path(state, media, mode, index);
+        return wait_for_run_file(
+            &path,
+            &directory.join("error"),
+            Duration::from_secs(120),
+            "HLS run segment",
+        )
+        .await;
     }
     let directory = mode_dir(state, media, mode);
     let path = directory.join(segment_name(index));
@@ -249,7 +400,8 @@ pub(crate) async fn ensure_segment(
     if let Some(bytes) = read_segment(&path).await {
         return Ok(bytes);
     }
-    generate_segment(media, index, &path, mode).await?;
+    let span = transcode_hls_span(index);
+    generate_segment(media, &span, &path, mode).await?;
     // Warm the next segment while this one plays.
     let duration = durations()
         .lock()
@@ -267,7 +419,8 @@ pub(crate) async fn ensure_segment(
             if cached_file_len(&next).await.is_some() {
                 return;
             }
-            if let Err(error) = generate_segment(&media, index + 1, &next, mode).await {
+            let span = transcode_hls_span(index + 1);
+            if let Err(error) = generate_segment(&media, &span, &next, mode).await {
                 tracing::debug!(
                     path = %next.display(),
                     %error,
@@ -283,7 +436,7 @@ pub(crate) async fn ensure_segment(
 
 async fn generate_segment(
     media: &Media,
-    index: usize,
+    span: &HlsSegmentSpan,
     output: &Path,
     mode: SegmentMode,
 ) -> Result<(), String> {
@@ -300,23 +453,26 @@ async fn generate_segment(
     let mut temp_name = output.as_os_str().to_os_string();
     temp_name.push(".tmp");
     let temp = PathBuf::from(temp_name);
+    let length = format!("{:.3}", span.length);
+    let offset = format!("{:.3}", span.timestamp_offset);
     let mut command = tokio::process::Command::new(ffmpeg_binary());
-    command
-        .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .arg("-ss")
-        .arg(format!("{:.3}", segment_start(index)))
-        .arg("-i")
-        .arg(&media.path)
-        .args([
-            "-t",
-            &format!("{:.3}", SEGMENT_SECONDS),
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-sn",
-            "-dn",
-        ]);
+    command.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if span.output_seek {
+        command
+            .arg("-i")
+            .arg(&media.path)
+            .arg("-ss")
+            .arg(format!("{:.3}", span.seek_start));
+    } else {
+        command
+            .arg("-ss")
+            .arg(format!("{:.3}", span.seek_start))
+            .arg("-i")
+            .arg(&media.path);
+    }
+    command.args([
+        "-t", &length, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+    ]);
     match mode {
         // Decode and re-encode: the universal path for sources a client cannot
         // play directly. Odd resolutions are padded to even for H.264.
@@ -349,7 +505,16 @@ async fn generate_segment(
         } => command.args(["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-ac", "2"]),
     };
     let completed = command
-        .args(["-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts"])
+        .args([
+            "-muxdelay",
+            "0",
+            "-muxpreload",
+            "0",
+            "-output_ts_offset",
+            &offset,
+            "-f",
+            "mpegts",
+        ])
         .arg(&temp)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -453,7 +618,7 @@ pub(crate) async fn ensure_dash_init(
         // continuous run: no seek at all, chunks contiguous by construction.
         ensure_dash_run(state, media, mode, rep).await?;
         let directory = dash_run_dir(state, media, mode, rep);
-        return wait_for_dash_file(
+        return wait_for_run_file(
             &dash_run_init_path(state, media, mode, rep),
             &directory.join("error"),
             Duration::from_secs(60),
@@ -505,7 +670,7 @@ pub(crate) async fn ensure_dash_segment(
         ensure_dash_run(state, media, mode, rep).await?;
         let directory = dash_run_dir(state, media, mode, rep);
         let chunk = dash_run_chunk_path(state, media, mode, rep, index);
-        return wait_for_dash_file(
+        return wait_for_run_file(
             &chunk,
             &directory.join("error"),
             Duration::from_secs(120),
@@ -950,7 +1115,7 @@ async fn run_dash_ffmpeg(args: Vec<String>) -> Result<(), String> {
 
 /// Wait for a file the continuous run produces, failing fast if the run
 /// recorded an error or the bounded wait expires.
-async fn wait_for_dash_file(
+async fn wait_for_run_file(
     path: &Path,
     error_path: &Path,
     wait: Duration,
@@ -1072,7 +1237,13 @@ mod tests {
             modified_at: 1,
         };
         let output = directory.path().join("segment-00000.ts");
-        generate_segment(&media, 0, &output, SegmentMode::Transcode)
+        let span = HlsSegmentSpan {
+            seek_start: 0.0,
+            length: SEGMENT_SECONDS,
+            timestamp_offset: 0.0,
+            output_seek: false,
+        };
+        generate_segment(&media, &span, &output, SegmentMode::Transcode)
             .await
             .expect("AVI segment transcode failed");
         let bytes = std::fs::read(&output).unwrap();
@@ -1116,7 +1287,13 @@ mod tests {
         };
         // Full stream copy: video and audio both untouched.
         let copied = directory.path().join("remux.ts");
-        generate_segment(&media, 0, &copied, SegmentMode::Remux { transcode_audio: false })
+        let span = HlsSegmentSpan {
+            seek_start: 0.0,
+            length: SEGMENT_SECONDS,
+            timestamp_offset: 0.0,
+            output_seek: false,
+        };
+        generate_segment(&media, &span, &copied, SegmentMode::Remux { transcode_audio: false })
             .await
             .expect("AVI remux failed");
         let bytes = std::fs::read(&copied).unwrap();
@@ -1124,7 +1301,7 @@ mod tests {
         assert_eq!(bytes[0], 0x47, "remuxed output is not an MPEG-TS segment");
         // Video copy with audio converted to AAC.
         let aac = directory.path().join("remux-aac.ts");
-        generate_segment(&media, 0, &aac, SegmentMode::Remux { transcode_audio: true })
+        generate_segment(&media, &span, &aac, SegmentMode::Remux { transcode_audio: true })
             .await
             .expect("AVI remux with audio conversion failed");
         let bytes = std::fs::read(&aac).unwrap();
@@ -1450,5 +1627,113 @@ mod tests {
                 "remux audio {label} does not cover its slot: {text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn hls_segments_carry_the_title_clock_and_remux_spans() {
+        let probe = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let ffprobe = std::process::Command::new("ffprobe")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !probe.is_ok_and(|status| status.success())
+            || !ffprobe.is_ok_and(|status| status.success())
+        {
+            eprintln!("skipping HLS timestamp test because ffmpeg/ffprobe are unavailable");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("sample.mp4");
+        let generated = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc=duration=12:size=64x48:rate=10")
+            .args(["-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:duration=12")
+            .args(["-c:v", "libx264", "-g", "10", "-c:a", "aac", "-shortest"])
+            .arg(&input)
+            .status()
+            .unwrap();
+        assert!(generated.success(), "could not generate the sample MP4");
+        let size = std::fs::metadata(&input).unwrap().len();
+        let media = Media {
+            id: "1-9".to_owned(),
+            title: "Sample".to_owned(),
+            path: input,
+            size,
+            container: "mp4".to_owned(),
+            mime: "video/mp4".to_owned(),
+            metadata_revision: 0,
+            modified_at: 1,
+        };
+        let start_end = |path: &Path| -> (f64, f64) {
+            let output = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=start_time,duration",
+                    "-of",
+                    "compact",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            let field = |prefix: &str| {
+                text.split('|')
+                    .map(str::trim)
+                    .find_map(|part| part.strip_prefix(prefix))
+                    .and_then(|value| value.trim().parse::<f64>().ok())
+                    .unwrap_or_default()
+            };
+            (field("start_time="), field("duration="))
+        };
+        // Conversion segment for slot 1 starts at 4s on the title clock, not 0.
+        let converted = directory.path().join("converted.ts");
+        let span = HlsSegmentSpan {
+            seek_start: 4.0,
+            length: 4.0,
+            timestamp_offset: 4.0,
+            output_seek: false,
+        };
+        generate_segment(&media, &span, &converted, SegmentMode::Transcode)
+            .await
+            .expect("transcode HLS segment failed");
+        let (start, duration) = start_end(&converted);
+        assert!(
+            (3.9..4.2).contains(&start),
+            "transcode segment does not start at its slot: {start}"
+        );
+        assert!(duration >= 3.8, "transcode segment is too short: {duration}");
+        // Remux segment for a keyframe span seeks from the output side and
+        // keeps the title clock, so consecutive segments are monotonic.
+        let remuxed = directory.path().join("remuxed.ts");
+        let span = HlsSegmentSpan {
+            seek_start: 4.0,
+            length: 4.0,
+            timestamp_offset: 4.0,
+            output_seek: true,
+        };
+        generate_segment(
+            &media,
+            &span,
+            &remuxed,
+            SegmentMode::Remux {
+                transcode_audio: false,
+            },
+        )
+        .await
+        .expect("remux HLS segment failed");
+        let (start, duration) = start_end(&remuxed);
+        assert!(
+            (3.9..4.2).contains(&start),
+            "remux segment does not start at its keyframe: {start}"
+        );
+        assert!(duration >= 3.8, "remux segment is too short: {duration}");
     }
 }

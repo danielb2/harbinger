@@ -10607,7 +10607,7 @@ async fn plex_hls_start_stream_copies_the_source_when_direct_stream_is_requested
         .map(|entry| entry.path())
         .find(|path| path.is_dir())
         .expect("segment cache directory");
-    assert!(media_dir.join("remux").join("segment-00000.ts").is_file());
+    assert!(media_dir.join("remux").join("run").join("segment-00000.ts").is_file());
     assert!(
         !media_dir.join("transcode").join("segment-00000.ts").exists(),
         "directStream=1 re-encoded instead of stream-copying"
