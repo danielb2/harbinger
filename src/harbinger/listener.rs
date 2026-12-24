@@ -101,6 +101,7 @@ pub(crate) fn port_owners(port: u16) -> Vec<PortOwner> {
 }
 
 /// Ask `lsof` for the TCP listeners on `port` and parse its `-F` output.
+#[cfg(unix)]
 fn lsof_port_owners(port: u16) -> Vec<PortOwner> {
     let Ok(output) = Command::new("lsof")
         .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
