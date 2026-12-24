@@ -2,6 +2,12 @@
 
 Notable changes are summarized by release. Versions match the repository tags.
 
+## 0.11.1 - 2026-12-24
+
+### Fixes
+- Plex for Android no longer jumps back, replays, or freezes during HLS remux playback: segments use continuous keyframe-aligned timestamps and match the playlist durations.
+- Windows release builds compile again by limiting the `lsof` listener diagnostic to Unix platforms.
+
 ## 0.11.0 - 2026-12-24
 
 ### Features
