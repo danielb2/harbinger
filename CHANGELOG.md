@@ -2,6 +2,33 @@
 
 Notable changes are summarized by release. Versions match the repository tags.
 
+## 0.11.0 - 2026-12-24
+
+### Features
+- Plex video playback runs through a shared FFmpeg transcode core: clients that cannot play an item directly get HLS or DASH (fMP4) streams, including pure remuxes, so Plex Web and other Plex clients work alongside Plezy.
+- Legacy video containers (AVI, FLV, WMV) stream in the built-in web player with on-the-fly HLS transcoding, and video libraries accept `.avi`, `.flv`, and `.wmv` files for direct play.
+- Embedded subtitle tracks with no language tag are detected during scans from their script and language statistics, so clients see real languages instead of "Unknown".
+- The OPDS catalog browses a library first (All, Recent, Random, Authors, Series, Genres scoped to that library), adds pagination and filtered feeds, and normalizes series labels so readers see real series names.
+- Audiobook scanners recognize flat `Author - Title` folders, and the README documents the audiobook naming guide.
+- The web video player moves controls into a translucent overlay and tucks detailed options behind CC, Settings, and info dialogs with skip markers.
+- Compatibility services (Plex, Audiobookshelf, Immich) can be toggled off and have their ports moved in `config.toml`.
+- Book cards render at 2:3 poster proportions while audiobooks stay square.
+
+### Fixes
+- Plex DASH remux segments align with the manifest timeline, long remux passes survive client timeouts and retries, and audio/video initialization returns immediately instead of stalling.
+- Plex `/hubs/items` honors container pagination.
+- Book metadata restores genres, links provider match entries, allows re-extracting embedded metadata, and OPDS feeds declare `charset=utf-8`.
+- TV metadata fetches newly aired episodes, IntroDB skip-marker fallback covers episode specials and refuted seasons, and diagnostics expose stored records, markers, and fingerprints.
+- The web player closes media info on backdrop click and hides player controls on leave.
+- Startup bind errors name the busy address and the process holding it.
+
+### Performance
+- The release binary is about half its previous size through a size-focused release profile and dependency cleanup.
+
+### Tooling
+- OPDS traffic is tagged as its own surface in logs and traces, and MCP tool proposals are ruled.
+- Release CI checks out the repository so the release job can see `CHANGELOG.md`.
+
 ## 0.10.0 - 2026-12-18
 
 ### Features
