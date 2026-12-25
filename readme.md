@@ -4,7 +4,7 @@
 
 A self-hosted server for movies, TV, audiobooks, ebooks, and photos.
 
-Harbinger replaces the usual stack of media servers with one: Plex clients for video, Audiobookshelf apps for audiobooks, Immich apps for photos, and a built-in reader for ebooks — one host, one library index, one set of accounts.
+Harbinger replaces the usual stack of media servers with one: Plezy and Plex clients for video, OPDS readers and a built-in reader for ebooks, and Audiobookshelf, Storii, and Absorb for audiobooks — one host, one library index, one set of accounts.
 
 Harbinger is an independent implementation of Plex Media Server and is not affiliated with Plex, Inc.
 
@@ -22,16 +22,17 @@ Open <http://localhost:4826> and add a library folder under **Settings**. To run
 
 ## Supported clients
 
-- **Movies and TV:** any Plex client — [Plezy](https://github.com/edde746/plezy) is recommended
-- **Audiobooks:** Audiobookshelf apps
-- **Photos:** Immich apps (read-only browsing)
-- **Ebooks:** built-in web client and reader
+Harbinger is confirmed working with:
+
+- **Movies and TV:** [Plezy](https://github.com/edde746/plezy) (recommended) and [Plex](https://www.plex.tv/apps-devices/) clients
+- **Books:** OPDS clients such as [Thorium Reader](https://thoriumreader.com/), [KOReader](https://koreader.rocks/), [Readest](https://readest.com/), and [Foliate](https://johnfactotum.github.io/foliate/), plus the built-in web client and reader
+- **Audiobooks:** [Audiobookshelf](https://audiobookshelf.org/apps) apps, [Storii](https://github.com/likhithpraveenk/storii), and [Absorb](https://github.com/pounat/absorb)
 
 ## Features
 
 - Movies, TV, audiobooks, ebooks, and photos in one library.
 - Metadata and artwork from TMDB, Audible/Audnexus, Google Books, Open Library, and FantLab.
-- Playback in any Plex client ([Plezy](https://github.com/edde746/plezy) recommended), in Audiobookshelf apps, and in the web player, with saved progress. Video that a client cannot play directly is remuxed or transcoded on the fly.
+- Playback in [Plezy](https://github.com/edde746/plezy) (recommended), Plex clients, Audiobookshelf apps (including [Storii](https://github.com/likhithpraveenk/storii) and [Absorb](https://github.com/pounat/absorb)), and the web player, with saved progress. Video that a client cannot play directly is remuxed or transcoded on the fly.
 - A built-in reader for EPUB, PDF, MOBI/AZW/AZW3, CBZ, and FB2.
 - Photo grid with EXIF details and maps for geotagged photos.
 - Manual or scheduled scans, per-user accounts, and links between copies of the same work.
