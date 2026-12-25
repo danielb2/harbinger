@@ -12,27 +12,40 @@ Harbinger is an independent implementation of Plex Media Server and is not affil
 
 ## Quick start
 
-Save the [compose file](#docker), then run:
+Pick one:
 
-```sh
-docker compose up -d
-```
+1. **Run with Docker** (fastest):
 
-Open <http://localhost:4826> and add a library folder under **Settings**. To run without Docker, grab a [release binary](#standalone-binaries).
+   ```sh
+   docker run -d --name harbinger --restart unless-stopped \
+     -p 32400:32400 -p 4826:4826 -p 13378:13378 -p 2283:2283 \
+     -v "$PWD/config:/config" -v "$PWD/media:/media:ro" \
+     ghcr.io/danielb2/harbinger:latest
+   ```
+
+2. **Run with Compose:** save the [Compose setup](#docker) as `compose.yaml`, then run:
+
+   ```sh
+   docker compose up -d
+   ```
+
+3. **Run without Docker:** grab a [release binary](#standalone-binaries) and start it.
+
+Then open <http://localhost:4826> and add a library folder under **Settings** (with Docker or Compose, the media mount is `/media`).
 
 ## Supported clients
 
 Harbinger is confirmed working with:
 
-- **Movies and TV:** [Plezy](https://github.com/edde746/plezy) (recommended) and [Plex](https://www.plex.tv/apps-devices/) clients
-- **Books:** OPDS clients such as [Thorium Reader](https://thoriumreader.com/), [KOReader](https://koreader.rocks/), [Readest](https://readest.com/), and [Foliate](https://johnfactotum.github.io/foliate/), plus the built-in web client and reader
-- **Audiobooks:** [Audiobookshelf](https://audiobookshelf.org/apps) apps, [Storii](https://github.com/likhithpraveenk/storii), and [Absorb](https://github.com/pounat/absorb)
+- **Movies and TV:** [Plezy](https://plezy.app/) (recommended) and [Plex](https://www.plex.tv/media-server-downloads/?cat=plex+desktop&plat=macos#plex-app) clients
+- **Books:** OPDS clients such as [KOReader](https://koreader.rocks/), [Readest](https://readest.com/), and [CrossPoint Reader](https://crosspointreader.com/), plus the built-in web client and reader
+- **Audiobooks:** [Audiobookshelf](https://audiobookshelf.org/) apps, [Storii](https://github.com/likhithpraveenk/storii), and [Absorb](https://github.com/pounat/absorb)
 
 ## Features
 
 - Movies, TV, audiobooks, ebooks, and photos in one library.
 - Metadata and artwork from TMDB, Audible/Audnexus, Google Books, Open Library, and FantLab.
-- Playback in [Plezy](https://github.com/edde746/plezy) (recommended), Plex clients, Audiobookshelf apps (including [Storii](https://github.com/likhithpraveenk/storii) and [Absorb](https://github.com/pounat/absorb)), and the web player, with saved progress. Video that a client cannot play directly is remuxed or transcoded on the fly.
+- Playback in [Plezy](https://plezy.app/) (recommended), Plex clients, Audiobookshelf apps (including [Storii](https://github.com/likhithpraveenk/storii) and [Absorb](https://github.com/pounat/absorb)), and the web player, with saved progress. Video that a client cannot play directly is remuxed or transcoded on the fly.
 - A built-in reader for EPUB, PDF, MOBI/AZW/AZW3, CBZ, and FB2.
 - Photo grid with EXIF details and maps for geotagged photos.
 - Manual or scheduled scans, per-user accounts, and links between copies of the same work.
