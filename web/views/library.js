@@ -16,6 +16,7 @@ const gridPosKey = (url) => {
   const params = new URLSearchParams(url.search);
   params.delete("offset");
   params.delete("view");
+  params.delete("focus");
   return `hb-grid-pos:${url.pathname}|${params.toString()}`;
 };
 const readGridPos = (url) => {
@@ -95,10 +96,10 @@ function breadcrumbNav(crumbs) {
   return nav;
 }
 
-function attachInfiniteScroll(root, gridParams, nextOffset, restoreY) {
+function attachInfiniteScroll(root, gridParams, nextOffset, restoreY, focusId = null) {
   const grid = root.querySelector(".library");
   let sentinel = null;
-  let loading = false;
+  let loading = null;
   let alive = true;
   const observer = new IntersectionObserver(
     (entries) => {
@@ -141,33 +142,35 @@ function attachInfiniteScroll(root, gridParams, nextOffset, restoreY) {
     grid?.append(sentinel);
     reobserveSentinel();
   };
-  const loadMore = async () => {
-    if (!alive || loading || !sentinel?.dataset.nextOffset) return;
-    loading = true;
-    try {
-      // The grid's identity (library + folder + sort) was captured when this
-      // view attached. Rebuilding it from location.href is wrong: by the time
-      // a paged fetch fires the user may have navigated (photo view, back,
-      // home) and a context-less `?offset=N` falls back to the default
-      // library — appending another grid's items into this one.
-      const search = new URLSearchParams(gridParams);
-      search.set("offset", sentinel.dataset.nextOffset);
-      const response = await fetch("/api/web/library?" + search.toString(), {
-        cache: "no-store",
-        credentials: "same-origin",
-      });
-      if (!response.ok) {
+  const loadMore = () => {
+    if (!alive || loading || !sentinel?.dataset.nextOffset) return loading || Promise.resolve();
+    loading = (async () => {
+      try {
+        // The grid's identity (library + folder + sort) was captured when this
+        // view attached. Rebuilding it from location.href is wrong: by the time
+        // a paged fetch fires the user may have navigated (photo view, back,
+        // home) and a context-less `?offset=N` falls back to the default
+        // library — appending another grid's items into this one.
+        const search = new URLSearchParams(gridParams);
+        search.set("offset", sentinel.dataset.nextOffset);
+        const response = await fetch("/api/web/library?" + search.toString(), {
+          cache: "no-store",
+          credentials: "same-origin",
+        });
+        if (!response.ok) {
+          window.__mplexShowConnectionLost?.("Could not load more items.");
+          return;
+        }
+        const payload = await response.json();
+        renderItems(grid, payload.items || []);
+        setSentinel(payload.nextOffset ?? null);
+      } catch (_) {
         window.__mplexShowConnectionLost?.("Could not load more items.");
-        return;
+      } finally {
+        loading = null;
       }
-      const payload = await response.json();
-      renderItems(grid, payload.items || []);
-      setSentinel(payload.nextOffset ?? null);
-    } catch (_) {
-      window.__mplexShowConnectionLost?.("Could not load more items.");
-    } finally {
-      loading = false;
-    }
+    })();
+    return loading;
   };
   setSentinel(nextOffset);
   window.__mplexLibraryInfiniteLoadMore = loadMore;
@@ -175,7 +178,47 @@ function attachInfiniteScroll(root, gridParams, nextOffset, restoreY) {
   // pages until that depth exists, then land exactly where the user left off.
   // The grid stays hidden while the pages load so the top of the grid never
   // flashes before the jump to the saved depth.
-  if (restoreY) {
+  const focusCard = () => {
+    if (!focusId) return null;
+    return [...(grid?.querySelectorAll("[data-media-id]") || [])].find(
+      (card) => card.dataset.mediaId === focusId,
+    ) || null;
+  };
+  let focusRestore = null;
+  if (focusId) {
+    focusRestore = (async () => {
+      grid.style.visibility = "hidden";
+      let guard = 0;
+      while (alive && guard++ < 200 && !focusCard() && sentinel?.dataset.nextOffset != null) {
+        const before = sentinel.dataset.nextOffset;
+        await loadMore();
+        if (!sentinel?.dataset.nextOffset || sentinel.dataset.nextOffset === before) break;
+      }
+      if (!alive) return 0;
+      grid.style.visibility = "";
+      // Returning from photo mode expands the sidebar and changes the grid's
+      // auto-fill column count. Wait for that transition before measuring the
+      // target, otherwise the final scroll lands on the old layout.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (!alive) return 0;
+      const card = focusCard();
+      if (!card) {
+        window.scrollTo(0, 0);
+        return 0;
+      }
+      const targetScroll = Math.max(
+        0,
+        Math.round(
+          card.getBoundingClientRect().top +
+            window.scrollY +
+            card.offsetHeight / 2 -
+            window.innerHeight / 2,
+        ),
+      );
+      card.scrollIntoView({ block: "center", inline: "nearest" });
+      return targetScroll;
+    })();
+  } else if (restoreY) {
     grid.style.visibility = "hidden";
     (async () => {
       let guard = 0;
@@ -195,6 +238,7 @@ function attachInfiniteScroll(root, gridParams, nextOffset, restoreY) {
   // is gone. `reattach` revives a cached grid (back navigation): its DOM and
   // sentinel come back with it, and the observer re-evaluates.
   return {
+    restore: focusRestore,
     cleanup: () => {
       alive = false;
       observer.disconnect();
@@ -421,6 +465,7 @@ window.__harbingerRegisterView(
     if (!hasMedia) return null;
     const search = new URLSearchParams(url.search);
     search.delete("view");
+    search.delete("focus");
     // An explicit `offset` in the URL is an intentional position (timeline
     // month jump, deep link) and is always honored. A bare grid URL is the
     // back-navigation case: it rebuilds from the top so the renderer can
@@ -439,12 +484,14 @@ window.__harbingerRegisterView(
     const preparingExhausted =
       Boolean(json.preparing) && preparingAttempt > PREPARING_RETRY_LIMIT;
     const explicitOffset = url.searchParams.has("offset");
+    const focusId = url.searchParams.get("focus");
+    const explicitPosition = explicitOffset || Boolean(focusId);
     const identity = gridPosKey(url);
     // Previous-state fast path: returning to a bare grid we already rendered
     // re-attaches that exact DOM and scroll depth — no fetch, no page
     // chaining, no scroll yank. (An explicit `offset` is an intentional new
     // position and never hits the cache.)
-    const hit = explicitOffset ? null : gridCache.get(identity);
+    const hit = explicitPosition ? null : gridCache.get(identity);
     if (hit) {
       root.replaceChildren();
       bindCardActions();
@@ -470,7 +517,7 @@ window.__harbingerRegisterView(
     }
     // A month jump renders a different vantage point: the cached state for
     // this grid is stale from now on.
-    if (explicitOffset) gridCache.delete(identity);
+    if (explicitPosition) gridCache.delete(identity);
 
     root.replaceChildren();
     bindCardActions();
@@ -510,16 +557,17 @@ window.__harbingerRegisterView(
     const gridParams = new URLSearchParams(url.search);
     gridParams.delete("view");
     gridParams.delete("offset");
+    gridParams.delete("focus");
     // Scroll restore only applies to a bare grid URL (back navigation). An
     // explicit `offset` — a timeline month jump or deep link — wins over the
     // remembered depth, or clicking a month would just re-apply the old
     // scroll position.
-    const savedPos = explicitOffset ? null : readGridPos(url);
+    const savedPos = explicitPosition ? null : readGridPos(url);
     // The previous-state cache entry (bare grid URLs only): the rendered
     // layout, timeline, fetch identity, and — kept live by the scroll saver —
     // the depth the user last stood at.
     let entry = null;
-    if (!explicitOffset && json.items?.length) {
+    if (!explicitPosition && json.items?.length) {
       entry = {
         layout,
         title: document.title,
@@ -533,9 +581,10 @@ window.__harbingerRegisterView(
     }
     const stopSaving = makeScrollSaver(url, entry);
     let infinite = null;
-    if (json.nextOffset != null) {
-      infinite = attachInfiniteScroll(root, gridParams, json.nextOffset, savedPos?.y ?? null);
+    if (json.nextOffset != null || focusId) {
+      infinite = attachInfiniteScroll(root, gridParams, json.nextOffset, savedPos?.y ?? null, focusId);
       if (entry) entry.infinite = infinite;
+      if (focusId) window.__mplexViewScroll = infinite.restore;
     } else if (savedPos) {
       window.__mplexViewScroll = savedPos.y;
       requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, savedPos.y)));

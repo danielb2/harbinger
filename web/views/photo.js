@@ -52,11 +52,14 @@ export function photoNavArrow(direction, href) {
 // The photo viewer's back link returns to the same library context. The
 // image-library video view reuses this helper so its full-screen shell keeps
 // the same navigation behavior.
-export function photoBackLink(libraryId) {
+export function photoBackLink(libraryId, mediaId) {
   const backLink = document.createElement("a");
   backLink.id = "photo-view-back";
   backLink.className = "icon-btn photo-view-back";
-  backLink.href = libraryId === null || libraryId === undefined ? "/" : `/?library=${encodeURIComponent(libraryId)}`;
+  const libraryHref = libraryId === null || libraryId === undefined ? "/" : `/?library=${encodeURIComponent(libraryId)}`;
+  backLink.href = mediaId
+    ? `${libraryHref}${libraryHref.includes("?") ? "&" : "?"}focus=${encodeURIComponent(mediaId)}`
+    : libraryHref;
   backLink.setAttribute("data-spa-link", "");
   backLink.setAttribute("aria-label", "Back to library");
   backLink.title = "Back to library";
@@ -170,7 +173,7 @@ window.__harbingerRegisterItemView(
     infoButton.innerHTML = infoIconSvg(17);
     actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton);
     const libraryId = json.library?.id ?? url.searchParams.get("library");
-    const backLink = photoBackLink(libraryId);
+    const backLink = photoBackLink(libraryId, json.item?.mediaId);
     header.append(backLink, heading, actions);
 
     const layout = document.createElement("div");

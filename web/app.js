@@ -614,9 +614,15 @@ const navigate = async (
     const viewScroll = window.__mplexViewScroll;
     delete window.__mplexViewScroll;
     const scrollTop = viewScroll ?? options_scrollTop(restoreScroll, keepScroll, scrollY);
-    requestAnimationFrame(() =>
-      requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
-    );
+    if (typeof viewScroll?.then === "function") {
+      const resolvedScroll = await viewScroll;
+      if (sequence !== navigationSequence) return;
+      requestAnimationFrame(() => window.scrollTo(0, resolvedScroll));
+    } else {
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
+      );
+    }
     return;
   } catch (error) {
     if (timedOut && error?.name === "AbortError") {

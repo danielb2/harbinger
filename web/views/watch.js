@@ -16,10 +16,10 @@ const THEATER_SVG =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/></svg>';
 const PLAY_SVG =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z"/></svg>';
-// Centered by its vertices at (6,4), (6,20), and (24,12), so the triangle
-// has no circle or offset margin around it in the full-screen viewer.
+// An equilateral triangle with a shaded lower facet gives the play control
+// an isometric finish while keeping its geometric center at (12, 12).
 const IMAGE_LIBRARY_PLAY_SVG =
-  '<svg viewBox="0 0 24 24" width="40" height="40" fill="currentColor" aria-hidden="true"><path d="M6 4v16l18-8z"/></svg>';
+  '<svg viewBox="0 0 24 24" width="40" height="40" fill="none" aria-hidden="true"><path d="M6 1.6077v20.7846L24 12Z" fill="currentColor"/><path d="M6 22.3923L24 12 12 12Z" fill="rgba(15, 23, 42, .22)"/></svg>';
 const PAUSE_SVG =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
 const SETTINGS_SVG =
@@ -278,7 +278,7 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
     document.getElementById("global-media-search")?.focus();
   });
   actions.append(searchButton);
-  header.append(photoBackLink(json.library?.id), actions);
+  header.append(photoBackLink(json.library?.id, mid), actions);
   stage?.append(header);
 
   // A visible play affordance distinguishes a video from a still photo. The

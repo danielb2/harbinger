@@ -19796,7 +19796,8 @@ fn image_library_video_view_uses_photo_shell_and_play_overlay() {
     assert!(watch_js.contains("image-library-video-play"));
     assert!(watch_js.contains("centralPlayButton?.addEventListener"));
     assert!(watch_js.contains("IMAGE_LIBRARY_PLAY_SVG"));
-    assert!(watch_js.contains("M6 4v16l18-8z"));
+    assert!(watch_js.contains("M6 1.6077v20.7846L24 12Z"));
+    assert!(watch_js.contains("rgba(15, 23, 42, .22)"));
     assert!(photo_js.contains("export function photoNavArrow"));
     assert!(photo_js.contains("export function photoBackLink"));
     assert!(styles.contains("body.photo-mode .photo-view-player-card"));
@@ -19810,6 +19811,24 @@ fn fullscreen_viewers_escape_returns_to_library() {
 
     assert!(watch_js.contains("root.querySelector(\"#photo-view-back\")?.click()"));
     assert!(photo_js.contains("backLink.click()"));
+}
+
+#[test]
+fn image_library_return_focus_loads_and_centers_current_item() {
+    let library_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/library.js"));
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let app_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+
+    assert!(photo_js.contains("photoBackLink(libraryId, mediaId)"));
+    assert!(photo_js.contains("focus=${encodeURIComponent(mediaId)}"));
+    assert!(watch_js.contains("photoBackLink(json.library?.id, mid)"));
+    assert!(library_js.contains("url.searchParams.get(\"focus\")"));
+    assert!(library_js.contains("card.scrollIntoView({ block: \"center\", inline: \"nearest\" })"));
+    assert!(library_js.contains("json.nextOffset != null || focusId"));
+    assert!(library_js.contains("restore: focusRestore"));
+    assert!(library_js.contains("setTimeout(resolve, 250)"));
+    assert!(app_js.contains("await viewScroll"));
 }
 
 #[tokio::test]
