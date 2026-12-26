@@ -323,6 +323,9 @@ const updateChrome = (url) => {
   );
 
   const root = appRoot();
+  const photoMode = Boolean(root?.querySelector("#photo-view"));
+  document.body.classList.toggle("photo-mode", photoMode);
+  document.body.classList.remove("photo-search-open");
   const hasPlayer = Boolean(root?.querySelector(".player-card, video, audio"));
   document.body.classList.toggle("has-player", hasPlayer);
   // Theater mode is a video concept: the button stays hidden (and `t` is a
@@ -352,6 +355,7 @@ const renderNotFound = (url, push) => {
   target.className = "spa-view";
   // Leaving a reader page must not keep its locked-scroll body state.
   document.body.classList.remove("reader-mode", "reader-body");
+  document.body.classList.remove("photo-mode", "photo-search-open");
   target.innerHTML =
     '<section class="library" id="mplex-not-found"><h1 id="mplex-not-found-title">Not found</h1><p class="note" id="mplex-not-found-message">That media is no longer available. It may have been moved or deleted.</p><p><a class="ctrl-btn" id="mplex-not-found-home" data-spa-link href="/">Back to home</a></p></section>';
   document.title = "Not found · harbinger";

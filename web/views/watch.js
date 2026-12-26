@@ -6,7 +6,8 @@
 // mute, theater/fullscreen, skip intro/credits, audio and subtitle selection
 // (synced with Plex clients through the socket), subtitle search/download,
 // bilingual translation, progress save, pagehide flush, and keyboard
-// shortcuts. Everything the view binds is released through
+// shortcuts. Videos in an images library instead use the shared photo browse
+// navigation and omit the movie info strip. Everything the view binds is released through
 // window.__harbingerViewCleanup on the next navigation (@rules.harbinger.spa).
 import { bindCardActions, esc, infoIconSvg } from "./cards.js";
 
@@ -249,6 +250,8 @@ function renderWatch(json, url, root) {
   const rail = json.rail || {};
   const related = Array.isArray(json.related) ? json.related : [];
   const breadcrumbs = Array.isArray(json.breadcrumbs) ? json.breadcrumbs : [];
+  const navigation =
+    json.navigation && typeof json.navigation === "object" ? json.navigation : null;
   const mid = watch.mediaId || (json.item && json.item.mediaId) || "";
   const markersJson = JSON.stringify(Array.isArray(player.markers) ? player.markers : []);
 
@@ -276,11 +279,16 @@ function renderWatch(json, url, root) {
   const playerHost = el("div", "watch-player");
   playerHost.id = "watch-player";
   playerHost.innerHTML = renderPlayer(player, markersJson, mid);
-  const infoHost = el("div", "watch-info");
-  infoHost.id = "watch-info";
-  infoHost.innerHTML = renderInfoStrip(watch, markersJson, mid);
-
-  primary.append(playerHost, infoHost);
+  if (!navigation) {
+    const infoHost = el("div", "watch-info");
+    infoHost.id = "watch-info";
+    infoHost.innerHTML = renderInfoStrip(watch, markersJson, mid);
+    primary.append(playerHost, infoHost);
+  } else {
+    // Image-library videos stay in the photo browsing flow: the player and
+    // navigation are the focus, without the movie detail strip.
+    primary.append(playerHost);
+  }
   const relatedMarkup = renderRelated(related);
   if (relatedMarkup) {
     const relatedHost = el("div", "watch-related");
@@ -340,6 +348,8 @@ function renderWatch(json, url, root) {
 function wireWatchPlayer(json, root) {
   const player = json.player || {};
   const itemId = (json.watch && json.watch.mediaId) || "";
+  const navigation =
+    json.navigation && typeof json.navigation === "object" ? json.navigation : null;
   const cleanupTasks = [];
   let tearingDown = false;
 
@@ -1618,6 +1628,13 @@ function wireWatchPlayer(json, root) {
     const activeVideo = window.__mplexSelectedVideo || window.document.querySelector("video");
     if (!activeVideo) return;
     event.preventDefault();
+    if (navigation && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      const href = event.key === "ArrowLeft" ? navigation.prev : navigation.next;
+      if (href && typeof window.__mplexNavigate === "function") {
+        window.__mplexNavigate(href);
+      }
+      return;
+    }
     if (fullscreen) {
       if (window.document.fullscreenElement) window.document.exitFullscreen();
       else activeVideo.requestFullscreen().catch(() => {});

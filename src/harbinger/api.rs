@@ -5692,30 +5692,76 @@ fn sorted_image_library_media(
     (media, image_infos)
 }
 
-/// The photo view's neighbors: the items directly before/after the current
-/// one in the library's active grid sort order. Each neighbor's item href
-/// (`/?id=…`) — the SPA link handler adds the library context
-/// (@rules.harbinger.library_context_nav).
-fn photo_view_neighbors(
+/// The photo view's navigation sequence: the items directly before/after the
+/// current one and a bounded filmstrip window in the library's active grid sort
+/// order. Every href is an id-only SPA link; the shared link handler adds the
+/// library context (@rules.harbinger.library_context_nav). The filmstrip and
+/// arrows deliberately come from this one sorted sequence so they cannot
+/// disagree about the order.
+fn photo_view_browse(
     state: &AppState,
     library: &ConfigLibrary,
     media_index: &[Media],
     sort_mode: crate::harbinger::library_sort::LibrarySort,
     current_id: &str,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, Vec<serde_json::Value>) {
     let (media, _) = sorted_image_library_media(state, library, media_index, sort_mode);
-    let href = |item: &Media| {
-        format!("/?id={}", crate::media_store::short_id(&item.id))
-    };
+    let href = |item: &Media| format!("/?id={}", crate::media_store::short_id(&item.id));
     let position = media.iter().position(|item| item.id == current_id);
     let prev = position
         .and_then(|index| index.checked_sub(1))
         .and_then(|index| media.get(index))
         .map(&href);
-    let next = position
-        .and_then(|index| media.get(index + 1))
-        .map(&href);
-    (prev, next)
+    let next = position.and_then(|index| media.get(index + 1)).map(&href);
+    let filmstrip = position
+        .map(|index| {
+            // Keep the current photo and four neighbors on either side. This
+            // is a bounded request payload, not a whole-library filmstrip.
+            let start = index.saturating_sub(4);
+            let end = index.saturating_add(5).min(media.len());
+            media[start..end]
+                .iter()
+                .map(|item| {
+                    let nav_id = crate::media_store::short_id(&item.id);
+                    serde_json::json!({
+                        "id": nav_id,
+                        "href": format!("/?id={nav_id}"),
+                        "thumbUrl": item_artwork_url(&item.id, "cover"),
+                        "title": item.title,
+                        "video": !crate::harbinger::images::is_image_item(&item.path),
+                        "active": item.id == current_id,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (prev, next, filmstrip)
+}
+
+/// Resolve the photo browse sequence for a request. Both the photo viewer and
+/// videos inside an images library use this helper, so their arrows, filmstrip,
+/// and keyboard navigation share one ordering and library-context implementation.
+fn photo_view_browse_for_query(
+    state: &AppState,
+    query: &WebPath,
+    media: &Media,
+    media_index: &[Media],
+) -> (Option<String>, Option<String>, Vec<serde_json::Value>) {
+    let sort_mode = crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref());
+    let neighbors_library = query
+        .library
+        .and_then(|index| {
+            state
+                .config
+                .lock()
+                .ok()
+                .and_then(|config| config.libraries.get(index).cloned())
+        })
+        .or_else(|| media_library(state, media).map(|(_, library)| library));
+    match neighbors_library {
+        Some(library) => photo_view_browse(state, &library, media_index, sort_mode, &media.id),
+        None => (None, None, Vec::new()),
+    }
 }
 
 /// One entry per calendar month of material, newest first (the Published
@@ -8921,7 +8967,7 @@ pub(crate) async fn api_web_item(
 
 /// `GET /api/web/photo?id=<mid>` — photo viewer data for web/views/photo.js:
 /// the card identity, EXIF rows, header chips, GPS position, the original
-/// photo URL, and prev/next links following the library's active sort order.
+/// photo URL, and the sorted prev/next links and bounded filmstrip window.
 /// An id that is not an image item (watch page, reader, audiobook detail)
 /// answers 404; the SPA router reaches items through /api/web/item, which
 /// redirects to the matching kind endpoint, so this 404 only answers a direct
@@ -9072,23 +9118,9 @@ pub(crate) async fn api_web_photo(
     // neighboring cards show (DRY with the grid through
     // sorted_image_library_media). The library is the URL's when it names a
     // valid one, otherwise the item's own.
-    let sort_mode = crate::harbinger::library_sort::LibrarySort::parse(query.sort.as_deref());
-    let neighbors_library = query
-        .library
-        .and_then(|index| {
-            s.config
-                .lock()
-                .ok()
-                .and_then(|config| config.libraries.get(index).cloned())
-        })
-        .or_else(|| media_library(&s, &media).map(|(_, library)| library));
-    let (prev_href, next_href) = match neighbors_library {
-        Some(library) => {
-            let media_index = media_snapshot(&s);
-            photo_view_neighbors(&s, &library, &media_index, sort_mode, &media.id)
-        }
-        None => (None, None),
-    };
+    let media_index = media_snapshot(&s);
+    let (prev_href, next_href, filmstrip) =
+        photo_view_browse_for_query(&s, &query, &media, &media_index);
 
     let title = media
         .path
@@ -9107,6 +9139,7 @@ pub(crate) async fn api_web_photo(
             "map": map,
         },
         "navigation": { "prev": prev_href, "next": next_href },
+        "filmstrip": filmstrip,
     }))
     .into_response()
 }
@@ -10006,7 +10039,8 @@ pub(crate) async fn api_web_show(
 /// audio/subtitle summaries, synopsis), the playback contract (stream URL,
 /// mime, poster artwork, audio/subtitle tracks with selections, bilingual
 /// state, skip modes and markers), the secondary rail (poster summary and up
-/// next / related items), the cross-reference links, and the action state.
+/// next / related items), the cross-reference links, the action state, and — for
+/// videos in an images library — the shared photo browse navigation.
 /// Only video items answer; every other `?id=` target 404s. The SPA router
 /// reaches items through /api/web/item, which redirects to the matching kind
 /// endpoint, so this 404 only answers a direct wrong-kind request.
@@ -10229,7 +10263,18 @@ pub(crate) async fn api_web_watch(
         .map(|(code, name)| serde_json::json!({ "code": code, "name": name }))
         .collect();
 
-    Json(serde_json::json!({
+    // Videos in an images library continue the photo browser's sorted sequence.
+    // Other watch pages keep their existing playback-only keyboard behavior.
+    let navigation = if crate::harbinger::images::is_image_library(&library.kind)
+        && !crate::harbinger::images::is_image_item(&media.path)
+    {
+        let (prev, next, _) = photo_view_browse_for_query(&s, &query, &media, &media_index);
+        Some(serde_json::json!({ "prev": prev, "next": next }))
+    } else {
+        None
+    };
+
+    let mut response = serde_json::json!({
         "item": media_card_json(
             &s,
             &media,
@@ -10290,8 +10335,11 @@ pub(crate) async fn api_web_watch(
         },
         "rail": rail,
         "related": crate::harbinger::cross_reference::links_json(&related),
-    }))
-    .into_response()
+    });
+    if let Some(navigation) = navigation {
+        response["navigation"] = navigation;
+    }
+    Json(response).into_response()
 }
 
 /// The marker list as JSON (the same shape the retired page embedded in

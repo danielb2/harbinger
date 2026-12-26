@@ -19230,6 +19230,75 @@ async fn photo_view_prev_next_follows_the_grid_sort_order() {
     );
 }
 
+#[tokio::test]
+async fn photo_view_filmstrip_uses_the_same_sorted_window() {
+    let fixture = photo_grid_fixture(
+        &["alpha.jpg", "beta.jpg", "gamma.jpg"],
+        &[1_704_067_200, 1_709_251_200, 1_714_521_600],
+    );
+    let (_, payload) = web_json_response(
+        &fixture.app,
+        &format!("/api/web/photo?id={}", crate::media_store::short_id("1-2")),
+    )
+    .await;
+    let strip = payload["filmstrip"].as_array().unwrap();
+    assert_eq!(
+        strip.len(),
+        3,
+        "the filmstrip must contain the sorted window: {payload}"
+    );
+    assert_eq!(strip[0]["id"], crate::media_store::short_id("1-1"));
+    assert_eq!(strip[1]["id"], crate::media_store::short_id("1-2"));
+    assert_eq!(strip[1]["active"], true);
+    assert_eq!(strip[2]["id"], crate::media_store::short_id("1-3"));
+    assert_eq!(
+        strip[0]["thumbUrl"],
+        format!(
+            "/api/artwork/media/{}/cover",
+            crate::media_store::short_id("1-1")
+        )
+    );
+}
+
+#[test]
+fn photo_viewer_uses_a_persistent_standard_info_rail() {
+    let view = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+    assert!(view.contains("infoIconSvg(17)"));
+    assert!(view.contains("PHOTO_INFO_STORAGE_KEY"));
+    assert!(view.contains("localStorage.setItem"));
+    assert!(view.contains("photo-view-details"));
+    assert!(view.contains("aria-pressed"));
+    assert!(styles.contains(".photo-view-details[hidden]"));
+    assert!(styles.contains("position: sticky"));
+}
+
+#[test]
+fn photo_viewer_fits_media_inside_the_stage() {
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+    assert!(styles.contains("position: absolute; inset: 12px"));
+    assert!(styles.contains("max-height: calc(100% - 24px)"));
+    assert!(styles.contains("object-fit: contain"));
+}
+
+#[test]
+fn photo_viewer_overlays_controls_and_remembers_filmstrip() {
+    let view = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let app = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+    assert!(view.contains("stage.append(header)"));
+    assert!(view.contains("photo-view-search"));
+    assert!(view.contains("photo-view-back"));
+    assert!(view.contains("fullscreenButton.addEventListener(\"click\", toggleFullscreen)"));
+    assert!(view.contains("PHOTO_FILMSTRIP_STORAGE_KEY"));
+    assert!(view.contains("photoFilmstripVisible = stripVisible"));
+    assert!(app.contains("photo-mode"));
+    assert!(styles.contains("body.photo-mode .global-topbar-form"));
+    assert!(styles.contains("body.photo-mode .global-topbar"));
+    assert!(styles.contains("body.photo-mode .sidebar"));
+    assert!(styles.contains("height: min(82vh, 1000px)"));
+}
+
 // ---------------------------------------------------------------------------
 // Item view resolution: /api/web/item classifies an item and redirects to its
 // kind's endpoint, so the SPA opens one item with one request and no kind ever
@@ -19635,6 +19704,63 @@ async fn image_grid_marks_videos_with_a_play_badge() {
     assert_eq!(card["videoBadge"], true);
     assert_eq!(card["kind"], "media");
     assert!(card["href"].as_str().unwrap().starts_with("/?id="));
+}
+
+#[tokio::test]
+async fn image_library_video_shares_photo_browse_navigation() {
+    let image_fixture = fixture();
+    {
+        let mut config = image_fixture.config.lock().unwrap();
+        config.libraries[0].name = "Photos".to_owned();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let media_dir = image_fixture.root.join("media");
+    let mut items = Vec::new();
+    for (id, name, container, mime) in [
+        ("1-1", "alpha.jpg", "jpg", "image/jpeg"),
+        ("1-2", "clip.mp4", "mp4", "video/mp4"),
+        ("1-3", "gamma.jpg", "jpg", "image/jpeg"),
+    ] {
+        let path = media_dir.join(name);
+        std::fs::write(&path, b"fake-media-bytes").unwrap();
+        items.push(Media {
+            id: id.to_owned(),
+            title: name.to_owned(),
+            path,
+            size: 16,
+            container: container.to_owned(),
+            mime: mime.to_owned(),
+            metadata_revision: 0,
+            modified_at: 0,
+        });
+    }
+    *image_fixture.state.media.write().unwrap() = Arc::new(items);
+
+    let (status, payload) = web_json_response(
+        &image_fixture.app,
+        &format!("/api/web/watch?id={}", crate::media_store::short_id("1-2")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "watch payload: {payload}");
+    assert_eq!(
+        payload["navigation"]["prev"],
+        format!("/?id={}", crate::media_store::short_id("1-1"))
+    );
+    assert_eq!(
+        payload["navigation"]["next"],
+        format!("/?id={}", crate::media_store::short_id("1-3"))
+    );
+
+    // Ordinary movie watch pages retain their original payload and seek keys.
+    let movie_fixture = fixture();
+    let (movie_status, movie_payload) =
+        web_json_response(&movie_fixture.app, &format!("/api/web/watch?id={}", demo_nav())).await;
+    assert_eq!(movie_status, StatusCode::OK);
+    assert!(movie_payload.get("navigation").is_none());
+
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    assert!(watch_js.contains("if (!navigation)"));
+    assert!(watch_js.contains("window.__mplexNavigate(href)"));
 }
 
 #[tokio::test]
