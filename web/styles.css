@@ -1055,7 +1055,7 @@ a { color: #93c5fd; }
    image the whole window. The transparent global topbar carries the photo
    controls; the sidebar is collapsed only while this view is active. */
 body.photo-mode .app-shell { grid-template-columns: 0 minmax(0, 1fr); padding-top: 0; }
-body.photo-mode .app-shell > main { grid-column: 1 / -1; padding-top: 0; }
+body.photo-mode .app-shell > main { grid-column: 1 / -1; padding: 0; }
 body.photo-mode .sidebar { transform: translateX(-100%); visibility: hidden; pointer-events: none; }
 body.photo-mode .global-topbar { background: transparent; border-bottom-color: transparent; backdrop-filter: none; pointer-events: none; }
 body.photo-mode .global-topbar > :not(.global-topbar-form) { display: none; }
@@ -1064,6 +1064,29 @@ body.photo-mode.photo-search-open .global-topbar > .global-topbar-form { display
 body.photo-mode.photo-search-open .photo-view-header { display: none; }
 body.photo-mode .photo-view-header { position: fixed; top: 0; left: 14px; right: 14px; z-index: 61; align-items: center; }
 body.photo-mode .photo-view-details { margin-top: calc(var(--hb-topbar-height) + 14px); }
+body.photo-mode .photo-view-primary { position: relative; height: 100vh; }
+body.photo-mode .photo-view-stage { height: 100vh; min-height: 0; padding: 0; border: 0; border-radius: 0; }
+body.photo-mode .photo-view-heading { display: none; }
+body.photo-mode .photo-view .photo-view-stage:fullscreen { height: 100vh; }
+body.photo-mode .photo-view-stage img { inset: 0; max-width: 100%; max-height: 100%; }
+body.photo-mode .photo-view-filmstrip { position: absolute; right: 0; bottom: 0; left: 0; z-index: 6; height: 5vh; min-height: 0; padding: 4px 14px; border: 0; border-radius: 0; background: rgba(10, 14, 22, .82); backdrop-filter: blur(8px); }
+body.photo-mode .photo-view-thumb { width: calc(5vh - 8px); height: calc(5vh - 8px); }
+body.photo-mode .photo-view-actions { border: 0; background: transparent; backdrop-filter: none; }
+body.photo-mode .photo-view-back,
+body.photo-mode .photo-view-actions .icon-btn,
+body.photo-mode .photo-view-actions .btn-pill { border-color: transparent; color: rgba(249, 250, 251, .72); background: transparent; }
+body.photo-mode .photo-view-back:hover,
+body.photo-mode .photo-view-actions .icon-btn:hover,
+body.photo-mode .photo-view-actions .btn-pill:hover { border-color: rgba(255, 255, 255, .25); color: #fff; background: rgba(255, 255, 255, .14); }
+body.photo-mode .photo-view-actions .photo-view-info-button[aria-pressed="true"],
+body.photo-mode .photo-view-actions .btn-pill[aria-pressed="true"] { border-color: rgba(147, 197, 253, .55); color: #fff; background: rgba(59, 130, 246, .28); }
+.photo-view .photo-view-actions,
+.photo-view .photo-view-arrow,
+.photo-view .photo-view-filmstrip { transition: opacity .25s ease; }
+.photo-view:not(.controls-hidden) .photo-view-arrow { opacity: 1; }
+.photo-view.controls-hidden .photo-view-actions,
+.photo-view.controls-hidden .photo-view-arrow,
+.photo-view.controls-hidden .photo-view-filmstrip { opacity: 0; pointer-events: none; }
 
 /* Photo viewer: a quiet toolbar, a large media stage, an optional filmstrip,
    and a sticky information rail. The rail is hidden until the standard info
@@ -1081,12 +1104,12 @@ body.photo-mode .photo-view-details { margin-top: calc(var(--hb-topbar-height) +
 .photo-view-primary { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .photo-view-stage-row { position: relative; width: 100%; min-width: 0; }
 .photo-view-stage-row .photo-view-stage { width: 100%; margin: 0; }
-.photo-view-arrow { position: absolute; top: 50%; z-index: 5; display: grid; place-items: center; width: 44px; height: 44px; border: 1px solid var(--hb-border-strong); border-radius: 999px; color: var(--hb-text); background: rgba(15, 20, 30, .78); font-size: 1.6rem; line-height: 1; text-decoration: none; cursor: pointer; opacity: 0; transform: translateY(-50%) scale(.92); transition: opacity .15s, transform .15s, border-color .15s, background .15s; backdrop-filter: blur(8px); }
-#photo-view-prev { left: 14px; }
-#photo-view-next { right: 14px; }
-.photo-view-stage-row:hover .photo-view-arrow, .photo-view-arrow:focus-visible { opacity: .85; transform: translateY(-50%) scale(1); }
-.photo-view-arrow:hover { border-color: var(--hb-accent-hover); background: rgba(30, 41, 59, .94); opacity: 1; }
-.photo-view-arrow:focus-visible { outline: 2px solid var(--hb-accent-hover); outline-offset: 2px; }
+.photo-view-arrow { position: absolute; top: 0; bottom: 0; z-index: 5; display: grid; place-items: center; width: 72px; height: auto; border: 0; border-radius: 0; color: var(--hb-text); background: transparent; font-size: 1.6rem; line-height: 1; text-decoration: none; cursor: pointer; opacity: 0; transition: opacity .15s, background .15s; backdrop-filter: none; }
+#photo-view-prev { left: 0; justify-content: flex-start; padding-left: 14px; }
+#photo-view-next { right: 0; justify-content: flex-end; padding-right: 14px; }
+.photo-view-arrow:focus-visible { opacity: 1; }
+.photo-view-arrow:hover { background: rgba(0, 0, 0, .28); opacity: 1; }
+.photo-view-arrow:focus-visible { outline: 2px solid var(--hb-accent-hover); outline-offset: -2px; }
 .photo-view-stage { position: relative; display: grid; place-items: center; height: min(82vh, 1000px); min-height: 320px; padding: 12px; overflow: hidden; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: radial-gradient(ellipse at 50% 0%, rgba(37, 99, 235, .1), transparent 60%), #0a0d14; }
 .photo-view-stage img { position: absolute; inset: 12px; display: block; width: auto; height: auto; max-width: calc(100% - 24px); max-height: calc(100% - 24px); margin: auto; object-fit: contain; border-radius: 4px; box-shadow: 0 18px 44px rgba(0, 0, 0, .5); }
 .photo-view-stage.is-webgl canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
@@ -1128,8 +1151,7 @@ body.photo-mode .photo-view-details { margin-top: calc(var(--hb-topbar-height) +
   .photo-view-actions { gap: 4px; padding: 4px; }
   .photo-view.is-info-open .photo-view-layout { grid-template-columns: minmax(0, 1fr); }
   .photo-view-details { position: fixed; top: calc(var(--hb-topbar-height) + 12px); right: 12px; bottom: 12px; z-index: 70; width: min(320px, 88vw); max-height: none; box-shadow: -16px 0 40px rgba(0, 0, 0, .6); }
-  .photo-view-stage { height: 65vh; min-height: 260px; }
-  .photo-view-arrow { opacity: .65; }
+  body.photo-mode .photo-view-stage { height: 100vh; min-height: 0; }
   .photo-view-details .photo-exif { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 560px) {

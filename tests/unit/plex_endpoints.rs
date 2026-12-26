@@ -19296,7 +19296,25 @@ fn photo_viewer_overlays_controls_and_remembers_filmstrip() {
     assert!(styles.contains("body.photo-mode .global-topbar-form"));
     assert!(styles.contains("body.photo-mode .global-topbar"));
     assert!(styles.contains("body.photo-mode .sidebar"));
-    assert!(styles.contains("height: min(82vh, 1000px)"));
+    assert!(styles.contains("body.photo-mode .app-shell > main { grid-column: 1 / -1; padding: 0; }"));
+    assert!(styles.contains("width: 72px"));
+    assert!(styles.contains("body.photo-mode .photo-view-stage { height: 100vh;"));
+    assert!(styles.contains("body.photo-mode .photo-view-heading { display: none; }"));
+    assert!(styles.contains("body.photo-mode .photo-view-primary { position: relative; height: 100vh; }"));
+    assert!(styles.contains("body.photo-mode .photo-view-filmstrip { position: absolute;"));
+    assert!(styles.contains("body.photo-mode .photo-view-filmstrip { position: absolute; right: 0; bottom: 0; left: 0; z-index: 6; height: 5vh;"));
+    assert!(styles.contains("body.photo-mode .photo-view-actions .icon-btn"));
+    assert!(styles.contains("background: transparent;"));
+    assert!(view.contains("controls-hidden"));
+    assert!(view.contains("primary.addEventListener(\"pointerenter\", showPhotoControls)"));
+    assert!(view.contains("primary.addEventListener(\"pointermove\", showPhotoControls)"));
+    assert!(view.contains("primary.addEventListener(\"pointerleave\", onPhotoPointerLeave)"));
+    assert!(view.contains("primary.addEventListener(\"touchstart\", showPhotoControls"));
+    assert!(view.contains("primary.addEventListener(\"focusin\", showPhotoControls)"));
+    assert!(view.contains("primary.addEventListener(\"focusout\", onPhotoFocusOut)"));
+    assert!(styles.contains(".photo-view.controls-hidden .photo-view-actions"));
+    assert!(styles.contains(".photo-view.controls-hidden .photo-view-filmstrip"));
+    assert!(styles.contains("body.photo-mode .photo-view .photo-view-stage:fullscreen { height: 100vh; }"));
 }
 
 // ---------------------------------------------------------------------------

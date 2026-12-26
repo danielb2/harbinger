@@ -82,7 +82,7 @@ window.__harbingerRegisterItemView(
     const filmstripItems = Array.isArray(json.filmstrip) ? json.filmstrip : [];
 
     const view = document.createElement("section");
-    view.className = "photo-view";
+    view.className = "photo-view controls-hidden";
     view.id = "photo-view";
     view.dataset.mediaId = json.item?.mediaId || "";
 
@@ -363,6 +363,29 @@ window.__harbingerRegisterItemView(
     view.append(layout);
     root.append(view);
 
+    // Match the movie/TV player: overlays start hidden, appear on pointer
+    // enter/move/down or focus, and disappear immediately on pointer leave.
+    // Touch input keeps them visible after the initial tap.
+    // Listen on the shared primary surface, not just the stage. The arrows
+    // and filmstrip are siblings of the stage; without this, moving onto one
+    // fires pointerleave, hides it, and makes the controls flicker.
+    const showPhotoControls = () => view.classList.remove("controls-hidden");
+    const hidePhotoControls = () => view.classList.add("controls-hidden");
+    const onPhotoPointerLeave = (event) => {
+      if (event.pointerType !== "touch") hidePhotoControls();
+    };
+    const onPhotoFocusOut = () => {
+      if (primary.contains(document.activeElement)) return;
+      hidePhotoControls();
+    };
+    primary.addEventListener("pointerenter", showPhotoControls);
+    primary.addEventListener("pointermove", showPhotoControls);
+    primary.addEventListener("pointerdown", showPhotoControls);
+    primary.addEventListener("pointerleave", onPhotoPointerLeave);
+    primary.addEventListener("touchstart", showPhotoControls, { passive: true });
+    primary.addEventListener("focusin", showPhotoControls);
+    primary.addEventListener("focusout", onPhotoFocusOut);
+
     const syncInfo = () => {
       view.classList.toggle("is-info-open", photoInfoOpen);
       details.hidden = !photoInfoOpen;
@@ -447,6 +470,13 @@ window.__harbingerRegisterItemView(
     document.addEventListener("keydown", onKey);
     window.__harbingerViewCleanup = () => {
       document.removeEventListener("keydown", onKey);
+      primary.removeEventListener("pointerenter", showPhotoControls);
+      primary.removeEventListener("pointermove", showPhotoControls);
+      primary.removeEventListener("pointerdown", showPhotoControls);
+      primary.removeEventListener("pointerleave", onPhotoPointerLeave);
+      primary.removeEventListener("touchstart", showPhotoControls);
+      primary.removeEventListener("focusin", showPhotoControls);
+      primary.removeEventListener("focusout", onPhotoFocusOut);
     };
   },
 );
