@@ -1065,12 +1065,19 @@ body.photo-mode.photo-search-open .photo-view-header { display: none; }
 body.photo-mode .photo-view-header { position: fixed; top: 0; left: 14px; right: 14px; z-index: 61; align-items: center; }
 body.photo-mode .photo-view-details { margin-top: calc(var(--hb-topbar-height) + 14px); }
 body.photo-mode .photo-view-primary { position: relative; height: 100vh; }
-body.photo-mode .photo-view-stage { height: 100vh; min-height: 0; padding: 0; border: 0; border-radius: 0; }
+body.photo-mode .photo-view-stage { height: 100vh; min-height: 0; aspect-ratio: auto; padding: 0; border: 0; border-radius: 0; }
+body.photo-mode .photo-view-player-card,
+body.photo-mode .photo-view-player-article { border: 0; border-radius: 0; background: #000; box-shadow: none; }
+body.photo-mode .photo-view-stage video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 body.photo-mode .photo-view-heading { display: none; }
 body.photo-mode .photo-view .photo-view-stage:fullscreen { height: 100vh; }
 body.photo-mode .photo-view-stage img { inset: 0; max-width: 100%; max-height: 100%; }
 body.photo-mode .photo-view-filmstrip { position: absolute; right: 0; bottom: 0; left: 0; z-index: 6; height: 5vh; min-height: 0; padding: 4px 14px; border: 0; border-radius: 0; background: rgba(10, 14, 22, .82); backdrop-filter: blur(8px); }
 body.photo-mode .photo-view-thumb { width: calc(5vh - 8px); height: calc(5vh - 8px); }
+.image-library-video-play { position: absolute; top: 50%; left: 50%; z-index: 5; display: grid; place-items: center; width: 3rem; height: 3rem; padding: 0; transform: translate(-50%, -50%); border: 0; border-radius: 0; color: rgba(255, 255, 255, .8); background: transparent; box-shadow: none; cursor: pointer; backdrop-filter: none; }
+.image-library-video-play[hidden] { display: none; }
+.image-library-video-play svg { display: block; width: 2.5rem; height: 2.5rem; margin: 0; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .55)); }
+.image-library-video-play:hover { transform: translate(-50%, -50%) scale(1.08); }
 body.photo-mode .photo-view-actions { border: 0; background: transparent; backdrop-filter: none; }
 body.photo-mode .photo-view-back,
 body.photo-mode .photo-view-actions .icon-btn,

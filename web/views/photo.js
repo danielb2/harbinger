@@ -33,7 +33,7 @@ try {
 // path: the shared link handler keeps the library context on the URL
 // (@rules.harbinger.library_context_nav), so the sidebar never jumps to Home
 // while stepping through photos.
-function photoNavArrow(direction, href) {
+export function photoNavArrow(direction, href) {
   if (!href) return null;
   const previous = direction === "prev";
   const link = document.createElement("a");
@@ -47,6 +47,21 @@ function photoNavArrow(direction, href) {
   link.title = `${aria} (${keys})`;
   link.textContent = previous ? "‹" : "›";
   return link;
+}
+
+// The photo viewer's back link returns to the same library context. The
+// image-library video view reuses this helper so its full-screen shell keeps
+// the same navigation behavior.
+export function photoBackLink(libraryId) {
+  const backLink = document.createElement("a");
+  backLink.id = "photo-view-back";
+  backLink.className = "icon-btn photo-view-back";
+  backLink.href = libraryId === null || libraryId === undefined ? "/" : `/?library=${encodeURIComponent(libraryId)}`;
+  backLink.setAttribute("data-spa-link", "");
+  backLink.setAttribute("aria-label", "Back to library");
+  backLink.title = "Back to library";
+  backLink.textContent = "←";
+  return backLink;
 }
 
 function photoToolbarButton(id, label, shortcut, pressed = false) {
@@ -155,14 +170,7 @@ window.__harbingerRegisterItemView(
     infoButton.innerHTML = infoIconSvg(17);
     actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton);
     const libraryId = json.library?.id ?? url.searchParams.get("library");
-    const backLink = document.createElement("a");
-    backLink.id = "photo-view-back";
-    backLink.className = "icon-btn photo-view-back";
-    backLink.href = libraryId === null || libraryId === undefined ? "/" : `/?library=${encodeURIComponent(libraryId)}`;
-    backLink.setAttribute("data-spa-link", "");
-    backLink.setAttribute("aria-label", "Back to library");
-    backLink.title = "Back to library";
-    backLink.textContent = "←";
+    const backLink = photoBackLink(libraryId);
     header.append(backLink, heading, actions);
 
     const layout = document.createElement("div");
@@ -465,6 +473,9 @@ window.__harbingerRegisterItemView(
       } else if (key === "escape" && photoInfoOpen) {
         event.preventDefault();
         toggleInfo();
+      } else if (key === "escape") {
+        event.preventDefault();
+        backLink.click();
       }
     };
     document.addEventListener("keydown", onKey);

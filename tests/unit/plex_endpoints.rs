@@ -19781,6 +19781,37 @@ async fn image_library_video_shares_photo_browse_navigation() {
     assert!(watch_js.contains("window.__mplexNavigate(href)"));
 }
 
+#[test]
+fn image_library_video_view_uses_photo_shell_and_play_overlay() {
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    // Image-library videos use the full-screen photo shell, not the movie
+    // watch grid's secondary rail. Ordinary watch pages keep that rail.
+    assert!(watch_js.contains("function renderImageLibraryVideo"));
+    assert!(watch_js.contains("json.library?.kind === \"images\""));
+    assert!(watch_js.contains("photo-view controls-hidden image-library-video-view"));
+    assert!(watch_js.contains("renderImageLibraryVideo(json, root, navigation, mid, markersJson);"));
+    assert!(watch_js.contains("image-library-video-play"));
+    assert!(watch_js.contains("centralPlayButton?.addEventListener"));
+    assert!(watch_js.contains("IMAGE_LIBRARY_PLAY_SVG"));
+    assert!(watch_js.contains("M6 4v16l18-8z"));
+    assert!(photo_js.contains("export function photoNavArrow"));
+    assert!(photo_js.contains("export function photoBackLink"));
+    assert!(styles.contains("body.photo-mode .photo-view-player-card"));
+    assert!(styles.contains("rgba(255, 255, 255, .8)"));
+}
+
+#[test]
+fn fullscreen_viewers_escape_returns_to_library() {
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+
+    assert!(watch_js.contains("root.querySelector(\"#photo-view-back\")?.click()"));
+    assert!(photo_js.contains("backLink.click()"));
+}
+
 #[tokio::test]
 async fn image_grid_sort_options_have_no_read_unread_status() {
     let (fixture, _media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);

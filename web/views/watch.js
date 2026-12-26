@@ -10,11 +10,16 @@
 // navigation and omit the movie info strip. Everything the view binds is released through
 // window.__harbingerViewCleanup on the next navigation (@rules.harbinger.spa).
 import { bindCardActions, esc, infoIconSvg } from "./cards.js";
+import { photoBackLink, photoNavArrow } from "./photo.js";
 
 const THEATER_SVG =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/></svg>';
 const PLAY_SVG =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z"/></svg>';
+// Centered by its vertices at (6,4), (6,20), and (24,12), so the triangle
+// has no circle or offset margin around it in the full-screen viewer.
+const IMAGE_LIBRARY_PLAY_SVG =
+  '<svg viewBox="0 0 24 24" width="40" height="40" fill="currentColor" aria-hidden="true"><path d="M6 4v16l18-8z"/></svg>';
 const PAUSE_SVG =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
 const SETTINGS_SVG =
@@ -240,6 +245,63 @@ function renderRelated(related) {
   return `<section class="related-section" id="watch-related-section"><h2 id="watch-related-heading">Also available as</h2><div class="related-links" id="watch-related-links">${links}</div></section>`;
 }
 
+// Videos inside an images library use the photo viewer's full-screen shell,
+// but keep the real player and its playback controls. The ordinary watch
+// layout (including its secondary rail) is only for non-image libraries.
+function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
+  const view = el("section", "photo-view controls-hidden image-library-video-view", "photo-view");
+  view.dataset.mediaId = mid;
+  view.setAttribute("aria-label", "Video viewer");
+  const layout = el("div", "photo-view-layout", "photo-view-layout");
+  const primary = el("div", "photo-view-primary", "photo-view-primary");
+  const stageRow = el("div", "photo-view-stage-row", "photo-view-stage-row");
+  const playerHost = el("div", "watch-player", "watch-player");
+  playerHost.innerHTML = renderPlayer(json.player || {}, markersJson, mid);
+
+  const playerCard = playerHost.querySelector("#player-card");
+  playerCard?.classList.add("photo-view-player-card");
+  const playerArticle = playerHost.querySelector("article.theatre-card");
+  playerArticle?.classList.add("photo-view-player-article");
+  const stage = playerHost.querySelector("#player-stage");
+  stage?.classList.add("photo-view-stage");
+
+  const header = el("header", "photo-view-header", "photo-view-header");
+  const actions = el("div", "photo-view-actions", "photo-view-actions");
+  const searchButton = el("button", "icon-btn", "photo-view-search");
+  searchButton.type = "button";
+  searchButton.setAttribute("aria-label", "Search all media");
+  searchButton.title = "Search all media";
+  searchButton.innerHTML =
+    '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
+  searchButton.addEventListener("click", () => {
+    document.body.classList.add("photo-search-open");
+    document.getElementById("global-media-search")?.focus();
+  });
+  actions.append(searchButton);
+  header.append(photoBackLink(json.library?.id), actions);
+  stage?.append(header);
+
+  // A visible play affordance distinguishes a video from a still photo. The
+  // existing player controls remain available on hover; this button simply
+  // invokes the same play/pause path as the bottom control.
+  const playButton = el("button", "image-library-video-play", "image-library-video-play");
+  playButton.type = "button";
+  playButton.setAttribute("aria-label", "Play video");
+  playButton.title = "Play video";
+  playButton.innerHTML = IMAGE_LIBRARY_PLAY_SVG;
+  stage?.append(playButton);
+
+  const prevLink = photoNavArrow("prev", navigation.prev);
+  const nextLink = photoNavArrow("next", navigation.next);
+  if (prevLink) stageRow.append(prevLink);
+  stageRow.append(playerHost);
+  if (nextLink) stageRow.append(nextLink);
+  primary.append(stageRow);
+  layout.append(primary);
+  view.append(layout);
+  root.append(view);
+}
+
 function renderWatch(json, url, root) {
   root.replaceChildren();
   // Dialogs and card actions are shared across every surface (@rules.dry).
@@ -254,6 +316,16 @@ function renderWatch(json, url, root) {
     json.navigation && typeof json.navigation === "object" ? json.navigation : null;
   const mid = watch.mediaId || (json.item && json.item.mediaId) || "";
   const markersJson = JSON.stringify(Array.isArray(player.markers) ? player.markers : []);
+
+  const imageLibraryVideo =
+    Boolean(navigation) &&
+    (json.library?.kind === "images" || json.watch?.kind === "images");
+  if (imageLibraryVideo) {
+    renderImageLibraryVideo(json, root, navigation, mid, markersJson);
+    document.title = `${watch.title || "Watch"} · harbinger`;
+    wireWatchPlayer(json, root);
+    return;
+  }
 
   const layout = el("div", "watch-grid", "watch-grid");
   const primary = el("div", "primary-column", "watch-primary-column");
@@ -466,25 +538,31 @@ function wireWatchPlayer(json, root) {
     // stage; hovering (or focusing the controls / tapping on touch) brings
     // them back. No idle timer.
     const playerStage = articleHost?.querySelector("#player-stage");
+    const imageVideoView = playerStage?.closest(".image-library-video-view");
+    // Image-library videos share the photo viewer's primary surface so the
+    // sibling navigation arrows cannot cause a pointerleave flicker.
+    const playerControlsSurface =
+      imageVideoView?.querySelector(".photo-view-primary") || playerStage;
     const setPlayerControlsHidden = (hidden) => {
       if (!playerStage) return;
       playerStage.classList.toggle("controls-hidden", hidden);
+      imageVideoView?.classList.toggle("controls-hidden", hidden);
     };
     const showPlayerControls = () => setPlayerControlsHidden(false);
     const hidePlayerControls = () => setPlayerControlsHidden(true);
-    playerStage?.addEventListener("pointerenter", showPlayerControls);
-    playerStage?.addEventListener("pointermove", showPlayerControls);
-    playerStage?.addEventListener("pointerdown", showPlayerControls);
-    playerStage?.addEventListener("pointerleave", (event) => {
+    playerControlsSurface?.addEventListener("pointerenter", showPlayerControls);
+    playerControlsSurface?.addEventListener("pointermove", showPlayerControls);
+    playerControlsSurface?.addEventListener("pointerdown", showPlayerControls);
+    playerControlsSurface?.addEventListener("pointerleave", (event) => {
       if (event.pointerType === "touch") return;
       // Hide as soon as the pointer leaves, even if a clicked control kept
       // focus — otherwise toggling theater mode leaves the bar stuck open.
       hidePlayerControls();
     });
-    playerStage?.addEventListener("touchstart", showPlayerControls, { passive: true });
-    playerStage?.addEventListener("focusin", showPlayerControls);
-    playerStage?.addEventListener("focusout", () => {
-      if (playerStage?.contains(document.activeElement)) return;
+    playerControlsSurface?.addEventListener("touchstart", showPlayerControls, { passive: true });
+    playerControlsSurface?.addEventListener("focusin", showPlayerControls);
+    playerControlsSurface?.addEventListener("focusout", () => {
+      if (playerControlsSurface?.contains(document.activeElement)) return;
       hidePlayerControls();
     });
     setPlayerControlsHidden(true);
@@ -1422,6 +1500,7 @@ function wireWatchPlayer(json, root) {
       const seekBar = article?.querySelector("#seek-bar");
       const playPauseButton = article?.querySelector("[data-player-control='play-pause']");
       const playButtonIcon = article?.querySelector("#play-btn-icon");
+      const centralPlayButton = article?.querySelector("#image-library-video-play");
       const muteButton = article?.querySelector("[data-player-control='mute']");
       const volumeSlider = article?.querySelector("#volume-slider");
       const timeReadout = article?.querySelector("#time-readout");
@@ -1451,6 +1530,7 @@ function wireWatchPlayer(json, root) {
         playPauseButton?.setAttribute("aria-label", playing ? "Pause" : "Play");
         playPauseButton?.setAttribute("title", playing ? "Pause" : "Play");
         if (playButtonIcon) playButtonIcon.innerHTML = playing ? PAUSE_SVG : PLAY_SVG;
+        if (centralPlayButton) centralPlayButton.hidden = playing;
         if (muteButton) {
           muteButton.setAttribute("aria-pressed", String(video.muted));
           muteButton.textContent = video.muted ? "🔇" : "🔊";
@@ -1474,6 +1554,7 @@ function wireWatchPlayer(json, root) {
         if (video.paused || video.ended) video.play().catch(() => {});
         else video.pause();
       });
+      centralPlayButton?.addEventListener("click", () => playPauseButton?.click());
       article
         ?.querySelector("[data-player-control='back-10']")
         ?.addEventListener("click", () => {
@@ -1608,6 +1689,22 @@ function wireWatchPlayer(json, root) {
     if (event.key === "Escape" && window.document.fullscreenElement) {
       event.preventDefault();
       window.document.exitFullscreen().catch(() => {});
+      return;
+    }
+    if (event.key === "Escape" && root.querySelector(".image-library-video-view")) {
+      event.preventDefault();
+      if (document.body.classList.contains("photo-search-open")) {
+        document.body.classList.remove("photo-search-open");
+        root.querySelector("#photo-view-search")?.focus();
+        return;
+      }
+      if (
+        event.target instanceof Element &&
+        event.target.closest("input, textarea, select, [contenteditable='true']")
+      ) {
+        return;
+      }
+      root.querySelector("#photo-view-back")?.click();
       return;
     }
     if (
