@@ -19289,6 +19289,15 @@ fn photo_viewer_overlays_controls_and_remembers_filmstrip() {
     assert!(view.contains("stage.append(header)"));
     assert!(view.contains("photo-view-search"));
     assert!(view.contains("photo-view-back"));
+    assert!(view.contains("ESC"));
+    assert!(view.contains("photo-view-back-esc"));
+    assert!(styles.contains("body.photo-mode .photo-view-back .kbd-hint { text-decoration: none; }"));
+    assert!(styles.contains("body.photo-mode .global-topbar-form { display: block;"));
+    assert!(styles.contains("opacity: 0; pointer-events: auto;"));
+    assert!(styles.contains("body.photo-mode.photo-controls-visible .global-topbar-form"));
+    assert!(styles.contains("body.photo-mode .global-topbar-form:hover"));
+    assert!(styles.contains("body.photo-mode .global-topbar-form:focus-within"));
+    assert!(styles.contains("body.photo-mode .global-topbar-form #global-media-search { background: transparent;"));
     assert!(view.contains("fullscreenButton.addEventListener(\"click\", toggleFullscreen)"));
     assert!(view.contains("PHOTO_FILMSTRIP_STORAGE_KEY"));
     assert!(view.contains("setPhotoFilmstripVisible(stripVisible)"));
@@ -19307,12 +19316,12 @@ fn photo_viewer_overlays_controls_and_remembers_filmstrip() {
     assert!(styles.contains("body.photo-mode .photo-view-actions .icon-btn"));
     assert!(styles.contains("background: transparent;"));
     assert!(view.contains("controls-hidden"));
-    assert!(view.contains("primary.addEventListener(\"pointerenter\", showPhotoControls)"));
-    assert!(view.contains("primary.addEventListener(\"pointermove\", showPhotoControls)"));
-    assert!(view.contains("primary.addEventListener(\"pointerleave\", onPhotoPointerLeave)"));
-    assert!(view.contains("primary.addEventListener(\"touchstart\", showPhotoControls"));
-    assert!(view.contains("primary.addEventListener(\"focusin\", showPhotoControls)"));
-    assert!(view.contains("primary.addEventListener(\"focusout\", onPhotoFocusOut)"));
+    assert!(view.contains("export function setPhotoControlsVisible"));
+    assert!(view.contains("bindPhotoControlEvents("));
+    assert!(!view.contains("primary.addEventListener(\"pointerenter\", showPhotoControls)"));
+    assert!(view.contains("cleanupPhotoControls()"));
+    assert!(view.contains("export function bindPhotoControlEvents"));
+    assert!(view.contains("window.addEventListener(\"scroll\", onScroll"));
     assert!(styles.contains(".photo-view.controls-hidden .photo-view-actions"));
     assert!(!styles.contains(".photo-view.controls-hidden .photo-view-filmstrip"));
     assert!(styles.contains(".photo-view-details > * { flex-shrink: 0; }"));
@@ -19812,11 +19821,14 @@ fn image_library_video_view_uses_photo_shell_and_play_overlay() {
     assert!(styles.contains("body.photo-mode .photo-view-player-card"));
     assert!(styles.contains("rgba(255, 255, 255, .8)"));
     assert!(styles.contains(".image-library-video-view.controls-hidden .photo-view-arrow"));
-    assert!(styles.contains(".image-library-video-view .photo-view-arrow { bottom: 5vh; }"));
+    assert!(!styles.contains(".image-library-video-view .photo-view-arrow { bottom: 5vh; }"));
+    assert!(styles.contains("body.photo-mode .photo-view.is-filmstrip-visible .photo-view-stage:not(:fullscreen) { height: 95vh; }"));
+    assert!(styles.contains("view-transition-name: photo-media"));
     assert!(watch_js.contains("btn-player-theater"));
     assert!(watch_js.contains("#btn-player-theater\")?.remove()"));
     assert!(watch_js.contains("requestFullscreen"));
     assert!(watch_js.contains("photo-view-fullscreen"));
+    assert!(watch_js.contains("setPhotoControlsVisible(imageVideoView, !hidden)"));
     assert!(watch_js.contains("fullscreenButton.addEventListener(\"click\""));
     assert!(watch_js.contains("#btn-fullscreen\")?.remove()"));
 }
@@ -19865,6 +19877,56 @@ fn photo_viewer_shortcuts_use_question_mark_dialog() {
     assert!(watch_js.contains("event.key === \"?\""));
     assert!(photo_js.contains("document.querySelector(\"dialog[open]\")"));
     assert!(watch_js.contains("document.querySelector(\"dialog[open]\")"));
+}
+
+#[test]
+fn photo_viewer_preloads_and_transitions_adjacent_media() {
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(photo_js.contains("preloadAdjacentPhotos"));
+    assert!(photo_js.contains("previousItem"));
+    assert!(photo_js.contains("nextItem"));
+    assert!(photo_js.contains("bindPhotoViewTransitions"));
+    assert!(watch_js.contains("preloadAdjacentPhotos"));
+    assert!(watch_js.contains("bindPhotoViewTransitions"));
+    assert!(photo_js.contains("startViewTransition"));
+    assert!(styles.contains("view-transition-name: photo-media"));
+    assert!(styles.contains("is-filmstrip-visible"));
+    assert!(styles.contains("height: 95vh"));
+}
+
+#[test]
+fn photo_viewer_controls_hide_on_scroll_and_ignore_stationary_pointer() {
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+
+    assert!(photo_js.contains("export function bindPhotoControlEvents"));
+    assert!(photo_js.contains("lastPointer.x === x && lastPointer.y === y"));
+    assert!(photo_js.contains("window.addEventListener(\"scroll\", onScroll"));
+    assert!(photo_js.contains("window.removeEventListener(\"scroll\", onScroll"));
+    assert!(photo_js.contains("surface.addEventListener(\"pointerenter\", onPointerEnter)"));
+    assert!(!photo_js.contains("surface.addEventListener(\"pointerenter\", show"));
+    assert!(watch_js.contains("bindPhotoControlEvents("));
+    assert!(watch_js.contains("if (imageVideoView) {"));
+}
+
+#[test]
+fn photo_viewer_info_button_is_left_and_click_is_not_navigation() {
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let app_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(photo_js.contains("header.append(backLink, infoButton, heading, actions)"));
+    assert!(watch_js.contains("header.append(photoBackLink(json.library?.id, mid), infoButton, actions)"));
+    assert!(photo_js.contains("if (event.target.closest(\"button\")) return;"));
+    assert!(app_js.contains("event.target.closest(\"#photo-view button\")"));
+    assert!(styles.contains("body.photo-mode .photo-view-header { position: fixed;"));
+    assert!(styles.contains("justify-content: flex-start;"));
+    assert!(styles.contains("body.photo-mode .photo-view-info-button"));
+    assert!(styles.contains(".photo-view.controls-hidden .photo-view-info-button"));
 }
 
 #[tokio::test]

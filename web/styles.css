@@ -125,11 +125,18 @@ body { margin: 0; min-height: 100vh; background: var(--hb-bg-canvas); color: var
 .sidebar-collapsed #sidebar-collapse-desktop .collapse-icon { transform: rotate(0deg); }
 
 .global-topbar-form { position: relative; flex: 1 1 auto; width: 100%; max-width: 520px; }
-/* The photo viewer keeps the required global search control as an icon. The
-   input is hidden until that icon opens it, leaving the viewer chrome quiet. */
-body.photo-mode .global-topbar-form { display: none; }
-body.photo-mode.photo-search-open .global-topbar-form { display: block; }
-body.photo-search-open #photo-view-search { display: none; }
+/* Photo mode uses the same hover-controlled chrome as the viewer icons. The
+   form stays available to keyboard focus and search results, but is invisible
+   until the pointer or keyboard reaches it. */
+body.photo-mode .global-topbar-form { display: block; max-width: min(520px, 40vw); margin: 0 auto; opacity: 0; pointer-events: auto; transition: opacity .25s ease; }
+body.photo-mode.photo-controls-visible .global-topbar-form,
+body.photo-mode.photo-search-open .global-topbar-form,
+body.photo-mode .global-topbar-form:hover,
+body.photo-mode .global-topbar-form:focus-within { opacity: 1; }
+body.photo-mode #photo-view-search { display: none; }
+body.photo-mode .global-topbar-form #global-media-search { background: transparent; border-color: transparent; box-shadow: none; backdrop-filter: none; }
+body.photo-mode .global-topbar-form #global-media-search:hover,
+body.photo-mode .global-topbar-form #global-media-search:focus { background: rgba(255, 255, 255, .14); border-color: rgba(255, 255, 255, .25); box-shadow: none; }
 .topbar-work { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 5px 11px; border: 1px solid var(--hb-border); border-radius: 999px; color: var(--hb-text-secondary); background: var(--hb-bg-elevated); font-size: 12px; font-weight: 500; text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .topbar-work:hover { color: var(--hb-text); background: var(--hb-bg-hover); }
 .topbar-work[hidden] { display: none; }
@@ -1057,15 +1064,14 @@ a { color: #93c5fd; }
 body.photo-mode .app-shell { grid-template-columns: 0 minmax(0, 1fr); padding-top: 0; }
 body.photo-mode .app-shell > main { grid-column: 1 / -1; padding: 0; }
 body.photo-mode .sidebar { transform: translateX(-100%); visibility: hidden; pointer-events: none; }
-body.photo-mode .global-topbar { background: transparent; border-bottom-color: transparent; backdrop-filter: none; pointer-events: none; }
+body.photo-mode .global-topbar { justify-content: center; background: transparent; border-bottom-color: transparent; backdrop-filter: none; pointer-events: none; }
 body.photo-mode .global-topbar > :not(.global-topbar-form) { display: none; }
-body.photo-mode .global-topbar-form { pointer-events: auto; }
-body.photo-mode.photo-search-open .global-topbar > .global-topbar-form { display: block; }
 body.photo-mode.photo-search-open .photo-view-header { display: none; }
-body.photo-mode .photo-view-header { position: fixed; top: 0; left: 14px; right: 14px; z-index: 61; align-items: center; }
+body.photo-mode .photo-view-header { position: fixed; top: 0; left: 14px; right: 14px; z-index: 61; align-items: center; justify-content: flex-start; }
 body.photo-mode .photo-view-details { margin-top: calc(var(--hb-topbar-height) + 14px); }
 body.photo-mode .photo-view-primary { position: relative; height: 100vh; }
 body.photo-mode .photo-view-stage { height: 100vh; min-height: 0; aspect-ratio: auto; padding: 0; border: 0; border-radius: 0; }
+body.photo-mode .photo-view.is-filmstrip-visible .photo-view-stage:not(:fullscreen) { height: 95vh; }
 body.photo-mode .photo-view-player-card,
 body.photo-mode .photo-view-player-article { border: 0; border-radius: 0; background: #000; box-shadow: none; }
 body.photo-mode .photo-view-stage video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
@@ -1078,23 +1084,33 @@ body.photo-mode .photo-view-thumb { width: calc(5vh - 8px); height: calc(5vh - 8
 .image-library-video-play[hidden] { display: none; }
 .image-library-video-play svg { display: block; width: 2.5rem; height: 2.5rem; margin: 0; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .55)); }
 .image-library-video-play:hover { transform: translate(-50%, -50%) scale(1.08); }
-body.photo-mode .photo-view-actions { border: 0; background: transparent; backdrop-filter: none; }
+body.photo-mode .photo-view-actions { margin-left: auto; border: 0; background: transparent; backdrop-filter: none; }
+body.photo-mode .photo-view-back { width: auto; min-width: 34px; gap: 4px; padding: 0 6px; text-decoration: none; }
+body.photo-mode .photo-view-back .kbd-hint { text-decoration: none; }
 body.photo-mode .photo-view-back,
+body.photo-mode .photo-view-info-button,
 body.photo-mode .photo-view-actions .icon-btn,
 body.photo-mode .photo-view-actions .btn-pill { border-color: transparent; color: rgba(249, 250, 251, .72); background: transparent; }
 body.photo-mode .photo-view-back:hover,
+body.photo-mode .photo-view-info-button:hover,
 body.photo-mode .photo-view-actions .icon-btn:hover,
 body.photo-mode .photo-view-actions .btn-pill:hover { border-color: rgba(255, 255, 255, .25); color: #fff; background: rgba(255, 255, 255, .14); }
-body.photo-mode .photo-view-actions .photo-view-info-button[aria-pressed="true"],
+body.photo-mode .photo-view-info-button[aria-pressed="true"],
 body.photo-mode .photo-view-actions .btn-pill[aria-pressed="true"] { border-color: rgba(147, 197, 253, .55); color: #fff; background: rgba(59, 130, 246, .28); }
 .photo-view .photo-view-actions,
+.photo-view .photo-view-info-button,
 .photo-view .photo-view-arrow,
 .photo-view .photo-view-filmstrip { transition: opacity .25s ease; }
 .photo-view:not(.controls-hidden) .photo-view-arrow { opacity: 1; }
 .photo-view.controls-hidden .photo-view-actions,
+.photo-view.controls-hidden .photo-view-info-button,
 .photo-view.controls-hidden .photo-view-arrow { opacity: 0; pointer-events: none; }
-.image-library-video-view .photo-view-arrow { bottom: 5vh; }
 .image-library-video-view.controls-hidden .photo-view-arrow { opacity: 1; pointer-events: auto; }
+
+.photo-view-stage { view-transition-name: photo-media; }
+::view-transition-group(photo-media),
+::view-transition-old(photo-media),
+::view-transition-new(photo-media) { animation-duration: .25s ease; }
 
 /* Photo viewer: a quiet toolbar, a large media stage, an optional filmstrip,
    and a sticky information rail. The rail is hidden until the standard info

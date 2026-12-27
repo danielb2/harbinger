@@ -82,7 +82,7 @@ export function photoBackLink(libraryId, mediaId) {
   backLink.setAttribute("data-spa-link", "");
   backLink.setAttribute("aria-label", "Back to library");
   backLink.title = "Back to library";
-  backLink.textContent = "←";
+  backLink.innerHTML = '←<span class="kbd-hint" id="photo-view-back-esc" aria-hidden="true">ESC</span>';
   return backLink;
 }
 
@@ -157,6 +157,110 @@ export function renderPhotoFilmstrip(filmstripItems) {
   return filmstrip;
 }
 
+let adjacentPhotoPreloads = [];
+
+export function preloadAdjacentPhotos(filmstripItems, currentId, nextHref, prevHref) {
+  adjacentPhotoPreloads = [];
+  const currentIndex = filmstripItems.findIndex(
+    (item) => (item.id || item.mediaId) === currentId || item.active,
+  );
+  const previousItem = currentIndex > 0
+    ? filmstripItems[currentIndex - 1]
+    : filmstripItems.find((item) => item.href === prevHref);
+  const nextItem = currentIndex >= 0
+    ? filmstripItems[currentIndex + 1]
+    : filmstripItems.find((item) => item.href === nextHref);
+  const seen = new Set();
+  for (const item of [previousItem, nextItem]) {
+    const id = item?.id || item?.mediaId;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const preload = new Image();
+    preload.decoding = "async";
+    preload.src = item.video
+      ? `/api/artwork/media/${encodeURIComponent(id)}/cover?full=1`
+      : `/api/artwork/media/${encodeURIComponent(id)}/photo`;
+    adjacentPhotoPreloads.push(preload);
+  }
+  return adjacentPhotoPreloads;
+}
+
+export function setPhotoControlsVisible(view, visible) {
+  view.classList.toggle("controls-hidden", !visible);
+  document.body.classList.toggle("photo-controls-visible", visible);
+}
+
+// Pointerenter can be synthesized when scrolling moves content beneath a
+// stationary cursor. Track actual coordinates instead, and hide on scroll so
+// the viewer chrome only appears for deliberate mouse movement.
+export function bindPhotoControlEvents(surface, show, hide) {
+  if (!surface) return () => {};
+  let lastPointer = null;
+  const onPointerEnter = (event) => {
+    // Record the position without revealing the controls; scrolling can fire
+    // this event even when the physical pointer has not moved.
+    lastPointer = { x: event.clientX, y: event.clientY };
+  };
+  const onPointerMove = (event) => {
+    if (event.pointerType === "touch") return;
+    const x = event.clientX;
+    const y = event.clientY;
+    if (lastPointer && lastPointer.x === x && lastPointer.y === y) return;
+    lastPointer = { x, y };
+    show();
+  };
+  const onPointerLeave = (event) => {
+    if (event.pointerType !== "touch") hide();
+  };
+  const onFocusOut = () => {
+    if (surface.contains(document.activeElement)) return;
+    hide();
+  };
+  const onScroll = () => hide();
+  surface.addEventListener("pointerenter", onPointerEnter);
+  surface.addEventListener("pointermove", onPointerMove);
+  surface.addEventListener("pointerdown", show);
+  surface.addEventListener("pointerleave", onPointerLeave);
+  surface.addEventListener("touchstart", show, { passive: true });
+  surface.addEventListener("focusin", show);
+  surface.addEventListener("focusout", onFocusOut);
+  window.addEventListener("scroll", onScroll, { passive: true });
+  return () => {
+    surface.removeEventListener("pointerenter", onPointerEnter);
+    surface.removeEventListener("pointermove", onPointerMove);
+    surface.removeEventListener("pointerdown", show);
+    surface.removeEventListener("pointerleave", onPointerLeave);
+    surface.removeEventListener("touchstart", show);
+    surface.removeEventListener("focusin", show);
+    surface.removeEventListener("focusout", onFocusOut);
+    window.removeEventListener("scroll", onScroll);
+  };
+}
+
+export function bindPhotoViewTransitions(view) {
+  const onClick = (event) => {
+    if (!(event.target instanceof Element)) return;
+    if (event.target.closest("button")) return;
+    const link = event.target.closest("a[data-spa-link]");
+    if (
+      !link ||
+      link.id === "photo-view-back" ||
+      !document.startViewTransition ||
+      !window.__mplexNavigate
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    document.startViewTransition(() => window.__mplexNavigate(link.href));
+  };
+  view.addEventListener("click", onClick);
+  return () => {
+    view.removeEventListener("click", onClick);
+    adjacentPhotoPreloads = null;
+  };
+}
+
 // Item view: the router resolves a bare `/?id=` URL through /api/web/item,
 // which redirects here for image items; the redirect target picks this
 // renderer. No probe, and no 404 when the item is another kind.
@@ -194,9 +298,9 @@ window.__harbingerRegisterItemView(
       "S",
       true,
     );
-    // The global navbar search remains available as an icon on this view. The
-    // input itself is hidden unless the user opens it, preserving the omnipresent
-    // search control without taking space from the image (@rules.harbinger.search_media).
+    // The global navbar remains the single search surface. Photo mode fades it
+    // in with the other hover controls without taking space from the image
+    // (@rules.harbinger.search_media).
     const searchButton = document.createElement("button");
     searchButton.type = "button";
     searchButton.id = "photo-view-search";
@@ -233,10 +337,10 @@ window.__harbingerRegisterItemView(
     infoButton.setAttribute("aria-pressed", "false");
     infoButton.title = "Photo information (I)";
     infoButton.innerHTML = infoIconSvg(17);
-    actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton);
+    actions.append(searchButton, stripButton, fullscreenButton, downloadLink);
     const libraryId = json.library?.id ?? url.searchParams.get("library");
     const backLink = photoBackLink(libraryId, json.item?.mediaId);
-    header.append(backLink, heading, actions);
+    header.append(backLink, infoButton, heading, actions);
 
     const layout = document.createElement("div");
     layout.className = "photo-view-layout";
@@ -281,6 +385,7 @@ window.__harbingerRegisterItemView(
     primary.append(stageRow);
 
     const filmstrip = renderPhotoFilmstrip(filmstripItems);
+    preloadAdjacentPhotos(filmstripItems, json.item?.mediaId, navigation.next, navigation.prev);
     stripButton.hidden = filmstripItems.length === 0;
     primary.append(filmstrip);
     layout.append(primary);
@@ -374,29 +479,19 @@ window.__harbingerRegisterItemView(
     layout.append(details);
     view.append(layout);
     root.append(view);
+    const cleanupTransitions = bindPhotoViewTransitions(view);
 
-    // Match the movie/TV player: overlays start hidden, appear on pointer
-    // enter/move/down or focus, and disappear immediately on pointer leave.
-    // Touch input keeps them visible after the initial tap.
-    // Listen on the shared primary surface, not just the stage. The arrows
-    // and filmstrip are siblings of the stage; without this, moving onto one
-    // fires pointerleave, hides it, and makes the controls flicker.
-    const showPhotoControls = () => view.classList.remove("controls-hidden");
-    const hidePhotoControls = () => view.classList.add("controls-hidden");
-    const onPhotoPointerLeave = (event) => {
-      if (event.pointerType !== "touch") hidePhotoControls();
-    };
-    const onPhotoFocusOut = () => {
-      if (primary.contains(document.activeElement)) return;
-      hidePhotoControls();
-    };
-    primary.addEventListener("pointerenter", showPhotoControls);
-    primary.addEventListener("pointermove", showPhotoControls);
-    primary.addEventListener("pointerdown", showPhotoControls);
-    primary.addEventListener("pointerleave", onPhotoPointerLeave);
-    primary.addEventListener("touchstart", showPhotoControls, { passive: true });
-    primary.addEventListener("focusin", showPhotoControls);
-    primary.addEventListener("focusout", onPhotoFocusOut);
+    // Match the movie/TV player: overlays start hidden, appear on actual
+    // pointer movement, pointer down, touch, or focus, and disappear on pointer
+    // leave or scroll. Listen on the shared primary surface so the arrows and
+    // filmstrip do not cause hover flicker.
+    const showPhotoControls = () => setPhotoControlsVisible(view, true);
+    const hidePhotoControls = () => setPhotoControlsVisible(view, false);
+    const cleanupPhotoControls = bindPhotoControlEvents(
+      primary,
+      showPhotoControls,
+      hidePhotoControls,
+    );
 
     const syncInfo = () => {
       view.classList.toggle("is-info-open", photoInfoOpen);
@@ -422,6 +517,7 @@ window.__harbingerRegisterItemView(
     const syncStrip = () => {
       const visible = stripVisible && filmstripItems.length > 0;
       filmstrip.hidden = !visible;
+      view.classList.toggle("is-filmstrip-visible", visible);
       stripButton.setAttribute("aria-pressed", String(visible));
     };
     const toggleStrip = () => {
@@ -485,14 +581,9 @@ window.__harbingerRegisterItemView(
     };
     document.addEventListener("keydown", onKey);
     window.__harbingerViewCleanup = () => {
+      cleanupTransitions();
       document.removeEventListener("keydown", onKey);
-      primary.removeEventListener("pointerenter", showPhotoControls);
-      primary.removeEventListener("pointermove", showPhotoControls);
-      primary.removeEventListener("pointerdown", showPhotoControls);
-      primary.removeEventListener("pointerleave", onPhotoPointerLeave);
-      primary.removeEventListener("touchstart", showPhotoControls);
-      primary.removeEventListener("focusin", showPhotoControls);
-      primary.removeEventListener("focusout", onPhotoFocusOut);
+      cleanupPhotoControls();
     };
   },
 );

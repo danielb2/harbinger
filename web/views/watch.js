@@ -12,11 +12,15 @@
 import { bindCardActions, esc, infoIconSvg, showShortcutsDialog } from "./cards.js";
 import {
   getPhotoFilmstripVisible,
+  bindPhotoControlEvents,
+  bindPhotoViewTransitions,
   photoBackLink,
   photoDownloadLink,
   photoNavArrow,
   photoToolbarButton,
+  preloadAdjacentPhotos,
   renderPhotoFilmstrip,
+  setPhotoControlsVisible,
   setPhotoFilmstripVisible,
 } from "./photo.js";
 
@@ -327,8 +331,8 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   infoButton.setAttribute("aria-controls", "media-info-dialog");
   infoButton.title = "Video information (I)";
   infoButton.innerHTML = infoIconSvg(17);
-  actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton);
-  header.append(photoBackLink(json.library?.id, mid), actions);
+  actions.append(searchButton, stripButton, fullscreenButton, downloadLink);
+  header.append(photoBackLink(json.library?.id, mid), infoButton, actions);
   stage?.append(header);
 
   // A visible play affordance distinguishes a video from a still photo. The
@@ -355,6 +359,7 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   const syncStrip = () => {
     const visible = stripVisible && filmstripItems.length > 0;
     filmstrip.hidden = !visible;
+    view.classList.toggle("is-filmstrip-visible", visible);
     stripButton.setAttribute("aria-pressed", String(visible));
   };
   const toggleStrip = () => {
@@ -365,9 +370,11 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   };
   stripButton.addEventListener("click", toggleStrip);
   syncStrip();
+  preloadAdjacentPhotos(filmstripItems, mid, navigation.next, navigation.prev);
   layout.append(primary);
   view.append(layout);
   root.append(view);
+  return bindPhotoViewTransitions(view);
 }
 
 function renderWatch(json, url, root) {
@@ -389,9 +396,9 @@ function renderWatch(json, url, root) {
     Boolean(navigation) &&
     (json.library?.kind === "images" || json.watch?.kind === "images");
   if (imageLibraryVideo) {
-    renderImageLibraryVideo(json, root, navigation, mid, markersJson);
+    const cleanupView = renderImageLibraryVideo(json, root, navigation, mid, markersJson);
     document.title = `${watch.title || "Watch"} · harbinger`;
-    wireWatchPlayer(json, root);
+    wireWatchPlayer(json, root, cleanupView);
     return;
   }
 
@@ -485,12 +492,12 @@ function renderWatch(json, url, root) {
   wireWatchPlayer(json, root);
 }
 
-function wireWatchPlayer(json, root) {
+function wireWatchPlayer(json, root, cleanupView = null) {
   const player = json.player || {};
   const itemId = (json.watch && json.watch.mediaId) || "";
   const navigation =
     json.navigation && typeof json.navigation === "object" ? json.navigation : null;
-  const cleanupTasks = [];
+  const cleanupTasks = cleanupView ? [cleanupView] : [];
   let tearingDown = false;
 
   // Player overlays: the control bar sits on the video; detailed audio,
@@ -614,25 +621,36 @@ function wireWatchPlayer(json, root) {
     const setPlayerControlsHidden = (hidden) => {
       if (!playerStage) return;
       playerStage.classList.toggle("controls-hidden", hidden);
-      imageVideoView?.classList.toggle("controls-hidden", hidden);
+      if (imageVideoView) setPhotoControlsVisible(imageVideoView, !hidden);
     };
     const showPlayerControls = () => setPlayerControlsHidden(false);
     const hidePlayerControls = () => setPlayerControlsHidden(true);
-    playerControlsSurface?.addEventListener("pointerenter", showPlayerControls);
-    playerControlsSurface?.addEventListener("pointermove", showPlayerControls);
-    playerControlsSurface?.addEventListener("pointerdown", showPlayerControls);
-    playerControlsSurface?.addEventListener("pointerleave", (event) => {
-      if (event.pointerType === "touch") return;
-      // Hide as soon as the pointer leaves, even if a clicked control kept
-      // focus — otherwise toggling theater mode leaves the bar stuck open.
-      hidePlayerControls();
-    });
-    playerControlsSurface?.addEventListener("touchstart", showPlayerControls, { passive: true });
-    playerControlsSurface?.addEventListener("focusin", showPlayerControls);
-    playerControlsSurface?.addEventListener("focusout", () => {
-      if (playerControlsSurface?.contains(document.activeElement)) return;
-      hidePlayerControls();
-    });
+    if (imageVideoView) {
+      cleanupTasks.push(
+        bindPhotoControlEvents(
+          playerControlsSurface,
+          showPlayerControls,
+          hidePlayerControls,
+        ),
+      );
+    } else {
+      // Ordinary movie/TV playback keeps its existing player hover contract.
+      playerControlsSurface?.addEventListener("pointerenter", showPlayerControls);
+      playerControlsSurface?.addEventListener("pointermove", showPlayerControls);
+      playerControlsSurface?.addEventListener("pointerdown", showPlayerControls);
+      playerControlsSurface?.addEventListener("pointerleave", (event) => {
+        if (event.pointerType === "touch") return;
+        // Hide as soon as the pointer leaves, even if a clicked control kept
+        // focus — otherwise toggling theater mode leaves the bar stuck open.
+        hidePlayerControls();
+      });
+      playerControlsSurface?.addEventListener("touchstart", showPlayerControls, { passive: true });
+      playerControlsSurface?.addEventListener("focusin", showPlayerControls);
+      playerControlsSurface?.addEventListener("focusout", () => {
+        if (playerControlsSurface?.contains(document.activeElement)) return;
+        hidePlayerControls();
+      });
+    }
     setPlayerControlsHidden(true);
 
     let skipMarkers = [];

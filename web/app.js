@@ -325,6 +325,10 @@ const updateChrome = (url) => {
   const root = appRoot();
   const photoMode = Boolean(root?.querySelector("#photo-view"));
   document.body.classList.toggle("photo-mode", photoMode);
+  document.body.classList.toggle(
+    "photo-controls-visible",
+    photoMode && !root?.querySelector("#photo-view.controls-hidden"),
+  );
   document.body.classList.remove("photo-search-open");
   const hasPlayer = Boolean(root?.querySelector(".player-card, video, audio"));
   document.body.classList.toggle("has-player", hasPlayer);
@@ -699,6 +703,7 @@ window.addEventListener("click", (event) => {
   }
   const link = event.target.closest("a[href]");
   if (!link) return;
+  if (event.target.closest("#photo-view button")) return;
   if (link.target || link.hasAttribute("download") || link.hasAttribute("data-spa-native")) return;
   let url;
   try {
