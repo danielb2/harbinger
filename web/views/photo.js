@@ -6,7 +6,7 @@
 // server answers this endpoint only for image items; every other `?id=` target
 // (watch page, reader, audiobook) 404s and falls back to the in-page HTML path
 // until those views migrate.
-import { infoIconSvg, showShortcutsDialog } from "./cards.js";
+import { createBlurUpImage, infoIconSvg, showShortcutsDialog } from "./cards.js";
 
 // The reference viewer keeps its information rail open while the user moves
 // through a library. Persist that choice so SPA navigation and a reload do not
@@ -337,10 +337,10 @@ window.__harbingerRegisterItemView(
     infoButton.setAttribute("aria-pressed", "false");
     infoButton.title = "Photo information (I)";
     infoButton.innerHTML = infoIconSvg(17);
-    actions.append(searchButton, stripButton, fullscreenButton, downloadLink);
+    actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton);
     const libraryId = json.library?.id ?? url.searchParams.get("library");
     const backLink = photoBackLink(libraryId, json.item?.mediaId);
-    header.append(backLink, infoButton, heading, actions);
+    header.append(backLink, heading, actions);
 
     const layout = document.createElement("div");
     layout.className = "photo-view-layout";
@@ -356,12 +356,18 @@ window.__harbingerRegisterItemView(
     const stage = document.createElement("figure");
     stage.className = "photo-view-stage";
     stage.id = "photo-view-stage";
-    const image = document.createElement("img");
-    image.id = "photo-view-photo";
-    image.src = photo.photoUrl || "";
-    image.alt = photo.title || "";
-    image.decoding = "async";
-    stage.append(image);
+    const imageFrame = createBlurUpImage({
+      id: "photo-view-photo",
+      src: photo.photoUrl || "",
+      placeholderUrl: photo.placeholderUrl || "",
+      alt: photo.title || "",
+      width: photo.width || 0,
+      height: photo.height || 0,
+      lazy: false,
+      fit: "contain",
+      className: "photo-view-blur-up",
+    });
+    stage.append(imageFrame);
     // The title and controls float over the media instead of consuming a
     // separate header row, leaving the stage as large as possible.
     stage.append(header);

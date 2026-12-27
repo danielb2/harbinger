@@ -19913,18 +19913,21 @@ fn photo_viewer_controls_hide_on_scroll_and_ignore_stationary_pointer() {
 }
 
 #[test]
-fn photo_viewer_info_button_is_left_and_click_is_not_navigation() {
+fn photo_viewer_info_button_stays_right_clear_of_navigation() {
     let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
     let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
     let app_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
     let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
 
-    assert!(photo_js.contains("header.append(backLink, infoButton, heading, actions)"));
-    assert!(watch_js.contains("header.append(photoBackLink(json.library?.id, mid), infoButton, actions)"));
+    assert!(photo_js.contains("actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton)"));
+    assert!(photo_js.contains("header.append(backLink, heading, actions)"));
+    assert!(watch_js.contains("actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton)"));
+    assert!(watch_js.contains("header.append(photoBackLink(json.library?.id, mid), actions)"));
     assert!(photo_js.contains("if (event.target.closest(\"button\")) return;"));
     assert!(app_js.contains("event.target.closest(\"#photo-view button\")"));
-    assert!(styles.contains("body.photo-mode .photo-view-header { position: fixed;"));
-    assert!(styles.contains("justify-content: flex-start;"));
+    assert!(styles.contains("--hb-photo-nav-width: 72px"));
+    assert!(styles.contains("margin-inline-end: var(--hb-photo-nav-width)"));
+    assert!(styles.contains("width: var(--hb-photo-nav-width)"));
     assert!(styles.contains("body.photo-mode .photo-view-info-button"));
     assert!(styles.contains(".photo-view.controls-hidden .photo-view-info-button"));
 }
@@ -20638,6 +20641,182 @@ async fn photo_view_json_shows_gps_position_and_altitude() {
     assert_eq!(row("Position")["value"], "13.7276° N, 100.5323° E");
     assert_eq!(row("Altitude")["id"], "photo-exif-altitude");
     assert_eq!(row("Altitude")["value"], "-23 m");
+}
+
+#[test]
+fn blur_up_renderer_preserves_placeholder_and_ratio_contract() {
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let photo = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(cards.contains("export function createBlurUpImage"));
+    assert!(cards.contains("placeholder.loading = \"eager\""));
+    assert!(cards.contains("image.loading = lazy ? \"lazy\" : \"eager\""));
+    assert!(cards.contains("image.decoding = \"async\""));
+    assert!(cards.contains("frame.style.aspectRatio"));
+    assert!(cards.contains("if (image.complete)"));
+    assert!(cards.contains("frame.classList.add(\"is-loaded\")"));
+    assert!(cards.contains("placeholder.remove()"));
+    assert!(cards.contains("cover.querySelector(\".blur-up-image-full\")"));
+    assert!(cards.contains("image.closest(\".blur-up-image\")"));
+    assert!(photo.contains("createBlurUpImage({"));
+    assert!(photo.contains("fit: \"contain\""));
+    assert!(styles.contains(".blur-up-image-placeholder"));
+    assert!(styles.contains("filter: blur(14px)"));
+    assert!(styles.contains("transform: scale(1.08)"));
+    assert!(styles.contains(".blur-up-image.is-loaded .blur-up-image-full"));
+    assert!(styles.contains("aspect-ratio: 1 / 1"));
+}
+
+#[tokio::test]
+async fn photo_blur_up_json_contract() {
+    let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let nav_id = crate::media_store::short_id(&media.id);
+    let (status, payload) = web_json_response(
+        &fixture.app,
+        &format!("/api/web/photo?id={nav_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let placeholder = payload["photo"]["placeholderUrl"]
+        .as_str()
+        .expect("photo placeholder URL");
+    assert!(placeholder.starts_with(&format!("/api/artwork/media/{nav_id}/placeholder?v=")));
+    assert_eq!(payload["photo"]["width"], 4000);
+    assert_eq!(payload["photo"]["height"], 3000);
+    assert_eq!(
+        payload["photo"]["photoUrl"],
+        format!("/api/artwork/media/{nav_id}/photo")
+    );
+
+    let (status, grid) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let item = grid["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["key"] == nav_id)
+        .expect("photo card");
+    assert_eq!(item["kind"], "image");
+    assert_eq!(item["placeholderUrl"], placeholder);
+    assert_eq!(item["imageWidth"], 4000);
+    assert_eq!(item["imageHeight"], 3000);
+}
+
+#[tokio::test]
+async fn photo_placeholder_is_cached_avif_with_source_aspect() {
+    let ffmpeg_available = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok();
+    let ffprobe_available = std::process::Command::new("ffprobe")
+        .arg("-version")
+        .output()
+        .is_ok();
+    if !ffmpeg_available || !ffprobe_available {
+        eprintln!("skipping placeholder AVIF test because ffmpeg/ffprobe are unavailable");
+        return;
+    }
+
+    let (fixture, mut media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let source = fixture.root.join("media/placeholder.png");
+    let status = std::process::Command::new("ffmpeg")
+        .arg("-nostdin")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/logo.png"))
+        .arg("-vf")
+        .arg("scale=400:300")
+        .arg("-frames:v")
+        .arg("1")
+        .arg("-update")
+        .arg("1")
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not create the 4:3 test source");
+    let bytes = std::fs::read(&source).unwrap();
+    media.path = source.clone();
+    media.container = "png".to_owned();
+    media.mime = "image/png".to_owned();
+    media.size = bytes.len() as u64;
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+    let modified = std::fs::metadata(&source)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE image_info SET file_size = ?1, modified = ?2, width = 400, height = 300 WHERE media_key = ?3",
+            rusqlite::params![media.size as i64, modified, media.id],
+        )
+        .unwrap();
+
+    let nav_id = crate::media_store::short_id(&media.id);
+    let (_, payload) = web_json_response(
+        &fixture.app,
+        &format!("/api/web/photo?id={nav_id}"),
+    )
+    .await;
+    let placeholder = payload["photo"]["placeholderUrl"]
+        .as_str()
+        .expect("placeholder URL")
+        .to_owned();
+    let response = send(&fixture.app, Method::GET, &placeholder, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/avif"
+    );
+    let first = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let cache_path = crate::harbinger::images::image_placeholder_cache_path(&fixture.state, &media);
+    assert!(cache_path.is_file(), "placeholder was not cached");
+    let first_modified = std::fs::metadata(&cache_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let probe = std::process::Command::new("ffprobe")
+        .arg("-v")
+        .arg("error")
+        .arg("-select_streams")
+        .arg("v:0")
+        .arg("-show_entries")
+        .arg("stream=width,height")
+        .arg("-of")
+        .arg("json")
+        .arg(&cache_path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let probe: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let width = probe["streams"][0]["width"].as_u64().unwrap();
+    let height = probe["streams"][0]["height"].as_u64().unwrap();
+    assert!(width <= 32 && height <= 32, "placeholder is too large: {width}x{height}");
+    assert_eq!(width * 300, height * 400, "placeholder lost the 4:3 aspect ratio");
+
+    let response = send(&fixture.app, Method::GET, &placeholder, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let second = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(first, second, "cached placeholder bytes changed");
+    let second_modified = std::fs::metadata(&cache_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(first_modified, second_modified, "placeholder was regenerated");
 }
 
 #[tokio::test]

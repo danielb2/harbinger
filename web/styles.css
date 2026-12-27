@@ -477,6 +477,21 @@ a { color: #93c5fd; }
 .media-card-thumb-progress { position: absolute; left: 0; right: 0; bottom: 0; z-index: 1; height: 4px; overflow: hidden; background: rgba(17, 24, 39, .8); border-radius: 0 0 .35rem .35rem; }
 .media-card-thumb-progress span { display: block; height: 100%; background: linear-gradient(90deg, #2563eb, #22c55e); }
 .media-cover-placeholder { display: grid; place-items: center; width: 100%; aspect-ratio: 2 / 3; padding: .5rem; border-radius: .35rem; color: #bfdbfe; font-size: .8rem; line-height: 1.25; text-align: center; background: linear-gradient(135deg, #1e3a8a, #312e81); }
+/* Blur-up progressive images: the frame reserves its ratio before either
+   image arrives. The tiny placeholder is stretched and blurred; the full
+   image fades in independently and the placeholder is then removed. */
+.blur-up-image { position: relative; display: block; width: 100%; overflow: hidden; background: #111827; }
+.blur-up-image > img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; aspect-ratio: auto; object-fit: cover; }
+.blur-up-image-fit-contain > img { object-fit: contain; }
+.blur-up-image-placeholder { filter: blur(14px); transform: scale(1.08); opacity: 1; transition: opacity .3s ease; }
+.blur-up-image-full { opacity: 0; transition: opacity .3s ease; }
+.blur-up-image.is-loaded .blur-up-image-full { opacity: 1; }
+.blur-up-image.is-loaded .blur-up-image-placeholder { opacity: 0; pointer-events: none; }
+.blur-up-image.no-placeholder .blur-up-image-full { opacity: 1; }
+.blur-up-image-error { position: absolute; inset: 0; display: grid; place-items: center; padding: 1rem; color: var(--hb-text-secondary); background: rgba(17, 24, 39, .72); font-size: .8rem; text-align: center; }
+.blur-up-image-error[hidden] { display: none; }
+.media-card-cover .blur-up-image { display: block; width: 100%; aspect-ratio: 1 / 1; }
+.media-card-cover .blur-up-image > img { border-radius: .35rem; }
 .media-card-unwatched { position: absolute; right: 0; top: 0; z-index: 2; min-width: 1.5rem; padding: .2rem .4rem; border-radius: 0 0 0 .35rem; color: #fff; background: rgba(17, 24, 39, .8); font-size: .85rem; font-weight: 700; line-height: 1; text-align: center; }
 /* Videos living in an images library get a small play badge over the
    thumbnail so they read as video, not photo. */
@@ -1067,7 +1082,7 @@ body.photo-mode .sidebar { transform: translateX(-100%); visibility: hidden; poi
 body.photo-mode .global-topbar { justify-content: center; background: transparent; border-bottom-color: transparent; backdrop-filter: none; pointer-events: none; }
 body.photo-mode .global-topbar > :not(.global-topbar-form) { display: none; }
 body.photo-mode.photo-search-open .photo-view-header { display: none; }
-body.photo-mode .photo-view-header { position: fixed; top: 0; left: 14px; right: 14px; z-index: 61; align-items: center; justify-content: flex-start; }
+body.photo-mode .photo-view-header { position: fixed; top: 0; left: 14px; right: 14px; z-index: 61; align-items: center; }
 body.photo-mode .photo-view-details { margin-top: calc(var(--hb-topbar-height) + 14px); }
 body.photo-mode .photo-view-primary { position: relative; height: 100vh; }
 body.photo-mode .photo-view-stage { height: 100vh; min-height: 0; aspect-ratio: auto; padding: 0; border: 0; border-radius: 0; }
@@ -1084,9 +1099,11 @@ body.photo-mode .photo-view-thumb { width: calc(5vh - 8px); height: calc(5vh - 8
 .image-library-video-play[hidden] { display: none; }
 .image-library-video-play svg { display: block; width: 2.5rem; height: 2.5rem; margin: 0; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .55)); }
 .image-library-video-play:hover { transform: translate(-50%, -50%) scale(1.08); }
-body.photo-mode .photo-view-actions { margin-left: auto; border: 0; background: transparent; backdrop-filter: none; }
+body.photo-mode .photo-view-actions { border: 0; background: transparent; backdrop-filter: none; }
 body.photo-mode .photo-view-back { width: auto; min-width: 34px; gap: 4px; padding: 0 6px; text-decoration: none; }
 body.photo-mode .photo-view-back .kbd-hint { text-decoration: none; }
+/* Reserve the next arrow's width so it cannot cover the right-side info button. */
+body.photo-mode .photo-view-info-button { margin-inline-end: var(--hb-photo-nav-width); }
 body.photo-mode .photo-view-back,
 body.photo-mode .photo-view-info-button,
 body.photo-mode .photo-view-actions .icon-btn,
@@ -1115,7 +1132,7 @@ body.photo-mode .photo-view-actions .btn-pill[aria-pressed="true"] { border-colo
 /* Photo viewer: a quiet toolbar, a large media stage, an optional filmstrip,
    and a sticky information rail. The rail is hidden until the standard info
    button is pressed; the open state is persisted by photo.js. */
-.photo-view { --hb-photo-info-width: 340px; display: flex; flex-direction: column; gap: 14px; width: 100%; max-width: none; margin: 0; grid-column: 1 / -1; }
+.photo-view { --hb-photo-info-width: 340px; --hb-photo-nav-width: 72px; display: flex; flex-direction: column; gap: 14px; width: 100%; max-width: none; margin: 0; grid-column: 1 / -1; }
 .photo-view-header { position: absolute; top: 12px; left: 12px; right: 12px; z-index: 4; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; min-width: 0; pointer-events: none; }
 .photo-view-header > * { pointer-events: auto; }
 .photo-view-heading { min-width: 0; }
@@ -1128,7 +1145,7 @@ body.photo-mode .photo-view-actions .btn-pill[aria-pressed="true"] { border-colo
 .photo-view-primary { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .photo-view-stage-row { position: relative; width: 100%; min-width: 0; }
 .photo-view-stage-row .photo-view-stage { width: 100%; margin: 0; }
-.photo-view-arrow { position: absolute; top: 0; bottom: 0; z-index: 5; display: grid; place-items: center; width: 72px; height: auto; border: 0; border-radius: 0; color: var(--hb-text); background: transparent; font-size: 1.6rem; line-height: 1; text-decoration: none; cursor: pointer; opacity: 0; transition: opacity .15s, background .15s; backdrop-filter: none; }
+.photo-view-arrow { position: absolute; top: 0; bottom: 0; z-index: 5; display: grid; place-items: center; width: var(--hb-photo-nav-width); height: auto; border: 0; border-radius: 0; color: var(--hb-text); background: transparent; font-size: 1.6rem; line-height: 1; text-decoration: none; cursor: pointer; opacity: 0; transition: opacity .15s, background .15s; backdrop-filter: none; }
 #photo-view-prev { left: 0; justify-content: flex-start; padding-left: 14px; }
 #photo-view-next { right: 0; justify-content: flex-end; padding-right: 14px; }
 .photo-view-arrow:focus-visible { opacity: 1; }
@@ -1144,6 +1161,13 @@ body.photo-mode .photo-view-actions .btn-pill[aria-pressed="true"] { border-colo
    the image as large as the viewport allows. */
 .photo-view-stage:fullscreen { height: 100vh; min-height: 0; border: 0; border-radius: 0; padding: 0; background: #000; }
 .photo-view-stage:fullscreen img { inset: 0; max-width: 100%; max-height: 100vh; border-radius: 0; box-shadow: none; }
+/* The blur-up frame keeps the photo stage's existing viewport geometry while
+   reserving the source ratio supplied by the photo JSON. */
+.photo-view-stage .photo-view-blur-up { position: absolute; inset: 12px; width: auto; height: auto; max-width: calc(100% - 24px); max-height: calc(100% - 24px); margin: auto; }
+.photo-view-stage .photo-view-blur-up > img { inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; object-fit: contain; }
+body.photo-mode .photo-view-stage .photo-view-blur-up { inset: 0; max-width: 100%; max-height: 100%; }
+body.photo-mode .photo-view-stage .photo-view-blur-up > img { border-radius: 0; box-shadow: none; }
+.photo-view-stage:fullscreen .photo-view-blur-up { inset: 0; max-width: 100%; max-height: 100vh; }
 .photo-view-filmstrip { display: flex; align-items: center; gap: 6px; min-height: 76px; padding: 8px 14px; overflow-x: auto; border: 1px solid var(--hb-border); border-radius: var(--hb-radius-md); background: var(--hb-bg-surface); scrollbar-width: thin; }
 .photo-view-filmstrip[hidden] { display: none; }
 .photo-view-thumb { position: relative; flex: 0 0 auto; width: 56px; height: 56px; overflow: hidden; border: 2px solid transparent; border-radius: 6px; opacity: .55; transition: opacity .15s, border-color .15s, transform .15s; }

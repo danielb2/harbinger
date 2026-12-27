@@ -331,8 +331,8 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   infoButton.setAttribute("aria-controls", "media-info-dialog");
   infoButton.title = "Video information (I)";
   infoButton.innerHTML = infoIconSvg(17);
-  actions.append(searchButton, stripButton, fullscreenButton, downloadLink);
-  header.append(photoBackLink(json.library?.id, mid), infoButton, actions);
+  actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton);
+  header.append(photoBackLink(json.library?.id, mid), actions);
   stage?.append(header);
 
   // A visible play affordance distinguishes a video from a still photo. The

@@ -5477,10 +5477,13 @@ pub(crate) async fn web_media_artwork(
     let versioned = query.version.is_some();
     let full = query.full.is_some();
     let group = query.group.is_some();
-    // The photo kind serves the image itself (original or a large generated
-    // JPEG), not stored artwork, so it resolves before the filename switch.
+    // Photo originals and their dedicated blur-up placeholders resolve before
+    // the filename switch; neither uses stored cover artwork.
     if kind == "photo" {
         return web_photo_original(&state, &id, versioned).await;
+    }
+    if kind == "placeholder" {
+        return web_photo_placeholder(&state, &id, versioned).await;
     }
     let filename = match kind.as_str() {
         "cover" => "cover.jpg",
@@ -5554,24 +5557,24 @@ pub(crate) async fn web_media_artwork(
 /// (`@rules.immich.immich_no_second_copy`). Small generated AVIF
 /// thumbnails exist only for grid/cover routes (web grid, Plex `cover.jpg`,
 /// Immich thumbnails) — one format, one cache file per photo.
+fn web_photo_media(state: &AppState, id: &str) -> Option<Media> {
+    // The photo route is addressed by the item's 7-char MID
+    // (@rules.harbinger.media_id_format); a legacy full id still resolves.
+    let media = media_for_nav_id(state, id)?;
+    let (_, library) = media_library(state, &media)?;
+    // Photo originals only; a video in an `images` library streams through the
+    // video route instead.
+    (crate::harbinger::images::is_image_library(&library.kind)
+        && crate::harbinger::images::is_image_item(&media.path))
+    .then_some(media)
+}
+
 pub(crate) async fn web_photo_original(
     state: &AppState,
     id: &str,
     versioned: bool,
 ) -> Response {
-    // The photo route is addressed by the item's 7-char MID
-    // (@rules.harbinger.media_id_format); a legacy full id still resolves.
-    let Some(media) = media_for_nav_id(state, id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some((_, library)) = media_library(state, &media) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    // Photo originals only; a video in an `images` library streams through the
-    // video route instead.
-    if !crate::harbinger::images::is_image_library(&library.kind)
-        || !crate::harbinger::images::is_image_item(&media.path)
-    {
+    let Some(media) = web_photo_media(state, id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Ok(bytes) = tokio::fs::read(&media.path).await else {
@@ -5581,6 +5584,27 @@ pub(crate) async fn web_photo_original(
         .map(|(_, mime)| mime)
         .unwrap_or("image/jpeg");
     image_response(mime, bytes, if versioned { 31_536_000 } else { 300 })
+}
+
+/// Serve the cached source-aspect blur-up placeholder. If FFmpeg cannot
+/// decode a source, fall back to the original just as the existing photo
+/// thumbnail route does; the client also handles a failed placeholder load.
+pub(crate) async fn web_photo_placeholder(
+    state: &AppState,
+    id: &str,
+    versioned: bool,
+) -> Response {
+    let Some(media) = web_photo_media(state, id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Some(bytes) = crate::harbinger::images::image_placeholder(state, &media).await {
+        return image_response(
+            "image/avif",
+            bytes,
+            if versioned { 31_536_000 } else { 300 },
+        );
+    }
+    web_photo_original(state, id, versioned).await
 }
 
 /// Render a photo EXIF value the way a caption would: `f/1.8`, `1/60 s`,
@@ -6853,6 +6877,16 @@ pub(crate) fn media_cover_url(media_id: &str) -> String {
     item_artwork_url(media_id, "cover")
 }
 
+/// Versioned URL for the dedicated source-aspect blur-up placeholder. The
+/// source modification time changes the URL when a photo is replaced.
+fn photo_placeholder_url(media: &Media) -> String {
+    item_artwork_url_with_version(
+        &media.id,
+        "placeholder",
+        Some(crate::harbinger::media_modified_at(media) as i64),
+    )
+}
+
 /// Serve image bytes with a short private cache. Versioned cover URLs may be
 /// cached much longer because replacing the file changes the URL.
 pub(crate) fn image_response(
@@ -8046,7 +8080,7 @@ pub(crate) fn media_card_json(
     } else {
         serde_json::Value::Null
     };
-    serde_json::json!({
+    let mut card = serde_json::json!({
         "key": crate::media_store::short_id(&media.id),
         "kind": if tv { "tv" } else if is_image { "image" } else { "media" },
         // A video living in an images library is marked so the client can
@@ -8084,7 +8118,15 @@ pub(crate) fn media_card_json(
             "metadata": metadata_action_path,
         },
         "related": crate::harbinger::cross_reference::links_json(&related),
-    })
+    });
+    if is_photo {
+        card["placeholderUrl"] = serde_json::json!(photo_placeholder_url(media));
+        if let Some(image) = image {
+            card["imageWidth"] = serde_json::json!(image.width);
+            card["imageHeight"] = serde_json::json!(image.height);
+        }
+    }
+    card
 }
 
 /// Card JSON for a TV show (top-level TV grid) — the client show card.
@@ -9133,6 +9175,9 @@ pub(crate) async fn api_web_photo(
         "photo": {
             "title": title,
             "photoUrl": item_artwork_url(&media.id, "photo"),
+            "placeholderUrl": photo_placeholder_url(&media),
+            "width": info.as_ref().map(|info| info.width),
+            "height": info.as_ref().map(|info| info.height),
             "infoUrl": web_info_url(&media.id),
             "exif": exif_rows,
             "chips": chips,

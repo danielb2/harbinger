@@ -24,6 +24,107 @@ export const esc = (value) => {
 export const infoIconSvg = (size) =>
   `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 8h.01"/><path d="M12 12v4"/></svg>`;
 
+// Shared blur-up renderer for photo cards and the full-screen photo viewer.
+// The placeholder is inserted first and eager-loaded; the full image retains
+// its existing id so current viewer/WebGL integrations keep working.
+export function createBlurUpImage({
+  id,
+  src,
+  placeholderUrl = "",
+  alt = "",
+  width = 0,
+  height = 0,
+  aspectRatio = "",
+  lazy = true,
+  fit = "cover",
+  className = "",
+}) {
+  const frame = document.createElement("span");
+  frame.id = `${id}-frame`;
+  frame.className = `blur-up-image blur-up-fit-${fit} ${className}`.trim();
+  if (aspectRatio) frame.style.aspectRatio = aspectRatio;
+  else if (width > 0 && height > 0) frame.style.aspectRatio = `${width} / ${height}`;
+
+  const placeholder = document.createElement("img");
+  placeholder.id = `${id}-placeholder`;
+  placeholder.className = "blur-up-image-placeholder";
+  placeholder.alt = "";
+  placeholder.setAttribute("aria-hidden", "true");
+  placeholder.decoding = "async";
+  placeholder.loading = "eager";
+  if (placeholderUrl) {
+    frame.append(placeholder);
+  } else {
+    frame.classList.add("no-placeholder");
+  }
+
+  const image = document.createElement("img");
+  image.id = id;
+  image.className = "blur-up-image-full";
+  image.alt = alt;
+  image.loading = lazy ? "lazy" : "eager";
+  image.decoding = "async";
+
+  const error = document.createElement("span");
+  error.id = `${id}-error`;
+  error.className = "blur-up-image-error";
+  error.textContent = "Image unavailable";
+  error.hidden = true;
+
+  let revealed = false;
+  let placeholderFailed = false;
+  let removeTimer = null;
+  const removePlaceholder = () => {
+    if (removeTimer !== null) {
+      clearTimeout(removeTimer);
+      removeTimer = null;
+    }
+    placeholder.remove();
+  };
+  const reveal = () => {
+    if (revealed || !image.complete || image.naturalWidth === 0) return;
+    revealed = true;
+    frame.classList.add("is-loaded");
+    frame.classList.remove("is-error");
+    image.hidden = false;
+    error.hidden = true;
+    if (placeholder.isConnected) {
+      placeholder.addEventListener("transitionend", removePlaceholder, { once: true });
+      removeTimer = setTimeout(removePlaceholder, 350);
+    }
+  };
+  const fail = () => {
+    frame.classList.add("is-error");
+    image.hidden = true;
+    if (!placeholderUrl || placeholderFailed || !placeholder.isConnected) {
+      placeholder.hidden = true;
+    } else {
+      // Keep the tiny placeholder visible behind the explicit error message.
+      placeholder.hidden = false;
+    }
+    error.hidden = false;
+  };
+
+  image.addEventListener("load", reveal);
+  image.addEventListener("error", fail);
+  placeholder.addEventListener("error", () => {
+    placeholderFailed = true;
+    placeholder.hidden = true;
+    if (frame.classList.contains("is-error")) error.hidden = false;
+  });
+  if (placeholderUrl) placeholder.src = placeholderUrl;
+  frame.append(image, error);
+  if (src) image.src = src;
+  else fail();
+  // `complete` is true for cached loads as well as failures. Checking it here
+  // makes already-cached images reveal without waiting for another event.
+  if (image.complete) {
+    if (image.naturalWidth > 0) reveal();
+    else fail();
+  }
+  return frame;
+}
+
 // The empty-state copy for the continue-watching shelf, shared by the Home
 // shelf and the card actions that empty the grid after the last card leaves.
 export const CONTINUE_EMPTY_MESSAGE =
@@ -258,7 +359,24 @@ function cardElement(card) {
   cover.href = card.href || "#";
   cover.id = `media-card-cover-${card.key}`;
   if (card.cover) {
-    cover.innerHTML = `<img src="${esc(card.cover)}" alt="Cover for ${esc(card.title)}" loading="lazy">`;
+    if (card.kind === "image" && card.placeholderUrl) {
+      cover.append(
+        createBlurUpImage({
+          id: `media-card-image-${card.key}`,
+          src: card.cover,
+          placeholderUrl: card.placeholderUrl,
+          alt: `Cover for ${card.title || "photo"}`,
+          width: card.imageWidth,
+          height: card.imageHeight,
+          aspectRatio: "1 / 1",
+          lazy: true,
+          fit: "cover",
+          className: "media-card-blur-up",
+        }),
+      );
+    } else {
+      cover.innerHTML = `<img src="${esc(card.cover)}" alt="Cover for ${esc(card.title)}" loading="lazy">`;
+    }
   } else {
     const refreshing = card.backgroundWork === true;
     const aria = refreshing
@@ -459,6 +577,8 @@ export function bindCardActions() {
 
   const replaceBrokenCoverImage = (image) => {
     if (!(image instanceof HTMLImageElement) || !image.matches(".media-card-cover img")) return;
+    // Blur-up images own their placeholder and error fallback.
+    if (image.closest(".blur-up-image")) return;
     const placeholder = document.createElement("div");
     const title = image.alt.replace(/^Cover for /, "");
     const card = image.closest(".media-card");
@@ -478,6 +598,7 @@ export function bindCardActions() {
   };
   bindCardAction(document, "error", (event) => replaceBrokenCoverImage(event.target), true);
   document.querySelectorAll(".media-card-cover img").forEach((image) => {
+    if (image.closest(".blur-up-image")) return;
     if (image.complete && image.naturalWidth === 0) replaceBrokenCoverImage(image);
   });
 
@@ -528,7 +649,7 @@ export function bindCardActions() {
     }
     const cover = scope?.querySelector(".media-card-cover");
     if (!cover) return;
-    const image = cover.querySelector("img");
+    const image = cover.querySelector(".blur-up-image-full") || cover.querySelector("img");
     if (image) {
       image.src = `${image.src.split("?")[0]}?v=${Date.now()}`;
       return;
