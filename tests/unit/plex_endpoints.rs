@@ -2344,6 +2344,10 @@ async fn hbweb_serves_config_sidecar_banner() {
     std::fs::create_dir_all(&artwork_dir).unwrap();
     std::fs::write(artwork_dir.join("banner.jpg"), b"banner bytes").unwrap();
 
+    let mid = crate::media_store::short_id("1-1");
+    let payload = watch_json(&fixture.app, &mid).await;
+    assert_eq!(payload["watch"]["banner"], format!("/api/artwork/media/{mid}/banner"));
+
     let web_app = build_web_listener_app(fixture.state.clone())
         .layer(axum::middleware::from_fn(inject_test_cookie));
     let response = web_app
@@ -2398,6 +2402,10 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
     .await;
     assert_eq!(status, StatusCode::OK);
     // @rules.harbinger.media_artwork_ids — the show cover is id-addressed.
+    let banner = payload["show"]["banner"].as_str().unwrap();
+    assert!(banner.ends_with("/banner?group=1"));
+    let response = send(&fixture.app, Method::GET, banner, Body::empty()).await;
+    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap().as_ref(), b"banner bytes");
     assert!(payload["show"]["cover"]
         .as_str()
         .unwrap()
@@ -26897,4 +26905,160 @@ async fn web_info_for_image_library_video_includes_gps_map() {
         payload["Location"]["Position"],
         "10.8017° N, 106.6847° E"
     );
+}
+
+#[test]
+fn universal_blur_up_renderer_is_shared_by_every_artwork_view() {
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    assert!(cards.contains("requestedPlaceholderUrl ?? artworkPlaceholderUrl(src)"));
+    assert!(cards.contains("export function hydrateBlurUpImages"));
+    assert!(cards.contains("if (card.cover)"));
+
+    for (name, source) in [
+        ("home", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/home.js"))),
+        ("books", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/books.js"))),
+        ("audiobooks", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/audiobook.js"))),
+        ("photo", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"))),
+        ("show", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/show.js"))),
+        ("watch", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"))),
+    ] {
+        assert!(
+            source.contains("createBlurUpImage") || source.contains("data-blur-up"),
+            "{name} does not use the shared blur-up renderer"
+        );
+    }
+}
+
+#[tokio::test]
+async fn universal_blur_up_placeholder_serves_cached_movie_cover() {
+    let fixture = fixture();
+    let placeholder = fixture.root.join("media/.hbgr/thumbnail/placeholder.avif");
+    std::fs::create_dir_all(placeholder.parent().unwrap()).unwrap();
+    let bytes = [0xFF, 0xD8, 0xFF, 0xE0, b'A', b'V', b'I', b'F'];
+    std::fs::write(&placeholder, bytes).unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{}/cover?placeholder=1&full=1", demo_nav()),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(), bytes);
+}
+
+#[tokio::test]
+async fn universal_blur_up_placeholder_serves_cached_tv_episode_still() {
+    let fixture = tv_fixture();
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let root = fixture.root.join("media");
+    let still = super::tv_episode_artwork_path(&fixture.state, 1, &root, &media, true).unwrap();
+    std::fs::create_dir_all(still.parent().unwrap()).unwrap();
+    std::fs::write(&still, b"episode-still").unwrap();
+    let placeholder = crate::harbinger::cover_thumb::cover_placeholder_path(&still);
+    std::fs::create_dir_all(placeholder.parent().unwrap()).unwrap();
+    let bytes = [0xFF, 0xD8, 0xFF, 0xE0, b'T', b'V', b'A', b'F'];
+    std::fs::write(&placeholder, bytes).unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/api/artwork/episode/{}?placeholder=1",
+            crate::media_store::short_id(&media.id)
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(), bytes);
+}
+
+#[tokio::test]
+async fn universal_blur_up_placeholder_serves_cached_book_cover() {
+    let _guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = book_grid_fixture("universal-blur-books");
+    let books_dir = fixture.root.join("universal-blur-books");
+    let epub = books_dir.join("Author One/Book One.epub");
+
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.path == epub)
+        .cloned()
+        .expect("book missing");
+    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, &book);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(sidecar.join("cover.jpg"), b"book-cover").unwrap();
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.path == epub)
+        .cloned()
+        .expect("book missing after cover write");
+    assert!(book.cover_path.is_some());
+
+    let placeholder = sidecar.join("thumbnail/placeholder.avif");
+    std::fs::create_dir_all(placeholder.parent().unwrap()).unwrap();
+    let bytes = [0xFF, 0xD8, 0xFF, 0xE0, b'B', b'O', b'O', b'K'];
+    std::fs::write(&placeholder, bytes).unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{}/cover?placeholder=1&full=1", book.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(), bytes);
+}
+
+#[tokio::test]
+async fn universal_blur_up_placeholder_serves_cached_audiobook_cover() {
+    let _guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("universal-blur-audiobook");
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, &item);
+    let placeholder = sidecar.join("thumbnail/placeholder.avif");
+    std::fs::create_dir_all(placeholder.parent().unwrap()).unwrap();
+    let bytes = [0xFF, 0xD8, 0xFF, 0xE0, b'A', b'B', b'S', b'F'];
+    std::fs::write(&placeholder, bytes).unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{}/cover?placeholder=1&full=1", item.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(), bytes);
+}
+
+#[test]
+fn spa_blur_up_cache_and_zero_scroll_restore_contracts() {
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let photo = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let library = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/library.js"));
+
+    assert!(cards.contains("const loadedArtwork = new Set()"));
+    assert!(cards.contains("loadedArtwork.has(src)"));
+    assert!(cards.contains("placeholderUrl && !alreadyLoaded"));
+    assert!(cards.contains("markArtworkLoaded(src)"));
+    assert!(photo.contains("preload.addEventListener(\"load\", markLoaded"));
+
+    assert!(library.contains("pos.y >= 0"));
+    assert!(library.contains("Math.max(0, Math.round(window.scrollY))"));
+    assert!(library.contains("const save = () =>"));
+    assert!(library.contains("let dirty = false"));
+    assert!(library.contains("if (dirty) save();"));
 }

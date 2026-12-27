@@ -24,13 +24,37 @@ export const esc = (value) => {
 export const infoIconSvg = (size) =>
   `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 8h.01"/><path d="M12 12v4"/></svg>`;
 
-// Shared blur-up renderer for photo cards and the full-screen photo viewer.
-// The placeholder is inserted first and eager-loaded; the full image retains
-// its existing id so current viewer/WebGL integrations keep working.
+// Derive the placeholder request from any canonical artwork URL. Keeping the
+// original query flags preserves cover versions, TV group selection, and the
+// full-size source used by detail views.
+export function artworkPlaceholderUrl(src) {
+  if (!src) return "";
+  try {
+    const url = new URL(src, "http://harbinger.local");
+    url.searchParams.set("placeholder", "1");
+    return `${url.pathname}${url.search}`;
+  } catch (_) {
+    return "";
+  }
+}
+
+// Artwork already revealed during this SPA session must not replay its
+// placeholder animation on every back/forward render. A full document reload
+// resets this set, so blur-up still runs on the initial load.
+const loadedArtwork = new Set();
+
+export function markArtworkLoaded(src) {
+  if (src) loadedArtwork.add(src);
+}
+
+// Shared blur-up renderer for every card thumbnail and detail cover. When a
+// caller does not supply a placeholder explicitly, the canonical artwork URL
+// derives one. The placeholder is inserted first and eager-loaded; the full
+// image retains its existing id so viewer/WebGL integrations keep working.
 export function createBlurUpImage({
   id,
   src,
-  placeholderUrl = "",
+  placeholderUrl: requestedPlaceholderUrl,
   alt = "",
   width = 0,
   height = 0,
@@ -39,6 +63,8 @@ export function createBlurUpImage({
   fit = "cover",
   className = "",
 }) {
+  const placeholderUrl = requestedPlaceholderUrl ?? artworkPlaceholderUrl(src);
+  const alreadyLoaded = loadedArtwork.has(src);
   const frame = document.createElement("span");
   frame.id = `${id}-frame`;
   frame.className = `blur-up-image blur-up-fit-${fit} ${className}`.trim();
@@ -52,7 +78,7 @@ export function createBlurUpImage({
   placeholder.setAttribute("aria-hidden", "true");
   placeholder.decoding = "async";
   placeholder.loading = "eager";
-  if (placeholderUrl) {
+  if (placeholderUrl && !alreadyLoaded) {
     frame.append(placeholder);
   } else {
     frame.classList.add("no-placeholder");
@@ -63,6 +89,7 @@ export function createBlurUpImage({
   image.className = "blur-up-image-full";
   image.alt = alt;
   image.loading = lazy ? "lazy" : "eager";
+  if (alreadyLoaded) image.loading = "eager";
   image.decoding = "async";
 
   const error = document.createElement("span");
@@ -84,6 +111,7 @@ export function createBlurUpImage({
   const reveal = () => {
     if (revealed || !image.complete || image.naturalWidth === 0) return;
     revealed = true;
+    markArtworkLoaded(src);
     frame.classList.add("is-loaded");
     frame.classList.remove("is-error");
     image.hidden = false;
@@ -112,7 +140,7 @@ export function createBlurUpImage({
     placeholder.hidden = true;
     if (frame.classList.contains("is-error")) error.hidden = false;
   });
-  if (placeholderUrl) placeholder.src = placeholderUrl;
+  if (placeholderUrl && !alreadyLoaded) placeholder.src = placeholderUrl;
   frame.append(image, error);
   if (src) image.src = src;
   else fail();
@@ -123,6 +151,61 @@ export function createBlurUpImage({
     else fail();
   }
   return frame;
+}
+
+export function mountBanner(host, url, view = host) {
+  if (!host || !url) return;
+  const banner = new Image();
+  banner.id = `${host.id}-banner`;
+  banner.alt = "";
+  banner.className = "detail-banner";
+  banner.onload = () => {
+    // The SPA reuses #app, but its watch view may already have been replaced.
+    if (!host.contains(view)) return;
+    host.classList.add("has-banner");
+    host.prepend(banner);
+  };
+  banner.src = url;
+}
+
+// Template-rendered views mark artwork with data-blur-up. Replace those images
+// with the same renderer used by DOM-created cards and detail covers. Existing
+// ids stay on the full image; generated ids include the item key and position
+// so repeated related artwork remains uniquely addressable.
+export function hydrateBlurUpImages(root = document) {
+  const images = [...root.querySelectorAll("img[data-blur-up]")];
+  images.forEach((image, index) => {
+    if (image.closest(".blur-up-image")) return;
+    const anchor = image.closest("a");
+    let hrefId = "";
+    if (anchor?.href) {
+      try {
+        hrefId = new URL(anchor.href, "http://harbinger.local").searchParams.get("id") || "";
+      } catch (_) {}
+    }
+    const itemKey =
+      image.dataset.blurUpId ||
+      image.dataset.mediaId ||
+      image.closest("[data-item-id]")?.dataset.itemId ||
+      image.closest("[data-episode-id]")?.dataset.episodeId ||
+      hrefId ||
+      anchor?.id ||
+      "artwork";
+    const id = image.id || `blur-up-${String(itemKey).replace(/[^a-zA-Z0-9_-]/g, "-")}-${index}`;
+    const frame = createBlurUpImage({
+      id,
+      src: image.getAttribute("src") || "",
+      placeholderUrl: image.dataset.placeholderUrl || undefined,
+      alt: image.alt,
+      width: Number(image.dataset.width) || 0,
+      height: Number(image.dataset.height) || 0,
+      aspectRatio: image.dataset.aspectRatio || "",
+      lazy: image.loading !== "eager",
+      fit: image.dataset.fit || "cover",
+      className: image.className,
+    });
+    image.replaceWith(frame);
+  });
 }
 
 // The empty-state copy for the continue-watching shelf, shared by the Home
@@ -360,24 +443,21 @@ function cardElement(card) {
   cover.href = card.href || "#";
   cover.id = `media-card-cover-${card.key}`;
   if (card.cover) {
-    if (card.kind === "image" && card.placeholderUrl) {
-      cover.append(
-        createBlurUpImage({
-          id: `media-card-image-${card.key}`,
-          src: card.cover,
-          placeholderUrl: card.placeholderUrl,
-          alt: `Cover for ${card.title || "photo"}`,
-          width: card.imageWidth,
-          height: card.imageHeight,
-          aspectRatio: "1 / 1",
-          lazy: true,
-          fit: "cover",
-          className: "media-card-blur-up",
-        }),
-      );
-    } else {
-      cover.innerHTML = `<img src="${esc(card.cover)}" alt="Cover for ${esc(card.title)}" loading="lazy">`;
-    }
+    const isSquare = card.kind === "image" || card.videoBadge;
+    cover.append(
+      createBlurUpImage({
+        id: card.kind === "image" ? `media-card-image-${card.key}` : `media-card-artwork-${card.key}`,
+        src: card.cover,
+        placeholderUrl: card.placeholderUrl,
+        alt: `Cover for ${card.title || "media"}`,
+        width: card.imageWidth,
+        height: card.imageHeight,
+        aspectRatio: isSquare ? "1 / 1" : "",
+        lazy: true,
+        fit: "cover",
+        className: "media-card-blur-up",
+      }),
+    );
   } else {
     const refreshing = card.backgroundWork === true;
     const aria = refreshing
@@ -535,6 +615,20 @@ function folderElement(folder) {
   link.innerHTML = `
     <div class="folder-preview" style="position:relative;display:grid;place-items:center;overflow:hidden;aspect-ratio:2/3;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827)">${previewHtml}</div>
     <div class="folder-info" data-media-count="${folder.mediaCount ?? 0}"><h2>${esc(folder.name)}</h2></div>`;
+  const folderCover = link.querySelector(".folder-cover");
+  if (folderCover) {
+    const mediaId = folder.cover?.match(/\/media\/([^/]+)/)?.[1] || "folder";
+    folderCover.replaceWith(
+      createBlurUpImage({
+        id: `folder-cover-${mediaId}`,
+        src: folder.cover,
+        alt: `Cover for ${folder.name}`,
+        aspectRatio: "2 / 3",
+        lazy: true,
+        className: "folder-cover",
+      }),
+    );
+  }
   return link;
 }
 
@@ -630,6 +724,7 @@ export function toggleMediaInfoDialog(button) {
 
 export function bindCardActions() {
   ensureSharedDialogs();
+  hydrateBlurUpImages(document);
   if (actionsBound) return;
   actionsBound = true;
 
@@ -726,17 +821,22 @@ export function bindCardActions() {
     }
     const cover = scope?.querySelector(".media-card-cover");
     if (!cover) return;
-    const image = cover.querySelector(".blur-up-image-full") || cover.querySelector("img");
-    if (image) {
-      image.src = `${image.src.split("?")[0]}?v=${Date.now()}`;
-      return;
-    }
     const mediaId = scope.dataset.mediaId;
     if (!mediaId) return;
-    const replacement = document.createElement("img");
-    replacement.alt = `Cover for ${scope.querySelector(".media-card-title")?.textContent || "media"}`;
-    replacement.loading = "lazy";
-    replacement.src = `/api/artwork/media/${encodeURIComponent(mediaId)}/cover?v=${Date.now()}`;
+    const replacement = createBlurUpImage({
+      id: `media-card-artwork-${mediaId}`,
+      src: `/api/artwork/media/${encodeURIComponent(mediaId)}/cover?v=${Date.now()}`,
+      alt: `Cover for ${scope.querySelector(".media-card-title")?.textContent || "media"}`,
+      lazy: true,
+      className: "media-card-blur-up",
+    });
+    const existingArtwork =
+      cover.querySelector(".blur-up-image-full")?.closest(".blur-up-image") ||
+      cover.querySelector(".blur-up-image, img");
+    if (existingArtwork) {
+      existingArtwork.replaceWith(replacement);
+      return;
+    }
     const placeholder = cover.querySelector(".media-cover-placeholder");
     if (placeholder) placeholder.replaceWith(replacement);
     else cover.append(replacement);

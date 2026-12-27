@@ -1,5 +1,5 @@
 // Home view — rendered client-side from GET /api/web/home.
-import { renderItems, bindCardActions, CONTINUE_EMPTY_MESSAGE } from "./cards.js";
+import { renderItems, bindCardActions, createBlurUpImage, CONTINUE_EMPTY_MESSAGE } from "./cards.js";
 
 function libraryCard(library) {
   const card = document.createElement("a");
@@ -26,13 +26,15 @@ function libraryCard(library) {
     art.className += " library-art-fan";
     art.dataset.fan = String(covers.length);
     covers.forEach((src, index) => {
-      const img = document.createElement("img");
-      img.className = "library-fan-img";
-      img.id = `home-library-art-${library.id}-${index}`;
-      img.src = src;
-      img.alt = index === 0 ? `Cover art for ${library.name}` : "";
-      img.loading = "lazy";
-      art.append(img);
+      art.append(
+        createBlurUpImage({
+          id: `home-library-art-${library.id}-${index}`,
+          src,
+          alt: index === 0 ? `Cover art for ${library.name}` : "",
+          lazy: true,
+          className: "library-fan-img",
+        }),
+      );
     });
   } else {
     art.className += " library-art-fallback";

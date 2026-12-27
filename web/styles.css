@@ -252,6 +252,18 @@ body.photo-mode .global-topbar-form #global-media-search:focus { background: rgb
 .harbinger-build-info { display: none !important; }
 
 .watch-grid { display: grid; grid-template-columns: minmax(0, 2.25fr) minmax(300px, 1fr); gap: 20px; max-width: 1440px; margin: 0 auto; align-items: start; }
+.has-banner { position: relative; isolation: isolate; }
+.has-banner > .detail-banner {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: .2;
+}
 .primary-column { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .below-theater-row { min-width: 0; }
 .secondary-rail { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
@@ -421,12 +433,13 @@ a { color: #93c5fd; }
    covers fanned behind a front cover, fixed size so every card tiles
    uniformly. */
 .library-art-fan { background: radial-gradient(ellipse at 50% 0%, rgba(37, 99, 235, .14), transparent 70%); }
-.library-art-fan img { position: absolute; width: 82px; height: 123px; object-fit: cover; border-radius: .4rem; box-shadow: 0 10px 22px rgba(0, 0, 0, .5); background: #111827; }
-.library-art-fan[data-fan="2"] img:first-child { transform: translateX(-30px) rotate(-6deg); }
-.library-art-fan[data-fan="2"] img:last-child { z-index: 1; transform: translateX(30px) rotate(6deg); }
-.library-art-fan[data-fan="3"] img:nth-child(1) { transform: translateX(-38px) rotate(-8deg); }
-.library-art-fan[data-fan="3"] img:nth-child(2) { z-index: 1; }
-.library-art-fan[data-fan="3"] img:nth-child(3) { transform: translateX(38px) rotate(8deg); }
+.library-art-fan .library-fan-img { position: absolute; width: 82px; height: 123px; border-radius: .4rem; box-shadow: 0 10px 22px rgba(0, 0, 0, .5); background: #111827; }
+.library-art-fan .library-fan-img > img { object-fit: cover; }
+.library-art-fan[data-fan="2"] .library-fan-img:first-child { transform: translateX(-30px) rotate(-6deg); }
+.library-art-fan[data-fan="2"] .library-fan-img:last-child { z-index: 1; transform: translateX(30px) rotate(6deg); }
+.library-art-fan[data-fan="3"] .library-fan-img:nth-child(1) { transform: translateX(-38px) rotate(-8deg); }
+.library-art-fan[data-fan="3"] .library-fan-img:nth-child(2) { z-index: 1; }
+.library-art-fan[data-fan="3"] .library-fan-img:nth-child(3) { transform: translateX(38px) rotate(8deg); }
 .library-art-fallback { font-size: 2.5rem; background: linear-gradient(135deg, #1e3a8a, #312e81); }
 .library-card-info { display: flex; flex-direction: column; gap: .25rem; flex: 1 1 auto; min-height: 0; padding: 0 .5rem .25rem; overflow: hidden; }
 .library-card-info strong { color: #f1f5fb; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -492,8 +505,24 @@ a { color: #93c5fd; }
 .blur-up-image.no-placeholder .blur-up-image-full { opacity: 1; }
 .blur-up-image-error { position: absolute; inset: 0; display: grid; place-items: center; padding: 1rem; color: var(--hb-text-secondary); background: rgba(17, 24, 39, .72); font-size: .8rem; text-align: center; }
 .blur-up-image-error[hidden] { display: none; }
-.media-card-cover .blur-up-image { display: block; width: 100%; aspect-ratio: 1 / 1; }
+.media-card-cover .blur-up-image { display: block; width: 100%; aspect-ratio: 2 / 3; }
+.media-card-episode .media-card-cover .blur-up-image { aspect-ratio: 16 / 9; }
+.media-card-book .media-card-cover .blur-up-image { aspect-ratio: 1 / 1; }
+.media-card-ebook .media-card-cover .blur-up-image { aspect-ratio: 2 / 3; }
+.media-card-image .media-card-cover .blur-up-image { aspect-ratio: 1 / 1; }
 .media-card-cover .blur-up-image > img { border-radius: .35rem; }
+/* Detail covers and small rails use the same frame as cards. Their parent
+   elements own the final geometry; the frame only supplies a stable box while
+   the placeholder and full artwork load. */
+.overview-cover .blur-up-image,
+.show-hero-poster-wrap .blur-up-image,
+.poster-thumb-wrap .blur-up-image,
+.up-next-thumb .blur-up-image,
+.audiobook-player-cover .blur-up-image,
+.photo-view-thumb-blur-up { height: 100%; }
+.overview-cover .blur-up-image { border-radius: .6rem; }
+.show-hero-poster-wrap .blur-up-image { border: 1px solid var(--hb-border-strong); border-radius: var(--hb-radius-md); box-shadow: 0 18px 36px rgba(0, 0, 0, .45); }
+.audiobook-player-cover .blur-up-image { border-radius: 12px; }
 .media-card-unwatched { position: absolute; right: 0; top: 0; z-index: 2; min-width: 1.5rem; padding: .2rem .4rem; border-radius: 0 0 0 .35rem; color: #fff; background: rgba(17, 24, 39, .8); font-size: .85rem; font-weight: 700; line-height: 1; text-align: center; }
 /* Videos living in an images library get a small play badge over the
    thumbnail so they read as video, not photo. */

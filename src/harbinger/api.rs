@@ -5432,6 +5432,10 @@ pub(crate) struct ArtworkQuery {
     /// from the show's own object directory, never from a representative
     /// episode's still or season poster.
     group: Option<String>,
+    /// Present when the shared blur-up renderer requests a tiny placeholder
+    /// for this exact artwork URL. The other query flags select the same
+    /// cover, group, or full-size source as the normal artwork request.
+    placeholder: Option<String>,
 }
 
 /// Old artwork URL → canonical `/api/artwork/...` URL, preserving the query
@@ -5477,27 +5481,34 @@ pub(crate) async fn web_media_artwork(
     let versioned = query.version.is_some();
     let full = query.full.is_some();
     let group = query.group.is_some();
+    let placeholder = kind == "placeholder" || query.placeholder.is_some();
     // Photo originals and their dedicated blur-up placeholders resolve before
     // the filename switch; neither uses stored cover artwork.
     if kind == "photo" {
         return web_photo_original(&state, &id, versioned).await;
     }
-    if kind == "placeholder" {
+    if placeholder && web_photo_media(&state, &id).is_some() {
         return web_photo_placeholder(&state, &id, versioned).await;
     }
     let filename = match kind.as_str() {
-        "cover" => "cover.jpg",
+        "cover" | "placeholder" => "cover.jpg",
         "banner" => "banner.jpg",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    // Video media ids resolve through the shared Plex artwork source, which
-    // also covers show/season group sidecars. For image media this is the
-    // `cover.jpg` thumbnail route: one small generated AVIF per photo, which
-    // is what the web grid scrolls through. The click-through photo view uses
-    // the `photo` kind above and streams the original instead. Resolve the
-    // MID here and hand the internal id to the Plex artwork source, which is
-    // keyed by it.
+    // Video and image-library items use the shared Plex artwork source. A
+    // placeholder request keeps the same source/group resolution as its
+    // normal cover URL and substitutes a tiny cached AVIF when available.
     if let Some(media) = media_for_nav_id(&state, &id) {
+        if placeholder {
+            return crate::plex::api::plex_artwork_placeholder(
+                &state,
+                &media.id,
+                filename,
+                group,
+                full,
+            )
+            .await;
+        }
         // No-cache on the web surface: the frame-cover fallback and the
         // fetched poster share this URL, so a positive cache would keep
         // serving the generated frame grab after metadata lands. Versioned
@@ -5515,7 +5526,7 @@ pub(crate) async fn web_media_artwork(
         )
         .await;
     }
-    if kind == "cover" {
+    if matches!(kind.as_str(), "cover" | "placeholder") {
         // Resolve against an already-built catalog first so an audiobook
         // cover never warms the (slow) ebook catalog, and vice versa; only a
         // cold pair falls back to the normal loaders
@@ -5523,7 +5534,14 @@ pub(crate) async fn web_media_artwork(
         if let Some(book) = crate::books::catalog::Catalog::cached(&state)
             .and_then(|catalog| catalog.find_id(&id).cloned())
         {
-            return crate::books::api::book_cover_response(&state, &book, versioned, full).await;
+            return if placeholder {
+                crate::books::api::book_cover_placeholder_response(
+                    &state, &book, versioned, full,
+                )
+                .await
+            } else {
+                crate::books::api::book_cover_response(&state, &book, versioned, full).await
+            };
         }
         if let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached(&state) {
             if let Some(item) = catalog.find_item(&id) {
@@ -5531,12 +5549,26 @@ pub(crate) async fn web_media_artwork(
                     .item_library(item)
                     .map(|library| library.source_index)
                     .unwrap_or_default();
-                return audiobook_item_cover(&state, source_index, item, versioned, full).await;
+                return if placeholder {
+                    audiobook_item_cover_placeholder(
+                        &state, source_index, item, versioned, full,
+                    )
+                    .await
+                } else {
+                    audiobook_item_cover(&state, source_index, item, versioned, full).await
+                };
             }
         }
         let book_catalog = crate::books::catalog::Catalog::load_async(&state).await;
         if let Some(book) = book_catalog.find_id(&id).cloned() {
-            return crate::books::api::book_cover_response(&state, &book, versioned, full).await;
+            return if placeholder {
+                crate::books::api::book_cover_placeholder_response(
+                    &state, &book, versioned, full,
+                )
+                .await
+            } else {
+                crate::books::api::book_cover_response(&state, &book, versioned, full).await
+            };
         }
         let audiobook_catalog = crate::audiobookshelf::catalog::Catalog::load_async(&state).await;
         if let Some(item) = audiobook_catalog.find_item(&id) {
@@ -5544,7 +5576,14 @@ pub(crate) async fn web_media_artwork(
                 .item_library(item)
                 .map(|library| library.source_index)
                 .unwrap_or_default();
-            return audiobook_item_cover(&state, source_index, item, versioned, full).await;
+            return if placeholder {
+                audiobook_item_cover_placeholder(
+                    &state, source_index, item, versioned, full,
+                )
+                .await
+            } else {
+                audiobook_item_cover(&state, source_index, item, versioned, full).await
+            };
         }
     }
     StatusCode::NOT_FOUND.into_response()
@@ -5900,9 +5939,34 @@ pub(crate) async fn audiobook_item_cover(
     }
 }
 
+/// Serve an audiobook's tiny blur-up placeholder through the same managed
+/// sidecar cache as its 360px thumbnail. A pending placeholder falls back to
+/// the normal cover response without waiting for generation.
+pub(crate) async fn audiobook_item_cover_placeholder(
+    state: &AppState,
+    library_index: usize,
+    item: &crate::audiobookshelf::catalog::Item,
+    versioned: bool,
+    full: bool,
+) -> Response {
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(state, library_index, item);
+    let Some(cover) = crate::audiobookshelf::catalog::existing_cover(item, &sidecar) else {
+        return audiobook_item_cover(state, library_index, item, versioned, full).await;
+    };
+    let placeholder_path = sidecar.join("thumbnail").join("placeholder.avif");
+    if let Some(bytes) =
+        crate::harbinger::cover_thumb::cached_cover_placeholder_at(&cover, &placeholder_path).await
+    {
+        let cache_seconds = if versioned { 31_536_000 } else { 300 };
+        return image_response("image/avif", bytes, cache_seconds);
+    }
+    audiobook_item_cover(state, library_index, item, versioned, full).await
+}
+
 pub(crate) async fn web_episode_artwork(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<ArtworkQuery>,
 ) -> Response {
     // Episode artwork is addressed by the item's 7-char MID
     // (@rules.harbinger.media_id_format); resolve it once and use the
@@ -5920,6 +5984,16 @@ pub(crate) async fn web_episode_artwork(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if query.placeholder.is_some() {
+        return crate::plex::api::plex_artwork_placeholder(
+            &state,
+            &media.id,
+            "cover.jpg",
+            false,
+            false,
+        )
+        .await;
+    }
     let sidecar_mode = state
         .config
         .lock()
@@ -9978,12 +10052,13 @@ pub(crate) async fn api_web_show(
     // chain (poster -> frame grab -> background generate) can run, and a
     // reload lands on the artwork once it exists. The client falls back to
     // the placeholder when the URL answers 404.
-    let show_cover = representative_media_id(&media_index, &show_directory)
+    let artwork_id = representative_media_id(&media_index, &show_directory);
+    let show_cover = artwork_id.as_deref()
         // The opened show's hero poster is full-size and comes from the
         // show's own object directory, never from the representative
         // episode's still; grid show cards keep the small thumbnail
         // (@rules.harbinger.grid_artwork_small_avif).
-        .map(|id| group_cover_full_url(&id));
+        .map(group_cover_full_url);
 
     // Intro/credits marker coverage for the whole series in one bounded query
     // (the "Series files" dialog), never one query per episode.
@@ -10128,6 +10203,7 @@ pub(crate) async fn api_web_show(
             "path": show_folder.to_string_lossy(),
             "rootPath": show_directory.to_string_lossy(),
             "cover": show_cover,
+            "banner": artwork_id.as_deref().map(|id| group_artwork_url(id, "banner")),
             "summary": show_summary,
             "year": show_year,
             "yearEnd": show_year_end,
@@ -10413,6 +10489,11 @@ pub(crate) async fn api_web_watch(
         "folder": folder_index,
         "breadcrumbs": breadcrumbs,
         "watch": {
+            "banner": match library.kind.as_str() {
+                "tv" => Some(group_artwork_url(&media.id, "banner")),
+                "movie" => Some(item_artwork_url(&media.id, "banner")),
+                _ => None,
+            },
             "kind": library.kind,
             "mediaId": media_id,
             "title": detail.title,

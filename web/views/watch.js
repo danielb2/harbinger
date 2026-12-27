@@ -9,7 +9,7 @@
 // shortcuts. Videos in an images library instead use the shared photo browse
 // navigation and omit the movie info strip. Everything the view binds is released through
 // window.__harbingerViewCleanup on the next navigation (@rules.harbinger.spa).
-import { bindCardActions, esc, infoIconSvg, showShortcutsDialog, toggleMediaInfoDialog } from "./cards.js";
+import { bindCardActions, esc, hydrateBlurUpImages, infoIconSvg, mountBanner, showShortcutsDialog, toggleMediaInfoDialog } from "./cards.js";
 import {
   getPhotoFilmstripVisible,
   bindPhotoControlEvents,
@@ -236,13 +236,13 @@ function renderRail(rail, watch) {
   const poster = rail.poster || {};
   const items = Array.isArray(rail.items) ? rail.items : [];
   const posterMarkup = poster.artwork
-    ? `<img src="${esc(poster.artwork)}" alt="${esc(watch.title || "")} poster" loading="lazy">`
+    ? `<img id="watch-poster-artwork" data-blur-up data-aspect-ratio="2 / 3" src="${esc(poster.artwork)}" alt="${esc(watch.title || "")} poster" loading="lazy">`
     : `<div class="poster-thumb-placeholder" aria-hidden="true">${esc(poster.initial || "")}</div>`;
   const itemsMarkup = items.length
     ? items
         .map(
           (item) =>
-            `<a id="up-next-item-${esc(item.id)}" class="up-next-item" role="listitem" data-spa-link href="${esc(item.href)}"><span class="up-next-thumb"><img src="${esc(item.cover)}" alt="" loading="lazy"></span><span class="up-next-info"><span id="up-next-title-${esc(item.id)}" class="up-next-title">${esc(item.title || "")}</span><span id="up-next-sub-${esc(item.id)}" class="up-next-sub tabular-nums">${esc(item.sub || "")}</span></span></a>`,
+            `<a id="up-next-item-${esc(item.id)}" class="up-next-item" role="listitem" data-spa-link href="${esc(item.href)}"><span class="up-next-thumb"><img id="up-next-cover-${esc(item.id)}" data-blur-up data-aspect-ratio="16 / 9" src="${esc(item.cover)}" alt="" loading="lazy"></span><span class="up-next-info"><span id="up-next-title-${esc(item.id)}" class="up-next-title">${esc(item.title || "")}</span><span id="up-next-sub-${esc(item.id)}" class="up-next-sub tabular-nums">${esc(item.sub || "")}</span></span></a>`,
         )
         .join("")
     : `<p class="note">${esc(rail.empty || "")}</p>`;
@@ -257,7 +257,7 @@ function renderRelated(related) {
     .slice(0, 8)
     .map((link) => {
       const cover = link.cover
-        ? `<img class="related-cover" src="${esc(link.cover)}" alt="" loading="lazy">`
+        ? `<img class="related-cover" data-blur-up data-aspect-ratio="2 / 3" src="${esc(link.cover)}" alt="" loading="lazy">`
         : "";
       const kind = KIND_LABELS[link.kind] || link.kind || "";
       return `<a class="related-link" data-spa-link href="${esc(link.href || "")}" title="${esc(link.title || "")} in ${esc(link.library || "")}">${cover}${esc(kind)} · ${esc(link.library || "")}</a>`;
@@ -447,6 +447,8 @@ function renderWatch(json, url, root) {
 
   layout.append(primary, railHost);
   root.append(layout);
+  mountBanner(root, watch.banner, layout);
+  hydrateBlurUpImages(root);
   document.title = `${watch.title || "Watch"} · harbinger`;
 
   // Watched/favorite chips (the favorite toggle is local UI state, matching

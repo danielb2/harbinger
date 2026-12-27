@@ -12,7 +12,7 @@
 // through /web/watch-action without ever reloading the document
 // (@rules.harbinger.spa, @rules.harbinger.media_artwork_ids).
 
-import { bindCardActions, esc } from "./cards.js";
+import { bindCardActions, esc, hydrateBlurUpImages, mountBanner } from "./cards.js";
 
 // The chronologically next episode to watch across the whole series: the
 // first unwatched episode of the numbered seasons (ascending), falling back
@@ -222,7 +222,7 @@ window.__harbingerRegisterView(
           <div class="show-hero-poster-wrap" id="show-hero-poster-wrap">
             ${
               show.cover
-                ? `<img id="show-hero-poster" src="${esc(show.cover)}" alt="Poster for ${esc(show.title || "show")}" loading="lazy">`
+                ? `<img id="show-hero-poster" data-blur-up data-aspect-ratio="2 / 3" src="${esc(show.cover)}" alt="Poster for ${esc(show.title || "show")}" loading="lazy">`
                 : '<div class="show-hero-poster-placeholder" id="show-hero-poster-placeholder" role="img" aria-label="No cover available">No cover available</div>'
             }
           </div>
@@ -260,7 +260,7 @@ window.__harbingerRegisterView(
                 (link) =>
                   `<a class="related-link" data-spa-link href="${esc(link.href)}" title="${esc(link.title)} in ${esc(link.library)}">${
                     link.cover
-                      ? `<img class="related-cover" src="${esc(link.cover)}" alt="" loading="lazy">`
+                      ? `<img class="related-cover" data-blur-up data-aspect-ratio="2 / 3" src="${esc(link.cover)}" alt="" loading="lazy">`
                       : ""
                   }<span>${esc(link.kind)}: ${esc(link.title)}</span></a>`,
               )
@@ -286,6 +286,8 @@ window.__harbingerRegisterView(
         <div class="show-episodes-stage" id="show-episodes-stage"></div>
       </section>`;
     root.append(layout);
+    mountBanner(root.querySelector("#show-hero"), show.banner);
+    hydrateBlurUpImages(root);
     document.title = `${show.title || "Show"} · harbinger`;
 
     // A missing cover still carries its URL so the server can trigger the
@@ -382,7 +384,7 @@ window.__harbingerRegisterView(
 
     const episodeThumb = (episode, className) =>
       episode.artwork
-        ? `<img class="${className}" src="${esc(episode.artwork)}" alt="${esc(episode.title || "Episode")}" loading="lazy">`
+        ? `<img class="${className}" data-blur-up data-aspect-ratio="16 / 9" src="${esc(episode.artwork)}" alt="${esc(episode.title || "Episode")}" loading="lazy">`
         : `<div class="show-episode-thumb-placeholder ${className}" role="img" aria-label="No artwork for ${esc(episode.title || "episode")}"></div>`;
 
     const progressOverlay = (episode, className) =>
@@ -526,6 +528,7 @@ window.__harbingerRegisterView(
               .join("")}
           </div>`;
       }
+      hydrateBlurUpImages(stage);
     };
 
     const renderAll = () => {

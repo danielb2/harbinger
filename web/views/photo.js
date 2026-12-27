@@ -6,7 +6,7 @@
 // server answers this endpoint only for image items; every other `?id=` target
 // (watch page, reader, audiobook) 404s and falls back to the in-page HTML path
 // until those views migrate.
-import { bindCardActions, createBlurUpImage, infoIconSvg, showShortcutsDialog, toggleMediaInfoDialog } from "./cards.js";
+import { bindCardActions, createBlurUpImage, infoIconSvg, markArtworkLoaded, showShortcutsDialog, toggleMediaInfoDialog } from "./cards.js";
 
 // Filmstrip visibility is a viewer preference too. Keep the module value as a
 // session fallback, and restore the saved choice on the next photo or reload.
@@ -127,11 +127,14 @@ export function renderPhotoFilmstrip(filmstripItems) {
       link.classList.add("active");
       link.setAttribute("aria-current", "true");
     }
-    const thumb = document.createElement("img");
-    thumb.id = `photo-view-thumb-image-${itemId}`;
-    thumb.src = item.thumbUrl || "";
-    thumb.alt = "";
-    thumb.loading = "lazy";
+    const thumb = createBlurUpImage({
+      id: `photo-view-thumb-image-${itemId}`,
+      src: item.thumbUrl || "",
+      alt: "",
+      aspectRatio: "1 / 1",
+      lazy: true,
+      className: "photo-view-thumb-blur-up",
+    });
     link.append(thumb);
     if (item.video) {
       const badge = document.createElement("span");
@@ -223,10 +226,13 @@ export function preloadAdjacentPhotos(filmstripItems, currentId, nextHref, prevH
     if (!preload) {
       preload = new Image();
       preload.decoding = "async";
-      preload.src = url;
+      const markLoaded = () => markArtworkLoaded(url);
+      preload.addEventListener("load", markLoaded, { once: true });
       preload.addEventListener("error", () => photoPreloadCache.delete(url), { once: true });
+      preload.src = url;
       photoPreloadCache.set(url, preload);
-      preload.decode?.().catch?.(() => {});
+      if (preload.complete && preload.naturalWidth > 0) markLoaded();
+      preload.decode?.().then(markLoaded).catch?.(() => {});
     }
     // Refresh insertion order so the bounded cache retains the active window.
     photoPreloadCache.delete(url);

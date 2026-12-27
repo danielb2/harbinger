@@ -8,7 +8,7 @@
 // storage), chapter highlighting, progress save, pagehide flush, error
 // state. Bookmarks persist across reloads; progress keeps flushing to
 // /web/progress exactly as before.
-import { bindCardActions, infoIconSvg } from "./cards.js";
+import { bindCardActions, createBlurUpImage, infoIconSvg } from "./cards.js";
 
 // The icon glyphs the player and action buttons use — the same SVG language
 // as the server icons they replace (@rules.dry: one glyph per control).
@@ -130,10 +130,16 @@ function renderAudiobook(json, url, root) {
   const playerTop = el("div", "audiobook-player-top", "audiobook-player-top");
   const coverBox = el("div", "audiobook-player-cover", "audiobook-player-cover");
   if (book.cover) {
-    const coverImage = el("img");
-    coverImage.src = book.cover;
-    coverImage.alt = `Cover for ${book.title || "audiobook"}`;
-    coverBox.append(coverImage);
+    coverBox.append(
+      createBlurUpImage({
+        id: "audiobook-player-cover-image",
+        src: book.cover,
+        alt: `Cover for ${book.title || "audiobook"}`,
+        aspectRatio: "1 / 1",
+        lazy: false,
+        className: "audiobook-cover-blur-up",
+      }),
+    );
   } else {
     const placeholder = el("div", "audiobook-cover-placeholder");
     placeholder.setAttribute("role", "img");
@@ -711,10 +717,14 @@ function renderAudiobook(json, url, root) {
       );
       anchor.setAttribute("data-spa-link", "");
       anchor.href = other.href;
-      const cover = el("img", "audiobook-related-cover");
-      cover.src = other.cover;
-      cover.alt = "";
-      cover.loading = "lazy";
+      const cover = createBlurUpImage({
+        id: `audiobook-related-cover-${other.key}`,
+        src: other.cover,
+        alt: "",
+        aspectRatio: "1 / 1",
+        lazy: true,
+        className: "audiobook-related-cover",
+      });
       const copy = el("span", "audiobook-related-copy");
       const title = el("span", "audiobook-related-title");
       title.textContent = other.title;
@@ -761,10 +771,14 @@ function renderAudiobook(json, url, root) {
       anchor.href = link.href;
       anchor.title = `${link.title} in ${link.library}`;
       if (link.cover) {
-        const cover = el("img", "related-cover");
-        cover.src = link.cover;
-        cover.alt = "";
-        cover.loading = "lazy";
+        const cover = createBlurUpImage({
+          id: `audiobook-related-link-cover-${index}`,
+          src: link.cover,
+          alt: "",
+          aspectRatio: "2 / 3",
+          lazy: true,
+          className: "related-cover",
+        });
         anchor.append(cover);
       }
       const label = el("span");

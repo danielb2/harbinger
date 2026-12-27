@@ -22,7 +22,7 @@ const gridPosKey = (url) => {
 const readGridPos = (url) => {
   try {
     const pos = JSON.parse(sessionStorage.getItem(gridPosKey(url)) || "null");
-    return Number.isFinite(pos?.y) && pos.y > 0 ? pos : null;
+    return Number.isFinite(pos?.y) && pos.y >= 0 ? pos : null;
   } catch (_) {
     return null;
   }
@@ -56,22 +56,33 @@ const preparingAttempts = new Map();
 // keeps the entry's depth live so a re-attach lands precisely.
 const makeScrollSaver = (url, entry) => {
   let timer = null;
-  const onScroll = () => {
-    if (timer) return;
-    timer = setTimeout(() => {
+  let dirty = false;
+  const save = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
       timer = null;
-      if (window.scrollY <= 0) return;
-      const y = Math.round(window.scrollY);
-      if (entry) entry.scrollY = y;
-      try {
-        sessionStorage.setItem(gridPosKey(url), JSON.stringify({ y }));
-      } catch (_) {}
-    }, 250);
+    }
+    if (!entry) return;
+    // Zero is a valid position: returning to the top must not fall back to a
+    // previously saved nonzero depth.
+    const y = Math.max(0, Math.round(window.scrollY));
+    entry.scrollY = y;
+    dirty = false;
+    try {
+      sessionStorage.setItem(gridPosKey(url), JSON.stringify({ y }));
+    } catch (_) {}
+  };
+  const onScroll = () => {
+    dirty = true;
+    if (timer !== null) return;
+    timer = setTimeout(save, 250);
   };
   window.addEventListener("scroll", onScroll, { passive: true });
   return () => {
     window.removeEventListener("scroll", onScroll);
-    if (timer) clearTimeout(timer);
+    // Navigation cleanup can happen before the debounce fires. Flush a new
+    // scroll position, but never overwrite an unrestored saved position.
+    if (dirty) save();
   };
 };
 
