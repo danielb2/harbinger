@@ -19291,7 +19291,8 @@ fn photo_viewer_overlays_controls_and_remembers_filmstrip() {
     assert!(view.contains("photo-view-back"));
     assert!(view.contains("fullscreenButton.addEventListener(\"click\", toggleFullscreen)"));
     assert!(view.contains("PHOTO_FILMSTRIP_STORAGE_KEY"));
-    assert!(view.contains("photoFilmstripVisible = stripVisible"));
+    assert!(view.contains("setPhotoFilmstripVisible(stripVisible)"));
+    assert!(view.contains("getPhotoFilmstripVisible()"));
     assert!(app.contains("photo-mode"));
     assert!(styles.contains("body.photo-mode .global-topbar-form"));
     assert!(styles.contains("body.photo-mode .global-topbar"));
@@ -19313,7 +19314,8 @@ fn photo_viewer_overlays_controls_and_remembers_filmstrip() {
     assert!(view.contains("primary.addEventListener(\"focusin\", showPhotoControls)"));
     assert!(view.contains("primary.addEventListener(\"focusout\", onPhotoFocusOut)"));
     assert!(styles.contains(".photo-view.controls-hidden .photo-view-actions"));
-    assert!(styles.contains(".photo-view.controls-hidden .photo-view-filmstrip"));
+    assert!(!styles.contains(".photo-view.controls-hidden .photo-view-filmstrip"));
+    assert!(styles.contains(".photo-view-details > * { flex-shrink: 0; }"));
     assert!(styles.contains("body.photo-mode .photo-view .photo-view-stage:fullscreen { height: 100vh; }"));
 }
 
@@ -19768,6 +19770,7 @@ async fn image_library_video_shares_photo_browse_navigation() {
         payload["navigation"]["next"],
         format!("/?id={}", crate::media_store::short_id("1-3"))
     );
+    assert!(payload["filmstrip"].as_array().is_some_and(|items| items.len() >= 3));
 
     // Ordinary movie watch pages retain their original payload and seek keys.
     let movie_fixture = fixture();
@@ -19779,6 +19782,12 @@ async fn image_library_video_shares_photo_browse_navigation() {
     let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
     assert!(watch_js.contains("if (!navigation)"));
     assert!(watch_js.contains("window.__mplexNavigate(href)"));
+    assert!(watch_js.contains("photo-view-info"));
+    assert!(watch_js.contains("photoDownloadLink"));
+    assert!(watch_js.contains("renderPhotoFilmstrip"));
+    assert!(watch_js.contains("getPhotoFilmstripVisible"));
+    assert!(watch_js.contains("photoNavArrow(\"prev\""));
+    assert!(watch_js.contains("photoNavArrow(\"next\""));
 }
 
 #[test]
@@ -19802,6 +19811,14 @@ fn image_library_video_view_uses_photo_shell_and_play_overlay() {
     assert!(photo_js.contains("export function photoBackLink"));
     assert!(styles.contains("body.photo-mode .photo-view-player-card"));
     assert!(styles.contains("rgba(255, 255, 255, .8)"));
+    assert!(styles.contains(".image-library-video-view.controls-hidden .photo-view-arrow"));
+    assert!(styles.contains(".image-library-video-view .photo-view-arrow { bottom: 5vh; }"));
+    assert!(watch_js.contains("btn-player-theater"));
+    assert!(watch_js.contains("#btn-player-theater\")?.remove()"));
+    assert!(watch_js.contains("requestFullscreen"));
+    assert!(watch_js.contains("photo-view-fullscreen"));
+    assert!(watch_js.contains("fullscreenButton.addEventListener(\"click\""));
+    assert!(watch_js.contains("#btn-fullscreen\")?.remove()"));
 }
 
 #[test]
@@ -19829,6 +19846,25 @@ fn image_library_return_focus_loads_and_centers_current_item() {
     assert!(library_js.contains("restore: focusRestore"));
     assert!(library_js.contains("setTimeout(resolve, 250)"));
     assert!(app_js.contains("await viewScroll"));
+    assert!(app_js.contains("imageVideoStage"));
+    assert!(app_js.contains("root.querySelector(\".image-library-video-view\")"));
+}
+
+#[test]
+fn photo_viewer_shortcuts_use_question_mark_dialog() {
+    let cards_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+
+    assert!(cards_js.contains("export function showShortcutsDialog"));
+    assert!(cards_js.contains("photo-shortcuts-dialog"));
+    assert!(photo_js.contains("showShortcutsDialog(PHOTO_SHORTCUTS)"));
+    assert!(!photo_js.contains("photo-view-info-shortcuts"));
+    assert!(watch_js.contains("showShortcutsDialog(IMAGE_LIBRARY_SHORTCUTS)"));
+    assert!(photo_js.contains("event.key === \"?\""));
+    assert!(watch_js.contains("event.key === \"?\""));
+    assert!(photo_js.contains("document.querySelector(\"dialog[open]\")"));
+    assert!(watch_js.contains("document.querySelector(\"dialog[open]\")"));
 }
 
 #[tokio::test]

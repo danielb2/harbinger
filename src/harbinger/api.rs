@@ -10265,10 +10265,12 @@ pub(crate) async fn api_web_watch(
 
     // Videos in an images library continue the photo browser's sorted sequence.
     // Other watch pages keep their existing playback-only keyboard behavior.
+    let mut filmstrip = Vec::new();
     let navigation = if crate::harbinger::images::is_image_library(&library.kind)
         && !crate::harbinger::images::is_image_item(&media.path)
     {
-        let (prev, next, _) = photo_view_browse_for_query(&s, &query, &media, &media_index);
+        let (prev, next, items) = photo_view_browse_for_query(&s, &query, &media, &media_index);
+        filmstrip = items;
         Some(serde_json::json!({ "prev": prev, "next": next }))
     } else {
         None
@@ -10338,6 +10340,9 @@ pub(crate) async fn api_web_watch(
     });
     if let Some(navigation) = navigation {
         response["navigation"] = navigation;
+    }
+    if !filmstrip.is_empty() {
+        response["filmstrip"] = serde_json::Value::Array(filmstrip);
     }
     Json(response).into_response()
 }

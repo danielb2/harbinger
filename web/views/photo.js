@@ -6,7 +6,7 @@
 // server answers this endpoint only for image items; every other `?id=` target
 // (watch page, reader, audiobook) 404s and falls back to the in-page HTML path
 // until those views migrate.
-import { infoIconSvg } from "./cards.js";
+import { infoIconSvg, showShortcutsDialog } from "./cards.js";
 
 // The reference viewer keeps its information rail open while the user moves
 // through a library. Persist that choice so SPA navigation and a reload do not
@@ -26,6 +26,25 @@ try {
   const saved = localStorage.getItem(PHOTO_FILMSTRIP_STORAGE_KEY);
   if (saved !== null) photoFilmstripVisible = saved === "true";
 } catch (_) {}
+
+export function getPhotoFilmstripVisible() {
+  return photoFilmstripVisible;
+}
+
+export function setPhotoFilmstripVisible(visible) {
+  photoFilmstripVisible = visible;
+  try {
+    localStorage.setItem(PHOTO_FILMSTRIP_STORAGE_KEY, String(visible));
+  } catch (_) {}
+}
+
+const PHOTO_SHORTCUTS = [
+  { id: "photo-view-shortcut-navigation", label: "Previous / next", value: "← / →" },
+  { id: "photo-view-shortcut-info", label: "Information", value: "I" },
+  { id: "photo-view-shortcut-filmstrip", label: "Filmstrip", value: "S" },
+  { id: "photo-view-shortcut-fullscreen", label: "Fullscreen", value: "F" },
+  { id: "photo-view-shortcut-back", label: "Back to library", value: "Esc" },
+];
 
 // One flanking navigation arrow for the photo view stage. Absent (not just
 // disabled) at the ends of the sorted list, so the stage never leaves a dead
@@ -67,7 +86,7 @@ export function photoBackLink(libraryId, mediaId) {
   return backLink;
 }
 
-function photoToolbarButton(id, label, shortcut, pressed = false) {
+export function photoToolbarButton(id, label, shortcut, pressed = false) {
   const button = document.createElement("button");
   button.type = "button";
   button.id = id;
@@ -85,6 +104,57 @@ function photoToolbarButton(id, label, shortcut, pressed = false) {
   key.textContent = shortcut;
   button.append(text, key);
   return button;
+}
+
+export function photoDownloadLink(photoUrl, title, kind = "photo") {
+  const downloadLink = document.createElement("a");
+  downloadLink.id = "photo-view-download";
+  downloadLink.className = "icon-btn";
+  downloadLink.href = photoUrl || "";
+  downloadLink.setAttribute("download", title || "");
+  downloadLink.setAttribute("aria-label", `Download ${kind}`);
+  downloadLink.title = `Download ${kind}`;
+  downloadLink.innerHTML =
+    '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>';
+  return downloadLink;
+}
+
+export function renderPhotoFilmstrip(filmstripItems) {
+  const filmstrip = document.createElement("nav");
+  filmstrip.className = "photo-view-filmstrip";
+  filmstrip.id = "photo-view-filmstrip";
+  filmstrip.setAttribute("aria-label", "Photo strip");
+  for (const item of filmstripItems) {
+    const itemId = item.id || item.mediaId || "";
+    const link = document.createElement("a");
+    link.className = "photo-view-thumb";
+    link.id = `photo-view-thumb-${itemId}`;
+    link.href = item.href || `/?id=${encodeURIComponent(itemId)}`;
+    link.setAttribute("data-spa-link", "");
+    link.title = item.title || "";
+    link.setAttribute("aria-label", item.title || `Open ${itemId}`);
+    if (item.active) {
+      link.classList.add("active");
+      link.setAttribute("aria-current", "true");
+    }
+    const thumb = document.createElement("img");
+    thumb.id = `photo-view-thumb-image-${itemId}`;
+    thumb.src = item.thumbUrl || "";
+    thumb.alt = "";
+    thumb.loading = "lazy";
+    link.append(thumb);
+    if (item.video) {
+      const badge = document.createElement("span");
+      badge.className = "photo-view-thumb-video";
+      badge.id = `photo-view-thumb-video-${itemId}`;
+      badge.setAttribute("aria-label", "Video");
+      badge.textContent = "▶";
+      link.append(badge);
+    }
+    filmstrip.append(link);
+  }
+  filmstrip.hidden = filmstripItems.length === 0;
+  return filmstrip;
 }
 
 // Item view: the router resolves a bare `/?id=` URL through /api/web/item,
@@ -151,15 +221,7 @@ window.__harbingerRegisterItemView(
     // native `download` attribute saves them under the photo's file name
     // instead of navigating (@rules.harbinger.spa keeps this out of the
     // router — the click handler skips `download` links).
-    const downloadLink = document.createElement("a");
-    downloadLink.id = "photo-view-download";
-    downloadLink.className = "icon-btn";
-    downloadLink.href = photo.photoUrl || "";
-    downloadLink.setAttribute("download", photo.title || "");
-    downloadLink.setAttribute("aria-label", "Download photo");
-    downloadLink.title = "Download photo";
-    downloadLink.innerHTML =
-      '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>';
+    const downloadLink = photoDownloadLink(photo.photoUrl, photo.title);
     // Use the shared standard info glyph and compact chrome button. This button
     // toggles the persistent rail rather than opening the old modal dialog.
     const infoButton = document.createElement("button");
@@ -218,40 +280,7 @@ window.__harbingerRegisterItemView(
     if (nextLink) stageRow.append(nextLink);
     primary.append(stageRow);
 
-    const filmstrip = document.createElement("nav");
-    filmstrip.className = "photo-view-filmstrip";
-    filmstrip.id = "photo-view-filmstrip";
-    filmstrip.setAttribute("aria-label", "Photo strip");
-    for (const item of filmstripItems) {
-      const itemId = item.id || item.mediaId || "";
-      const link = document.createElement("a");
-      link.className = "photo-view-thumb";
-      link.id = `photo-view-thumb-${itemId}`;
-      link.href = item.href || `/?id=${encodeURIComponent(itemId)}`;
-      link.setAttribute("data-spa-link", "");
-      link.title = item.title || "";
-      link.setAttribute("aria-label", item.title || `Open ${itemId}`);
-      if (item.active) {
-        link.classList.add("active");
-        link.setAttribute("aria-current", "true");
-      }
-      const thumb = document.createElement("img");
-      thumb.id = `photo-view-thumb-image-${itemId}`;
-      thumb.src = item.thumbUrl || "";
-      thumb.alt = "";
-      thumb.loading = "lazy";
-      link.append(thumb);
-      if (item.video) {
-        const badge = document.createElement("span");
-        badge.className = "photo-view-thumb-video";
-        badge.id = `photo-view-thumb-video-${itemId}`;
-        badge.setAttribute("aria-label", "Video");
-        badge.textContent = "▶";
-        link.append(badge);
-      }
-      filmstrip.append(link);
-    }
-    filmstrip.hidden = filmstripItems.length === 0;
+    const filmstrip = renderPhotoFilmstrip(filmstripItems);
     stripButton.hidden = filmstripItems.length === 0;
     primary.append(filmstrip);
     layout.append(primary);
@@ -342,34 +371,6 @@ window.__harbingerRegisterItemView(
       details.append(mapElement);
     }
 
-    const shortcutsSection = document.createElement("section");
-    shortcutsSection.className = "photo-view-info-section";
-    shortcutsSection.id = "photo-view-info-shortcuts";
-    const shortcutsHeading = document.createElement("h2");
-    shortcutsHeading.id = "photo-view-info-shortcuts-heading";
-    shortcutsHeading.textContent = "Shortcuts";
-    const shortcuts = document.createElement("dl");
-    shortcuts.className = "photo-exif";
-    shortcuts.id = "photo-view-shortcuts";
-    const shortcutRows = [
-      ["photo-view-shortcut-navigation", "Previous / next", "← / →"],
-      ["photo-view-shortcut-info", "Information", "I"],
-      ["photo-view-shortcut-filmstrip", "Filmstrip", "S"],
-      ["photo-view-shortcut-fullscreen", "Fullscreen", "F"],
-    ];
-    for (const [id, label, value] of shortcutRows) {
-      const row = document.createElement("div");
-      row.className = "photo-exif-row";
-      row.id = id;
-      const term = document.createElement("dt");
-      term.textContent = label;
-      const description = document.createElement("dd");
-      description.textContent = value;
-      row.append(term, description);
-      shortcuts.append(row);
-    }
-    shortcutsSection.append(shortcutsHeading, shortcuts);
-    details.append(shortcutsSection);
     layout.append(details);
     view.append(layout);
     root.append(view);
@@ -417,7 +418,7 @@ window.__harbingerRegisterItemView(
     closeButton.addEventListener("click", toggleInfo);
     syncInfo();
 
-    let stripVisible = photoFilmstripVisible;
+    let stripVisible = getPhotoFilmstripVisible();
     const syncStrip = () => {
       const visible = stripVisible && filmstripItems.length > 0;
       filmstrip.hidden = !visible;
@@ -426,10 +427,7 @@ window.__harbingerRegisterItemView(
     const toggleStrip = () => {
       if (!filmstripItems.length) return;
       stripVisible = !stripVisible;
-      photoFilmstripVisible = stripVisible;
-      try {
-        localStorage.setItem(PHOTO_FILMSTRIP_STORAGE_KEY, String(photoFilmstripVisible));
-      } catch (_) {}
+      setPhotoFilmstripVisible(stripVisible);
       syncStrip();
     };
     stripButton.addEventListener("click", toggleStrip);
@@ -451,6 +449,7 @@ window.__harbingerRegisterItemView(
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       const target = event.target;
       const key = event.key.toLowerCase();
+      if (key === "escape" && document.querySelector("dialog[open]")) return;
       if (key === "escape" && document.body.classList.contains("photo-search-open")) {
         event.preventDefault();
         document.body.classList.remove("photo-search-open");
@@ -458,7 +457,10 @@ window.__harbingerRegisterItemView(
         return;
       }
       if (target instanceof Element && target.closest("input, textarea, select, [contenteditable='true']")) return;
-      if (event.key === "ArrowLeft" || event.key === "<") {
+      if (event.key === "?") {
+        event.preventDefault();
+        showShortcutsDialog(PHOTO_SHORTCUTS);
+      } else if (event.key === "ArrowLeft" || event.key === "<") {
         event.preventDefault();
         goto(prevLink);
       } else if (event.key === "ArrowRight" || event.key === ">") {

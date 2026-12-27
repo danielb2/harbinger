@@ -9,8 +9,16 @@
 // shortcuts. Videos in an images library instead use the shared photo browse
 // navigation and omit the movie info strip. Everything the view binds is released through
 // window.__harbingerViewCleanup on the next navigation (@rules.harbinger.spa).
-import { bindCardActions, esc, infoIconSvg } from "./cards.js";
-import { photoBackLink, photoNavArrow } from "./photo.js";
+import { bindCardActions, esc, infoIconSvg, showShortcutsDialog } from "./cards.js";
+import {
+  getPhotoFilmstripVisible,
+  photoBackLink,
+  photoDownloadLink,
+  photoNavArrow,
+  photoToolbarButton,
+  renderPhotoFilmstrip,
+  setPhotoFilmstripVisible,
+} from "./photo.js";
 
 const THEATER_SVG =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/></svg>';
@@ -20,6 +28,13 @@ const PLAY_SVG =
 // an isometric finish while keeping its geometric center at (12, 12).
 const IMAGE_LIBRARY_PLAY_SVG =
   '<svg viewBox="0 0 24 24" width="40" height="40" fill="none" aria-hidden="true"><path d="M6 1.6077v20.7846L24 12Z" fill="currentColor"/><path d="M6 22.3923L24 12 12 12Z" fill="rgba(15, 23, 42, .22)"/></svg>';
+const IMAGE_LIBRARY_SHORTCUTS = [
+  { id: "image-video-shortcut-navigation", label: "Previous / next", value: "← / →" },
+  { id: "image-video-shortcut-play", label: "Play / pause", value: "Space" },
+  { id: "image-video-shortcut-fullscreen", label: "Fullscreen", value: "F" },
+  { id: "image-video-shortcut-back", label: "Back to library", value: "Esc" },
+];
+
 const PAUSE_SVG =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
 const SETTINGS_SVG =
@@ -257,6 +272,8 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   const stageRow = el("div", "photo-view-stage-row", "photo-view-stage-row");
   const playerHost = el("div", "watch-player", "watch-player");
   playerHost.innerHTML = renderPlayer(json.player || {}, markersJson, mid);
+  playerHost.querySelector("#btn-player-theater")?.remove();
+  playerHost.querySelector("#btn-fullscreen")?.remove();
 
   const playerCard = playerHost.querySelector("#player-card");
   playerCard?.classList.add("photo-view-player-card");
@@ -277,7 +294,40 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
     document.body.classList.add("photo-search-open");
     document.getElementById("global-media-search")?.focus();
   });
-  actions.append(searchButton);
+  const stripButton = photoToolbarButton(
+    "photo-view-filmstrip-toggle",
+    "Filmstrip",
+    "S",
+    true,
+  );
+  const fullscreenButton = el("button", "icon-btn", "photo-view-fullscreen");
+  fullscreenButton.type = "button";
+  fullscreenButton.setAttribute("aria-label", "Fullscreen (F)");
+  fullscreenButton.title = "Fullscreen (F)";
+  fullscreenButton.innerHTML =
+    '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H3v5"/><path d="M16 3h5v5"/><path d="M21 16v5h-5"/><path d="M3 16v5h5"/></svg>';
+  fullscreenButton.addEventListener("click", async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await stage.requestFullscreen();
+    } catch (_) {}
+  });
+  const downloadLink = photoDownloadLink(
+    json.player?.streamUrl,
+    json.player?.title || json.watch?.title,
+    "video",
+  );
+  const infoButton = el("button", "icon-btn photo-view-info-button", "photo-view-info");
+  infoButton.type = "button";
+  infoButton.dataset.mediaInfo = "";
+  infoButton.dataset.infoUrl = json.watch?.infoUrl || `/web/info?id=${encodeURIComponent(mid)}`;
+  infoButton.dataset.itemId = mid;
+  infoButton.dataset.skipMarkers = markersJson;
+  infoButton.setAttribute("aria-label", "Video information");
+  infoButton.setAttribute("aria-controls", "media-info-dialog");
+  infoButton.title = "Video information (I)";
+  infoButton.innerHTML = infoIconSvg(17);
+  actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton);
   header.append(photoBackLink(json.library?.id, mid), actions);
   stage?.append(header);
 
@@ -297,6 +347,24 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   stageRow.append(playerHost);
   if (nextLink) stageRow.append(nextLink);
   primary.append(stageRow);
+  const filmstripItems = Array.isArray(json.filmstrip) ? json.filmstrip : [];
+  const filmstrip = renderPhotoFilmstrip(filmstripItems);
+  primary.append(filmstrip);
+  stripButton.hidden = filmstripItems.length === 0;
+  let stripVisible = getPhotoFilmstripVisible();
+  const syncStrip = () => {
+    const visible = stripVisible && filmstripItems.length > 0;
+    filmstrip.hidden = !visible;
+    stripButton.setAttribute("aria-pressed", String(visible));
+  };
+  const toggleStrip = () => {
+    if (!filmstripItems.length) return;
+    stripVisible = !stripVisible;
+    setPhotoFilmstripVisible(stripVisible);
+    syncStrip();
+  };
+  stripButton.addEventListener("click", toggleStrip);
+  syncStrip();
   layout.append(primary);
   view.append(layout);
   root.append(view);
@@ -1686,6 +1754,7 @@ function wireWatchPlayer(json, root) {
     if (event.target instanceof HTMLVideoElement) window.__mplexSelectedVideo = event.target;
   };
   const onHotkeys = (event) => {
+    if (event.key === "Escape" && document.querySelector("dialog[open]")) return;
     if (event.key === "Escape" && window.document.fullscreenElement) {
       event.preventDefault();
       window.document.exitFullscreen().catch(() => {});
@@ -1713,6 +1782,21 @@ function wireWatchPlayer(json, root) {
     ) {
       return;
     }
+    if (event.key === "?" && root.querySelector(".image-library-video-view")) {
+      event.preventDefault();
+      showShortcutsDialog(IMAGE_LIBRARY_SHORTCUTS);
+      return;
+    }
+    if (event.key.toLowerCase() === "s" && root.querySelector(".image-library-video-view")) {
+      event.preventDefault();
+      root.querySelector("#photo-view-filmstrip-toggle")?.click();
+      return;
+    }
+    if (event.key.toLowerCase() === "i" && root.querySelector(".image-library-video-view")) {
+      event.preventDefault();
+      root.querySelector("#photo-view-info")?.click();
+      return;
+    }
     const fullscreen = event.key.toLowerCase() === "f";
     if (
       event.key !== "ArrowLeft" &&
@@ -1734,7 +1818,9 @@ function wireWatchPlayer(json, root) {
     }
     if (fullscreen) {
       if (window.document.fullscreenElement) window.document.exitFullscreen();
-      else activeVideo.requestFullscreen().catch(() => {});
+      else if (root.querySelector(".image-library-video-view")) {
+        root.querySelector("#player-stage")?.requestFullscreen?.().catch(() => {});
+      } else activeVideo.requestFullscreen().catch(() => {});
       return;
     }
     if (event.code === "Space") {

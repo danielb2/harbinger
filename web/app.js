@@ -342,7 +342,8 @@ const updateChrome = (url) => {
   document.body.classList.toggle("reader-body", readerMode);
   document.querySelector("#mobile-drawer-backdrop")?.classList.remove("is-open");
   shellElement()?.classList.remove("mobile-drawer-open");
-  if (!hasPlayer || !hasVideo) {
+  const imageLibraryVideo = Boolean(root?.querySelector(".image-library-video-view"));
+  if (!hasPlayer || !hasVideo || imageLibraryVideo) {
     shellElement()?.classList.remove("theater-mode");
     document.body.classList.remove("theatre-mode");
   }
@@ -762,8 +763,14 @@ window.addEventListener("keydown", (event) => {
   const shell = () => document.querySelector(".app-shell");
   const setTheater = (active) => {
     const root = shell();
-    // Video only: theater is meaningless on audiobook pages.
+    // Video only: theater is meaningless on audiobook pages and redundant in
+    // the image library's full-screen photo-style viewer.
     if (!root || !root.querySelector("video")) return;
+    if (root.querySelector(".image-library-video-view")) {
+      root.classList.remove("theater-mode");
+      document.body.classList.remove("theatre-mode");
+      return;
+    }
     root.classList.toggle("theater-mode", active);
     document.body.classList.toggle("theatre-mode", active);
     root.querySelectorAll("article").forEach((article) => {
@@ -873,8 +880,13 @@ window.addEventListener("keydown", (event) => {
     }
     if (event.target.closest?.("[data-fullscreen]")) {
       event.preventDefault();
+      const fullscreenButton = event.target.closest("[data-fullscreen]");
+      const imageVideoStage = fullscreenButton
+        .closest(".image-library-video-view")
+        ?.querySelector("#player-stage");
       const card =
-        event.target.closest("[data-fullscreen]").closest(".player-card") ||
+        imageVideoStage ||
+        fullscreenButton.closest(".player-card") ||
         document.querySelector(".player-card");
       // A container cannot rotate the screen on mobile — only the <video>
       // element can — so route through the mobile-aware toggle.
@@ -898,7 +910,7 @@ window.addEventListener("keydown", (event) => {
       return;
     }
     if (isTyping(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
-    if (String(event.key).toLowerCase() === "t") {
+    if (String(event.key).toLowerCase() === "t" && !document.querySelector(".image-library-video-view")) {
       event.preventDefault();
       window.__mplexToggleTheater();
     }

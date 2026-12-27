@@ -159,6 +159,41 @@ function ensureSharedDialogs() {
   document.body.append(mediaInfo);
 }
 
+// Shared keyboard-shortcut dialog for the full-screen photo and video viewers.
+// The dialog is created once and reused; each view supplies only its own rows.
+export function showShortcutsDialog(rows) {
+  let dialog = document.getElementById("photo-shortcuts-dialog");
+  if (!dialog) {
+    dialog = document.createElement("dialog");
+    dialog.id = "photo-shortcuts-dialog";
+    dialog.className = "player-panel-dialog photo-shortcuts-dialog";
+    dialog.setAttribute("aria-labelledby", "photo-shortcuts-title");
+    dialog.innerHTML = `
+      <button type="button" class="player-panel-close" id="photo-shortcuts-close" aria-label="Close shortcuts" title="Close shortcuts">×</button>
+      <h2 id="photo-shortcuts-title">Keyboard shortcuts</h2>
+      <dl class="photo-exif" id="photo-shortcuts-list"></dl>`;
+    document.body.append(dialog);
+    dialog.querySelector("#photo-shortcuts-close").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) dialog.close();
+    });
+  }
+  const list = dialog.querySelector("#photo-shortcuts-list");
+  list.replaceChildren();
+  for (const row of rows) {
+    const rowElement = document.createElement("div");
+    rowElement.className = "photo-exif-row";
+    rowElement.id = row.id;
+    const term = document.createElement("dt");
+    term.textContent = row.label;
+    const description = document.createElement("dd");
+    description.textContent = row.value;
+    rowElement.append(term, description);
+    list.append(rowElement);
+  }
+  if (!dialog.open) dialog.showModal();
+}
+
 // ---------------------------------------------------------------------------
 // Card markup
 // ---------------------------------------------------------------------------
