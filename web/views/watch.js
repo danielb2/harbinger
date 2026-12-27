@@ -22,6 +22,7 @@ import {
   renderPhotoFilmstrip,
   setPhotoControlsVisible,
   setPhotoFilmstripVisible,
+  syncPhotoFilmstrip,
   togglePhotoFullscreen,
 } from "./photo.js";
 
@@ -34,7 +35,7 @@ const PLAY_SVG =
 const IMAGE_LIBRARY_PLAY_SVG =
   '<svg viewBox="0 0 24 24" width="40" height="40" fill="none" aria-hidden="true"><path d="M6 1.6077v20.7846L24 12Z" fill="currentColor"/><path d="M6 22.3923L24 12 12 12Z" fill="rgba(15, 23, 42, .22)"/></svg>';
 const IMAGE_LIBRARY_SHORTCUTS = [
-  { id: "image-video-shortcut-navigation", label: "Previous / next", value: "← / →" },
+  { id: "image-video-shortcut-navigation", label: "Previous / next", value: "← / → · J / K" },
   { id: "image-video-shortcut-play", label: "Play / pause", value: "Space" },
   { id: "image-video-shortcut-fullscreen", label: "Fullscreen", value: "F" },
   { id: "image-video-shortcut-back", label: "Back to library", value: "Esc" },
@@ -320,6 +321,7 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   const infoButton = el("button", "icon-btn photo-view-info-button", "photo-view-info");
   infoButton.type = "button";
   infoButton.dataset.mediaInfo = "";
+  infoButton.dataset.mediaInfoRail = "";
   infoButton.dataset.infoUrl = json.watch?.infoUrl || `/web/info?id=${encodeURIComponent(mid)}`;
   infoButton.dataset.itemId = mid;
   infoButton.dataset.skipMarkers = markersJson;
@@ -354,9 +356,7 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   let stripVisible = getPhotoFilmstripVisible();
   const syncStrip = () => {
     const visible = stripVisible && filmstripItems.length > 0;
-    filmstrip.hidden = !visible;
-    view.classList.toggle("is-filmstrip-visible", visible);
-    stripButton.setAttribute("aria-pressed", String(visible));
+    syncPhotoFilmstrip(view, filmstrip, stripButton, visible);
   };
   const toggleStrip = () => {
     if (!filmstripItems.length) return;
@@ -1811,20 +1811,21 @@ function wireWatchPlayer(json, root, cleanupView = null) {
       toggleMediaInfoDialog(root.querySelector("#photo-view-info"));
       return;
     }
-    const fullscreen = event.key.toLowerCase() === "f";
-    if (
-      event.key !== "ArrowLeft" &&
-      event.key !== "ArrowRight" &&
-      event.code !== "Space" &&
-      !fullscreen
-    ) {
+    const key = event.key.toLowerCase();
+    const fullscreen = key === "f";
+    const previous = event.key === "ArrowLeft" || (navigation && key === "k");
+    const next = event.key === "ArrowRight" || (navigation && key === "j");
+    if (!previous && !next && event.code !== "Space" && !fullscreen) {
       return;
     }
     const activeVideo = window.__mplexSelectedVideo || window.document.querySelector("video");
     if (!activeVideo) return;
     event.preventDefault();
-    if (navigation && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
-      const href = event.key === "ArrowLeft" ? navigation.prev : navigation.next;
+    if (navigation && (previous || next)) {
+      root.querySelector("#player-stage")?.classList.add("controls-hidden");
+      const imageVideoView = root.querySelector(".image-library-video-view");
+      if (imageVideoView) setPhotoControlsVisible(imageVideoView, false);
+      const href = previous ? navigation.prev : navigation.next;
       if (href && typeof window.__mplexNavigate === "function") {
         window.__mplexNavigate(href);
       }
@@ -1846,7 +1847,7 @@ function wireWatchPlayer(json, root, cleanupView = null) {
       return;
     }
     if (!Number.isFinite(activeVideo.duration)) return;
-    const offset = event.key === "ArrowLeft" ? -5 : 5;
+    const offset = previous ? -5 : 5;
     activeVideo.currentTime = Math.max(
       0,
       Math.min(activeVideo.duration, activeVideo.currentTime + offset),

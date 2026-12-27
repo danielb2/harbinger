@@ -5932,6 +5932,64 @@ pub(crate) async fn web_episode_artwork(
     plex_artwork(&state, &media.id, "cover.jpg").await
 }
 
+pub(crate) fn media_info_location(info: &serde_json::Value) -> Option<(f64, f64)> {
+    fn find_location(value: &serde_json::Value) -> Option<String> {
+        match value {
+            serde_json::Value::Object(object) => {
+                for (key, value) in object {
+                    if key.eq_ignore_ascii_case("location")
+                        || key.eq_ignore_ascii_case("location-eng")
+                        || key.eq_ignore_ascii_case("gpsposition")
+                    {
+                        if let Some(location) = value.as_str() {
+                            return Some(location.to_owned());
+                        }
+                    }
+                    if let Some(location) = find_location(value) {
+                        return Some(location);
+                    }
+                }
+                None
+            }
+            serde_json::Value::Array(values) => values.iter().find_map(find_location),
+            _ => None,
+        }
+    }
+
+    fn parse_location(value: &str) -> Option<(f64, f64)> {
+        let value = value.trim();
+        let mut coordinates = Vec::new();
+        let mut start = 0;
+        for (index, character) in value.char_indices() {
+            if (character == '+' || character == '-') && index > 0 {
+                coordinates.push(value[start..index].parse::<f64>().ok()?);
+                start = index;
+            }
+        }
+        let end = value.find('/').unwrap_or(value.len());
+        coordinates.push(value[start..end].parse::<f64>().ok()?);
+        if coordinates.len() < 2 {
+            return None;
+        }
+        let (latitude, longitude) = (coordinates[0], coordinates[1]);
+        (latitude.abs() <= 90.0 && longitude.abs() <= 180.0).then_some((latitude, longitude))
+    }
+
+    parse_location(&find_location(info)?)
+}
+
+fn insert_media_info_location(info: &mut serde_json::Value, raw: &serde_json::Value) {
+    if let Some((latitude, longitude)) = media_info_location(raw) {
+        info["Map"] = serde_json::json!({
+            "latitude": latitude,
+            "longitude": longitude,
+        });
+        info["Location"] = serde_json::json!({
+            "Position": photo_exif_coordinates(latitude, longitude),
+        });
+    }
+}
+
 pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebPath>) -> Response {
     let Some(id) = query
         .id
@@ -6024,11 +6082,7 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
         "Path": path.to_string_lossy(),
         "Relative": relative.to_string_lossy(),
     });
-    if library
-        .as_ref()
-        .is_some_and(|library| library.kind == "images")
-        && crate::harbinger::images::image_media_type(&path).is_some()
-    {
+    if library.as_ref().is_some_and(|library| library.kind == "images") {
         // Photo file info: dimensions, taken date, EXIF camera/exposure
         // data, and the GPS location — no ffprobe involved.
         let media = Some(media.clone());
@@ -6240,6 +6294,20 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
                         );
                     }
                     info["Location"] = serde_json::Value::Object(place);
+                    info["Map"] = serde_json::json!({
+                        "latitude": latitude,
+                        "longitude": longitude,
+                    });
+                }
+            }
+        }
+        // Videos in image libraries use the same EXIF/location rail as photos,
+        // while retaining their technical stream metadata as well.
+        if crate::harbinger::images::image_media_type(&path).is_none() {
+            if let Some(media) = media.as_ref() {
+                if let Some(technical) = ensure_media_info(&s, media).await {
+                    insert_media_info_location(&mut info, &technical);
+                    info["Technical"] = technical_summary(&technical);
                 }
             }
         }

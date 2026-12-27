@@ -29,7 +29,7 @@ export function setPhotoFilmstripVisible(visible) {
 }
 
 const PHOTO_SHORTCUTS = [
-  { id: "photo-view-shortcut-navigation", label: "Previous / next", value: "← / →" },
+  { id: "photo-view-shortcut-navigation", label: "Previous / next", value: "← / → · J / K" },
   { id: "photo-view-shortcut-info", label: "Information", value: "I" },
   { id: "photo-view-shortcut-filmstrip", label: "Filmstrip", value: "S" },
   { id: "photo-view-shortcut-fullscreen", label: "Fullscreen", value: "F" },
@@ -147,6 +147,51 @@ export function renderPhotoFilmstrip(filmstripItems) {
   return filmstrip;
 }
 
+const PHOTO_FILMSTRIP_ANIMATION_MS = 250;
+const photoFilmstripTimers = new WeakMap();
+const photoFilmstripInitialized = new WeakSet();
+
+export function syncPhotoFilmstrip(view, filmstrip, stripButton, visible) {
+  const firstSync = !photoFilmstripInitialized.has(filmstrip);
+  photoFilmstripInitialized.add(filmstrip);
+  const previousTimer = photoFilmstripTimers.get(filmstrip);
+  if (previousTimer) clearTimeout(previousTimer);
+  filmstrip.classList.remove("is-open", "is-closing");
+  stripButton.setAttribute("aria-pressed", String(visible));
+
+  if (visible) {
+    view.classList.add("is-filmstrip-visible");
+    filmstrip.hidden = false;
+    filmstrip.classList.add("is-open");
+    return;
+  }
+
+  if (firstSync) {
+    view.classList.remove("is-filmstrip-visible");
+    filmstrip.hidden = true;
+    return;
+  }
+
+  // Keep the stage compact while the strip slides down, then release it.
+  filmstrip.classList.add("is-closing");
+  filmstrip.hidden = true;
+  const timer = setTimeout(() => {
+    view.classList.remove("is-filmstrip-visible");
+    filmstrip.classList.remove("is-closing");
+    photoFilmstripTimers.delete(filmstrip);
+  }, PHOTO_FILMSTRIP_ANIMATION_MS);
+  photoFilmstripTimers.set(filmstrip, timer);
+}
+
+export function clearPhotoFilmstripAnimation(view) {
+  const filmstrip = view.querySelector("#photo-view-filmstrip");
+  if (!filmstrip) return;
+  const timer = photoFilmstripTimers.get(filmstrip);
+  if (timer) clearTimeout(timer);
+  photoFilmstripTimers.delete(filmstrip);
+  filmstrip.classList.remove("is-open", "is-closing");
+}
+
 const PHOTO_PRELOAD_AHEAD = 3;
 const PHOTO_PRELOAD_CACHE_LIMIT = 24;
 let adjacentPhotoPreloads = [];
@@ -227,9 +272,30 @@ if (!window.__mplexPhotoFullscreenBound) {
 // Pointerenter can be synthesized when scrolling moves content beneath a
 // stationary cursor. Track actual coordinates instead, and hide on scroll so
 // the viewer chrome only appears for deliberate mouse movement.
+const PHOTO_CONTROLS_IDLE_MS = 2500;
+
 export function bindPhotoControlEvents(surface, show, hide) {
   if (!surface) return () => {};
   let lastPointer = null;
+  let idleTimer = null;
+  const clearIdle = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+  const hideControls = () => {
+    clearIdle();
+    hide();
+  };
+  const armIdle = () => {
+    clearIdle();
+    idleTimer = setTimeout(hideControls, PHOTO_CONTROLS_IDLE_MS);
+  };
+  const reveal = () => {
+    show();
+    armIdle();
+  };
   const onPointerEnter = (event) => {
     // Record the position without revealing the controls; scrolling can fire
     // this event even when the physical pointer has not moved.
@@ -241,31 +307,36 @@ export function bindPhotoControlEvents(surface, show, hide) {
     const y = event.clientY;
     if (lastPointer && lastPointer.x === x && lastPointer.y === y) return;
     lastPointer = { x, y };
-    show();
+    reveal();
   };
   const onPointerLeave = (event) => {
-    if (event.pointerType !== "touch") hide();
+    if (event.pointerType !== "touch") hideControls();
+  };
+  const onFocusIn = () => {
+    clearIdle();
+    show();
   };
   const onFocusOut = () => {
     if (surface.contains(document.activeElement)) return;
-    hide();
+    hideControls();
   };
-  const onScroll = () => hide();
+  const onScroll = () => hideControls();
   surface.addEventListener("pointerenter", onPointerEnter);
   surface.addEventListener("pointermove", onPointerMove);
-  surface.addEventListener("pointerdown", show);
+  surface.addEventListener("pointerdown", reveal);
   surface.addEventListener("pointerleave", onPointerLeave);
-  surface.addEventListener("touchstart", show, { passive: true });
-  surface.addEventListener("focusin", show);
+  surface.addEventListener("touchstart", reveal, { passive: true });
+  surface.addEventListener("focusin", onFocusIn);
   surface.addEventListener("focusout", onFocusOut);
   window.addEventListener("scroll", onScroll, { passive: true });
   return () => {
+    clearIdle();
     surface.removeEventListener("pointerenter", onPointerEnter);
     surface.removeEventListener("pointermove", onPointerMove);
-    surface.removeEventListener("pointerdown", show);
+    surface.removeEventListener("pointerdown", reveal);
     surface.removeEventListener("pointerleave", onPointerLeave);
-    surface.removeEventListener("touchstart", show);
-    surface.removeEventListener("focusin", show);
+    surface.removeEventListener("touchstart", reveal);
+    surface.removeEventListener("focusin", onFocusIn);
     surface.removeEventListener("focusout", onFocusOut);
     window.removeEventListener("scroll", onScroll);
   };
@@ -291,6 +362,7 @@ export function bindPhotoViewTransitions(view) {
   view.addEventListener("click", onClick);
   return () => {
     view.removeEventListener("click", onClick);
+    clearPhotoFilmstripAnimation(view);
     adjacentPhotoPreloads = [];
   };
 }
@@ -370,6 +442,8 @@ window.__harbingerRegisterItemView(
     infoButton.dataset.mediaInfo = "";
     infoButton.dataset.infoUrl = photo.infoUrl || `/web/info?id=${encodeURIComponent(json.item?.mediaId || "")}`;
     infoButton.dataset.itemId = json.item?.mediaId || "";
+    infoButton.dataset.photoExif = JSON.stringify(photo.exif || []);
+    infoButton.dataset.photoChips = JSON.stringify(photo.chips || []);
     if (photo.map) infoButton.dataset.map = JSON.stringify(photo.map);
     infoButton.setAttribute("aria-label", "Photo information");
     infoButton.setAttribute("aria-controls", "media-info-panel");
@@ -440,9 +514,7 @@ window.__harbingerRegisterItemView(
     let stripVisible = getPhotoFilmstripVisible();
     const syncStrip = () => {
       const visible = stripVisible && filmstripItems.length > 0;
-      filmstrip.hidden = !visible;
-      view.classList.toggle("is-filmstrip-visible", visible);
-      stripButton.setAttribute("aria-pressed", String(visible));
+      syncPhotoFilmstrip(view, filmstrip, stripButton, visible);
     };
     const toggleStrip = () => {
       if (!filmstripItems.length) return;
@@ -457,7 +529,10 @@ window.__harbingerRegisterItemView(
     // neighbors (the grid's sort order), and the toolbar shortcuts match the
     // reference viewer. The cleanup slot keeps one document-level keydown
     // listener at a time across in-page swaps.
-    const goto = (link) => link?.click();
+    const goto = (link) => {
+      setPhotoControlsVisible(view, false);
+      link?.click();
+    };
     const toggleFullscreen = () => togglePhotoFullscreen();
     fullscreenButton.addEventListener("click", toggleFullscreen);
     const onKey = (event) => {
@@ -475,10 +550,10 @@ window.__harbingerRegisterItemView(
       if (event.key === "?") {
         event.preventDefault();
         showShortcutsDialog(PHOTO_SHORTCUTS);
-      } else if (event.key === "ArrowLeft" || event.key === "<") {
+      } else if (event.key === "ArrowLeft" || event.key === "<" || key === "k") {
         event.preventDefault();
         goto(prevLink);
-      } else if (event.key === "ArrowRight" || event.key === ">") {
+      } else if (event.key === "ArrowRight" || event.key === ">" || key === "j") {
         event.preventDefault();
         goto(nextLink);
       } else if (key === "i") {

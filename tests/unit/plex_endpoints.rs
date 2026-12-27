@@ -26781,3 +26781,120 @@ fn src_contains_no_server_rendered_app_views() {
     html.sort();
     assert_eq!(html, vec!["auth.html".to_owned(), "index.html".to_owned()]);
 }
+
+#[test]
+fn photo_media_info_panel_restores_the_224610a_rail_and_map() {
+    let view = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(view.contains("dataset.photoExif"));
+    assert!(view.contains("dataset.photoChips"));
+    assert!(cards.contains("const renderPhotoViewerRail"));
+    assert!(cards.contains("fileTitle.textContent = \"File\""));
+    assert!(cards.contains("detailsHeading.textContent = \"Details\""));
+    assert!(cards.contains("appendPhotoExifRows(detailsSection"));
+    assert!(cards.contains("renderMediaInfoMap(parent, button, true, data?.map)"));
+    assert!(cards.contains("const appendAdditionalPhotoInfo"));
+    assert!(cards.contains("Additional EXIF"));
+    assert!(styles.contains("#media-info-panel-content .photo-view-info-section"));
+    assert!(styles.contains("#media-info-panel-content .photo-exif"));
+    assert!(styles.contains("#media-info-panel-content .photo-map"));
+    assert!(styles.contains("overflow-y: auto"));
+    assert!(styles.contains("media-info-panel-out"));
+    assert!(cards.contains("const photoViewer = button.dataset.photoExif !== undefined;"));
+    assert!(view.contains("syncPhotoFilmstrip"));
+    assert!(watch.contains("syncPhotoFilmstrip"));
+    assert!(styles.contains("photo-filmstrip-in"));
+    assert!(styles.contains("photo-filmstrip-out"));
+}
+
+#[test]
+fn image_library_video_uses_the_shared_rail_and_jk_navigation() {
+    let photo = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let api = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/harbinger/api.rs"));
+
+    assert!(photo.contains("key === \"j\""));
+    assert!(photo.contains("key === \"k\""));
+    assert!(watch.contains("key === \"j\""));
+    assert!(watch.contains("key === \"k\""));
+    assert!(watch.contains("dataset.mediaInfoRail"));
+    assert!(cards.contains("const mediaInfoRailData"));
+    assert!(cards.contains("appendMediaInfoObjectRows(details, value.Technical)"));
+    assert!(cards.contains("renderPhotoViewerRail(mediaInfoContent, button, railData)"));
+    assert!(cards.contains("appendAdditionalPhotoInfo(mediaInfoContent, value, button, railData.details)"));
+    assert!(api.contains("info[\"Map\"]"));
+}
+
+#[test]
+fn media_info_location_parses_ffprobe_iso6709() {
+    let info = serde_json::json!({
+        "format": {
+            "tags": {
+                "location-eng": "+10.8017+106.6847/",
+                "location": "+10.8017+106.6847/"
+            }
+        }
+    });
+    let (latitude, longitude) = super::api::media_info_location(&info).expect("video GPS location");
+    assert!((latitude - 10.8017).abs() < 0.00001);
+    assert!((longitude - 106.6847).abs() < 0.00001);
+}
+
+#[test]
+fn photo_viewer_idle_and_shortcut_navigation_hide_controls() {
+    let photo = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(photo.contains("PHOTO_CONTROLS_IDLE_MS = 2500"));
+    assert!(photo.contains("setPhotoControlsVisible(view, false)"));
+    assert!(watch.contains("hidePlayerControls();"));
+    assert!(watch.contains("setPhotoControlsVisible(imageVideoView, false)"));
+    assert!(watch.contains("root.querySelector(\"#player-stage\")?.classList.add(\"controls-hidden\")"));
+    assert!(styles.contains("background: rgba(10, 14, 22, .62)"));
+    assert!(styles.contains("background: rgba(10, 14, 22, .78)"));
+}
+
+#[tokio::test]
+async fn web_info_for_image_library_video_includes_gps_map() {
+    let (fixture, mut media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let path = fixture.root.join("media/clip.mp4");
+    std::fs::write(&path, b"fake-video-bytes").unwrap();
+    media.path = path;
+    media.title = "clip.mp4".to_owned();
+    media.container = "mp4".to_owned();
+    media.mime = "video/mp4".to_owned();
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+    fixture.state.media_info.lock().unwrap().insert(
+        media.id.clone(),
+        serde_json::json!({
+            "format": {
+                "tags": {
+                    "location": "+10.8017+106.6847/"
+                }
+            },
+            "media": {
+                "track": [
+                    {"@type": "General", "Format": "Matroska"}
+                ]
+            }
+        }),
+    );
+
+    let (status, payload) = web_json_response(
+        &fixture.app,
+        &format!("/web/info?id={}", media.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["Map"]["latitude"], 10.8017);
+    assert_eq!(payload["Map"]["longitude"], 106.6847);
+    assert_eq!(
+        payload["Location"]["Position"],
+        "10.8017° N, 106.6847° E"
+    );
+}

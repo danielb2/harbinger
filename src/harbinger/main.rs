@@ -10199,12 +10199,19 @@ pub(crate) async fn ensure_media_info(
     state: &AppState,
     media: &Media,
 ) -> Option<serde_json::Value> {
+    let has_raw_metadata = |info: &serde_json::Value| {
+        info.get("format").is_some() || info.get("media").is_some()
+    };
     if let Some(info) = cached_media_info(state, media).await {
-        return Some(info);
+        if has_raw_metadata(&info) {
+            return Some(info);
+        }
     }
     let _inspection = state.media_info_inspection_lock.lock().await;
     if let Some(info) = cached_media_info(state, media).await {
-        return Some(info);
+        if has_raw_metadata(&info) {
+            return Some(info);
+        }
     }
     inspect_and_store_media_info(state, media).await
 }
