@@ -324,6 +324,7 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   infoButton.dataset.mediaInfoRail = "";
   infoButton.dataset.infoUrl = json.watch?.infoUrl || `/web/info?id=${encodeURIComponent(mid)}`;
   infoButton.dataset.itemId = mid;
+  if (json.watch?.map) infoButton.dataset.map = JSON.stringify(json.watch.map);
   infoButton.dataset.skipMarkers = markersJson;
   infoButton.setAttribute("aria-label", "Video information");
   infoButton.setAttribute("aria-controls", "media-info-panel");

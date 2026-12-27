@@ -5978,12 +5978,16 @@ pub(crate) fn media_info_location(info: &serde_json::Value) -> Option<(f64, f64)
     parse_location(&find_location(info)?)
 }
 
+fn media_info_map(latitude: f64, longitude: f64) -> serde_json::Value {
+    serde_json::json!({
+        "latitude": latitude,
+        "longitude": longitude,
+    })
+}
+
 fn insert_media_info_location(info: &mut serde_json::Value, raw: &serde_json::Value) {
     if let Some((latitude, longitude)) = media_info_location(raw) {
-        info["Map"] = serde_json::json!({
-            "latitude": latitude,
-            "longitude": longitude,
-        });
+        info["Map"] = media_info_map(latitude, longitude);
         info["Location"] = serde_json::json!({
             "Position": photo_exif_coordinates(latitude, longitude),
         });
@@ -6294,10 +6298,7 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
                         );
                     }
                     info["Location"] = serde_json::Value::Object(place);
-                    info["Map"] = serde_json::json!({
-                        "latitude": latitude,
-                        "longitude": longitude,
-                    });
+                    info["Map"] = media_info_map(latitude, longitude);
                 }
             }
         }
@@ -9219,7 +9220,7 @@ pub(crate) async fn api_web_photo(
         (Some(latitude), Some(longitude))
             if latitude.abs() <= 90.0 && longitude.abs() <= 180.0 =>
         {
-            Some(serde_json::json!({ "latitude": latitude, "longitude": longitude }))
+            Some(media_info_map(latitude, longitude))
         }
         _ => None,
     };
@@ -10388,6 +10389,14 @@ pub(crate) async fn api_web_watch(
     } else {
         None
     };
+    let video_map = if navigation.is_some() {
+        watch_info
+            .as_ref()
+            .and_then(media_info_location)
+            .map(|(latitude, longitude)| media_info_map(latitude, longitude))
+    } else {
+        None
+    };
 
     let mut response = serde_json::json!({
         "item": media_card_json(
@@ -10420,6 +10429,7 @@ pub(crate) async fn api_web_watch(
             "synopsis": synopsis,
             "watched": watched,
             "infoUrl": info_url,
+            "map": video_map,
             "fixMatch": {
                 "itemId": media_id,
                 "library": library_index,

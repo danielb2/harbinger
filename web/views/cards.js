@@ -554,6 +554,7 @@ let actionsBound = false;
 let mediaInfoOpener = null;
 let mediaInfoPanelLoader = null;
 let mediaInfoPanelTimer = null;
+const mediaInfoLoadSequences = new WeakMap();
 
 function ensureMediaInfoPanel() {
   if (document.getElementById("media-info-panel")) return;
@@ -583,6 +584,17 @@ function openMediaInfoPanel(button) {
   panel.classList.remove("is-closing");
   panel.classList.add("is-open");
   mediaInfoPanelLoader?.(button, content);
+}
+
+export function refreshMediaInfoPanel(button) {
+  const panel = document.getElementById("media-info-panel");
+  const content = document.getElementById("media-info-panel-content");
+  if (!panel || !content || panel.hidden || panel.classList.contains("is-closing")) return;
+  if (!button) {
+    closeMediaInfoPanel();
+    return;
+  }
+  openMediaInfoPanel(button);
 }
 
 function closeMediaInfoPanel() {
@@ -1413,7 +1425,19 @@ export function bindCardActions() {
     frame.referrerPolicy = "no-referrer-when-downgrade";
     frame.src = `https://www.google.com/maps?q=${latitude},${longitude}&z=15&output=embed`;
     element.append(title, frame);
-    parent.append(element);
+    if (!photoViewer) {
+      parent.append(element);
+      return;
+    }
+    const section = document.createElement("section");
+    section.className = "photo-view-info-section photo-map-section";
+    section.id = "photo-view-map-section";
+    const heading = document.createElement("h2");
+    heading.id = "photo-view-map-heading";
+    heading.textContent = "Map";
+    section.setAttribute("aria-labelledby", heading.id);
+    section.append(heading, element);
+    parent.append(section);
   };
   const parsePhotoRows = (value) => {
     try {
@@ -1595,6 +1619,9 @@ export function bindCardActions() {
     const photoViewer = button.dataset.photoExif !== undefined;
     const mediaInfoRail = button.dataset.mediaInfoRail !== undefined;
     const railViewer = photoViewer || mediaInfoRail;
+    const loadSequence = (mediaInfoLoadSequences.get(mediaInfoContent) || 0) + 1;
+    mediaInfoLoadSequences.set(mediaInfoContent, loadSequence);
+    const isCurrent = () => mediaInfoLoadSequences.get(mediaInfoContent) === loadSequence;
     mediaInfoContent.replaceChildren();
     const panelHeading = document.getElementById("media-info-panel-heading");
     if (panelHeading) panelHeading.textContent = railViewer ? "Information" : "Media information";
@@ -1623,7 +1650,9 @@ export function bindCardActions() {
     let response;
     try {
       response = await fetch(url, { cache: "no-store" });
+      if (!isCurrent()) return;
     } catch (_) {
+      if (!isCurrent()) return;
       if (railViewer) appendPhotoInfoError(mediaInfoContent);
       else if (loading) loading.querySelector(".info-value").textContent = "Media analysis could not be loaded.";
       return;
@@ -1638,6 +1667,7 @@ export function bindCardActions() {
     }
     try {
       const value = await response.json();
+      if (!isCurrent()) return;
       if (photoViewer) {
         appendAdditionalPhotoInfo(mediaInfoContent, value, button);
       } else if (mediaInfoRail) {
@@ -1653,6 +1683,7 @@ export function bindCardActions() {
         renderMediaInfoMap(mediaInfoContent, button);
       }
     } catch (_) {
+      if (!isCurrent()) return;
       if (railViewer) {
         appendPhotoInfoError(mediaInfoContent);
       } else {

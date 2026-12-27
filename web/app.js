@@ -10,7 +10,7 @@
 if (window.__harbingerSpaBooted) throw new Error("Harbinger app module loaded twice.");
 window.__harbingerSpaBooted = true;
 
-import { renderItems } from "./views/cards.js";
+import { refreshMediaInfoPanel, renderItems } from "./views/cards.js";
 
 const isTyping = target =>
   target instanceof Element && !!target.closest("input, textarea, select, [contenteditable='true']");
@@ -621,6 +621,7 @@ const navigate = async (
         { viewError: true },
       );
     }
+    refreshMediaInfoPanel(target.querySelector("#photo-view-info"));
     updateChrome(pageUrl);
     if (push) history.pushState({ scrollY: 0 }, "", pageUrl);
     // A rendered view may own the scroll position (grid previous-state
