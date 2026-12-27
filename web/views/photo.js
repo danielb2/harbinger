@@ -6,17 +6,7 @@
 // server answers this endpoint only for image items; every other `?id=` target
 // (watch page, reader, audiobook) 404s and falls back to the in-page HTML path
 // until those views migrate.
-import { createBlurUpImage, infoIconSvg, showShortcutsDialog } from "./cards.js";
-
-// The reference viewer keeps its information rail open while the user moves
-// through a library. Persist that choice so SPA navigation and a reload do not
-// silently dismiss it. localStorage is optional; the module value still keeps
-// the rail open for the current session when storage is unavailable.
-const PHOTO_INFO_STORAGE_KEY = "hb-photo-info-open";
-let photoInfoOpen = false;
-try {
-  photoInfoOpen = localStorage.getItem(PHOTO_INFO_STORAGE_KEY) === "true";
-} catch (_) {}
+import { bindCardActions, createBlurUpImage, infoIconSvg, showShortcutsDialog, toggleMediaInfoDialog } from "./cards.js";
 
 // Filmstrip visibility is a viewer preference too. Keep the module value as a
 // session fallback, and restore the saved choice on the next photo or reload.
@@ -157,7 +147,10 @@ export function renderPhotoFilmstrip(filmstripItems) {
   return filmstrip;
 }
 
+const PHOTO_PRELOAD_AHEAD = 3;
+const PHOTO_PRELOAD_CACHE_LIMIT = 24;
 let adjacentPhotoPreloads = [];
+const photoPreloadCache = new Map();
 
 export function preloadAdjacentPhotos(filmstripItems, currentId, nextHref, prevHref) {
   adjacentPhotoPreloads = [];
@@ -167,19 +160,35 @@ export function preloadAdjacentPhotos(filmstripItems, currentId, nextHref, prevH
   const previousItem = currentIndex > 0
     ? filmstripItems[currentIndex - 1]
     : filmstripItems.find((item) => item.href === prevHref);
-  const nextItem = currentIndex >= 0
-    ? filmstripItems[currentIndex + 1]
-    : filmstripItems.find((item) => item.href === nextHref);
-  const seen = new Set();
-  for (const item of [previousItem, nextItem]) {
+  const nextStart = currentIndex >= 0
+    ? currentIndex + 1
+    : filmstripItems.findIndex((item) => item.href === nextHref);
+  const nextItems = nextStart >= 0
+    ? filmstripItems.slice(nextStart, nextStart + PHOTO_PRELOAD_AHEAD)
+    : [];
+  const seen = new Set(currentId ? [currentId] : []);
+  for (const item of [previousItem, ...nextItems]) {
     const id = item?.id || item?.mediaId;
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    const preload = new Image();
-    preload.decoding = "async";
-    preload.src = item.video
+    const url = item.video
       ? `/api/artwork/media/${encodeURIComponent(id)}/cover?full=1`
       : `/api/artwork/media/${encodeURIComponent(id)}/photo`;
+    let preload = photoPreloadCache.get(url);
+    if (!preload) {
+      preload = new Image();
+      preload.decoding = "async";
+      preload.src = url;
+      preload.addEventListener("error", () => photoPreloadCache.delete(url), { once: true });
+      photoPreloadCache.set(url, preload);
+      preload.decode?.().catch?.(() => {});
+    }
+    // Refresh insertion order so the bounded cache retains the active window.
+    photoPreloadCache.delete(url);
+    photoPreloadCache.set(url, preload);
+    if (photoPreloadCache.size > PHOTO_PRELOAD_CACHE_LIMIT) {
+      photoPreloadCache.delete(photoPreloadCache.keys().next().value);
+    }
     adjacentPhotoPreloads.push(preload);
   }
   return adjacentPhotoPreloads;
@@ -188,6 +197,31 @@ export function preloadAdjacentPhotos(filmstripItems, currentId, nextHref, prevH
 export function setPhotoControlsVisible(view, visible) {
   view.classList.toggle("controls-hidden", !visible);
   document.body.classList.toggle("photo-controls-visible", visible);
+}
+
+// Fullscreen the persistent document element rather than the stage. SPA
+// navigation replaces the stage, but the document remains fullscreen while
+// moving between photos and image-library videos.
+export async function togglePhotoFullscreen() {
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen?.();
+      document.body.classList.remove("photo-fullscreen");
+      return;
+    }
+    const root = document.documentElement;
+    if (root.requestFullscreen) await root.requestFullscreen();
+    else if (document.body.requestFullscreen) await document.body.requestFullscreen();
+    else return;
+    document.body.classList.add("photo-fullscreen");
+  } catch (_) {}
+}
+
+if (!window.__mplexPhotoFullscreenBound) {
+  window.__mplexPhotoFullscreenBound = true;
+  document.addEventListener("fullscreenchange", () => {
+    if (!document.fullscreenElement) document.body.classList.remove("photo-fullscreen");
+  });
 }
 
 // Pointerenter can be synthesized when scrolling moves content beneath a
@@ -257,7 +291,7 @@ export function bindPhotoViewTransitions(view) {
   view.addEventListener("click", onClick);
   return () => {
     view.removeEventListener("click", onClick);
-    adjacentPhotoPreloads = null;
+    adjacentPhotoPreloads = [];
   };
 }
 
@@ -268,6 +302,7 @@ window.__harbingerRegisterItemView(
   "/api/web/photo",
   async (json, url, root) => {
     root.replaceChildren();
+    bindCardActions();
 
     const photo = json.photo || {};
     const navigation = json.navigation || {};
@@ -326,15 +361,18 @@ window.__harbingerRegisterItemView(
     // instead of navigating (@rules.harbinger.spa keeps this out of the
     // router — the click handler skips `download` links).
     const downloadLink = photoDownloadLink(photo.photoUrl, photo.title);
-    // Use the shared standard info glyph and compact chrome button. This button
-    // toggles the persistent rail rather than opening the old modal dialog.
+    // Photos and videos share the right-side media-info panel. The optional map
+    // travels with the button so the shared renderer can preserve GPS context.
     const infoButton = document.createElement("button");
     infoButton.type = "button";
     infoButton.id = "photo-view-info";
     infoButton.className = "icon-btn photo-view-info-button";
-    infoButton.setAttribute("aria-label", "Show photo information");
-    infoButton.setAttribute("aria-controls", "photo-view-details");
-    infoButton.setAttribute("aria-pressed", "false");
+    infoButton.dataset.mediaInfo = "";
+    infoButton.dataset.infoUrl = photo.infoUrl || `/web/info?id=${encodeURIComponent(json.item?.mediaId || "")}`;
+    infoButton.dataset.itemId = json.item?.mediaId || "";
+    if (photo.map) infoButton.dataset.map = JSON.stringify(photo.map);
+    infoButton.setAttribute("aria-label", "Photo information");
+    infoButton.setAttribute("aria-controls", "media-info-panel");
     infoButton.title = "Photo information (I)";
     infoButton.innerHTML = infoIconSvg(17);
     actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton);
@@ -357,7 +395,7 @@ window.__harbingerRegisterItemView(
     stage.className = "photo-view-stage";
     stage.id = "photo-view-stage";
     const imageFrame = createBlurUpImage({
-      id: "photo-view-photo",
+      id: "photo-view-media",
       src: photo.photoUrl || "",
       placeholderUrl: photo.placeholderUrl || "",
       alt: photo.title || "",
@@ -371,19 +409,6 @@ window.__harbingerRegisterItemView(
     // The title and controls float over the media instead of consuming a
     // separate header row, leaving the stage as large as possible.
     stage.append(header);
-    const stageBadge = document.createElement("div");
-    stageBadge.className = "photo-view-stage-badge";
-    stageBadge.id = "photo-view-stage-badge";
-    const badgeText = (photo.chips || [])
-      .filter((chip) =>
-        ["photo-chip-dimensions", "photo-chip-file-size"].includes(chip.id),
-      )
-      .map((chip) => chip.text || "")
-      .filter(Boolean)
-      .join(" · ");
-    stageBadge.textContent = badgeText;
-    stageBadge.hidden = !badgeText;
-    stage.append(stageBadge);
     const nextLink = photoNavArrow("next", navigation.next);
     if (prevLink) stageRow.append(prevLink);
     stageRow.append(stage);
@@ -396,93 +421,6 @@ window.__harbingerRegisterItemView(
     primary.append(filmstrip);
     layout.append(primary);
 
-    const details = document.createElement("aside");
-    details.className = "photo-view-details";
-    details.id = "photo-view-details";
-    details.setAttribute("aria-label", "Photo information");
-    details.hidden = !photoInfoOpen;
-
-    const detailsHeader = document.createElement("div");
-    detailsHeader.className = "photo-view-info-header";
-    detailsHeader.id = "photo-view-info-header";
-    const detailsTitle = document.createElement("h2");
-    detailsTitle.id = "photo-view-info-heading";
-    detailsTitle.textContent = "Information";
-    const closeButton = document.createElement("button");
-    closeButton.type = "button";
-    closeButton.id = "photo-view-info-close";
-    closeButton.className = "icon-btn";
-    closeButton.setAttribute("aria-label", "Close photo information");
-    closeButton.title = "Close photo information";
-    closeButton.textContent = "×";
-    detailsHeader.append(detailsTitle, closeButton);
-    details.append(detailsHeader);
-
-    const fileSection = document.createElement("section");
-    fileSection.className = "photo-view-info-section";
-    fileSection.id = "photo-view-info-file";
-    const fileTitle = document.createElement("h2");
-    fileTitle.id = "photo-view-info-file-heading";
-    fileTitle.textContent = "File";
-    const chipsRow = document.createElement("div");
-    chipsRow.className = "photo-view-info-chips";
-    chipsRow.id = "photo-view-info-chips";
-    // Chips (summary facts + the ID chip) are built by the server; the
-    // renderer is pure markup.
-    for (const chip of photo.chips || []) {
-      const chipElement = document.createElement("span");
-      chipElement.id = chip.id;
-      chipElement.className = "meta-chip tabular-nums";
-      chipElement.textContent = chip.text || "";
-      chipsRow.append(chipElement);
-    }
-    fileSection.append(fileTitle, chipsRow);
-    details.append(fileSection);
-
-    const detailsSection = document.createElement("section");
-    detailsSection.className = "photo-view-info-section";
-    detailsSection.id = "photo-view-info-details";
-    const detailsHeading = document.createElement("h2");
-    detailsHeading.id = "photo-view-info-details-heading";
-    detailsHeading.textContent = "Details";
-    const exif = document.createElement("dl");
-    exif.className = "photo-exif";
-    exif.id = "photo-exif";
-    for (const [index, row] of (photo.exif || []).entries()) {
-      const rowElement = document.createElement("div");
-      rowElement.className = "photo-exif-row";
-      rowElement.id = row.id || `photo-exif-row-${index}`;
-      const term = document.createElement("dt");
-      term.textContent = row.label || "";
-      const description = document.createElement("dd");
-      description.textContent = row.value || "";
-      rowElement.append(term, description);
-      exif.append(rowElement);
-    }
-    detailsSection.append(detailsHeading, exif);
-    details.append(detailsSection);
-
-    // Embedded Google map when the photo's EXIF carries a GPS position.
-    const map = photo.map;
-    if (map) {
-      const mapElement = document.createElement("div");
-      mapElement.className = "photo-map";
-      mapElement.id = "photo-view-map";
-      const mapTitle = document.createElement("div");
-      mapTitle.className = "photo-map-title";
-      mapTitle.id = "photo-view-map-title";
-      mapTitle.textContent = "Taken here";
-      const frame = document.createElement("iframe");
-      frame.id = "photo-view-map-frame";
-      frame.title = "Photo location";
-      frame.loading = "lazy";
-      frame.referrerPolicy = "no-referrer-when-downgrade";
-      frame.src = `https://www.google.com/maps?q=${map.latitude},${map.longitude}&z=15&output=embed`;
-      mapElement.append(mapTitle, frame);
-      details.append(mapElement);
-    }
-
-    layout.append(details);
     view.append(layout);
     root.append(view);
     const cleanupTransitions = bindPhotoViewTransitions(view);
@@ -498,26 +436,6 @@ window.__harbingerRegisterItemView(
       showPhotoControls,
       hidePhotoControls,
     );
-
-    const syncInfo = () => {
-      view.classList.toggle("is-info-open", photoInfoOpen);
-      details.hidden = !photoInfoOpen;
-      infoButton.setAttribute("aria-pressed", String(photoInfoOpen));
-      infoButton.setAttribute(
-        "aria-label",
-        photoInfoOpen ? "Hide photo information" : "Show photo information",
-      );
-    };
-    const toggleInfo = () => {
-      photoInfoOpen = !photoInfoOpen;
-      try {
-        localStorage.setItem(PHOTO_INFO_STORAGE_KEY, String(photoInfoOpen));
-      } catch (_) {}
-      syncInfo();
-    };
-    infoButton.addEventListener("click", toggleInfo);
-    closeButton.addEventListener("click", toggleInfo);
-    syncInfo();
 
     let stripVisible = getPhotoFilmstripVisible();
     const syncStrip = () => {
@@ -540,12 +458,7 @@ window.__harbingerRegisterItemView(
     // reference viewer. The cleanup slot keeps one document-level keydown
     // listener at a time across in-page swaps.
     const goto = (link) => link?.click();
-    const toggleFullscreen = async () => {
-      try {
-        if (document.fullscreenElement) await document.exitFullscreen?.();
-        else await stage.requestFullscreen?.();
-      } catch (_) {}
-    };
+    const toggleFullscreen = () => togglePhotoFullscreen();
     fullscreenButton.addEventListener("click", toggleFullscreen);
     const onKey = (event) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -570,16 +483,13 @@ window.__harbingerRegisterItemView(
         goto(nextLink);
       } else if (key === "i") {
         event.preventDefault();
-        toggleInfo();
+        toggleMediaInfoDialog(infoButton);
       } else if (key === "s") {
         event.preventDefault();
         toggleStrip();
       } else if (key === "f") {
         event.preventDefault();
         toggleFullscreen();
-      } else if (key === "escape" && photoInfoOpen) {
-        event.preventDefault();
-        toggleInfo();
       } else if (key === "escape") {
         event.preventDefault();
         backLink.click();

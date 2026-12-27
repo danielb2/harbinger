@@ -9,7 +9,7 @@
 // shortcuts. Videos in an images library instead use the shared photo browse
 // navigation and omit the movie info strip. Everything the view binds is released through
 // window.__harbingerViewCleanup on the next navigation (@rules.harbinger.spa).
-import { bindCardActions, esc, infoIconSvg, showShortcutsDialog } from "./cards.js";
+import { bindCardActions, esc, infoIconSvg, showShortcutsDialog, toggleMediaInfoDialog } from "./cards.js";
 import {
   getPhotoFilmstripVisible,
   bindPhotoControlEvents,
@@ -22,6 +22,7 @@ import {
   renderPhotoFilmstrip,
   setPhotoControlsVisible,
   setPhotoFilmstripVisible,
+  togglePhotoFullscreen,
 } from "./photo.js";
 
 const THEATER_SVG =
@@ -310,12 +311,7 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   fullscreenButton.title = "Fullscreen (F)";
   fullscreenButton.innerHTML =
     '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H3v5"/><path d="M16 3h5v5"/><path d="M21 16v5h-5"/><path d="M3 16v5h5"/></svg>';
-  fullscreenButton.addEventListener("click", async () => {
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await stage.requestFullscreen();
-    } catch (_) {}
-  });
+  fullscreenButton.addEventListener("click", togglePhotoFullscreen);
   const downloadLink = photoDownloadLink(
     json.player?.streamUrl,
     json.player?.title || json.watch?.title,
@@ -328,7 +324,7 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   infoButton.dataset.itemId = mid;
   infoButton.dataset.skipMarkers = markersJson;
   infoButton.setAttribute("aria-label", "Video information");
-  infoButton.setAttribute("aria-controls", "media-info-dialog");
+  infoButton.setAttribute("aria-controls", "media-info-panel");
   infoButton.title = "Video information (I)";
   infoButton.innerHTML = infoIconSvg(17);
   actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton);
@@ -1812,7 +1808,7 @@ function wireWatchPlayer(json, root, cleanupView = null) {
     }
     if (event.key.toLowerCase() === "i" && root.querySelector(".image-library-video-view")) {
       event.preventDefault();
-      root.querySelector("#photo-view-info")?.click();
+      toggleMediaInfoDialog(root.querySelector("#photo-view-info"));
       return;
     }
     const fullscreen = event.key.toLowerCase() === "f";
@@ -1835,10 +1831,13 @@ function wireWatchPlayer(json, root, cleanupView = null) {
       return;
     }
     if (fullscreen) {
-      if (window.document.fullscreenElement) window.document.exitFullscreen();
-      else if (root.querySelector(".image-library-video-view")) {
-        root.querySelector("#player-stage")?.requestFullscreen?.().catch(() => {});
-      } else activeVideo.requestFullscreen().catch(() => {});
+      if (root.querySelector(".image-library-video-view")) {
+        togglePhotoFullscreen();
+      } else if (window.document.fullscreenElement) {
+        window.document.exitFullscreen().catch(() => {});
+      } else {
+        activeVideo.requestFullscreen().catch(() => {});
+      }
       return;
     }
     if (event.code === "Space") {

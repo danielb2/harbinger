@@ -258,6 +258,7 @@ function ensureSharedDialogs() {
     <h2 id="media-info-heading">Media information</h2>
     <div id="media-info-content">Loading…</div>`;
   document.body.append(mediaInfo);
+  ensureMediaInfoPanel();
 }
 
 // Shared keyboard-shortcut dialog for the full-screen photo and video viewers.
@@ -550,6 +551,70 @@ export function renderItems(container, items) {
 // ---------------------------------------------------------------------------
 
 let actionsBound = false;
+let mediaInfoOpener = null;
+let mediaInfoPanelLoader = null;
+let mediaInfoPanelTimer = null;
+
+function ensureMediaInfoPanel() {
+  if (document.getElementById("media-info-panel")) return;
+  const panel = document.createElement("aside");
+  panel.id = "media-info-panel";
+  panel.className = "media-info-panel";
+  panel.setAttribute("aria-labelledby", "media-info-panel-heading");
+  panel.hidden = true;
+  panel.innerHTML = `
+    <div class="media-info-panel-header">
+      <h2 id="media-info-panel-heading">Media information</h2>
+      <button type="button" id="media-info-panel-close" aria-label="Close media information" title="Close">×</button>
+    </div>
+    <div id="media-info-panel-content">Loading…</div>`;
+  document.body.append(panel);
+}
+
+function openMediaInfoPanel(button) {
+  const panel = document.getElementById("media-info-panel");
+  const content = document.getElementById("media-info-panel-content");
+  if (!panel || !content) return;
+  if (mediaInfoPanelTimer !== null) {
+    clearTimeout(mediaInfoPanelTimer);
+    mediaInfoPanelTimer = null;
+  }
+  panel.hidden = false;
+  panel.classList.remove("is-closing");
+  panel.classList.add("is-open");
+  mediaInfoPanelLoader?.(button, content);
+}
+
+function closeMediaInfoPanel() {
+  const panel = document.getElementById("media-info-panel");
+  if (!panel || panel.hidden) return;
+  panel.classList.remove("is-open");
+  panel.classList.add("is-closing");
+  mediaInfoPanelTimer = setTimeout(() => {
+    panel.hidden = true;
+    panel.classList.remove("is-closing");
+    mediaInfoPanelTimer = null;
+  }, 250);
+}
+
+export function toggleMediaInfoDialog(button) {
+  if (document.body.classList.contains("photo-mode")) {
+    ensureMediaInfoPanel();
+    if (!mediaInfoPanelLoader) bindCardActions();
+    const panel = document.getElementById("media-info-panel");
+    if (!panel) return;
+    if (!panel.hidden && !panel.classList.contains("is-closing")) closeMediaInfoPanel();
+    else openMediaInfoPanel(button);
+    return;
+  }
+  const dialog = document.getElementById("media-info-dialog");
+  if (!dialog) return;
+  if (dialog.open) {
+    dialog.close();
+    return;
+  }
+  mediaInfoOpener?.(button);
+}
 
 export function bindCardActions() {
   ensureSharedDialogs();
@@ -1321,17 +1386,42 @@ export function bindCardActions() {
       addMediaInfoRow(parent, "", value);
     }
   };
-  const openMediaInfo = async (button) => {
-    if (!mediaInfoDialog || !mediaInfoContent) return;
+  const renderMediaInfoMap = (parent, button) => {
+    let map;
+    try {
+      map = JSON.parse(button.dataset.map || "null");
+    } catch (_) {
+      return;
+    }
+    if (!map || map.latitude == null || map.longitude == null) return;
+    const latitude = Number(map.latitude);
+    const longitude = Number(map.longitude);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
+    const element = document.createElement("div");
+    element.className = "photo-map";
+    element.id = "media-info-map";
+    const title = document.createElement("div");
+    title.className = "photo-map-title";
+    title.id = "media-info-map-title";
+    title.textContent = "Taken here";
+    const frame = document.createElement("iframe");
+    frame.id = "media-info-map-frame";
+    frame.title = "Photo location";
+    frame.loading = "lazy";
+    frame.referrerPolicy = "no-referrer-when-downgrade";
+    frame.src = `https://www.google.com/maps?q=${latitude},${longitude}&z=15&output=embed`;
+    element.append(title, frame);
+    parent.append(element);
+  };
+  const loadMediaInfo = async (button, mediaInfoContent) => {
     mediaInfoContent.replaceChildren();
     const loading = document.createElement("div");
     loading.className = "info-row";
     loading.innerHTML = '<span class="info-key">File information</span><span class="info-value">Loading…</span>';
     mediaInfoContent.append(loading);
-    mediaInfoDialog.showModal();
     // Watch and photo pages carry the exact /web/info URL (data-info-url);
     // card buttons address the item through their dataset instead.
-    const itemId = button.dataset.itemId || button.closest(".media-card")?.dataset.itemId;
+    const itemId = button.dataset.itemId || button.closest?.(".media-card")?.dataset.itemId;
     const url = button.dataset.infoUrl || (itemId ? `/web/info?id=${encodeURIComponent(itemId)}` : "");
     if (!url) {
       loading.querySelector(".info-value").textContent = "This item has no id yet.";
@@ -1353,8 +1443,9 @@ export function bindCardActions() {
       const value = await response.json();
       mediaInfoContent.replaceChildren();
       // Marker data is the first thing a TV/movie info dialog shows.
-      if (button.hasAttribute("data-skip-markers")) renderMarkerInfo(mediaInfoContent, button);
+      if (button.hasAttribute?.("data-skip-markers")) renderMarkerInfo(mediaInfoContent, button);
       renderMediaInfoValue(mediaInfoContent, value);
+      renderMediaInfoMap(mediaInfoContent, button);
     } catch (_) {
       mediaInfoContent.replaceChildren();
       const row = document.createElement("div");
@@ -1363,6 +1454,22 @@ export function bindCardActions() {
       mediaInfoContent.append(row);
     }
   };
+  const openMediaInfo = async (button) => {
+    if (!mediaInfoDialog || !mediaInfoContent) return;
+    mediaInfoDialog.showModal();
+    await loadMediaInfo(button, mediaInfoContent);
+  };
+  mediaInfoOpener = openMediaInfo;
+  mediaInfoPanelLoader = loadMediaInfo;
+  bindCardAction(document.getElementById("media-info-panel-close"), "click", closeMediaInfoPanel);
+  bindCardAction(document, "keydown", (event) => {
+    if (event.key !== "Escape" || !document.body.classList.contains("photo-mode")) return;
+    const panel = document.getElementById("media-info-panel");
+    if (!panel || panel.hidden) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    closeMediaInfoPanel();
+  });
   bindCardAction(mediaInfoDialog, "keydown", (event) => {
     if (event.key === "Escape") mediaInfoDialog.close();
   });
@@ -1373,6 +1480,6 @@ export function bindCardActions() {
     const button = event.target.closest?.("[data-media-info]");
     if (!button) return;
     event.preventDefault();
-    openMediaInfo(button);
+    toggleMediaInfoDialog(button);
   });
 }

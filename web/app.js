@@ -284,6 +284,13 @@ const bindTopbarSort = () => {
   });
 };
 
+const syncPhotoFullscreen = (photoMode) => {
+  if (photoMode || !document.body.classList.contains("photo-fullscreen")) return;
+  document.body.classList.remove("photo-fullscreen");
+  const exit = document.exitFullscreen?.();
+  exit?.catch(() => {});
+};
+
 const updateChrome = (url) => {
   const library = activeLibrary(url);
   document.querySelectorAll(".sidebar-library").forEach((link) => {
@@ -325,6 +332,7 @@ const updateChrome = (url) => {
   const root = appRoot();
   const photoMode = Boolean(root?.querySelector("#photo-view"));
   document.body.classList.toggle("photo-mode", photoMode);
+  syncPhotoFullscreen(photoMode);
   document.body.classList.toggle(
     "photo-controls-visible",
     photoMode && !root?.querySelector("#photo-view.controls-hidden"),
@@ -357,6 +365,7 @@ const updateChrome = (url) => {
 const renderNotFound = (url, push) => {
   const target = appRoot();
   if (!target) return;
+  syncPhotoFullscreen(false);
   target.className = "spa-view";
   // Leaving a reader page must not keep its locked-scroll body state.
   document.body.classList.remove("reader-mode", "reader-body");

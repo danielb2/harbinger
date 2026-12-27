@@ -19261,16 +19261,21 @@ async fn photo_view_filmstrip_uses_the_same_sorted_window() {
 }
 
 #[test]
-fn photo_viewer_uses_a_persistent_standard_info_rail() {
+fn photo_viewer_uses_shared_media_info_panel() {
     let view = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
     let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
-    assert!(view.contains("infoIconSvg(17)"));
-    assert!(view.contains("PHOTO_INFO_STORAGE_KEY"));
-    assert!(view.contains("localStorage.setItem"));
-    assert!(view.contains("photo-view-details"));
-    assert!(view.contains("aria-pressed"));
-    assert!(styles.contains(".photo-view-details[hidden]"));
-    assert!(styles.contains("position: sticky"));
+    assert!(view.contains("bindCardActions()"));
+    assert!(view.contains("dataset.mediaInfo"));
+    assert!(view.contains("dataset.infoUrl"));
+    assert!(view.contains("media-info-panel"));
+    assert!(view.contains("dataset.map"));
+    assert!(!view.contains("photo-view-details"));
+    assert!(cards.contains("media-info-panel"));
+    assert!(cards.contains("renderMediaInfoMap"));
+    assert!(styles.contains("#media-info-panel"));
+    assert!(styles.contains("media-info-panel-in"));
+    assert!(styles.contains("media-info-panel-out"));
 }
 
 #[test]
@@ -19287,6 +19292,8 @@ fn photo_viewer_overlays_controls_and_remembers_filmstrip() {
     let app = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
     let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
     assert!(view.contains("stage.append(header)"));
+    assert!(!view.contains("photo-view-stage-badge"));
+    assert!(!styles.contains(".photo-view-stage-badge"));
     assert!(view.contains("photo-view-search"));
     assert!(view.contains("photo-view-back"));
     assert!(view.contains("ESC"));
@@ -19297,7 +19304,7 @@ fn photo_viewer_overlays_controls_and_remembers_filmstrip() {
     assert!(styles.contains("body.photo-mode.photo-controls-visible .global-topbar-form"));
     assert!(styles.contains("body.photo-mode .global-topbar-form:hover"));
     assert!(styles.contains("body.photo-mode .global-topbar-form:focus-within"));
-    assert!(styles.contains("body.photo-mode .global-topbar-form #global-media-search { background: transparent;"));
+    assert!(styles.contains("body.photo-mode .global-topbar-form #global-media-search { background: rgba(10, 14, 22, .62);"));
     assert!(view.contains("fullscreenButton.addEventListener(\"click\", toggleFullscreen)"));
     assert!(view.contains("PHOTO_FILMSTRIP_STORAGE_KEY"));
     assert!(view.contains("setPhotoFilmstripVisible(stripVisible)"));
@@ -19307,7 +19314,7 @@ fn photo_viewer_overlays_controls_and_remembers_filmstrip() {
     assert!(styles.contains("body.photo-mode .global-topbar"));
     assert!(styles.contains("body.photo-mode .sidebar"));
     assert!(styles.contains("body.photo-mode .app-shell > main { grid-column: 1 / -1; padding: 0; }"));
-    assert!(styles.contains("width: 72px"));
+    assert!(styles.contains("width: var(--hb-photo-nav-width)"));
     assert!(styles.contains("body.photo-mode .photo-view-stage { height: 100vh;"));
     assert!(styles.contains("body.photo-mode .photo-view-heading { display: none; }"));
     assert!(styles.contains("body.photo-mode .photo-view-primary { position: relative; height: 100vh; }"));
@@ -19324,7 +19331,7 @@ fn photo_viewer_overlays_controls_and_remembers_filmstrip() {
     assert!(view.contains("window.addEventListener(\"scroll\", onScroll"));
     assert!(styles.contains(".photo-view.controls-hidden .photo-view-actions"));
     assert!(!styles.contains(".photo-view.controls-hidden .photo-view-filmstrip"));
-    assert!(styles.contains(".photo-view-details > * { flex-shrink: 0; }"));
+    assert!(styles.contains("#media-info-panel"));
     assert!(styles.contains("body.photo-mode .photo-view .photo-view-stage:fullscreen { height: 100vh; }"));
 }
 
@@ -19887,7 +19894,12 @@ fn photo_viewer_preloads_and_transitions_adjacent_media() {
 
     assert!(photo_js.contains("preloadAdjacentPhotos"));
     assert!(photo_js.contains("previousItem"));
-    assert!(photo_js.contains("nextItem"));
+    assert!(photo_js.contains("nextItems"));
+    assert!(photo_js.contains("PHOTO_PRELOAD_AHEAD = 3"));
+    assert!(photo_js.contains("slice(nextStart, nextStart + PHOTO_PRELOAD_AHEAD)"));
+    assert!(photo_js.contains("photoPreloadCache"));
+    assert!(photo_js.contains("PHOTO_PRELOAD_CACHE_LIMIT"));
+    assert!(!photo_js.contains("adjacentPhotoPreloads = null"));
     assert!(photo_js.contains("bindPhotoViewTransitions"));
     assert!(watch_js.contains("preloadAdjacentPhotos"));
     assert!(watch_js.contains("bindPhotoViewTransitions"));
@@ -19913,7 +19925,7 @@ fn photo_viewer_controls_hide_on_scroll_and_ignore_stationary_pointer() {
 }
 
 #[test]
-fn photo_viewer_info_button_stays_right_clear_of_navigation() {
+fn photo_viewer_info_controls_stay_right_clear_of_navigation() {
     let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
     let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
     let app_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
@@ -19925,11 +19937,30 @@ fn photo_viewer_info_button_stays_right_clear_of_navigation() {
     assert!(watch_js.contains("header.append(photoBackLink(json.library?.id, mid), actions)"));
     assert!(photo_js.contains("if (event.target.closest(\"button\")) return;"));
     assert!(app_js.contains("event.target.closest(\"#photo-view button\")"));
-    assert!(styles.contains("--hb-photo-nav-width: 72px"));
+    assert!(styles.contains("--hb-photo-nav-width: 44px"));
     assert!(styles.contains("margin-inline-end: var(--hb-photo-nav-width)"));
+    assert!(styles.contains("margin-inline-start: var(--hb-photo-nav-width)"));
     assert!(styles.contains("width: var(--hb-photo-nav-width)"));
     assert!(styles.contains("body.photo-mode .photo-view-info-button"));
     assert!(styles.contains(".photo-view.controls-hidden .photo-view-info-button"));
+}
+
+#[test]
+fn photo_viewer_info_and_fullscreen_shortcuts_toggle_persistently() {
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let cards_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let app_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+
+    assert!(cards_js.contains("export function toggleMediaInfoDialog"));
+    assert!(cards_js.contains("if (dialog.open)"));
+    assert!(photo_js.contains("toggleMediaInfoDialog(infoButton)"));
+    assert!(watch_js.contains("toggleMediaInfoDialog(root.querySelector(\"#photo-view-info\"))"));
+    assert!(photo_js.contains("export async function togglePhotoFullscreen"));
+    assert!(photo_js.contains("document.documentElement"));
+    assert!(photo_js.contains("photo-fullscreen"));
+    assert!(watch_js.contains("togglePhotoFullscreen()"));
+    assert!(app_js.contains("syncPhotoFullscreen(photoMode)"));
 }
 
 #[tokio::test]
@@ -20661,6 +20692,7 @@ fn blur_up_renderer_preserves_placeholder_and_ratio_contract() {
     assert!(cards.contains("image.closest(\".blur-up-image\")"));
     assert!(photo.contains("createBlurUpImage({"));
     assert!(photo.contains("fit: \"contain\""));
+    assert!(!photo.contains("id: \"photo-view-photo\""));
     assert!(styles.contains(".blur-up-image-placeholder"));
     assert!(styles.contains("filter: blur(14px)"));
     assert!(styles.contains("transform: scale(1.08)"));
