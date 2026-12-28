@@ -182,6 +182,15 @@ function kindLabel(json, kind) {
   return json.options.libraryKinds.find((k) => k.value === kind)?.label || kind;
 }
 
+/** Shared library-type options for both add and edit dialogs. */
+function libraryTypeOptions(json, selectedKind, idPrefix) {
+  return json.options.libraryKinds
+    .map((type) => `<option id="${idPrefix}-${type.value}" value="${type.value}" ${
+      type.value === selectedKind ? "selected" : ""
+    }>${esc(type.label)}</option>`)
+    .join("");
+}
+
 /** Case-insensitive text match for a rail filter, shared by the library
  *  rail and the user rail (@rules.harbinger.dry). */
 function railTextMatches(query, parts) {
@@ -813,6 +822,7 @@ function librarySettingsModal(json, library) {
   const unitOptions = json.options.scanUnits
     .map((unit) => `<option value="${unit.value}" ${unit.value === library.scanIntervalUnit ? "selected" : ""}>${unit.label}</option>`)
     .join("");
+  const typeOptions = libraryTypeOptions(json, library.kind, `library-type-option-${i}`);
   const folderCountLabel = `${library.folders.length} ${library.folders.length === 1 ? "folder" : "folders"}`;
   return `
     <div class="hb-modal" id="library-settings-modal" role="dialog" aria-modal="true" aria-labelledby="lib-modal-title">
@@ -829,6 +839,7 @@ function librarySettingsModal(json, library) {
             <div class="hb-modal-panel-label">General</div>
             <div class="hb-modal-general-row">
               <label class="field" id="library-name-field-${i}"><span>Display name</span><input id="library-name-${i}" name="name" type="text" value="${esc(library.name)}" maxlength="64" required></label>
+              <label class="field" id="library-type-field-${i}"><span>Type</span><select id="library-type-${i}" name="kind">${typeOptions}</select></label>
               <label class="hb-checkbox" id="library-enabled-${i}"><input id="library-enabled-input-${i}" type="checkbox" name="enabled" value="true" ${library.enabled ? "checked" : ""}><span>Enabled</span></label>
             </div>
           </div>
@@ -877,9 +888,11 @@ function wireLibraryModal(root, json, library) {
   form?.addEventListener("submit", (event) => {
     event.preventDefault();
     run(
-      postAsync(`/settings/libraries/${i}/save`, libraryFormFields(form)).then(() => {
+      postAsync(`/settings/libraries/${i}/save`, libraryFormFields(form)).then((result) => {
+        if (!result.ok) return result;
+        window.__mplexShellRefresh?.();
         closeModal(modal);
-        return refresh();
+        return refresh().then(() => result);
       }),
     );
   });
@@ -905,9 +918,7 @@ function wireLibraryModal(root, json, library) {
 }
 
 function addLibraryDialog(json, initialFolder) {
-  const kindOptions = json.options.libraryKinds
-    .map((kind) => `<option value="${kind.value}">${esc(kind.label)}</option>`)
-    .join("");
+  const kindOptions = libraryTypeOptions(json, "", "new-library-kind-option");
   return `
     <div class="hb-modal" id="add-library-dialog" role="dialog" aria-modal="true" aria-labelledby="add-library-title" aria-describedby="add-library-subtitle">
       <div class="hb-modal-card" id="add-library-card">
@@ -921,7 +932,7 @@ function addLibraryDialog(json, initialFolder) {
         <form method="post" action="/settings/libraries" class="hb-modal-form" id="add-library-form" data-spa-native>
           <div class="add-library-grid">
             <label class="field" id="new-library-name-field"><span id="new-library-name-label">Library name</span><input id="new-library-name" name="name" type="text" placeholder="e.g. anime" maxlength="64" required></label>
-            <label class="field" id="new-library-kind-field"><span>Content type</span><select id="new-library-kind" name="kind">${kindOptions}</select></label>
+            <label class="field" id="new-library-kind-field"><span>Type</span><select id="new-library-kind" name="kind">${kindOptions}</select></label>
           </div>
           <div class="add-library-folders">
             <div class="add-library-folders-header">
@@ -1057,6 +1068,7 @@ function generalTab(json, { url }) {
 function libraryFormFields(form) {
   const fields = {
     name: form.elements.name.value || "",
+    kind: form.elements.kind.value || "",
     scan_interval_value: String(form.elements.scan_interval_value.value || "0"),
     scan_interval_unit: form.elements.scan_interval_unit.value || "minutes",
   };

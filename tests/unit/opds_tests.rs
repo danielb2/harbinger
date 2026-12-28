@@ -131,6 +131,7 @@ fn fixture() -> Fixture {
         root: Arc::new(root.join("media")),
         media: Arc::new(RwLock::new(Arc::new(Vec::new()))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        scan_locks: Arc::new(Default::default()),
         plex_notifications: {
             let (sender, _) = tokio::sync::broadcast::channel(64);
             sender

@@ -482,6 +482,20 @@ pub(crate) fn default_scan_interval_unit() -> String {
     "minutes".to_owned()
 }
 
+#[derive(Default)]
+pub(crate) struct LibraryScanLocks {
+    locks: Mutex<HashMap<(usize, LibraryScanLock), Arc<tokio::sync::Mutex<()>>>>,
+    inventory_queue: Mutex<InventoryScanQueue>,
+}
+
+#[derive(Default)]
+struct InventoryScanQueue {
+    active: HashSet<usize>,
+    // At most one rerun is retained for each library. The tuple is
+    // (force, match_unmatched, manual).
+    pending: HashMap<usize, (bool, bool, bool)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) config: Arc<Mutex<Config>>,
@@ -492,6 +506,7 @@ pub(crate) struct AppState {
     pub(crate) root: Arc<PathBuf>,
     pub(crate) media: Arc<RwLock<Arc<Vec<Media>>>>,
     pub(crate) inventory_scan_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) scan_locks: Arc<LibraryScanLocks>,
     pub(crate) plex_notifications: tokio::sync::broadcast::Sender<String>,
     pub(crate) media_info: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     pub(crate) media_info_pending: Arc<Mutex<HashSet<String>>>,
@@ -1756,6 +1771,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
         root: Arc::new(root),
         media: Arc::new(RwLock::new(Arc::new(media))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        scan_locks: Arc::new(Default::default()),
         plex_notifications,
         media_info: Arc::new(Mutex::new(HashMap::new())),
         media_info_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -2828,28 +2844,57 @@ fn library_scan_interval(library: &ConfigLibrary) -> Duration {
     Duration::from_secs(seconds)
 }
 
-pub(crate) fn metadata_match_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+/// Inventory, metadata, and provider matching are independent per library.
+/// The shared `AppState.inventory_scan_lock` is reserved for the short final
+/// media-list merge; it must never be held while scanning files or waiting on
+/// a provider (@rules.harbinger.automatic_media_discovery).
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+enum LibraryScanLock {
+    Inventory,
+    Metadata,
+    Match,
 }
 
-/// One metadata scan lock per library. A single global lock would let one
-/// library's long match (a TV library serially walking every show through
-/// TMDB) block another library's cover recovery for minutes on end; the
-/// locks are per library so a slow provider in one library never delays
-/// another library's discovery or matching
-/// (@rules.harbinger.automatic_media_discovery).
-static METADATA_SCAN_LOCKS: OnceLock<Mutex<HashMap<usize, Arc<tokio::sync::Mutex<()>>>>> =
-    OnceLock::new();
+impl LibraryScanLocks {
+    fn lock_for(
+        &self,
+        library_id: usize,
+        lock: LibraryScanLock,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks
+            .lock()
+            .expect("library scan locks are never poisoned while held")
+            .entry((library_id, lock))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
 
-pub(crate) fn metadata_scan_lock_for(library_id: usize) -> Arc<tokio::sync::Mutex<()>> {
-    METADATA_SCAN_LOCKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("metadata scan locks are never poisoned while held")
-        .entry(library_id)
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+pub(crate) fn inventory_scan_lock_for(
+    state: &AppState,
+    library_id: usize,
+) -> Arc<tokio::sync::Mutex<()>> {
+    state
+        .scan_locks
+        .lock_for(library_id, LibraryScanLock::Inventory)
+}
+
+pub(crate) fn metadata_scan_lock_for(
+    state: &AppState,
+    library_id: usize,
+) -> Arc<tokio::sync::Mutex<()>> {
+    state
+        .scan_locks
+        .lock_for(library_id, LibraryScanLock::Metadata)
+}
+
+pub(crate) fn metadata_match_lock_for(
+    state: &AppState,
+    library_id: usize,
+) -> Arc<tokio::sync::Mutex<()>> {
+    state
+        .scan_locks
+        .lock_for(library_id, LibraryScanLock::Match)
 }
 
 pub(crate) fn metadata_scan_assets_only(newly_found: usize, match_unmatched: bool) -> bool {
@@ -2911,6 +2956,58 @@ pub(crate) fn reset_group_match_failures() {
     }
 }
 
+/// Queue an inventory scan without blocking the caller. One active scan and at
+/// most one pending rerun are retained per library; other libraries run
+/// independently (@rules.harbinger.automatic_media_discovery).
+pub(crate) fn queue_library_inventory_scan(
+    state: AppState,
+    library_id: usize,
+    force: bool,
+    match_unmatched: bool,
+    manual: bool,
+) {
+    {
+        let Ok(mut queue) = state.scan_locks.inventory_queue.lock() else {
+            return;
+        };
+        if queue.active.contains(&library_id) {
+            queue
+                .pending
+                .insert(library_id, (force, match_unmatched, manual));
+            return;
+        }
+        queue.active.insert(library_id);
+    }
+    tokio::spawn(async move {
+        let mut next = Some((force, match_unmatched, manual));
+        while let Some((force, match_unmatched, manual)) = next {
+            let library_name = state
+                .config
+                .lock()
+                .ok()
+                .and_then(|config| {
+                    config
+                        .libraries
+                        .get(library_id)
+                        .map(|library| library.name.clone())
+                })
+                .unwrap_or_else(|| "Library".to_owned());
+            if let Err(error) =
+                scan_library_inventory(&state, library_id, match_unmatched, force, manual).await
+            {
+                warn!(library = %library_name, library_id, %error, "library scan failed");
+            }
+            let Ok(mut queue) = state.scan_locks.inventory_queue.lock() else {
+                return;
+            };
+            next = queue.pending.remove(&library_id);
+            if next.is_none() {
+                queue.active.remove(&library_id);
+            }
+        }
+    });
+}
+
 pub(crate) async fn scan_library_inventory(
     state: &AppState,
     library_id: usize,
@@ -2918,7 +3015,9 @@ pub(crate) async fn scan_library_inventory(
     force: bool,
     manual: bool,
 ) -> Result<usize, String> {
-    let _scan_guard = state.inventory_scan_lock.lock().await;
+    let _scan_guard = inventory_scan_lock_for(state, library_id)
+        .lock_owned()
+        .await;
     let library = state
         .config
         .lock()
@@ -2970,14 +3069,16 @@ pub(crate) async fn scan_library_inventory(
         crate::audiobookshelf::catalog::refresh_catalog_in_background(state.clone());
         let matched = if match_unmatched {
             if manual {
-                let _match_guard = metadata_match_lock().lock().await;
+                let _match_guard = metadata_match_lock_for(state, library_id).lock_owned().await;
                 crate::audiobookshelf::matching::match_library(state, library_id, &library, manual)
                     .await
             } else {
                 let match_state = state.clone();
                 let match_library = library.clone();
                 tokio::spawn(async move {
-                    let _match_guard = metadata_match_lock().lock().await;
+                    let _match_guard = metadata_match_lock_for(&match_state, library_id)
+                        .lock_owned()
+                        .await;
                     let matched = crate::audiobookshelf::matching::match_library(
                         &match_state,
                         library_id,
@@ -3024,13 +3125,15 @@ pub(crate) async fn scan_library_inventory(
         crate::books::catalog::refresh_in_background(state.clone());
         let matched = if match_unmatched {
             if manual {
-                let _match_guard = metadata_match_lock().lock().await;
+                let _match_guard = metadata_match_lock_for(state, library_id).lock_owned().await;
                 crate::books::matching::match_library(state, library_id, &library, manual).await
             } else {
                 let match_state = state.clone();
                 let match_library = library.clone();
                 tokio::spawn(async move {
-                    let _match_guard = metadata_match_lock().lock().await;
+                    let _match_guard = metadata_match_lock_for(&match_state, library_id)
+                        .lock_owned()
+                        .await;
                     let matched = crate::books::matching::match_library(
                         &match_state,
                         library_id,
@@ -3228,6 +3331,11 @@ pub(crate) async fn scan_library_inventory(
         manual,
         "library inventory scan completed"
     );
+    // Other libraries may have finished their inventory while this scan was
+    // reading files. Re-read only under the shared merge mutex, then replace
+    // this library's entries without losing their completed updates.
+    let _inventory_merge_guard = state.inventory_scan_lock.lock().await;
+    let current = media_snapshot(state);
     let insertion_index = current
         .iter()
         .position(belongs_to_library)
@@ -3265,6 +3373,7 @@ pub(crate) async fn scan_library_inventory(
             .map_err(|_| "Media inventory is unavailable".to_owned())?;
         *media = Arc::new(updated);
     }
+    drop(_inventory_merge_guard);
     drop(_scan_guard);
     if crate::harbinger::images::is_image_library(&library.kind) {
         if let Err(error) = crate::harbinger::images::reconcile_sync_assets(&state) {
@@ -3388,7 +3497,10 @@ pub(crate) async fn scan_library_inventory(
         });
     }
     if is_metadata_library(&library.kind) {
-        let assets_only = metadata_scan_assets_only(newly_found.len(), match_unmatched);
+        // Manual scans always run the full metadata pass, even when the file
+        // inventory found nothing new. Automatic scans retain assets-only
+        // matching for routine refreshes.
+        let assets_only = !manual && metadata_scan_assets_only(newly_found.len(), match_unmatched);
         if !assets_only {
             info!(library = %library.name, count = newly_found.len(), "automatic metadata detection started");
         }
@@ -3475,24 +3587,12 @@ async fn library_scan_scheduler(state: AppState) {
                 continue;
             }
             *last_scan = now;
-            // Each library's scan runs as its own task: one library's slow
-            // metadata match or unavailable provider must never delay another
-            // library's inventory refresh (@rules.harbinger
-            // .automatic_media_discovery). The inventory phases still
-            // serialize on `inventory_scan_lock`; metadata matching runs
-            // under each library's own metadata scan lock.
-            let scan_state = state.clone();
-            let scan_library_name = library.name.clone();
+            // Queue through the shared per-library coordinator. A slow provider
+            // or another library's scan cannot delay this library's discovery
+            // (@rules.harbinger.automatic_media_discovery).
             let match_unmatched =
                 is_audiobook_library(&library.kind) || is_book_library(&library.kind);
-            tokio::spawn(async move {
-                if let Err(error) =
-                    scan_library_inventory(&scan_state, index, match_unmatched, false, false)
-                        .await
-                {
-                    warn!(library = %scan_library_name, %error, "automatic library scan failed");
-                }
-            });
+            queue_library_inventory_scan(state.clone(), index, false, match_unmatched, false);
         }
         initial_scan = false;
     }
@@ -4281,6 +4381,19 @@ pub(crate) fn open_database(
     Ok((connection, machine_identifier))
 }
 
+pub(crate) const LIBRARY_KINDS: &[(&str, &str, &str)] = &[
+    ("movie", "Movies", "🎬"),
+    ("tv", "TV Shows", "📺"),
+    ("images", "Images", "🖼️"),
+    ("audiobooks", "Audiobooks", "🎧"),
+    ("books", "Books", "📚"),
+    ("other", "Other", "📁"),
+];
+
+pub(crate) fn is_valid_library_kind(kind: &str) -> bool {
+    LIBRARY_KINDS.iter().any(|(value, _, _)| *value == kind)
+}
+
 pub(crate) fn is_metadata_library(kind: &str) -> bool {
     matches!(kind, "movie" | "tv")
 }
@@ -4294,24 +4407,19 @@ pub(crate) fn is_book_library(kind: &str) -> bool {
 }
 
 fn library_kind_label(kind: &str) -> &str {
-    match kind {
-        "movie" => "Movies",
-        "tv" => "TV Shows",
-        "images" => "Images",
-        "audiobooks" => "Audiobooks",
-        "books" => "Books",
-        _ => "Other",
-    }
+    LIBRARY_KINDS
+        .iter()
+        .find(|(value, _, _)| *value == kind)
+        .map(|(_, label, _)| *label)
+        .unwrap_or("Other")
 }
 
 fn library_kind_emoji(kind: &str) -> &'static str {
-    match kind {
-        "tv" => "📺",
-        "images" => "🖼️",
-        "audiobooks" => "🎧",
-        "books" => "📚",
-        _ => "🎬",
-    }
+    LIBRARY_KINDS
+        .iter()
+        .find(|(value, _, _)| *value == kind)
+        .map(|(_, _, emoji)| *emoji)
+        .unwrap_or("🎬")
 }
 
 fn library_kind_glyph(kind: &str) -> &'static str {
@@ -4370,6 +4478,8 @@ struct RenameLibraryForm {
 #[derive(Deserialize)]
 pub(crate) struct LibrarySettingsForm {
     pub(crate) name: String,
+    #[serde(rename = "kind")]
+    pub(crate) library_type: Option<String>,
     pub(crate) enabled: Option<String>,
     pub(crate) scan_enabled: Option<String>,
     pub(crate) scan_interval_value: u32,
@@ -6273,7 +6383,7 @@ pub(crate) async fn scan_library_metadata(
     scan_query.manual.get_or_insert(true);
     // The lock is per library: one library's match must never block another
     // library's metadata scan (or the cover recovery a visit schedules).
-    let metadata_lock = metadata_scan_lock_for(library_id);
+    let metadata_lock = metadata_scan_lock_for(&state, library_id);
     let _metadata_guard = metadata_lock.lock().await;
     scan_library_metadata_locked(
         State(state),
@@ -6325,7 +6435,7 @@ pub(crate) async fn scan_library_metadata_locked(
             let Some(relative) = relative_path.to_str() else {
                 return settings_error("Media path is invalid");
             };
-            let _match_guard = metadata_match_lock().lock().await;
+            let _match_guard = metadata_match_lock_for(&state, library_id).lock_owned().await;
             return match crate::books::catalog::rescan_book(&state, library_id, relative).await {
                 Ok(()) => {
                     crate::books::catalog::invalidate_cache();
@@ -6345,7 +6455,7 @@ pub(crate) async fn scan_library_metadata_locked(
                 Err(error) => settings_error(&error),
             };
         }
-        let _match_guard = metadata_match_lock().lock().await;
+        let _match_guard = metadata_match_lock_for(&state, library_id).lock_owned().await;
         let matched = if audiobooks {
             crate::audiobookshelf::matching::match_library(&state, library_id, library, manual)
                 .await

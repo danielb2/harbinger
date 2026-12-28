@@ -112,6 +112,24 @@ impl Drop for Fixture {
     }
 }
 
+fn scan_history_len(state: &AppState) -> usize {
+    state.metrics.snapshot().scan_history.len()
+}
+
+async fn wait_for_scan_history(state: &AppState, key: &str, previous_runs: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let snapshot = state.metrics.snapshot();
+        if snapshot.scan_history.len() > previous_runs
+            && snapshot.scan_history.iter().any(|run| run.key == key)
+        {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "queued scan {key} did not finish");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 fn fixture() -> Fixture {
     let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
@@ -206,6 +224,7 @@ fn fixture() -> Fixture {
         root: Arc::new(media_dir),
         media: Arc::new(super::RwLock::new(Arc::new(vec![media]))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        scan_locks: Arc::new(Default::default()),
         plex_notifications,
         media_info: Arc::new(Mutex::new(HashMap::new())),
         media_info_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -233,6 +252,21 @@ fn fixture() -> Fixture {
         subtitle_id,
         change_stamp,
     }
+}
+
+fn add_second_library(fixture: &Fixture) -> PathBuf {
+    let root = fixture.root.join("media-two");
+    std::fs::create_dir_all(&root).unwrap();
+    let config = {
+        let mut config = fixture.config.lock().unwrap();
+        let mut second = config.libraries[0].clone();
+        second.name = "Other".to_owned();
+        second.folders = vec![root.clone()];
+        config.libraries.push(second);
+        config.clone()
+    };
+    super::sync_config_libraries(&fixture.db.lock().unwrap(), &config).unwrap();
+    root
 }
 
 #[test]
@@ -805,6 +839,7 @@ fn tv_fixture() -> Fixture {
         root: Arc::new(media_dir),
         media: Arc::new(super::RwLock::new(Arc::new(media))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        scan_locks: Arc::new(Default::default()),
         plex_notifications,
         media_info: Arc::new(Mutex::new(HashMap::new())),
         media_info_pending: Arc::new(Mutex::new(HashSet::new())),
@@ -2100,7 +2135,9 @@ async fn tv_artwork_ignores_episode_object_directories() {
 async fn missing_artwork_does_not_wait_for_a_running_inventory_scan() {
     let fixture = fixture();
     std::fs::remove_file(fixture.root.join("media/.hbgr/banner.jpg")).unwrap();
-    let _scan_guard = fixture.state.inventory_scan_lock.lock().await;
+    let _scan_guard = super::inventory_scan_lock_for(&fixture.state, 0)
+        .lock_owned()
+        .await;
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         super::plex_artwork(&fixture.state, "1-1", "banner.jpg"),
@@ -2108,6 +2145,121 @@ async fn missing_artwork_does_not_wait_for_a_running_inventory_scan() {
     .await
     .expect("artwork must not wait for the inventory scan lock");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn inventory_scans_are_independent_per_library() {
+    let fixture = fixture();
+    let second_root = add_second_library(&fixture);
+    let second_file = second_root.join("Other.mkv");
+    std::fs::write(&second_file, b"other").unwrap();
+    let first_guard = super::inventory_scan_lock_for(&fixture.state, 0)
+        .lock_owned()
+        .await;
+
+    let other_state = fixture.state.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::scan_library_inventory(&other_state, 1, false, false, false),
+    )
+    .await
+    .expect("another library waited for library 0's inventory lock")
+    .unwrap();
+
+    let mut blocked = tokio::spawn({
+        let state = fixture.state.clone();
+        async move { super::scan_library_inventory(&state, 0, false, false, false).await }
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut blocked)
+            .await
+            .is_err(),
+        "the same library's scan must remain serialized"
+    );
+    drop(first_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(2), blocked)
+        .await
+        .expect("library 0 did not resume after its lock was released")
+        .unwrap()
+        .unwrap();
+    let snapshot = super::media_snapshot(&fixture.state);
+    assert!(snapshot.iter().any(|media| media.path == second_file));
+}
+
+#[tokio::test]
+async fn settings_scan_routes_acknowledge_while_work_is_blocked() {
+    let fixture = fixture();
+    let inventory_guard = super::inventory_scan_lock_for(&fixture.state, 0)
+        .lock_owned()
+        .await;
+    let metadata_guard = super::metadata_scan_lock_for(&fixture.state, 0)
+        .lock_owned()
+        .await;
+    let previous_inventory = scan_history_len(&fixture.state);
+    let previous_metadata = scan_history_len(&fixture.state);
+
+    for uri in [
+        "/settings/libraries/0/scan-files",
+        "/settings/libraries/0/scan",
+        "/settings/scan",
+    ] {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            send_async_form(&fixture.app, Method::POST, uri, ""),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{uri} waited for the blocked scan"));
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        assert!(String::from_utf8(body.to_vec()).unwrap().contains("started"));
+    }
+
+    drop(inventory_guard);
+    drop(metadata_guard);
+    wait_for_scan_history(&fixture.state, "library-0", previous_inventory).await;
+    let after_first = scan_history_len(&fixture.state);
+    wait_for_scan_history(&fixture.state, "library-0", after_first).await;
+    wait_for_scan_history(&fixture.state, "library-0-metadata", previous_metadata).await;
+}
+
+#[tokio::test]
+async fn concurrent_inventory_merges_preserve_both_libraries() {
+    let fixture = fixture();
+    let second_root = add_second_library(&fixture);
+    let first_file = fixture.root.join("media/First.mkv");
+    let second_file = second_root.join("Other.mkv");
+    std::fs::write(&first_file, b"first").unwrap();
+    std::fs::write(&second_file, b"other").unwrap();
+    let merge_guard = fixture.state.inventory_scan_lock.lock().await;
+
+    let first = tokio::spawn({
+        let state = fixture.state.clone();
+        async move { super::scan_library_inventory(&state, 0, false, false, false).await }
+    });
+    let second = tokio::spawn({
+        let state = fixture.state.clone();
+        async move { super::scan_library_inventory(&state, 1, false, false, false).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    drop(merge_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let snapshot = super::media_snapshot(&fixture.state);
+    let demo_file = fixture.root.join("media/Demo.mkv");
+    for path in [&first_file, &second_file, &demo_file] {
+        assert!(snapshot.iter().any(|media| &media.path == path), "missing {}", path.display());
+    }
+    let ids = snapshot.iter().map(|media| &media.id).collect::<HashSet<_>>();
+    assert_eq!(ids.len(), snapshot.len());
 }
 
 #[tokio::test]
@@ -2637,6 +2789,11 @@ async fn settings_saves_and_validates_per_library_scan_schedule() {
         "Remove folder",
         "library-delete-form-",
         "library-save-${i}",
+        "library-type-${i}",
+        "name=\"kind\"",
+        ">Type</span>",
+        "libraryTypeOptions",
+        "window.__mplexShellRefresh",
         "open-add-library",
         "Store metadata with media",
         "Store metadata in config folder",
@@ -2725,6 +2882,84 @@ async fn settings_saves_and_validates_per_library_scan_schedule() {
 }
 
 #[tokio::test]
+async fn library_settings_change_type_and_synchronize_plex_metadata() {
+    let fixture = fixture();
+    {
+        let mut config = fixture.config.lock().unwrap();
+        let library = &mut config.libraries[0];
+        library.plex_agent = Some("movie-agent".to_owned());
+        library.plex_scanner = Some("movie-scanner".to_owned());
+        library.metadata_agent_provider_group_id = Some(42);
+        library.plex_language = Some("en".to_owned());
+    }
+    let previous_runs = scan_history_len(&fixture.state);
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/libraries/0/save",
+        "name=Movies&kind=tv&scan_interval_value=5&scan_interval_unit=minutes&enabled=true&scan_enabled=true&show_recently_added=true&show_continue_watching=true",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    {
+        let config = fixture.config.lock().unwrap();
+        let library = &config.libraries[0];
+        assert_eq!(library.kind, "tv");
+        assert_eq!(library.plex_agent, None);
+        assert_eq!(library.plex_scanner, None);
+        assert_eq!(library.metadata_agent_provider_group_id, None);
+        assert_eq!(library.plex_language.as_deref(), Some("en"));
+    }
+    let stored_kind: String = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT kind FROM library_groups WHERE name = 'Movies'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored_kind, "tv");
+    let config_toml = std::fs::read_to_string(fixture.root.join("config/config.toml")).unwrap();
+    assert!(config_toml.contains("kind = \"tv\""));
+    wait_for_scan_history(&fixture.state, "library-0", previous_runs).await;
+}
+
+#[tokio::test]
+async fn library_settings_reject_invalid_type_without_changing_configuration() {
+    let fixture = fixture();
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/libraries/0/save",
+        "name=Changed&kind=invalid&scan_interval_value=5&scan_interval_unit=minutes",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "Invalid library type");
+    let missing_type = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/libraries/0/save",
+        "name=Changed&scan_interval_value=5&scan_interval_unit=minutes",
+    )
+    .await;
+    assert_eq!(missing_type.status(), StatusCode::BAD_REQUEST);
+    let config = fixture.config.lock().unwrap();
+    assert_eq!(config.libraries[0].name, "Movies");
+    assert_eq!(config.libraries[0].kind, "movie");
+    let stored_kind: String = fixture
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT kind FROM library_groups WHERE name = 'Movies'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored_kind, "movie");
+}
+
+#[tokio::test]
 async fn removing_a_library_folder_keeps_media_files_and_rejects_stale_paths() {
     let fixture = fixture();
     let folder_path = fixture.root.join("media").to_string_lossy().into_owned();
@@ -2810,7 +3045,7 @@ async fn library_settings_save_updates_name_schedule_and_home_sections_together(
         &fixture.app,
         Method::POST,
         "/settings/libraries/0/save",
-        "name=Ignored&scan_interval_value=0&scan_interval_unit=seconds",
+        "name=Ignored&kind=movie&scan_interval_value=0&scan_interval_unit=seconds",
     )
     .await;
     assert_eq!(invalid.status(), StatusCode::SEE_OTHER);
@@ -2823,7 +3058,7 @@ async fn library_settings_save_updates_name_schedule_and_home_sections_together(
         &fixture.app,
         Method::POST,
         "/settings/libraries/0/save",
-        "name=Series&scan_enabled=true&scan_interval_value=2&scan_interval_unit=seconds&show_recently_added=true&show_continue_watching=true",
+        "name=Series&kind=tv&scan_enabled=true&scan_interval_value=2&scan_interval_unit=seconds&show_recently_added=true&show_continue_watching=true",
     )
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -2853,6 +3088,7 @@ async fn library_settings_save_updates_name_schedule_and_home_sections_together(
 #[tokio::test]
 async fn forced_scan_all_libraries_reports_forced_mode() {
     let fixture = fixture();
+    let previous_runs = scan_history_len(&fixture.state);
     let response = send(
         &fixture.app,
         Method::POST,
@@ -2864,8 +3100,8 @@ async fn forced_scan_all_libraries_reports_forced_mode() {
     let location = response.headers()[header::LOCATION].to_str().unwrap();
     assert!(location.contains("force=true"));
 
-    // The forced-mode report rides the redirect query; the SPA surfaces it.
-    assert!(location.contains("inventory_scan=1"));
+    assert!(location.contains("inventory_scan_started=1"));
+    wait_for_scan_history(&fixture.state, "library-0", previous_runs).await;
 }
 
 #[tokio::test]
@@ -2874,11 +3110,13 @@ async fn manual_scan_updates_web_and_plex_inventory_without_changing_existing_id
     let media_dir = fixture.root.join("media");
     std::fs::write(media_dir.join("Added.mp4"), b"new media").unwrap();
     std::fs::write(media_dir.join("notes.txt"), b"not a video").unwrap();
+    let previous_runs = scan_history_len(&fixture.state);
 
     let scanned = send(&fixture.app, Method::POST, "/settings/scan", Body::empty()).await;
     assert_eq!(scanned.status(), StatusCode::SEE_OTHER);
     let location = scanned.headers()[header::LOCATION].to_str().unwrap();
-    assert!(location.contains("inventory_scan=2"));
+    assert!(location.contains("inventory_scan_started=1"));
+    wait_for_scan_history(&fixture.state, "library-0", previous_runs).await;
     std::fs::write(media_dir.join("PlexAdded.mp4"), b"new Plex media").unwrap();
     let refreshed = send(
         &fixture.app,
@@ -3067,8 +3305,10 @@ async fn scans_keep_existing_supported_media_omitted_by_scan() {
     drop(media);
 
     let mut notifications = fixture.state.plex_notifications.subscribe();
+    let previous_runs = scan_history_len(&fixture.state);
     let scan = send(&fixture.app, Method::POST, "/settings/scan", Body::empty()).await;
     assert_eq!(scan.status(), StatusCode::SEE_OTHER);
+    wait_for_scan_history(&fixture.state, "library-0", previous_runs).await;
     assert!(omitted_path.exists());
     assert!(fixture
         .state
@@ -3090,16 +3330,20 @@ async fn stale_episode_request_rescans_without_hiding_its_library() {
         updated[1].id = "1-2".to_owned();
         *media = Arc::new(updated);
     }
+    let previous_runs = scan_history_len(&fixture.state);
     let initial_scan = send(&fixture.app, Method::POST, "/settings/scan", Body::empty()).await;
     assert_eq!(initial_scan.status(), StatusCode::SEE_OTHER);
+    wait_for_scan_history(&fixture.state, "library-0", previous_runs).await;
     let mut notifications = fixture.state.plex_notifications.subscribe();
 
     let removed_episode = super::media_snapshot(&fixture.state)[0].clone();
     let rating_key = super::plex_rating_key(&removed_episode);
     std::fs::remove_file(&removed_episode.path).unwrap();
 
+    let previous_runs = scan_history_len(&fixture.state);
     let scan = send(&fixture.app, Method::POST, "/settings/scan", Body::empty()).await;
     assert_eq!(scan.status(), StatusCode::SEE_OTHER);
+    wait_for_scan_history(&fixture.state, "library-0", previous_runs).await;
     let notification: serde_json::Value =
         serde_json::from_str(&notifications.try_recv().unwrap()).unwrap();
     assert_eq!(notification["NotificationContainer"]["type"], "timeline");
@@ -3210,13 +3454,15 @@ async fn manual_scan_adds_new_tv_episode_to_plex_inventory() {
     let fixture = tv_fixture();
     let season = fixture.root.join("media/Example Show/Season 01");
     std::fs::write(season.join("Example.Show.S01E03.Added.mkv"), b"new episode").unwrap();
+    let previous_runs = scan_history_len(&fixture.state);
 
     let scanned = send(&fixture.app, Method::POST, "/settings/scan", Body::empty()).await;
     assert_eq!(scanned.status(), StatusCode::SEE_OTHER);
     assert!(scanned.headers()[header::LOCATION]
         .to_str()
         .unwrap()
-        .contains("inventory_scan=3"));
+        .contains("inventory_scan_started=1"));
+    wait_for_scan_history(&fixture.state, "library-0", previous_runs).await;
 
     let response = send(
         &fixture.app,
@@ -3240,9 +3486,11 @@ async fn duplicate_tv_episode_files_are_versions_of_one_plex_item() {
         .root
         .join("media/Example Show/Season 01/Example.Show.S01E02.Next-copy.mkv");
     std::fs::write(&duplicate_path, b"alternate-version").unwrap();
+    let previous_runs = scan_history_len(&fixture.state);
 
     let scan = send(&fixture.app, Method::POST, "/settings/scan", Body::empty()).await;
     assert_eq!(scan.status(), StatusCode::SEE_OTHER);
+    wait_for_scan_history(&fixture.state, "library-0", previous_runs).await;
 
     let show_response = send(
         &fixture.app,
@@ -3389,7 +3637,7 @@ async fn other_libraries_skip_tmdb_metadata_matching() {
     assert_eq!(scan.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         scan.headers()[header::LOCATION],
-        "/settings?metadata_matched=0"
+        "/settings?metadata_scan_started=0"
     );
 
     let manual_match = send_form(
@@ -3422,7 +3670,7 @@ async fn audiobook_libraries_skip_tmdb_metadata_matching() {
     assert_eq!(scan.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         scan.headers()[header::LOCATION],
-        "/settings?metadata_matched=0"
+        "/settings?metadata_scan_started=0"
     );
 
     let manual_match = send_form(
@@ -3462,6 +3710,7 @@ async fn scan_files_counts_audio_for_audiobook_libraries() {
     std::fs::write(book_dir.join("01.m4b"), b"one").unwrap();
     std::fs::write(book_dir.join("02.mp3"), b"two").unwrap();
     std::fs::write(book_dir.join("notes.txt"), b"ignored").unwrap();
+    let previous_runs = scan_history_len(&fixture.state);
 
     let response = send_form(
         &fixture.app,
@@ -3473,8 +3722,9 @@ async fn scan_files_counts_audio_for_audiobook_libraries() {
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         response.headers()[header::LOCATION],
-        "/settings?inventory_scan=2"
+        "/settings?inventory_scan_started=1&force=false"
     );
+    wait_for_scan_history(&fixture.state, "library-1", previous_runs).await;
 
     let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
     assert_eq!(catalog.libraries.len(), 1);
@@ -9796,10 +10046,10 @@ async fn refresh_metadata_requires_and_preserves_existing_match() {
     let refresh_url = "/settings/libraries/0/scan?path=Demo.mkv&refresh=true";
     let response = send(&fixture.app, Method::POST, refresh_url, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert!(response.headers()[header::LOCATION]
-        .to_str()
-        .unwrap()
-        .contains("Refresh%20requires%20an%20existing%20metadata%20match"));
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/settings?metadata_scan_started=0"
+    );
     let media_key = super::database_media_key(1, &media.id);
     assert!(super::read_config_metadata(&fixture.state, &media_key).is_none());
 
@@ -9808,8 +10058,10 @@ async fn refresh_metadata_requires_and_preserves_existing_match() {
         &media_key,
         &serde_json::json!({"id": 4242, "title": "Selected movie"})
     ));
+    let previous_metadata = scan_history_len(&fixture.state);
     let response = send(&fixture.app, Method::POST, refresh_url, Body::empty()).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    wait_for_scan_history(&fixture.state, "library-0-metadata", previous_metadata).await;
     assert_eq!(
         super::read_config_metadata(&fixture.state, &media_key).unwrap()["id"],
         4242
@@ -15216,10 +15468,20 @@ async fn book_refresh_metadata_reextracts_embedded_series_and_genres() {
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         response.headers()[header::LOCATION],
-        "/settings?metadata_matched=1"
+        "/settings?metadata_scan_started=1"
     );
 
-    let record = read_book_record(&record_path).expect("sidecar missing after refresh");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let record = loop {
+        let record = read_book_record(&record_path).expect("sidecar missing after refresh");
+        if record["series"] == serde_json::json!(["Bloodsworn #1"])
+            && record["genres"] == serde_json::json!(["Fantasy", "High Fantasy"])
+        {
+            break record;
+        }
+        assert!(std::time::Instant::now() < deadline, "book refresh did not finish");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
     assert_eq!(record["series"], serde_json::json!(["Bloodsworn #1"]));
     assert_eq!(
         record["genres"],
@@ -18508,7 +18770,7 @@ async fn web_settings_forms_answer_204_for_async_requests() {
         &fixture.app,
         Method::POST,
         "/settings/libraries/0/save",
-        "name=Movies&scan_interval_value=5&scan_interval_unit=minutes",
+        "name=Movies&kind=movie&scan_interval_value=5&scan_interval_unit=minutes",
     )
     .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
@@ -20566,7 +20828,7 @@ async fn metadata_scan_reports_its_own_progress_and_cleans_up() {
     // The config guard must be released before the call: the gated scan
     // locks the same config internally and std Mutex is not reentrant.
     // The lock is per library, so hold the one this gated scan would take.
-    let lock_999 = super::metadata_scan_lock_for(999);
+    let lock_999 = super::metadata_scan_lock_for(&fixture.state, 999);
     let _held = lock_999.lock().await;
     assert!(
         !crate::plex::api::run_gated_metadata_scan(&fixture.state, 999).await,
@@ -24214,8 +24476,8 @@ async fn audiobook_scan_actions_confirm_over_async() {
     )
     .unwrap();
     crate::audiobookshelf::catalog::Catalog::clear_cache();
-    // The async settings actions answer with a plain-text confirmation so the
-    // UI can flash that the command was noticed, even for instant scans.
+    // The async settings actions acknowledge the queued scan immediately.
+    let previous_runs = scan_history_len(&fixture.state);
     let scan = send_async_form(
         &fixture.app,
         Method::POST,
@@ -24225,8 +24487,8 @@ async fn audiobook_scan_actions_confirm_over_async() {
     .await;
     assert_eq!(scan.status(), StatusCode::OK);
     let body = body_string(scan).await;
-    assert!(body.contains("scan finished"), "got: {body}");
-    assert!(body.contains("1 item"), "got: {body}");
+    assert!(body.contains("scan started"), "got: {body}");
+    wait_for_scan_history(&fixture.state, "library-0", previous_runs).await;
 }
 
 #[tokio::test]
@@ -24274,8 +24536,17 @@ async fn audiobook_metadata_refresh_runs_audiobook_matching() {
     let response = send_async_form(&fixture.app, Method::POST, "/settings/libraries/0/scan", "").await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_string(response).await;
-    assert!(body.contains("metadata refresh finished"), "got: {body}");
-    assert!(body.contains("1 newly matched"), "got: {body}");
+    assert!(body.contains("metadata refresh started"), "got: {body}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let metadata = audiobook_sidecar_metadata(&fixture, "Book One");
+        if metadata.is_some_and(|metadata| metadata["matchProvider"] == "audible") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "audiobook refresh did not finish");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 
     let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
     let item = &catalog.libraries[0].items[0];
@@ -24628,7 +24899,7 @@ async fn blocked_metadata_scan_does_not_burn_the_visit_cooldown() {
     let library_id = 997usize;
 
     // The lock is per library: hold the one this gated scan would take.
-    let lock_997 = super::metadata_scan_lock_for(library_id);
+    let lock_997 = super::metadata_scan_lock_for(&fixture.state, library_id);
     let held = lock_997.lock().await;
     assert!(
         !crate::plex::api::run_gated_metadata_scan(&fixture.state, library_id).await,
@@ -24905,7 +25176,7 @@ async fn a_busy_library_scan_does_not_refuse_another_library_recovery() {
     // Unique library ids keep the process-wide cooldown map isolated.
     let busy_library = 994usize;
     let quiet_library = 995usize;
-    let busy_lock = super::metadata_scan_lock_for(busy_library);
+    let busy_lock = super::metadata_scan_lock_for(&fixture.state, busy_library);
     let held = busy_lock.lock().await;
     assert!(
         crate::plex::api::run_gated_metadata_scan(&fixture.state, quiet_library).await,

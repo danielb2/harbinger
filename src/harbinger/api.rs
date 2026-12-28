@@ -250,7 +250,10 @@ pub(crate) fn web_routes() -> Router<AppState> {
         .route("/settings/plex/callback", get(plex_auth_callback))
         .route("/settings/plex/disconnect", post(disconnect_plex))
         .route("/settings/plex/claim", post(claim_plex_with_code))
-        .route("/settings/libraries/:id/scan", post(scan_library_metadata))
+        .route(
+            "/settings/libraries/:id/scan",
+            post(scan_library_metadata_handler),
+        )
         .route(
             "/settings/libraries/:id/scan-files",
             post(scan_library_inventory_handler),
@@ -3519,10 +3522,9 @@ pub(crate) async fn create_library(
             _ => {}
         }
     }
-    let kind = match kind.as_str() {
-        "movie" | "tv" | "images" | "audiobooks" | "books" | "other" => kind,
-        _ => return library_form_response(&headers, "Invalid library type"),
-    };
+    if !is_valid_library_kind(&kind) {
+        return library_form_response(&headers, "Invalid library type");
+    }
     let name = name.trim();
     if name.is_empty() {
         return library_form_response(&headers, "Library name is required");
@@ -3868,6 +3870,14 @@ pub(crate) async fn save_library_settings(
     Form(form): Form<LibrarySettingsForm>,
 ) -> Response {
     let name = form.name.trim();
+    let requested_type = form.library_type.as_deref().unwrap_or("").trim();
+    if !is_valid_library_kind(requested_type) {
+        return settings_action_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Invalid library type",
+        );
+    }
     if name.is_empty() {
         return settings_action_error(&headers, StatusCode::BAD_REQUEST, "Library name is required");
     }
@@ -3910,27 +3920,54 @@ pub(crate) async fn save_library_settings(
         );
     }
     let library = &mut config.libraries[library_id];
+    let old_kind = library.kind.clone();
     library.name = name.to_owned();
+    library.kind = requested_type.to_owned();
     library.enabled = form.enabled.is_some();
     library.scan_enabled = form.scan_enabled.is_some();
     library.scan_interval_value = form.scan_interval_value;
     library.scan_interval_unit = form.scan_interval_unit;
     library.show_recently_added = form.show_recently_added.is_some();
     library.show_continue_watching = form.show_continue_watching.is_some();
+    let kind_changed = old_kind != library.kind;
+    if kind_changed {
+        // Stored Plex agent/scanner overrides are kind-specific. Keep the
+        // language preference, but fall back to the new kind's defaults.
+        library.plex_agent = None;
+        library.plex_scanner = None;
+        library.metadata_agent_provider_group_id = None;
+    }
     if save_config(&state.config_path, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    if old_name != name {
+    if old_name != name || kind_changed {
         let Ok(connection) = state.db.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        let updated = connection.execute(
-            "UPDATE library_groups SET name = ?1, updated_at = MAX(updated_at + 1, CAST(strftime('%s', 'now') AS INTEGER)) WHERE name = ?2",
-            (name, &old_name),
-        );
-        if updated.is_err() || update_library_catalog_timestamp(&connection).is_err() {
+        if old_name != name {
+            let updated = connection.execute(
+                "UPDATE library_groups SET name = ?1, updated_at = MAX(updated_at + 1, CAST(strftime('%s', 'now') AS INTEGER)) WHERE name = ?2",
+                (&name, &old_name),
+            );
+            if updated.is_err() || update_library_catalog_timestamp(&connection).is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+        if sync_config_libraries(&connection, &config).is_err() {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
+    }
+    drop(config);
+    if kind_changed {
+        crate::books::catalog::invalidate_cache();
+        crate::audiobookshelf::catalog::invalidate_cache();
+        queue_library_inventory_scan(
+            state,
+            library_id,
+            true,
+            is_audiobook_library(requested_type) || is_book_library(requested_type),
+            true,
+        );
     }
     settings_action_response(&headers, &format!("/settings?library_saved=true&library_open={library_id}"))
 }
@@ -3992,34 +4029,18 @@ pub(crate) async fn scan_all_libraries(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
     let force = query_bool(&query, "force");
-    let library_count = match state.config.lock() {
-        Ok(config) => config.libraries.len(),
+    let libraries = match state.config.lock() {
+        Ok(config) => config.libraries.clone(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let mut media_count = 0;
-    let mut failed = false;
+    let library_count = libraries.len();
     for library_id in 0..library_count {
-        match scan_library_inventory(&state, library_id, true, force, true).await {
-            Ok(count) => media_count += count,
-            Err(error) => {
-                failed = true;
-                warn!(library_id, %error, "manual library scan failed");
-            }
-        }
-    }
-    if failed {
-        return settings_action_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            "One or more libraries could not be scanned. Check the server log for details.",
-        );
+        queue_library_inventory_scan(state.clone(), library_id, force, true, true);
     }
     settings_action_message(
         &headers,
-        &format!(
-            "/settings?inventory_scan={media_count}&inventory_error={failed}&force={force}"
-        ),
-        &format!("Scan finished — {media_count} items across {library_count} libraries."),
+        &format!("/settings?inventory_scan_started={library_count}&force={force}"),
+        &format!("Scan started — {library_count} libraries queued."),
     )
 }
 
@@ -4062,7 +4083,9 @@ pub(crate) async fn rematch_library_handler(
     let library_name = library.name.clone();
     let match_state = state.clone();
     tokio::spawn(async move {
-        let _match_guard = crate::harbinger::metadata_match_lock().lock().await;
+        let _match_guard = crate::harbinger::metadata_match_lock_for(&state, library_id)
+            .lock_owned()
+            .await;
         let matched = if audiobooks {
             crate::audiobookshelf::matching::rematch_library(&match_state, library_id, &library, provider).await
         } else {
@@ -4087,6 +4110,59 @@ pub(crate) async fn rematch_library_handler(
     )
 }
 
+/// Queue a library metadata refresh and acknowledge it immediately. The
+/// in-process `scan_library_metadata` remains available to callers that need
+/// to await the completed match.
+pub(crate) async fn scan_library_metadata_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(library_id): Path<usize>,
+    Query(query): Query<ScanQuery>,
+) -> Response {
+    let library = match state.config.lock() {
+        Ok(config) => config.libraries.get(library_id).cloned(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let Some(library) = library else {
+        return settings_action_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            "Library does not exist",
+        );
+    };
+    let message = format!("{}: metadata refresh started.", library.name);
+    tokio::spawn(async move {
+        let response = scan_library_metadata(
+            State(state),
+            HeaderMap::new(),
+            Path(library_id),
+            Query(query),
+        )
+        .await;
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        if location.contains("error=")
+            || (response.status() != StatusCode::SEE_OTHER && !response.status().is_success())
+        {
+            warn!(
+                library_id,
+                status = response.status().as_u16(),
+                location = %location,
+                "manual metadata scan failed"
+            );
+        }
+    });
+    settings_action_message(
+        &headers,
+        &format!("/settings?metadata_scan_started={library_id}"),
+        &message,
+    )
+}
+
 pub(crate) async fn scan_library_inventory_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4094,37 +4170,23 @@ pub(crate) async fn scan_library_inventory_handler(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
     let force = query_bool(&query, "force");
-    match scan_library_inventory(&state, library_id, true, force, true).await {
-        Ok(count) => {
-            let library_name = state
-                .config
-                .lock()
-                .ok()
-                .and_then(|config| {
-                    config
-                        .libraries
-                        .get(library_id)
-                        .map(|library| library.name.clone())
-                })
-                .unwrap_or_else(|| "Library".to_owned());
-            settings_action_message(
-                &headers,
-                &format!("/settings?inventory_scan={count}"),
-                &format!(
-                    "{library_name}: scan finished — {count} {}.",
-                    if count == 1 { "item" } else { "items" }
-                ),
-            )
-        }
-        Err(error) => {
-            warn!(library_id, %error, "manual library scan failed");
-            settings_action_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                "The library could not be scanned. Check the server log for details.",
-            )
-        }
-    }
+    let library = match state.config.lock() {
+        Ok(config) => config.libraries.get(library_id).cloned(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let Some(library) = library else {
+        return settings_action_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            "Library does not exist",
+        );
+    };
+    queue_library_inventory_scan(state, library_id, force, true, true);
+    settings_action_message(
+        &headers,
+        &format!("/settings?inventory_scan_started={library_id}&force={force}"),
+        &format!("{}: scan started.", library.name),
+    )
 }
 
 pub(crate) async fn delete_library(
@@ -11393,14 +11455,12 @@ pub(crate) async fn api_web_settings(State(state): State<AppState>) -> Response 
                 serde_json::json!({ "value": "minutes", "label": "minutes" }),
                 serde_json::json!({ "value": "hours", "label": "hours" })
             ],
-            "libraryKinds": [
-                serde_json::json!({ "value": "movie", "label": "Movies", "emoji": "🎬" }),
-                serde_json::json!({ "value": "tv", "label": "TV Shows", "emoji": "📺" }),
-                serde_json::json!({ "value": "images", "label": "Images", "emoji": "🖼️" }),
-                serde_json::json!({ "value": "audiobooks", "label": "Audiobooks", "emoji": "🎧" }),
-                serde_json::json!({ "value": "books", "label": "Books", "emoji": "📚" }),
-                serde_json::json!({ "value": "other", "label": "Other", "emoji": "📁" })
-            ]
+            "libraryKinds": LIBRARY_KINDS
+                .iter()
+                .map(|(value, label, emoji)| {
+                    serde_json::json!({ "value": value, "label": label, "emoji": emoji })
+                })
+                .collect::<Vec<_>>()
         },
         "libraries": config
             .libraries

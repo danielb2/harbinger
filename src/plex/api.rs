@@ -9826,7 +9826,7 @@ pub(crate) async fn run_gated_metadata_scan(state: &AppState, library_id: usize)
     let now = Instant::now();
     // Per-library lock: a busy scan of one library must not refuse the gated
     // recovery of another library (and vice versa).
-    let metadata_lock = crate::harbinger::metadata_scan_lock_for(library_id);
+    let metadata_lock = crate::harbinger::metadata_scan_lock_for(state, library_id);
     let Ok(_metadata_guard) = metadata_lock.try_lock() else {
         return false;
     };

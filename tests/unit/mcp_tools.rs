@@ -95,6 +95,7 @@ fn fixture() -> Fixture {
         root: Arc::new(root.join("media")),
         media: Arc::new(RwLock::new(Arc::new(Vec::new()))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        scan_locks: Arc::new(Default::default()),
         plex_notifications: {
             let (sender, _) = tokio::sync::broadcast::channel(64);
             sender
@@ -457,6 +458,29 @@ async fn manage_tools_are_recorded_in_the_audit_log() {
         .unwrap_or_else(|| panic!("no audit row for scan_library: {audit:?}"));
     // The audit has to name the token that acted, not just that something ran.
     assert_eq!(entry["tokenName"], json!("operator"), "{entry}");
+}
+
+#[tokio::test]
+async fn scan_library_queues_metadata_work_and_preserves_the_accepted_response() {
+    let fixture = fixture();
+    // Holding the per-library lock makes the old awaited scan path block. The
+    // web handler only queues that work, so the MCP call must still return.
+    let metadata_guard = crate::harbinger::metadata_scan_lock_for(&fixture.state, 0)
+        .lock_owned()
+        .await;
+
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        crate::mcp::tools::manage::scan_library(&fixture.state, Some(0), "metadata", true),
+    )
+    .await
+    .expect("scan_library waited for the queued metadata scan");
+
+    assert_eq!(response["status"], json!(303));
+    assert_eq!(response["accepted"], json!(true));
+    assert_eq!(response["library"], json!(0));
+    assert_eq!(response["mode"], json!("metadata"));
+    drop(metadata_guard);
 }
 
 #[tokio::test]

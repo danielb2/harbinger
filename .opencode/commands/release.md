@@ -1,8 +1,8 @@
 ---
-description: Bump the version, update the changelog, commit, and tag a release
+description: Bump the version, update the changelog, commit, tag, and push a release
 ---
 
-Prepare a local release. Do not push.
+Prepare and publish a release to GitHub.
 
 Requested release: $ARGUMENTS
 
@@ -46,5 +46,10 @@ Commits since the latest tag:
    `git tag -a vX.Y.Z -m "Release X.Y.Z"`
 9. Verify that `HEAD` and `vX.Y.Z` point to the same commit, the tag annotation
    exists, and the working tree is clean.
-10. Report the version, commit hash, tag, test result, and that the tag was not
-    pushed.
+10. Push the release commit and annotated tag to GitHub so the tag-triggered
+    Release Binaries and Publish Docker image workflows start:
+    `git push gh HEAD`
+    `git push gh vX.Y.Z`
+11. Verify the remote tag with `git ls-remote --tags gh vX.Y.Z`, then report the
+    version, commit hash, tag, test result, and that the commit and tag were
+    pushed to GitHub.

@@ -255,6 +255,7 @@ fn fixture() -> Fixture {
         root: Arc::new(library_dir),
         media: Arc::new(RwLock::new(Arc::new(Vec::new()))),
         inventory_scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        scan_locks: Arc::new(Default::default()),
         plex_notifications,
         media_info: Arc::new(Mutex::new(HashMap::new())),
         media_info_pending: Arc::new(Mutex::new(HashSet::new())),

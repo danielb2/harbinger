@@ -8,10 +8,9 @@ use super::{handler_json, section, omitted};
 use crate::harbinger::{
     AppState, ProgressUpdate, ScanQuery, WebWatchActionUpdate,
     api::{
-        scan_all_libraries as scan_all_libraries_handler, update_log_level, update_web_progress,
-        web_watch_action,
+        scan_all_libraries as scan_all_libraries_handler, scan_library_metadata_handler,
+        update_log_level, update_web_progress, web_watch_action,
     },
-    scan_library_metadata,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -59,7 +58,7 @@ pub(crate) async fn scan_library(
         assets_only: Some(matches!(mode, "assets")),
         manual: Some(true),
     };
-    let (status, value) = handler_json(scan_library_metadata(
+    let (status, value) = handler_json(scan_library_metadata_handler(
         State(state.clone()),
         HeaderMap::new(),
         Path(library),
