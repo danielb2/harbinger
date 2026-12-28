@@ -2876,6 +2876,11 @@ async fn settings_saves_and_validates_per_library_scan_schedule() {
         "name=\"kind\"",
         ">Type</span>",
         "libraryTypeOptions",
+        "Event-driven Scan",
+        "Recovery check every",
+        "Files are scanned when they change",
+        "Event-driven · recovery every",
+        "Filesystem watcher off",
         "window.__mplexShellRefresh",
         "open-add-library",
         "Store metadata with media",
@@ -2891,6 +2896,8 @@ async fn settings_saves_and_validates_per_library_scan_schedule() {
     ] {
         assert!(view_js.contains(needle), "settings view is missing {needle}");
     }
+    assert!(!view_js.contains("Auto-scan every"));
+    assert!(!view_js.contains("Automatic Scan"));
 
     let saved = fixture
         .app
@@ -2976,6 +2983,7 @@ async fn library_settings_change_type_and_synchronize_plex_metadata() {
         library.plex_language = Some("en".to_owned());
     }
     let previous_runs = scan_history_len(&fixture.state);
+    let revision_before = super::library_catalog_updated_at(&fixture.state);
     let response = send_async_form(
         &fixture.app,
         Method::POST,
@@ -3005,6 +3013,7 @@ async fn library_settings_change_type_and_synchronize_plex_metadata() {
     let config_toml = std::fs::read_to_string(fixture.root.join("config/config.toml")).unwrap();
     assert!(config_toml.contains("kind = \"tv\""));
     wait_for_scan_history(&fixture.state, "library-0", previous_runs).await;
+    assert!(super::library_catalog_updated_at(&fixture.state) > revision_before);
 }
 
 #[tokio::test]
@@ -21059,6 +21068,7 @@ async fn background_status_feeds_the_topbar_indicator() {
     }
     let payload = work_json(&fixture).await;
     assert!(payload["work"].as_array().unwrap().is_empty());
+    let initial_revision = payload["catalogRevision"].as_u64().unwrap();
 
     fixture
         .state
@@ -21079,6 +21089,29 @@ async fn background_status_feeds_the_topbar_indicator() {
 
     fixture.state.metrics.finish_scan("library-0-metadata");
     assert!(work_json(&fixture).await["work"].as_array().unwrap().is_empty());
+
+    {
+        let connection = fixture.db.lock().unwrap();
+        super::update_library_catalog_timestamp(&connection).unwrap();
+    }
+    let revised = super::library_catalog_updated_at(&fixture.state);
+    assert!(revised > initial_revision);
+    let payload = work_json(&fixture).await;
+    assert_eq!(payload["catalogRevision"].as_u64().unwrap(), revised);
+
+    let app_js = body_string(
+        send(&fixture.app, Method::GET, "/web/app.js", Body::empty()).await,
+    )
+    .await;
+    assert!(app_js.contains("catalogRevision"));
+    assert!(app_js.contains("scheduleCatalogRefresh"));
+    assert!(app_js.contains("__mplexInvalidateLibraryCache"));
+    assert!(app_js.contains("setInterval(refresh, 2000)"));
+    let library_js = body_string(
+        send(&fixture.app, Method::GET, "/web/views/library.js", Body::empty()).await,
+    )
+    .await;
+    assert!(library_js.contains("__mplexInvalidateLibraryCache"));
 
     let shell = send(&fixture.app, Method::GET, "/", Body::empty()).await;
     let shell = body_string(shell).await;

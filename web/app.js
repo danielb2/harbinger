@@ -1217,7 +1217,25 @@ const startBackgroundWorkIndicator = () => {
   if (!pill || !text) return;
   let toast = null;
   let toastTimer = null;
+  let catalogRevision = null;
+  let catalogRefreshTimer = null;
+  let catalogRefreshPending = false;
   const seenKeys = new Set();
+  const activeScanKeys = new Set();
+  const scheduleCatalogRefresh = () => {
+    if (catalogRefreshTimer) clearTimeout(catalogRefreshTimer);
+    catalogRefreshTimer = setTimeout(() => {
+      catalogRefreshTimer = null;
+      window.__mplexInvalidateLibraryCache?.();
+      window.__mplexShellRefresh?.();
+      if (document.querySelector(".hb-modal.is-open")) {
+        catalogRefreshPending = true;
+        return;
+      }
+      catalogRefreshPending = false;
+      window.__mplexRefresh?.();
+    }, 250);
+  };
   const hideToast = () => {
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = null;
@@ -1256,6 +1274,25 @@ const startBackgroundWorkIndicator = () => {
       if (!response.ok) return;
       const payload = await response.json();
       const work = Array.isArray(payload.work) ? payload.work : [];
+      const currentScanKeys = new Set(work.map((item) => item.key));
+      for (const key of activeScanKeys) {
+        if (!currentScanKeys.has(key)) {
+          scheduleCatalogRefresh();
+          break;
+        }
+      }
+      activeScanKeys.clear();
+      for (const key of currentScanKeys) activeScanKeys.add(key);
+      if (catalogRevision === null) {
+        catalogRevision = payload.catalogRevision;
+      } else if (payload.catalogRevision !== catalogRevision) {
+        catalogRevision = payload.catalogRevision;
+        scheduleCatalogRefresh();
+      }
+      if (catalogRefreshPending && !document.querySelector(".hb-modal.is-open")) {
+        catalogRefreshPending = false;
+        window.__mplexRefresh?.();
+      }
       if (work.length === 0) {
         pill.hidden = true;
         seenKeys.clear();
@@ -1287,7 +1324,7 @@ const startBackgroundWorkIndicator = () => {
     }
   };
   refresh();
-  setInterval(refresh, 15000);
+  setInterval(refresh, 2000);
 };
 
 // Self-upgrade suggestion. The server checks GitHub on its own schedule and

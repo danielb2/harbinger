@@ -3863,6 +3863,25 @@ pub(crate) async fn rename_library(
     settings_action_response(&headers, "/settings?library_renamed=true")
 }
 
+fn sync_library_catalog_after_save(
+    state: &AppState,
+    config: &Config,
+    old_name: Option<&str>,
+    name: &str,
+) -> Result<(), ()> {
+    let connection = state.db.lock().map_err(|_| ())?;
+    if let Some(old_name) = old_name {
+        connection
+            .execute(
+                "UPDATE library_groups SET name = ?1, updated_at = MAX(updated_at + 1, CAST(strftime('%s', 'now') AS INTEGER)) WHERE name = ?2",
+                (&name, old_name),
+            )
+            .map_err(|_| ())?;
+    }
+    sync_config_libraries(&connection, config).map_err(|_| ())?;
+    update_library_catalog_timestamp(&connection).map_err(|_| ())
+}
+
 pub(crate) async fn save_library_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3940,22 +3959,9 @@ pub(crate) async fn save_library_settings(
     if save_config(&state.config_path, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    if old_name != name || kind_changed {
-        let Ok(connection) = state.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
-        if old_name != name {
-            let updated = connection.execute(
-                "UPDATE library_groups SET name = ?1, updated_at = MAX(updated_at + 1, CAST(strftime('%s', 'now') AS INTEGER)) WHERE name = ?2",
-                (&name, &old_name),
-            );
-            if updated.is_err() || update_library_catalog_timestamp(&connection).is_err() {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        }
-        if sync_config_libraries(&connection, &config).is_err() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
+    let previous_name = (old_name != name).then_some(old_name.as_str());
+    if sync_library_catalog_after_save(&state, &config, previous_name, name).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     drop(config);
     if kind_changed {
@@ -3988,6 +3994,9 @@ pub(crate) async fn update_library_display(
     if save_config(&state.config_path, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    if sync_library_catalog_after_save(&state, &config, None, "").is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     settings_action_response(&headers, "/settings")
 }
 
@@ -4018,6 +4027,9 @@ pub(crate) async fn update_library_scan_settings(
     library.scan_interval_value = form.scan_interval_value;
     library.scan_interval_unit = form.scan_interval_unit;
     if save_config(&state.config_path, &config).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if sync_library_catalog_after_save(&state, &config, None, "").is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     settings_action_response(&headers, "/settings")
@@ -7872,7 +7884,11 @@ pub(crate) async fn background_status(State(state): State<AppState>) -> Response
             })
         })
         .collect();
-    Json(serde_json::json!({ "work": work })).into_response()
+    Json(serde_json::json!({
+        "work": work,
+        "catalogRevision": library_catalog_updated_at(&state),
+    }))
+    .into_response()
 }
 
 pub(crate) async fn dashboard_stats(State(state): State<AppState>) -> Response {

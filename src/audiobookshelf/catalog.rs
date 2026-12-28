@@ -309,7 +309,11 @@ pub(crate) fn refresh_catalog_in_background(state: AppState) {
     let key = catalog_cache_key(&config);
     cache().refresh_in_background(key, move || {
         let state = state.clone();
-        build_task(state)
+        let catalog = build_task(state.clone());
+        if let Ok(connection) = state.db.lock() {
+            let _ = crate::harbinger::update_library_catalog_timestamp(&connection);
+        }
+        catalog
     });
 }
 

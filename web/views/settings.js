@@ -568,8 +568,8 @@ function libraryDetail(json, library) {
   const i = library.id;
   const folderCountLabel = `${library.folders.length} ${library.folders.length === 1 ? "folder" : "folders"}`;
   const autoScan = library.scanEnabled
-    ? `Auto-scan every ${library.scanIntervalValue} ${library.scanIntervalUnit}`
-    : "Auto-scan off";
+    ? `Event-driven · recovery every ${library.scanIntervalValue} ${library.scanIntervalUnit}`
+    : "Filesystem watcher off";
   const shelves =
     [library.showRecentlyAdded && "Recently Added", library.showContinueWatching && "Continue Watching"]
       .filter(Boolean)
@@ -844,8 +844,9 @@ function librarySettingsModal(json, library) {
             </div>
           </div>
           <div class="hb-modal-panel" id="lib-modal-scan">
-            <div class="hb-modal-panel-heading"><span class="hb-modal-panel-label">Automatic Scan</span><label class="hb-checkbox"><input id="library-scan-enabled-${i}" type="checkbox" name="scan_enabled" value="true" ${library.scanEnabled ? "checked" : ""}><span>Active</span></label></div>
-            <div class="hb-modal-scan-row"><span>Check every</span><input id="library-scan-interval-input-${i}" type="number" name="scan_interval_value" min="1" value="${library.scanIntervalValue}" required><select id="library-scan-unit-${i}" name="scan_interval_unit">${unitOptions}</select></div>
+            <div class="hb-modal-panel-heading"><span class="hb-modal-panel-label" id="lib-modal-scan-label-${i}">Event-driven Scan</span><label class="hb-checkbox"><input id="library-scan-enabled-${i}" type="checkbox" name="scan_enabled" value="true" ${library.scanEnabled ? "checked" : ""}><span>Active</span></label></div>
+            <div class="hb-modal-scan-row"><span id="lib-modal-scan-interval-label-${i}">Recovery check every</span><input id="library-scan-interval-input-${i}" type="number" name="scan_interval_value" min="1" value="${library.scanIntervalValue}" required><select id="library-scan-unit-${i}" name="scan_interval_unit">${unitOptions}</select></div>
+            <p class="settings-note" id="lib-modal-scan-note-${i}">Files are scanned when they change. This interval only retries missed events.</p>
           </div>
           <div class="hb-modal-panel" id="lib-modal-shelves">
             <div class="hb-modal-panel-label">Home Screen Shelves</div>

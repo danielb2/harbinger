@@ -3104,6 +3104,9 @@ pub(crate) async fn scan_library_inventory(
         if matched > 0 {
             crate::audiobookshelf::catalog::invalidate_cache();
         }
+        if let Ok(connection) = state.db.lock() {
+            let _ = mark_library_updated(&connection, &library.name, true);
+        }
         info!(library = %library.name, count, matched, manual, "audiobook file scan completed");
         state
             .metrics
@@ -3239,8 +3242,6 @@ pub(crate) async fn scan_library_inventory(
             persist_media_records(&connection, configured_root, media)
                 .map_err(|error| format!("Could not save scanned media: {error}"))?;
         }
-        mark_library_updated(&connection, &library.name, true)
-            .map_err(|error| format!("Could not save library scan time: {error}"))?;
     }
     let scanned = scanned_roots
         .into_iter()
@@ -3375,6 +3376,14 @@ pub(crate) async fn scan_library_inventory(
         *media = Arc::new(updated);
     }
     drop(_inventory_merge_guard);
+    {
+        let connection = state
+            .db
+            .lock()
+            .map_err(|_| "Media database is unavailable".to_owned())?;
+        mark_library_updated(&connection, &library.name, true)
+            .map_err(|error| format!("Could not save library scan time: {error}"))?;
+    }
     drop(_scan_guard);
     if crate::harbinger::images::is_image_library(&library.kind) {
         if let Err(error) = crate::harbinger::images::reconcile_sync_assets(&state) {

@@ -48,6 +48,7 @@ window.__hbGridPosRead = (href) => {
 // browser state; the fetch-and-restore dance is only the cold path (first
 // visit, or after a reload).
 const gridCache = new Map();
+window.__mplexInvalidateLibraryCache = () => gridCache.clear();
 
 // A catalog-backed grid (audiobooks) answers `preparing` while the server
 // builds that catalog in the background, so navigation never waits on the
