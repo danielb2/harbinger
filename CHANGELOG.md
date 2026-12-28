@@ -2,6 +2,25 @@
 
 Notable changes are summarized by release. Versions match the repository tags.
 
+## 0.12.0 - 2026-12-28
+
+### Features
+- Audiobookshelf Home now offers Continue Series shelves, bringing readers to the next unstarted book in each series.
+- Artwork uses universal blur-up loading with cached placeholders across library cards and detail surfaces.
+- Image libraries gained an immersive photo viewer with full-viewport presentation, filmstrip navigation, preloading, blur-up transitions, and image-library video playback.
+
+### Fixes
+- Unified media information and keyboard shortcuts across library types, with readable file paths, EXIF/GPS details, and grouped technical metadata.
+- Restored GPS maps for image-library videos and corrected photo viewer rendering, controls, navigation, and preload behavior.
+- Shared cached artwork across Home and repaired blur-up cache and loading behavior.
+- Search now closes cleanly and switches result-library context correctly.
+
+### Docs
+- Made the quick start Docker-first and refreshed client links and confirmed compatibility documentation.
+
+### Tooling
+- Removed unused skills and commands.
+
 ## 0.11.1 - 2026-12-24
 
 ### Fixes
