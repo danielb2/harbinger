@@ -1091,7 +1091,10 @@ fn bookmark_values(state: &crate::harbinger::AppState, user_id: &str) -> Vec<Val
 }
 
 /// Series ids this user removed from Continue Listening/Series.
-fn hidden_series_values(state: &crate::harbinger::AppState, user_id: &str) -> Vec<String> {
+pub(crate) fn hidden_series_values(
+    state: &crate::harbinger::AppState,
+    user_id: &str,
+) -> Vec<String> {
     state
         .db
         .lock()
@@ -2392,6 +2395,127 @@ fn series_groups(library: &crate::audiobookshelf::catalog::Library) -> Vec<Serie
         .collect()
 }
 
+fn numeric_sequence(sequence: Option<&str>) -> Option<f64> {
+    let rank = sequence_rank(sequence);
+    (rank.0 == 0).then_some(rank.1)
+}
+
+pub(crate) struct ContinueSeriesBook<'a> {
+    pub(crate) item: &'a Item,
+    pub(crate) library: &'a crate::audiobookshelf::catalog::Library,
+    pub(crate) progress: crate::progress::ItemProgress,
+}
+
+/// Continue Series follows Audiobookshelf's shelf contract:
+/// https://github.com/advplyr/audiobookshelf/blob/master/server/utils/queries/libraryItemsBookFilters.js
+/// and the Continue Series fix in https://github.com/advplyr/audiobookshelf/pull/5862.
+/// A series needs a finished book and a not-started book. An in-progress book
+/// ahead of the furthest finished book blocks the shelf because it already
+/// belongs on Continue Listening; an older in-progress book does not block it.
+pub(crate) fn continue_series_books<'a>(
+    catalog: &'a Catalog,
+    config: &crate::harbinger::Config,
+    progress: &HashMap<String, crate::progress::ItemProgress>,
+    hidden_series: &std::collections::HashSet<String>,
+    library_id: Option<&str>,
+    limit: usize,
+) -> Vec<ContinueSeriesBook<'a>> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for library in catalog
+        .libraries
+        .iter()
+        .filter(|library| library_id.map_or(true, |id| library.id == id))
+    {
+        let Some(config_library) = config.libraries.get(library.source_index) else {
+            continue;
+        };
+        if !config_library.enabled || !config_library.show_continue_watching {
+            continue;
+        }
+        for group in series_groups(library) {
+            if hidden_series.contains(&crate::audiobookshelf::dto::series_id(&group.name)) {
+                continue;
+            }
+            let mut activity = 0;
+            let mut has_finished = false;
+            let mut furthest_finished: Option<f64> = None;
+            let mut in_progress_sequences = Vec::new();
+            let mut not_started = Vec::new();
+            for (sequence, item) in &group.books {
+                let saved = progress.get(&item.id);
+                if let Some(saved) = saved {
+                    activity = activity.max(saved.updated_at);
+                }
+                let sequence = numeric_sequence(sequence.as_deref());
+                if saved.is_some_and(|saved| saved.watched) {
+                    has_finished = true;
+                    if let Some(sequence) = sequence {
+                        furthest_finished = Some(
+                            furthest_finished.map_or(sequence, |current| current.max(sequence)),
+                        );
+                    }
+                    continue;
+                }
+                let in_progress = saved.is_some_and(|saved| {
+                    !saved.hidden_from_continue
+                        && (saved.position_ms > 0 || saved.percent.unwrap_or(0.0) > 0.0)
+                });
+                if in_progress {
+                    in_progress_sequences.push(sequence);
+                } else if saved.is_some_and(|saved| saved.hidden_from_continue) {
+                    // A hidden in-progress book stays off both Home shelves.
+                    continue;
+                } else {
+                    not_started.push(*item);
+                }
+            }
+            if !has_finished || not_started.is_empty() {
+                continue;
+            }
+            let blocked = in_progress_sequences.into_iter().any(|sequence| {
+                match (sequence, furthest_finished) {
+                    (Some(sequence), Some(furthest)) => sequence > furthest,
+                    _ => true,
+                }
+            });
+            if blocked {
+                continue;
+            }
+            let Some(item) = not_started.into_iter().next() else {
+                continue;
+            };
+            candidates.push((
+                activity,
+                group.name.clone(),
+                ContinueSeriesBook {
+                    item,
+                    library,
+                    progress: progress.get(&item.id).cloned().unwrap_or_default(),
+                },
+            ));
+        }
+    }
+    candidates.sort_by(
+        |(left_activity, left_series, _), (right_activity, right_series, _)| {
+            right_activity
+                .cmp(left_activity)
+                .then_with(|| left_series.cmp(right_series))
+        },
+    );
+    let mut seen = std::collections::HashSet::new();
+    candidates
+        .into_iter()
+        .filter_map(|(_, _, book)| {
+            let id = book.item.id.clone();
+            seen.insert(id).then_some(book)
+        })
+        .take(limit)
+        .collect()
+}
+
 fn series_group_json(group: &SeriesGroup<'_>, library_id: &str) -> Value {
     let books = group
         .books
@@ -2780,6 +2904,11 @@ async fn library_personalized(
         Ok(identity) => identity,
         Err(response) => return response,
     };
+    let config = state
+        .config
+        .lock()
+        .map(|config| config.clone())
+        .unwrap_or_else(|poison| poison.into_inner().clone());
     let catalog = Catalog::load_async(&state).await;
     let Some(library) = catalog.resolve_library(&id) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -2797,26 +2926,51 @@ async fn library_personalized(
         json!({"id": "listen-again", "label": "Listen Again", "labelStringKey": "LabelListenAgain", "type": "book", "entities": [], "total": 0}),
     ];
 
-    let mut in_progress = Vec::new();
-    if let Ok(db) = state.db.lock() {
-        if let Ok(mut statement) = db.prepare(
-            "SELECT media_key FROM watch_progress
-              WHERE user_id = ?1 AND watched = 0 AND hidden_from_continue = 0 AND position_ms > 0
-              ORDER BY updated_at DESC LIMIT ?2",
-        ) {
-            if let Ok(rows) = statement.query_map(params![identity.id, limit as i64], |row| {
-                row.get::<_, String>(0)
-            }) {
-                for media_key in rows.filter_map(Result::ok) {
-                    if let Some(item) = library.items.iter().find(|item| item.id == media_key) {
-                        in_progress.push(item_json(item, true));
-                    }
-                }
-            }
-        }
-    }
+    let progress = state
+        .db
+        .lock()
+        .ok()
+        .map(|db| crate::progress::index_map(&db, &identity.id))
+        .unwrap_or_default();
+    let mut in_progress = library
+        .items
+        .iter()
+        .filter_map(|item| {
+            let saved = progress.get(&item.id)?;
+            (!saved.watched && !saved.hidden_from_continue && saved.position_ms > 0)
+                .then_some((saved.updated_at, item))
+        })
+        .collect::<Vec<_>>();
+    in_progress.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.id.cmp(&right.1.id))
+    });
+    let in_progress = in_progress
+        .into_iter()
+        .take(limit)
+        .map(|(_, item)| item_json(item, true))
+        .collect::<Vec<_>>();
     shelves[0]["entities"] = json!(in_progress);
     shelves[0]["total"] = json!(in_progress.len());
+
+    let hidden_series = hidden_series_values(&state, &identity.id)
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    let continue_series = continue_series_books(
+        &catalog,
+        &config,
+        &progress,
+        &hidden_series,
+        Some(&library.id),
+        limit,
+    );
+    shelves[1]["entities"] = json!(continue_series
+        .iter()
+        .map(|book| item_json(book.item, true))
+        .collect::<Vec<_>>());
+    shelves[1]["total"] = json!(continue_series.len());
 
     let mut newest = library.items.iter().collect::<Vec<_>>();
     newest.sort_by(|left, right| right.added_ms.cmp(&left.added_ms));

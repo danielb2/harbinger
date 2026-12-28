@@ -4358,18 +4358,23 @@ pub(crate) fn ordered_continue_paths(mut candidates: Vec<(String, i64)>) -> Vec<
         .collect()
 }
 
-/// Home "Continue listening" (audiobooks) and "Continue reading" (books)
+/// Home "Continue listening", "Continue series", and "Continue reading"
 /// shelves. Video continue-watching resolves through the media snapshot in
 /// `home_shelves_data`; books and audiobooks live in separate catalogs and
 /// tables, but the same rules apply: the viewer's own progress, each
 /// library's `show_continue_watching` toggle, most recently active first,
 /// and — like the rest of the home data — never block on a cold catalog
-/// build (@rules.harbinger.no_request_storms).
+/// build (@rules.harbinger.no_request_storms). ABS Continue Series shares the
+/// same computation as the ABS-compatible personalized shelves.
 fn home_book_continue_shelves(
     state: &AppState,
     config: &Config,
     user_id: &str,
-) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+) -> (
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+) {
     let show_continue = |index: usize| {
         config
             .libraries
@@ -4380,43 +4385,29 @@ fn home_book_continue_shelves(
     // Continue listening: ABS progress rows share watch_progress with the
     // video rows; audiobook media keys are stable item ids (`li_...`).
     let mut listening = Vec::new();
+    let mut continue_series = Vec::new();
     if let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached(state) {
-        let mut rows = state
+        let progress = state
             .db
             .lock()
             .ok()
-            .and_then(|db| {
-                let mut statement = db
-                    .prepare(
-                        "SELECT media_key, position_ms, duration_ms, updated_at
-                           FROM watch_progress
-                          WHERE user_id = ?1
-                            AND media_key LIKE 'li_%'
-                            AND watched = 0
-                            AND hidden_from_continue = 0
-                            AND position_ms > 0",
-                    )
-                    .ok()?;
-                let rows = statement
-                    .query_map([user_id], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            (
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, Option<i64>>(2)?,
-                                row.get::<_, i64>(3)?,
-                            ),
-                        ))
-                    })
-                    .ok()?;
-                Some(rows.filter_map(Result::ok).collect::<Vec<_>>())
-            })
+            .map(|db| crate::progress::index_map(&db, user_id))
             .unwrap_or_default();
+        let mut rows = progress
+            .iter()
+            .filter_map(|(item_id, saved)| {
+                (item_id.starts_with("li_")
+                    && !saved.watched
+                    && !saved.hidden_from_continue
+                    && saved.position_ms > 0)
+                    .then_some((
+                        item_id.clone(),
+                        (saved.position_ms, saved.duration_ms, saved.updated_at),
+                    ))
+            })
+            .collect::<Vec<_>>();
         rows.sort_by(|left, right| {
-            right.1
-                .2
-                .cmp(&left.1.2)
-                .then_with(|| left.0.cmp(&right.0))
+            right.1.2.cmp(&left.1.2).then_with(|| left.0.cmp(&right.0))
         });
         for (item_id, (position, duration, _)) in
             rows.into_iter().take(crate::harbinger::WEB_HOME_SHELF_LIMIT)
@@ -4427,30 +4418,42 @@ fn home_book_continue_shelves(
             let Some(source) = catalog.item_library(item) else {
                 continue;
             };
-            let library_index = source.source_index;
-            if !show_continue(library_index) {
+            if !show_continue(source.source_index) {
                 continue;
             }
-            let (folder_index, relative) = source
-                .folders
-                .iter()
-                .enumerate()
-                .find_map(|(index, folder)| {
-                    item.path
-                        .strip_prefix(std::path::Path::new(&folder.full_path))
-                        .ok()
-                        .map(|path| (index, path.to_path_buf()))
-                })
-                .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
-            listening.push(audiobook_card_json(
+            listening.push(audiobook_home_card_json(
                 state,
                 item,
-                &relative,
-                library_index,
-                (folder_index > 0).then_some(folder_index),
+                source,
                 (position, duration, false),
             ));
             if listening.len() >= crate::harbinger::WEB_HOME_SHELF_LIMIT {
+                break;
+            }
+        }
+
+        let hidden_series = crate::audiobookshelf::api::hidden_series_values(state, user_id)
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        for book in crate::audiobookshelf::api::continue_series_books(
+            &catalog,
+            config,
+            &progress,
+            &hidden_series,
+            None,
+            crate::harbinger::WEB_HOME_SHELF_LIMIT,
+        ) {
+            continue_series.push(audiobook_home_card_json(
+                state,
+                book.item,
+                book.library,
+                (
+                    book.progress.position_ms,
+                    book.progress.duration_ms,
+                    book.progress.watched,
+                ),
+            ));
+            if continue_series.len() >= crate::harbinger::WEB_HOME_SHELF_LIMIT {
                 break;
             }
         }
@@ -4521,7 +4524,7 @@ fn home_book_continue_shelves(
         }
     }
 
-    (listening, reading)
+    (listening, reading, continue_series)
 }
 
 pub(crate) fn web_title_sort_key(title: &str) -> String {
@@ -8438,6 +8441,33 @@ pub(crate) fn folder_card_json(
     })
 }
 
+fn audiobook_home_card_json(
+    state: &AppState,
+    item: &crate::audiobookshelf::catalog::Item,
+    source: &crate::audiobookshelf::catalog::Library,
+    saved_progress: (i64, Option<i64>, bool),
+) -> serde_json::Value {
+    let (folder_index, relative) = source
+        .folders
+        .iter()
+        .enumerate()
+        .find_map(|(index, folder)| {
+            item.path
+                .strip_prefix(std::path::Path::new(&folder.full_path))
+                .ok()
+                .map(|path| (index, path.to_path_buf()))
+        })
+        .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
+    audiobook_card_json(
+        state,
+        item,
+        &relative,
+        source.source_index,
+        (folder_index > 0).then_some(folder_index),
+        saved_progress,
+    )
+}
+
 /// Card JSON for an audiobook catalog item — mirrors `audiobook_media_card`.
 fn audiobook_card_json(
     state: &AppState,
@@ -8601,24 +8631,11 @@ async fn web_api_search_results(
         if !seen_paths.insert(canonical) {
             continue;
         }
-        let (folder_index, relative) = library
-            .folders
-            .iter()
-            .enumerate()
-            .find_map(|(index, folder)| {
-                item.path
-                    .strip_prefix(std::path::Path::new(&folder.full_path))
-                    .ok()
-                    .map(|path| (index, path.to_path_buf()))
-            })
-            .unwrap_or_else(|| (0, std::path::PathBuf::from(&item.rel_path)));
         let saved_progress = progress_map.get(&item.id).copied().unwrap_or((0, None, false));
-        results.push(audiobook_card_json(
+        results.push(audiobook_home_card_json(
             state,
             item,
-            &relative,
-            library.source_index,
-            (folder_index > 0).then_some(folder_index),
+            library,
             saved_progress,
         ));
     }
@@ -8679,7 +8696,7 @@ pub(crate) async fn api_web_home(
     let user_id = crate::books::progress::web_user_id(&state, &headers);
     let (continue_items, recent_items) =
         home_shelves_data(&state, &config, &media_index[..]).await;
-    let (continue_listening_cards, continue_reading_cards) =
+    let (continue_listening_cards, continue_reading_cards, continue_series_cards) =
         home_book_continue_shelves(&state, &config, &user_id);
     // Photos can surface on the home shelves; batch their EXIF taken dates
     // once so the card subtitles don't fan out per item.
@@ -8752,6 +8769,7 @@ pub(crate) async fn api_web_home(
         "libraries": libraries,
         "continueWatching": continue_cards,
         "continueListening": continue_listening_cards,
+        "continueSeries": continue_series_cards,
         "continueReading": continue_reading_cards,
         "recentlyAdded": recent_cards,
         "search": search,

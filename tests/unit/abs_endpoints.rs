@@ -1824,6 +1824,104 @@ async fn year_stats_report_sessions_and_finished_books() {
 }
 
 #[tokio::test]
+async fn continue_series_shelf_offers_the_next_unstarted_book() {
+    let fixture = fixture();
+    let token = login(&fixture).await;
+    let book_dir = fixture
+        .root
+        .join("library")
+        .join("Author One")
+        .join("Book Three");
+    std::fs::create_dir_all(&book_dir).unwrap();
+    std::fs::write(book_dir.join("Chapter 01.m4b"), b"0123456789abcdef").unwrap();
+    std::fs::write(
+        book_dir.join("metadata.json"),
+        json!({
+            "title": "Harbor Reborn",
+            "authors": ["Nora Vale"],
+            "series": ["Stormbound #3"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    Catalog::clear_cache();
+    let catalog = Catalog::load(&fixture.state);
+    let library_id = catalog.libraries[0].id.clone();
+    let next_id = catalog.libraries[0]
+        .items
+        .iter()
+        .find(|item| item.title == "Harbor Reborn")
+        .unwrap()
+        .id
+        .clone();
+
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::PATCH,
+        &format!("/api/me/progress/{}", fixture.item_id),
+        Some(&token),
+        Some(json!({"currentTime": 120.0, "duration": 120.0, "isFinished": true})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/libraries/{library_id}/personalized"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let shelves: Value = serde_json::from_slice(&body).unwrap();
+    let continue_series = shelves
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|shelf| shelf["id"] == "continue-series")
+        .unwrap();
+    assert_eq!(continue_series["total"], 1);
+    assert_eq!(continue_series["entities"][0]["id"], next_id);
+    assert_eq!(
+        continue_series["entities"][0]["media"]["metadata"]["title"],
+        "Harbor Reborn"
+    );
+
+    let (status, _, _) = send(
+        &fixture.app,
+        Method::PATCH,
+        &format!("/api/me/progress/{next_id}"),
+        Some(&token),
+        Some(json!({"currentTime": 30.0, "duration": 120.0})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body, _) = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/libraries/{library_id}/personalized"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let shelves: Value = serde_json::from_slice(&body).unwrap();
+    let continue_series = shelves
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|shelf| shelf["id"] == "continue-series")
+        .unwrap();
+    assert_eq!(continue_series["total"], 0);
+    assert!(continue_series["entities"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn authors_home_shelves_and_search_are_abs_compatible() {
     let fixture = fixture();
     let token = login(&fixture).await;

@@ -4182,6 +4182,149 @@ async fn audiobook_unread_and_remove_both_clear_continue_listening() {
 }
 
 #[tokio::test]
+async fn audiobook_continue_series_offers_the_next_book_on_home() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture_with_metadata(
+        "audiobooks-continue-series",
+        "A harbor town keeps a dangerous secret.",
+    );
+    let root = fixture.root.join("audiobooks-continue-series");
+    let add_book = |sequence: u32, title: &str| {
+        let book_dir = root.join("Author One").join(format!("Book {sequence}"));
+        std::fs::create_dir_all(&book_dir).unwrap();
+        std::fs::write(book_dir.join("Chapter 01.m4b"), b"0123456789abcdef").unwrap();
+        std::fs::write(
+            book_dir.join("metadata.json"),
+            serde_json::json!({
+                "title": title,
+                "authors": ["Nora Vale"],
+                "series": [format!("Stormbound #{sequence}")],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    add_book(1, "The First Harbor");
+    add_book(3, "The Third Harbor");
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item_id = |title: &str| {
+        catalog.libraries[0]
+            .items
+            .iter()
+            .find(|item| item.title == title)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let first_id = item_id("The First Harbor");
+    let finished_id = item_id("The Silent Harbor");
+    let next_id = item_id("The Third Harbor");
+    let next_mid = crate::media_store::short_id(&next_id);
+
+    // An older in-progress book does not block the next unstarted book once a
+    // later book is finished (ABS Continue Series behavior).
+    let response = send_json(
+        &fixture.app,
+        "/web/progress",
+        serde_json::json!({
+            "id": first_id.clone(),
+            "position_ms": 30_000,
+            "duration_ms": 100_000,
+            "watched": false,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (status, home) = web_json_response(&fixture.app, "/api/web/home").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(home["continueSeries"].as_array().unwrap().is_empty());
+
+    let response = send_json(
+        &fixture.app,
+        "/web/progress",
+        serde_json::json!({
+            "id": finished_id.clone(),
+            "position_ms": 100_000,
+            "duration_ms": 100_000,
+            "watched": true,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (status, home) = web_json_response(&fixture.app, "/api/web/home").await;
+    assert_eq!(status, StatusCode::OK);
+    let series = home["continueSeries"].as_array().unwrap();
+    assert_eq!(series.len(), 1);
+    assert_eq!(series[0]["title"], "The Third Harbor");
+    assert_eq!(series[0]["key"], next_mid);
+    assert_eq!(series[0]["itemId"], next_mid);
+    assert_eq!(series[0]["href"], format!("/?id={next_mid}"));
+    assert_eq!(series[0]["progress"], 0.0);
+    assert!(home["continueListening"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|card| card["key"] == crate::media_store::short_id(&first_id)));
+
+    // The next book is already being continued, so it must not be duplicated
+    // on Continue Series.
+    let response = send_json(
+        &fixture.app,
+        "/web/progress",
+        serde_json::json!({
+            "id": next_id.clone(),
+            "position_ms": 30_000,
+            "duration_ms": 100_000,
+            "watched": false,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (status, home) = web_json_response(&fixture.app, "/api/web/home").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(home["continueSeries"].as_array().unwrap().is_empty());
+    assert!(home["continueListening"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|card| card["key"] == next_mid));
+
+    // Reset the next book, then verify both server-wide visibility and the
+    // ABS hidden-series preference suppress the shelf.
+    let response = send_json(
+        &fixture.app,
+        "/web/watch-action",
+        serde_json::json!({
+            "id": next_id.clone(),
+            "action": "unwatched",
+            "scope": "audiobook",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    fixture.config.lock().unwrap().libraries[0].show_continue_watching = false;
+    let (status, home) = web_json_response(&fixture.app, "/api/web/home").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(home["continueSeries"].as_array().unwrap().is_empty());
+
+    fixture.config.lock().unwrap().libraries[0].show_continue_watching = true;
+    let series_id = crate::audiobookshelf::dto::series_id("Stormbound");
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT OR IGNORE INTO abs_hidden_series (user_id, series_id) VALUES (?1, ?2)",
+            rusqlite::params![crate::harbinger::USER_ID, series_id],
+        )
+        .unwrap();
+    let (status, home) = web_json_response(&fixture.app, "/api/web/home").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(home["continueSeries"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn web_library_book_folder_answers_the_audiobook_json_view() {
     let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
     let fixture = audiobook_web_fixture("audiobooks-web-player");
@@ -20752,6 +20895,8 @@ fn home_shelves_use_the_shared_library_card_layout() {
 
     assert!(home.contains("renderItems(track, items)"));
     assert!(home.contains("syncMediaCardLayout(track)"));
+    assert!(home.contains("json.continueSeries"));
+    assert!(home.contains("home-series-section"));
     assert!(library.contains("syncMediaCardLayout(grid)"));
     assert!(cards.contains("export function syncMediaCardLayout"));
     assert!(styles.contains(".library, .shelf-track { --media-card-min-width: 140px; }"));
