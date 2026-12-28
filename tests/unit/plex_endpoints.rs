@@ -2263,6 +2263,89 @@ async fn concurrent_inventory_merges_preserve_both_libraries() {
 }
 
 #[tokio::test]
+async fn media_watch_discovers_files_and_ignores_hidden_sidecars() {
+    let fixture = fixture();
+    let libraries = fixture.config.lock().unwrap().libraries.clone();
+    let watch = super::media_watch::MediaWatch::with_timing(
+        fixture.state.clone(),
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_millis(10),
+        3,
+    );
+    let sync = watch.sync_libraries(&libraries).await;
+    assert!(sync.failed.is_empty(), "watch setup failed: {sync:?}");
+
+    let event_file = fixture.root.join("media/Event.mkv");
+    std::fs::write(&event_file, b"event").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if super::media_snapshot(&fixture.state)
+            .iter()
+            .any(|media| media.path == event_file)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "filesystem event did not trigger discovery"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let hidden_file = fixture.root.join("media/.hbgr/Ignored.mkv");
+    std::fs::write(&hidden_file, b"ignored").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!super::media_snapshot(&fixture.state)
+        .iter()
+        .any(|media| media.path == hidden_file));
+}
+
+#[tokio::test]
+async fn media_watch_recovers_a_missing_library_root() {
+    let fixture = fixture();
+    let missing_root = fixture.root.join("missing-library");
+    fixture.config.lock().unwrap().libraries[0].folders = vec![missing_root.clone()];
+    let libraries = fixture.config.lock().unwrap().libraries.clone();
+    let watch = super::media_watch::MediaWatch::with_timing(
+        fixture.state.clone(),
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(5),
+        3,
+    );
+
+    let failed = watch.sync_libraries(&libraries).await;
+    assert!(failed.failed.contains(&0), "missing root was not reported");
+
+    std::fs::create_dir_all(&missing_root).unwrap();
+    std::fs::write(missing_root.join("Recovered.mkv"), b"recovered").unwrap();
+    let libraries = fixture.config.lock().unwrap().libraries.clone();
+    let recovered = watch.sync_libraries(&libraries).await;
+    assert!(
+        recovered.recovered.contains(&0),
+        "restored root was not recovered"
+    );
+}
+
+#[tokio::test]
+async fn media_watch_reports_new_library_roots_for_initial_scan() {
+    let fixture = fixture();
+    let libraries = fixture.config.lock().unwrap().libraries.clone();
+    let watch = super::media_watch::MediaWatch::with_timing(
+        fixture.state.clone(),
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(5),
+        3,
+    );
+    let initial = watch.sync_libraries(&libraries).await;
+    assert!(initial.failed.is_empty());
+
+    add_second_library(&fixture);
+    let libraries = fixture.config.lock().unwrap().libraries.clone();
+    let added = watch.sync_libraries(&libraries).await;
+    assert!(added.added.contains(&1), "new library root was not queued");
+}
+
+#[tokio::test]
 async fn plex_episode_still_outranks_the_season_cover() {
     // Plex clients draw one card per episode; an episode's own TMDB still
     // must answer its `cover.jpg` request even when a season poster exists.

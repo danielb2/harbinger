@@ -12,6 +12,7 @@ pub(crate) mod introdb;
 pub(crate) mod library_sort;
 pub(crate) mod listener;
 pub(crate) mod markers;
+pub(crate) mod media_watch;
 pub(crate) mod metadata_records;
 pub(crate) mod metrics;
 mod subtitles;
@@ -3561,6 +3562,7 @@ async fn library_scan_scheduler(state: AppState) {
         "automatic library scans deferred after startup"
     );
     tokio::time::sleep(AUTOMATIC_SCAN_STARTUP_GRACE).await;
+    let watch = media_watch::MediaWatch::new(state.clone());
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_scans = HashMap::<usize, tokio::time::Instant>::new();
@@ -3573,28 +3575,55 @@ async fn library_scan_scheduler(state: AppState) {
         };
         let now = tokio::time::Instant::now();
         last_scans.retain(|index, _| *index < libraries.len());
-        for (index, library) in libraries.iter().enumerate() {
-            if !library.enabled {
-                last_scans.remove(&index);
+        let sync = watch.sync_libraries(&libraries).await;
+        if initial_scan {
+            for (index, library) in libraries.iter().enumerate() {
+                if !library.enabled || !library.scan_enabled {
+                    last_scans.remove(&index);
+                    continue;
+                }
+                last_scans.insert(index, now);
+                let match_unmatched =
+                    is_audiobook_library(&library.kind) || is_book_library(&library.kind);
+                queue_library_inventory_scan(state.clone(), index, false, match_unmatched, false);
+            }
+            initial_scan = false;
+            continue;
+        }
+        // Filesystem events drive normal discovery. New roots get an initial
+        // scan; polling is only a recovery mechanism for failed watches or a
+        // root that has just been restored.
+        let mut initial = sync.added;
+        initial.extend(sync.recovered);
+        for library_id in initial {
+            let Some(library) = libraries.get(library_id) else {
+                continue;
+            };
+            if !library.enabled || !library.scan_enabled {
                 continue;
             }
-            if !library.scan_enabled {
-                last_scans.remove(&index);
+            last_scans.insert(library_id, now);
+            let match_unmatched =
+                is_audiobook_library(&library.kind) || is_book_library(&library.kind);
+            queue_library_inventory_scan(state.clone(), library_id, false, match_unmatched, false);
+        }
+        for library_id in sync.failed {
+            let Some(library) = libraries.get(library_id) else {
+                continue;
+            };
+            if !library.enabled || !library.scan_enabled {
+                last_scans.remove(&library_id);
                 continue;
             }
-            let last_scan = last_scans.entry(index).or_insert(now);
-            if !initial_scan && now.duration_since(*last_scan) < library_scan_interval(library) {
+            let last_scan = last_scans.entry(library_id).or_insert(now);
+            if now.duration_since(*last_scan) < library_scan_interval(library) {
                 continue;
             }
             *last_scan = now;
-            // Queue through the shared per-library coordinator. A slow provider
-            // or another library's scan cannot delay this library's discovery
-            // (@rules.harbinger.automatic_media_discovery).
             let match_unmatched =
                 is_audiobook_library(&library.kind) || is_book_library(&library.kind);
-            queue_library_inventory_scan(state.clone(), index, false, match_unmatched, false);
+            queue_library_inventory_scan(state.clone(), library_id, false, match_unmatched, false);
         }
-        initial_scan = false;
     }
 }
 
