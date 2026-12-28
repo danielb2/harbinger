@@ -17582,10 +17582,10 @@ async fn watch_page_uses_shared_compact_layout_and_topbar_controls() {
     )
     .await;
     assert!(cards_js.contains("\"tv-fix-match-dialog\""));
-    assert!(cards_js.contains("\"media-info-dialog\""));
+    assert!(cards_js.contains("\"media-info-panel\""));
     assert!(cards_js.contains("\"media-info-chapters\""));
     assert!(cards_js.contains("aria-label=\"Close media information\""));
-    assert!(cards_js.contains("event.target === mediaInfoDialog"));
+    assert!(cards_js.contains("media-info-panel-close"));
     assert!(!cards_js.contains("id=\"match-drawer\""));
     assert!(!cards_js.contains("Applying match…"));
     let app_js = body_string(
@@ -20038,6 +20038,67 @@ fn photo_viewer_shortcuts_use_question_mark_dialog() {
 }
 
 #[test]
+fn shared_info_and_question_mark_shortcuts_cover_every_library_type() {
+    let app = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let reader = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/reader.js"));
+    let show = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/show.js"));
+    let photo = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+    let api = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/harbinger/api.rs"));
+
+    // The app shell owns `i`/`?` outside the photo shell. Movies and TV
+    // episodes advertise the same theater, seek, play/pause, and fullscreen
+    // controls that their player actually implements.
+    assert!(app.contains("event.key !== \"?\" && key !== \"i\""));
+    assert!(app.contains("label: \"Theatrical mode\""));
+    assert!(app.contains("label: \"Video navigation / seek\""));
+    assert!(app.contains("label: \"Play / pause\""));
+    assert!(app.contains("if (!infoButton) return;"));
+    assert!(app.contains("isTyping(event.target)"));
+
+    // Every detail surface resolves the current item's shared info control;
+    // grids fall back to the focused card rather than choosing an arbitrary
+    // first item. The rail toggle opens and closes through one implementation.
+    for selector in [
+        "#photo-view-info",
+        "#btn-open-info",
+        "#audiobook-file-info",
+        "#overview-info-button",
+        "#reader-info-button",
+        "#show-info-button",
+    ] {
+        assert!(cards.contains(selector), "missing info selector {selector}");
+    }
+    assert!(cards.contains("export function currentMediaInfoButton"));
+    assert!(cards.contains("!active.isConnected"));
+    assert!(cards.contains("active.closest(\".media-card\")"));
+    assert!(cards.contains("appendMediaInfoFiles"));
+    assert!(cards.contains("appendMediaInfoTechnical"));
+    assert!(cards.contains("media-info-file-path"));
+    assert!(cards.contains("relativePath: value.Relative"));
+    assert!(cards.contains("Additional EXIF & location"));
+    assert!(cards.contains("|| !photoViewer"));
+    assert!(styles.contains(".media-info-file-path"));
+    assert!(styles.contains("width: min(420px, 92vw)"));
+    assert!(styles.contains("grid-template-columns: minmax(0, 1fr)"));
+    assert!(styles.contains("grid-template-columns: repeat(2, minmax(0, 1fr))"));
+    assert!(cards.contains(
+        "if (!panel.hidden && !panel.classList.contains(\"is-closing\")) closeMediaInfoPanel();"
+    ));
+    assert!(cards.contains("else openMediaInfoPanel(button);"));
+
+    assert!(photo.contains("photo-view-shortcut-help"));
+    assert!(watch.contains("image-video-shortcut-info"));
+    assert!(watch.contains("image-video-shortcut-help"));
+    assert!(reader.contains("bindCardActions();"));
+    assert!(reader.contains("reader-info-button"));
+    assert!(show.contains("show-info-button"));
+    assert!(api.contains("\"infoUrl\": representative.map(|media| web_info_url(&media.id))"));
+}
+
+#[test]
 fn photo_viewer_preloads_and_transitions_adjacent_media() {
     let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
     let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
@@ -20104,7 +20165,10 @@ fn photo_viewer_info_and_fullscreen_shortcuts_toggle_persistently() {
     let app_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
 
     assert!(cards_js.contains("export function toggleMediaInfoDialog"));
-    assert!(cards_js.contains("if (dialog.open)"));
+    assert!(cards_js.contains(
+        "if (!panel.hidden && !panel.classList.contains(\"is-closing\")) closeMediaInfoPanel();"
+    ));
+    assert!(cards_js.contains("else openMediaInfoPanel(button);"));
     assert!(photo_js.contains("toggleMediaInfoDialog(infoButton)"));
     assert!(watch_js.contains("toggleMediaInfoDialog(root.querySelector(\"#photo-view-info\"))"));
     assert!(photo_js.contains("export async function togglePhotoFullscreen"));
@@ -27027,10 +27091,51 @@ fn image_library_video_uses_the_shared_rail_and_jk_navigation() {
     assert!(watch.contains("key === \"k\""));
     assert!(watch.contains("dataset.mediaInfoRail"));
     assert!(cards.contains("const mediaInfoRailData"));
-    assert!(cards.contains("appendMediaInfoObjectRows(details, value.Technical)"));
+    assert!(cards.contains("appendMediaInfoTechnical(parent, value?.Technical)"));
     assert!(cards.contains("renderPhotoViewerRail(mediaInfoContent, button, railData)"));
     assert!(cards.contains("appendAdditionalPhotoInfo(mediaInfoContent, value, button, railData.details)"));
     assert!(api.contains("info[\"Map\"]"));
+}
+
+#[test]
+fn video_metadata_extracts_exif_and_gps() {
+    let info = serde_json::json!({
+        "format": {
+            "tags": {
+                "creation_time": "2020-01-21T18:02:05.000000Z",
+                "make": "Canon",
+                "model": "EOS R5",
+                "lens": "RF 50mm",
+                "fnumber": 2.8,
+                "exposuretime": 0.01,
+                "isospeed": 200,
+                "focallength": 50.0,
+                "gpslatitude": 13.7285,
+                "gpslongitude": 100.5377,
+                "gpslatituderef": "N",
+                "gpslongituderef": "E",
+                "altitude": 24.0
+            }
+        }
+    });
+    let photo = super::api::video_photo_metadata(&info).unwrap();
+    assert_eq!(photo["Taken"], "2020-01-21 18:02");
+    assert_eq!(photo["Camera"], "Canon EOS R5");
+    assert_eq!(photo["Lens"], "RF 50mm");
+    assert_eq!(photo["Aperture"], "f/2.8");
+    assert_eq!(photo["ISO"], 200);
+    assert!(photo["Focal length"].as_str().unwrap().contains("50"));
+
+    let mut output = serde_json::json!({});
+    super::api::insert_video_metadata(&mut output, &info);
+    assert_eq!(output["Map"]["latitude"], 13.7285);
+    assert_eq!(output["Map"]["longitude"], 100.5377);
+    assert!(output["Location"]["Position"]
+        .as_str()
+        .unwrap()
+        .contains("13.7285"));
+    assert_eq!(output["Location"]["Altitude"], "24 m");
+    assert_eq!(output["Photo"]["Camera"], "Canon EOS R5");
 }
 
 #[test]

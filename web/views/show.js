@@ -247,6 +247,11 @@ window.__harbingerRegisterView(
                   : ""
               }
               <button type="button" class="show-action-btn" id="show-series-files">${infoSvg}<span>Series files</span></button>
+              ${
+                show.infoUrl
+                  ? `<button type="button" class="show-action-btn" id="show-info-button" data-media-info data-info-url="${esc(show.infoUrl)}" data-item-id="${esc(show.mediaId || "")}" aria-label="Episode information (I)" aria-controls="media-info-panel" aria-pressed="false" title="Episode information (I)">${infoSvg}<span>Episode info</span></button>`
+                  : ""
+              }
             </div>
             <p class="show-action-status" id="show-action-status" role="status" aria-live="polite"></p>
           </div>

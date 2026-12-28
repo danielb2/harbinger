@@ -189,10 +189,13 @@ window.__harbingerRegisterView(
     infoButton.id = "overview-info-button";
     infoButton.setAttribute("data-media-info", "");
     infoButton.dataset.itemId = json.id;
+    infoButton.dataset.infoUrl = `/web/info?id=${encodeURIComponent(json.id)}`;
     infoButton.dataset.library = String(json.library ?? 0);
     infoButton.dataset.path = json.relPath || "";
-    infoButton.setAttribute("aria-label", "File information");
-    infoButton.setAttribute("title", "File information");
+    infoButton.setAttribute("aria-label", "File information (I)");
+    infoButton.setAttribute("aria-controls", "media-info-panel");
+    infoButton.setAttribute("aria-pressed", "false");
+    infoButton.setAttribute("title", "File information (I)");
     infoButton.innerHTML = infoIconSvg(16);
     actions.append(infoButton);
 

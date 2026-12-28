@@ -536,9 +536,12 @@ function renderAudiobook(json, url, root) {
   );
   fileInfoButton.type = "button";
   fileInfoButton.setAttribute("data-media-info", "");
-  fileInfoButton.setAttribute("data-info-url", book.infoUrl || "");
-  fileInfoButton.setAttribute("aria-label", "File information");
-  fileInfoButton.title = "File information";
+  fileInfoButton.setAttribute("data-info-url", book.infoUrl || `/web/info?id=${encodeURIComponent(mid)}`);
+  fileInfoButton.dataset.itemId = mid;
+  fileInfoButton.setAttribute("aria-label", "Audio & file information (I)");
+  fileInfoButton.setAttribute("aria-controls", "media-info-panel");
+  fileInfoButton.setAttribute("aria-pressed", "false");
+  fileInfoButton.title = "Audio & file information (I)";
   const fileInfoIcon = el("span", "audiobook-action-icon is-sky");
   fileInfoIcon.setAttribute("aria-hidden", "true");
   fileInfoIcon.innerHTML = infoIconSvg(16);

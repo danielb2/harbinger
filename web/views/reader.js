@@ -17,6 +17,8 @@
 // mirror the audiobook view's warming mechanism
 // (@rules.harbinger.interactive_priority).
 
+import { bindCardActions, infoIconSvg } from "./cards.js";
+
 // A cold catalog answers a preparing payload; the note and the bounded retry
 // mirror the audiobook grid's warming mechanism.
 let preparingAttempts = 0;
@@ -105,6 +107,7 @@ function renderReader(json, url, root, chapterJson) {
   const generation = Number(window.__mplexBookGeneration) || 0;
 
   root.replaceChildren();
+  bindCardActions();
   // The app shell root (#app, a <main>) becomes the reader page itself: the
   // shell chrome hides in reader-mode and this element fills the viewport as a
   // flex column (updateChrome keys body.reader-mode off this class).
@@ -159,6 +162,16 @@ function renderReader(json, url, root, chapterJson) {
   bookmarksButton.setAttribute("aria-label", "Bookmarks");
   bookmarksButton.title = "Bookmarks";
   bookmarksButton.innerHTML = BOOKMARK_SVG;
+  const infoButton = el("button", "reader-icon-button", "reader-info-button");
+  infoButton.type = "button";
+  infoButton.dataset.mediaInfo = "";
+  infoButton.dataset.itemId = itemId;
+  infoButton.dataset.infoUrl = `/web/info?id=${encodeURIComponent(itemId)}`;
+  infoButton.setAttribute("aria-label", "Book information (I)");
+  infoButton.setAttribute("aria-controls", "media-info-panel");
+  infoButton.setAttribute("aria-pressed", "false");
+  infoButton.title = "Book information (I)";
+  infoButton.innerHTML = infoIconSvg(16);
   const finished = Boolean(locator.finished);
   const readToggle = el("button", "reader-icon-button");
   readToggle.type = "button";
@@ -170,7 +183,7 @@ function renderReader(json, url, root, chapterJson) {
   readGlyph.setAttribute("aria-hidden", "true");
   readGlyph.textContent = finished ? "↺" : "✓";
   readToggle.append(readGlyph);
-  controls.append(pageLabel, chaptersButton, fontButton, bookmarksButton, readToggle);
+  controls.append(pageLabel, chaptersButton, fontButton, bookmarksButton, infoButton, readToggle);
   bar.append(barInfo, controls);
 
   // ── Progress meter ────────────────────────────────────────────────────────

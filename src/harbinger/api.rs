@@ -6075,7 +6075,30 @@ pub(crate) fn media_info_location(info: &serde_json::Value) -> Option<(f64, f64)
         (latitude.abs() <= 90.0 && longitude.abs() <= 180.0).then_some((latitude, longitude))
     }
 
-    parse_location(&find_location(info)?)
+    if let Some(location) = find_location(info) {
+        if let Some(coordinates) = parse_location(&location) {
+            return Some(coordinates);
+        }
+    }
+    let latitude = find_metadata_value(info, &["gpslatitude", "latitude"])
+        .and_then(serde_json::Value::as_f64)?;
+    let longitude = find_metadata_value(info, &["gpslongitude", "longitude"])
+        .and_then(serde_json::Value::as_f64)?;
+    let latitude = if video_metadata_text(find_metadata_value(info, &["gpslatituderef"]))
+        .is_some_and(|reference| reference.eq_ignore_ascii_case("S"))
+    {
+        -latitude
+    } else {
+        latitude
+    };
+    let longitude = if video_metadata_text(find_metadata_value(info, &["gpslongituderef"]))
+        .is_some_and(|reference| reference.eq_ignore_ascii_case("W"))
+    {
+        -longitude
+    } else {
+        longitude
+    };
+    (latitude.abs() <= 90.0 && longitude.abs() <= 180.0).then_some((latitude, longitude))
 }
 
 fn media_info_map(latitude: f64, longitude: f64) -> serde_json::Value {
@@ -6085,12 +6108,129 @@ fn media_info_map(latitude: f64, longitude: f64) -> serde_json::Value {
     })
 }
 
+fn find_metadata_value<'a>(
+    value: &'a serde_json::Value,
+    keys: &[&str],
+) -> Option<&'a serde_json::Value> {
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, value) in object {
+                if keys.iter().any(|wanted| key.eq_ignore_ascii_case(wanted)) {
+                    return Some(value);
+                }
+            }
+            object
+                .values()
+                .find_map(|value| find_metadata_value(value, keys))
+        }
+        serde_json::Value::Array(values) => values
+            .iter()
+            .find_map(|value| find_metadata_value(value, keys)),
+        _ => None,
+    }
+}
+
+fn video_metadata_text(value: Option<&serde_json::Value>) -> Option<String> {
+    match value? {
+        serde_json::Value::String(value) => Some(value.clone()),
+        serde_json::Value::Number(value) => Some(value.to_string()),
+        serde_json::Value::Bool(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn video_photo_metadata(info: &serde_json::Value) -> Option<serde_json::Value> {
+    let text = |keys: &[&str]| video_metadata_text(find_metadata_value(info, keys));
+    let number = |keys: &[&str]| {
+        find_metadata_value(info, keys).and_then(serde_json::Value::as_f64)
+    };
+    let mut photo = serde_json::Map::new();
+    if let Some(value) = text(&["creation_time", "encoded_date", "date_time_original"]) {
+        let taken = chrono::DateTime::parse_from_rfc3339(&value)
+            .map(|date| date.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or(value);
+        photo.insert("Taken".to_owned(), serde_json::json!(taken));
+    }
+    let make = text(&["make", "camera_make"]);
+    let model = text(&["model", "camera_model"]);
+    let camera = match (make, model) {
+        (Some(make), Some(model)) => Some(if make == model {
+            make
+        } else {
+            format!("{make} {model}")
+        }),
+        (make, model) => make.or(model),
+    };
+    if let Some(camera) = camera {
+        photo.insert("Camera".to_owned(), serde_json::json!(camera));
+    }
+    if let Some(lens) = text(&["lens", "lens_name", "lens_model", "lensmodel"]) {
+        photo.insert("Lens".to_owned(), serde_json::json!(lens));
+    }
+    if let Some(value) = number(&["fnumber", "aperture"]) {
+        photo.insert("Aperture".to_owned(), serde_json::json!(format!("f/{value:.1}")));
+    } else if let Some(value) = text(&["fnumber", "aperture"]) {
+        photo.insert(
+            "Aperture".to_owned(),
+            serde_json::json!(if value.starts_with("f/") {
+                value
+            } else {
+                format!("f/{value}")
+            }),
+        );
+    }
+    if let Some(value) = number(&["exposuretime", "shutter", "shutterspeed"]) {
+        let label = photo_exif_label(value, "s", true);
+        if !label.is_empty() {
+            photo.insert("Shutter".to_owned(), serde_json::json!(label));
+        }
+    } else if let Some(value) = text(&["exposuretime", "shutter", "shutterspeed"]) {
+        photo.insert("Shutter".to_owned(), serde_json::json!(value));
+    }
+    if let Some(value) = number(&["isospeed", "iso", "photographicsensitivity"]) {
+        photo.insert("ISO".to_owned(), serde_json::json!(value.round() as u64));
+    } else if let Some(value) = text(&["isospeed", "iso", "photographicsensitivity"]) {
+        photo.insert("ISO".to_owned(), serde_json::json!(value));
+    }
+    if let Some(value) = number(&["focallength", "focal_length", "focallengthmm"]) {
+        let label = photo_exif_label(value, "mm", false);
+        if !label.is_empty() {
+            photo.insert("Focal length".to_owned(), serde_json::json!(label));
+        }
+    } else if let Some(value) = text(&["focallength", "focal_length", "focallengthmm"]) {
+        photo.insert("Focal length".to_owned(), serde_json::json!(value));
+    }
+    (!photo.is_empty()).then_some(serde_json::Value::Object(photo))
+}
+
 fn insert_media_info_location(info: &mut serde_json::Value, raw: &serde_json::Value) {
     if let Some((latitude, longitude)) = media_info_location(raw) {
         info["Map"] = media_info_map(latitude, longitude);
         info["Location"] = serde_json::json!({
             "Position": photo_exif_coordinates(latitude, longitude),
         });
+        if let Some(altitude) = find_metadata_value(raw, &["altitude", "gpsaltitude"])
+            .and_then(serde_json::Value::as_f64)
+        {
+            info["Location"]["Altitude"] = serde_json::json!(photo_altitude_label(altitude));
+        }
+    }
+}
+
+pub(crate) fn insert_video_metadata(info: &mut serde_json::Value, raw: &serde_json::Value) {
+    insert_media_info_location(info, raw);
+    if let Some(video_photo) = video_photo_metadata(raw) {
+        let mut photo = info
+            .get("Photo")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(values) = video_photo.as_object() {
+            for (key, value) in values {
+                photo.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        info["Photo"] = serde_json::Value::Object(photo);
     }
 }
 
@@ -6407,7 +6547,7 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
         if crate::harbinger::images::image_media_type(&path).is_none() {
             if let Some(media) = media.as_ref() {
                 if let Some(technical) = ensure_media_info(&s, media).await {
-                    insert_media_info_location(&mut info, &technical);
+                    insert_video_metadata(&mut info, &technical);
                     info["Technical"] = technical_summary(&technical);
                 }
             }
@@ -6421,6 +6561,7 @@ pub(crate) async fn web_info(State(s): State<AppState>, Query(query): Query<WebP
         }]);
         if let Some(media) = media.as_ref() {
             if let Some(technical) = media_info_for(&s, media).await {
+                insert_video_metadata(&mut info, &technical);
                 info["Technical"] = technical_summary(&technical);
             }
         }
@@ -10254,6 +10395,9 @@ pub(crate) async fn api_web_show(
         "show": {
             "id": show_id,
             "mediaId": representative.map(|media| crate::media_store::short_id(&media.id)),
+            // Series pages use the representative episode for technical file
+            // information; the aggregate Series files dialog remains separate.
+            "infoUrl": representative.map(|media| web_info_url(&media.id)),
             "title": show_title,
             "path": show_folder.to_string_lossy(),
             "rootPath": show_directory.to_string_lossy(),

@@ -10,7 +10,13 @@
 if (window.__harbingerSpaBooted) throw new Error("Harbinger app module loaded twice.");
 window.__harbingerSpaBooted = true;
 
-import { refreshMediaInfoPanel, renderItems } from "./views/cards.js";
+import {
+  currentMediaInfoButton,
+  refreshMediaInfoPanel,
+  renderItems,
+  showShortcutsDialog,
+  toggleMediaInfoDialog,
+} from "./views/cards.js";
 
 const isTyping = target =>
   target instanceof Element && !!target.closest("input, textarea, select, [contenteditable='true']");
@@ -23,6 +29,59 @@ const appRoot = () => {
   return _appRootEl;
 };
 const shellElement = () => document.querySelector(".app-shell");
+
+// Photo and image-library video views own their complete keyboard maps. Every
+// other surface shares these two keys; the rows describe only controls that
+// actually exist in the current view.
+const mediaShortcutRows = (root, infoButton) => {
+  const rows = [];
+  if (root?.classList.contains("reader-page")) {
+    rows.push({
+      id: "reader-shortcut-navigation",
+      label: "Previous / next page",
+      value: "← / →",
+    });
+  }
+  if (root?.querySelector("video")) {
+    rows.push(
+      { id: "video-shortcut-theater", label: "Theatrical mode", value: "T" },
+      { id: "video-shortcut-navigation", label: "Video navigation / seek", value: "← / →" },
+      { id: "video-shortcut-play", label: "Play / pause", value: "Space" },
+      { id: "video-shortcut-fullscreen", label: "Fullscreen", value: "F" },
+    );
+  }
+  if (infoButton) {
+    rows.push({ id: "media-shortcut-info", label: "Information", value: "I" });
+  }
+  rows.push({ id: "media-shortcut-help", label: "Keyboard shortcuts", value: "?" });
+  return rows;
+};
+
+document.addEventListener("keydown", (event) => {
+  if (
+    event.defaultPrevented ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.altKey ||
+    isTyping(event.target) ||
+    document.querySelector("dialog[open]") ||
+    appRoot()?.querySelector("#photo-view")
+  ) {
+    return;
+  }
+  const key = String(event.key).toLowerCase();
+  if (event.key !== "?" && key !== "i") return;
+  const root = appRoot();
+  const infoButton = currentMediaInfoButton(root);
+  if (event.key === "?") {
+    event.preventDefault();
+    showShortcutsDialog(mediaShortcutRows(root, infoButton));
+    return;
+  }
+  if (!infoButton) return;
+  event.preventDefault();
+  toggleMediaInfoDialog(infoButton);
+});
 
 let navigationSequence = 0;
 let activeController = null;
@@ -946,6 +1005,7 @@ window.addEventListener("keydown", (event) => {
       return;
     }
     if (isTyping(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (document.querySelector("dialog[open]")) return;
     if (String(event.key).toLowerCase() === "t" && !document.querySelector(".image-library-video-view")) {
       event.preventDefault();
       window.__mplexToggleTheater();

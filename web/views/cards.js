@@ -298,7 +298,7 @@ function menuStatus(anchor, message) {
 }
 
 // ---------------------------------------------------------------------------
-// Shared dialogs (Fix Match, book cover, media info) — injected once.
+// Shared dialogs and media-info panel — injected once.
 // ---------------------------------------------------------------------------
 
 function ensureSharedDialogs() {
@@ -350,19 +350,11 @@ function ensureSharedDialogs() {
     <input id="book-cover-upload-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>`;
   document.body.append(bookCover);
 
-  const mediaInfo = document.createElement("dialog");
-  mediaInfo.id = "media-info-dialog";
-  mediaInfo.setAttribute("aria-labelledby", "media-info-heading");
-  mediaInfo.innerHTML = `
-    <form method="dialog"><button type="submit" aria-label="Close media information" title="Close">×</button></form>
-    <h2 id="media-info-heading">Media information</h2>
-    <div id="media-info-content">Loading…</div>`;
-  document.body.append(mediaInfo);
   ensureMediaInfoPanel();
 }
 
-// Shared keyboard-shortcut dialog for the full-screen photo and video viewers.
-// The dialog is created once and reused; each view supplies only its own rows.
+// Shared keyboard-shortcut dialog for every Harbinger web surface. The dialog
+// is created once and reused; each view supplies only its own rows.
 export function showShortcutsDialog(rows) {
   let dialog = document.getElementById("photo-shortcuts-dialog");
   if (!dialog) {
@@ -733,10 +725,36 @@ export function renderItems(container, items) {
 // ---------------------------------------------------------------------------
 
 let actionsBound = false;
-let mediaInfoOpener = null;
 let mediaInfoPanelLoader = null;
 let mediaInfoPanelTimer = null;
 const mediaInfoLoadSequences = new WeakMap();
+let mediaInfoPanelButton = null;
+
+const MEDIA_INFO_VIEW_SELECTOR = [
+  "#photo-view-info",
+  "#btn-open-info",
+  "#audiobook-file-info",
+  "#overview-info-button",
+  "#reader-info-button",
+  "#show-info-button",
+].join(", ");
+
+// Item pages expose one current info control. Library grids instead use the
+// focused card's control, so `i` never opens an arbitrary first card's info.
+export function currentMediaInfoButton(root = document) {
+  const app = root?.querySelector?.("#app") || root;
+  const button = app?.querySelector?.(MEDIA_INFO_VIEW_SELECTOR);
+  if (button) return button;
+  const active = document.activeElement;
+  if (!(active instanceof Element) || !active.isConnected) return null;
+  const infoButton = active.closest("[data-media-info]");
+  if (infoButton) return infoButton;
+  return active.closest(".media-card")?.querySelector("[data-media-info]") || null;
+}
+
+function setMediaInfoButtonState(button, pressed) {
+  button?.setAttribute("aria-pressed", String(pressed));
+}
 
 function ensureMediaInfoPanel() {
   if (document.getElementById("media-info-panel")) return;
@@ -757,11 +775,16 @@ function ensureMediaInfoPanel() {
 function openMediaInfoPanel(button) {
   const panel = document.getElementById("media-info-panel");
   const content = document.getElementById("media-info-panel-content");
-  if (!panel || !content) return;
+  if (!panel || !content || !button) return;
   if (mediaInfoPanelTimer !== null) {
     clearTimeout(mediaInfoPanelTimer);
     mediaInfoPanelTimer = null;
   }
+  if (mediaInfoPanelButton && mediaInfoPanelButton !== button) {
+    setMediaInfoButtonState(mediaInfoPanelButton, false);
+  }
+  mediaInfoPanelButton = button;
+  setMediaInfoButtonState(button, true);
   panel.hidden = false;
   panel.classList.remove("is-closing");
   panel.classList.add("is-open");
@@ -772,16 +795,20 @@ export function refreshMediaInfoPanel(button) {
   const panel = document.getElementById("media-info-panel");
   const content = document.getElementById("media-info-panel-content");
   if (!panel || !content || panel.hidden || panel.classList.contains("is-closing")) return;
-  if (!button) {
+  const currentButton = button || currentMediaInfoButton();
+  if (!currentButton) {
     closeMediaInfoPanel();
     return;
   }
-  openMediaInfoPanel(button);
+  openMediaInfoPanel(currentButton);
 }
 
 function closeMediaInfoPanel() {
   const panel = document.getElementById("media-info-panel");
-  if (!panel || panel.hidden) return;
+  if (!panel) return;
+  setMediaInfoButtonState(mediaInfoPanelButton, false);
+  mediaInfoPanelButton = null;
+  if (panel.hidden) return;
   panel.classList.remove("is-open");
   panel.classList.add("is-closing");
   mediaInfoPanelTimer = setTimeout(() => {
@@ -792,22 +819,19 @@ function closeMediaInfoPanel() {
 }
 
 export function toggleMediaInfoDialog(button) {
-  if (document.body.classList.contains("photo-mode")) {
-    ensureMediaInfoPanel();
-    if (!mediaInfoPanelLoader) bindCardActions();
-    const panel = document.getElementById("media-info-panel");
-    if (!panel) return;
-    if (!panel.hidden && !panel.classList.contains("is-closing")) closeMediaInfoPanel();
-    else openMediaInfoPanel(button);
+  // Every item type uses the image viewer's right-side rail. Keep the
+  // historical function name for the shared card-action API, but make the
+  // toggle consistent instead of opening a second per-type modal.
+  ensureMediaInfoPanel();
+  if (!mediaInfoPanelLoader) bindCardActions();
+  const panel = document.getElementById("media-info-panel");
+  if (!panel) return;
+  if (!button) {
+    closeMediaInfoPanel();
     return;
   }
-  const dialog = document.getElementById("media-info-dialog");
-  if (!dialog) return;
-  if (dialog.open) {
-    dialog.close();
-    return;
-  }
-  mediaInfoOpener?.(button);
+  if (!panel.hidden && !panel.classList.contains("is-closing")) closeMediaInfoPanel();
+  else openMediaInfoPanel(button);
 }
 
 export function bindCardActions() {
@@ -1468,8 +1492,6 @@ export function bindCardActions() {
     }
   });
 
-  const mediaInfoDialog = document.getElementById("media-info-dialog");
-  const mediaInfoContent = document.getElementById("media-info-content");
   const addMediaInfoRow = (parent, key, item) => {
     if (item && typeof item === "object" && !Array.isArray(item) && typeof item.Path === "string") {
       const row = document.createElement("div");
@@ -1652,6 +1674,111 @@ export function bindCardActions() {
     }
     parent.append(exif);
   };
+  const appendMediaInfoFiles = (parent, files, idPrefix = "media-info", relativePath = "") => {
+    if (!Array.isArray(files) || files.length === 0) return;
+    const fileSection = parent.id === "photo-view-info-file"
+      ? parent
+      : parent.querySelector("#photo-view-info-file");
+    if (!fileSection || fileSection.querySelector(".media-info-file-list")) return;
+    const list = document.createElement("div");
+    list.className = "media-info-file-list";
+    list.id = `${idPrefix}-file-list`;
+    for (const [index, file] of files.entries()) {
+      const row = document.createElement("div");
+      row.className = "media-info-file-row";
+      row.id = `${idPrefix}-file-${index}`;
+      const label = document.createElement("span");
+      label.className = "media-info-file-label";
+      label.id = `${idPrefix}-file-label-${index}`;
+      label.textContent = `File ${index + 1}`;
+      const path = document.createElement("code");
+      path.className = "media-info-file-path";
+      path.id = `${idPrefix}-file-path-${index}`;
+      path.textContent = file.Relative || (index === 0 ? relativePath : "") || file.Path || "";
+      if (file.Path) path.title = file.Path;
+      row.append(label, path);
+      list.append(row);
+    }
+    fileSection.append(list);
+  };
+  const appendMediaInfoCollapsible = (parent, id, title, className = "") => {
+    const section = document.createElement("details");
+    section.className = `media-info-collapsible ${className}`.trim();
+    section.id = id;
+    const summary = document.createElement("summary");
+    summary.id = `${id}-summary`;
+    summary.textContent = title;
+    const content = document.createElement("div");
+    content.className = "media-info-collapsible-content";
+    content.id = `${id}-content`;
+    section.append(summary, content);
+    parent.append(section);
+    return content;
+  };
+  const appendMediaInfoTechnical = (parent, technical) => {
+    if (!technical || typeof technical !== "object" || !Object.keys(technical).length) return;
+    const content = appendMediaInfoCollapsible(
+      parent,
+      "media-info-technical",
+      "Technical details",
+      "media-info-technical",
+    );
+    const general = {};
+    const groups = [];
+    for (const [key, value] of Object.entries(technical)) {
+      if (["Video tracks", "Audio tracks", "Subtitle tracks", "Chapters"].includes(key)) {
+        groups.push([key, value]);
+      } else {
+        general[key] = value;
+      }
+    }
+    const generalRows = [];
+    appendMediaInfoObjectRows(generalRows, general);
+    if (generalRows.length) {
+      appendPhotoExifRows(
+        content,
+        generalRows,
+        "media-info-general-rows",
+        "media-info-general-row",
+      );
+    }
+    for (const [label, entries] of groups) {
+      const groupId = label.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+      if (label === "Chapters") {
+        if (Array.isArray(entries) && entries.length) renderMediaInfoChapters(content, entries);
+        continue;
+      }
+      if (!Array.isArray(entries) || entries.length === 0) continue;
+      const group = document.createElement("section");
+      group.className = "media-info-track-group";
+      group.id = `media-info-${groupId}-group`;
+      const heading = document.createElement("h3");
+      heading.id = `media-info-${groupId}-heading`;
+      heading.textContent = label;
+      group.append(heading);
+      entries.forEach((entry, index) => {
+        const track = document.createElement("details");
+        track.className = "media-info-track";
+        track.id = `media-info-${groupId}-track-${index}`;
+        const summary = document.createElement("summary");
+        summary.id = `media-info-${groupId}-track-summary-${index}`;
+        summary.textContent = `Track ${index + 1}${entry?.Format ? ` · ${entry.Format}` : ""}`;
+        const rows = [];
+        appendMediaInfoObjectRows(rows, entry);
+        track.append(summary);
+        if (rows.length) {
+          appendPhotoExifRows(
+            track,
+            rows,
+            `media-info-${groupId}-rows-${index}`,
+            `media-info-${groupId}-row-${index}`,
+          );
+        }
+        group.append(track);
+      });
+      content.append(group);
+    }
+  };
   const renderPhotoViewerRail = (parent, button, data = null) => {
     const chips = data?.chips ?? parsePhotoRows(button.dataset.photoChips);
     const details = data?.details ?? parsePhotoRows(button.dataset.photoExif);
@@ -1672,6 +1799,12 @@ export function bindCardActions() {
       chipsRow.append(chipElement);
     }
     fileSection.append(fileTitle, chipsRow);
+    appendMediaInfoFiles(
+      fileSection,
+      data?.files,
+      data ? "media-info" : "photo-view",
+      data?.relativePath || "",
+    );
     parent.append(fileSection);
 
     const detailsSection = document.createElement("section");
@@ -1742,7 +1875,8 @@ export function bindCardActions() {
   };
   const mediaInfoRailData = (value, button) => {
     const chips = [];
-    for (const [index, file] of (value.Files || []).entries()) {
+    const files = Array.isArray(value.Files) ? value.Files : [];
+    for (const [index, file] of files.entries()) {
       const format = file.Format || file.Container;
       if (format) {
         chips.push({ id: `media-info-file-format-${index}`, text: String(format).toUpperCase() });
@@ -1751,12 +1885,54 @@ export function bindCardActions() {
         chips.push({ id: `media-info-file-size-${index}`, text: formatMediaInfoSize(file.Size) });
       }
     }
-    const details = mediaInfoMarkerRows(button);
-    if (typeof value.Path === "string") details.unshift({ label: "Path", value: value.Path });
-    appendMediaInfoObjectRows(details, value.Technical);
-    return { chips, details, map: value.Map || null };
+    const details = [];
+    const addDetail = (label, value) => {
+      if (value !== null && value !== undefined && String(value) !== "") {
+        details.push({ label, value: String(value) });
+      }
+    };
+    for (const key of ["Title", "Author", "Library"]) addDetail(key, value[key]);
+    const photo = value.Photo || {};
+    for (const key of [
+      "Camera",
+      "Lens",
+      "Taken",
+      "Dimensions",
+      "Aperture",
+      "Shutter",
+      "ISO",
+      "Focal length",
+    ]) {
+      addDetail(key, photo[key]);
+    }
+    const location = value.Location || {};
+    for (const key of ["Position", "Altitude"]) addDetail(key, location[key]);
+    const technical = value.Technical || {};
+    for (const key of [
+      "Duration",
+      "Resolution",
+      "Video codec",
+      "Audio codec",
+      "Audio bitrate",
+      "Container",
+      "Size",
+      "Frame rate",
+      "Channels",
+      "Channel layout",
+      "Sample rate",
+    ]) {
+      addDetail(key, technical[key]);
+    }
+    details.push(...mediaInfoMarkerRows(button));
+    return { chips, details, files, relativePath: value.Relative || "", map: value.Map || null };
   };
   const appendAdditionalPhotoInfo = (parent, value, button, existingRows = []) => {
+    appendMediaInfoFiles(
+      parent,
+      value.Files,
+      button.dataset.photoExif !== undefined ? "photo-view" : "media-info",
+      value.Relative || "",
+    );
     const existingLabels = new Set([
       ...parsePhotoRows(button.dataset.photoExif).map((row) => row.label),
       ...existingRows.map((row) => row.label),
@@ -1773,22 +1949,21 @@ export function bindCardActions() {
     for (const [label, item] of Object.entries(value?.Location || {})) {
       appendRow({ label, value: String(item ?? "") });
     }
-    const technicalRows = [];
-    appendMediaInfoObjectRows(technicalRows, value?.Technical);
-    for (const row of technicalRows) appendRow(row);
-    if (!rows.length) return;
-    const section = document.createElement("section");
-    section.className = "photo-view-info-section media-info-additional-exif";
-    const heading = document.createElement("h2");
-    heading.textContent = "Additional EXIF";
-    section.append(heading);
-    appendPhotoExifRows(
-      section,
-      rows,
-      "media-info-additional-exif-list",
-      "media-info-additional-exif-row",
-    );
-    parent.append(section);
+    if (rows.length) {
+      const content = appendMediaInfoCollapsible(
+        parent,
+        "media-info-exif",
+        "Additional EXIF & location",
+        "media-info-additional-exif",
+      );
+      appendPhotoExifRows(
+        content,
+        rows,
+        "media-info-exif-list",
+        "media-info-exif-row",
+      );
+    }
+    appendMediaInfoTechnical(parent, value?.Technical);
   };
   const appendPhotoInfoError = (parent) => {
     const section = document.createElement("section");
@@ -1805,7 +1980,9 @@ export function bindCardActions() {
   };
   const loadMediaInfo = async (button, mediaInfoContent) => {
     const photoViewer = button.dataset.photoExif !== undefined;
-    const mediaInfoRail = button.dataset.mediaInfoRail !== undefined;
+    // Photos keep their immediate EXIF rail; every other item type uses the
+    // same rail instead of the old flat, side-by-side info rows.
+    const mediaInfoRail = button.dataset.mediaInfoRail !== undefined || !photoViewer;
     const railViewer = photoViewer || mediaInfoRail;
     const loadSequence = (mediaInfoLoadSequences.get(mediaInfoContent) || 0) + 1;
     mediaInfoLoadSequences.set(mediaInfoContent, loadSequence);
@@ -1883,27 +2060,15 @@ export function bindCardActions() {
       }
     }
   };
-  const openMediaInfo = async (button) => {
-    if (!mediaInfoDialog || !mediaInfoContent) return;
-    mediaInfoDialog.showModal();
-    await loadMediaInfo(button, mediaInfoContent);
-  };
-  mediaInfoOpener = openMediaInfo;
   mediaInfoPanelLoader = loadMediaInfo;
   bindCardAction(document.getElementById("media-info-panel-close"), "click", closeMediaInfoPanel);
   bindCardAction(document, "keydown", (event) => {
-    if (event.key !== "Escape" || !document.body.classList.contains("photo-mode")) return;
+    if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
     const panel = document.getElementById("media-info-panel");
     if (!panel || panel.hidden) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     closeMediaInfoPanel();
-  });
-  bindCardAction(mediaInfoDialog, "keydown", (event) => {
-    if (event.key === "Escape") mediaInfoDialog.close();
-  });
-  bindCardAction(mediaInfoDialog, "click", (event) => {
-    if (event.target === mediaInfoDialog) mediaInfoDialog.close();
   });
   bindCardAction(document, "click", (event) => {
     const button = event.target.closest?.("[data-media-info]");

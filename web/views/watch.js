@@ -37,8 +37,11 @@ const IMAGE_LIBRARY_PLAY_SVG =
 const IMAGE_LIBRARY_SHORTCUTS = [
   { id: "image-video-shortcut-navigation", label: "Previous / next", value: "← / → · J / K" },
   { id: "image-video-shortcut-play", label: "Play / pause", value: "Space" },
+  { id: "image-video-shortcut-info", label: "Information", value: "I" },
+  { id: "image-video-shortcut-filmstrip", label: "Filmstrip", value: "S" },
   { id: "image-video-shortcut-fullscreen", label: "Fullscreen", value: "F" },
   { id: "image-video-shortcut-back", label: "Back to library", value: "Esc" },
+  { id: "image-video-shortcut-help", label: "Keyboard shortcuts", value: "?" },
 ];
 
 const PAUSE_SVG =
@@ -224,7 +227,7 @@ function renderInfoStrip(watch, markersJson, mid) {
       <button type="button" id="btn-watched" class="action-chip-btn" aria-pressed="${watched}">${CHECK_SVG}<span id="label-watched">${watched ? "Watched ✓" : "Watched"}</span></button>
       <button type="button" id="btn-favorite" class="action-chip-btn" aria-pressed="false">${HEART_SVG}<span id="label-favorite">Favorite</span></button>
       <button type="button" id="btn-fix-match" class="action-chip-btn" data-fix-match data-item-id="${esc(fixMatch.itemId || mid)}" data-library="${esc(String(fixMatch.library ?? ""))}" data-folder="${esc(String(fixMatch.folder ?? ""))}" data-path="${esc(fixMatch.path || "")}"><span>Match Metadata</span></button>
-      <button type="button" id="btn-open-info" class="action-chip-btn icon-only" data-media-info data-info-url="${esc(watch.infoUrl || "")}" data-skip-markers="${esc(markersJson)}" aria-label="Stream info" title="Stream info">${infoIconSvg(16)}</button>
+      <button type="button" id="btn-open-info" class="action-chip-btn icon-only" data-media-info data-info-url="${esc(watch.infoUrl || "")}" data-skip-markers="${esc(markersJson)}" aria-label="Stream info (I)" aria-controls="media-info-panel" aria-pressed="false" title="Stream info (I)">${infoIconSvg(16)}</button>
     </div>
   </div>
   <p id="movie-synopsis" class="compact-synopsis" data-expandable>${esc(watch.synopsis || "")}</p>
@@ -326,8 +329,9 @@ function renderImageLibraryVideo(json, root, navigation, mid, markersJson) {
   infoButton.dataset.itemId = mid;
   if (json.watch?.map) infoButton.dataset.map = JSON.stringify(json.watch.map);
   infoButton.dataset.skipMarkers = markersJson;
-  infoButton.setAttribute("aria-label", "Video information");
+  infoButton.setAttribute("aria-label", "Video information (I)");
   infoButton.setAttribute("aria-controls", "media-info-panel");
+  infoButton.setAttribute("aria-pressed", "false");
   infoButton.title = "Video information (I)";
   infoButton.innerHTML = infoIconSvg(17);
   actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton);
@@ -1793,6 +1797,7 @@ function wireWatchPlayer(json, root, cleanupView = null) {
       root.querySelector("#photo-view-back")?.click();
       return;
     }
+    if (document.querySelector("dialog[open]")) return;
     if (
       event.target instanceof Element &&
       event.target.closest("input, textarea, select, [contenteditable='true']")

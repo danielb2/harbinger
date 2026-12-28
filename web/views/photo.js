@@ -34,6 +34,7 @@ const PHOTO_SHORTCUTS = [
   { id: "photo-view-shortcut-filmstrip", label: "Filmstrip", value: "S" },
   { id: "photo-view-shortcut-fullscreen", label: "Fullscreen", value: "F" },
   { id: "photo-view-shortcut-back", label: "Back to library", value: "Esc" },
+  { id: "photo-view-shortcut-help", label: "Keyboard shortcuts", value: "?" },
 ];
 
 // One flanking navigation arrow for the photo view stage. Absent (not just
@@ -451,8 +452,9 @@ window.__harbingerRegisterItemView(
     infoButton.dataset.photoExif = JSON.stringify(photo.exif || []);
     infoButton.dataset.photoChips = JSON.stringify(photo.chips || []);
     if (photo.map) infoButton.dataset.map = JSON.stringify(photo.map);
-    infoButton.setAttribute("aria-label", "Photo information");
+    infoButton.setAttribute("aria-label", "Photo information (I)");
     infoButton.setAttribute("aria-controls", "media-info-panel");
+    infoButton.setAttribute("aria-pressed", "false");
     infoButton.title = "Photo information (I)";
     infoButton.innerHTML = infoIconSvg(17);
     actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton);
@@ -553,6 +555,7 @@ window.__harbingerRegisterItemView(
         return;
       }
       if (target instanceof Element && target.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (document.querySelector("dialog[open]")) return;
       if (event.key === "?") {
         event.preventDefault();
         showShortcutsDialog(PHOTO_SHORTCUTS);
