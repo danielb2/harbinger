@@ -2344,6 +2344,10 @@ async fn hbweb_serves_config_sidecar_banner() {
     std::fs::create_dir_all(&artwork_dir).unwrap();
     std::fs::write(artwork_dir.join("banner.jpg"), b"banner bytes").unwrap();
 
+    let mid = crate::media_store::short_id("1-1");
+    let payload = watch_json(&fixture.app, &mid).await;
+    assert_eq!(payload["watch"]["banner"], format!("/api/artwork/media/{mid}/banner"));
+
     let web_app = build_web_listener_app(fixture.state.clone())
         .layer(axum::middleware::from_fn(inject_test_cookie));
     let response = web_app
@@ -2398,6 +2402,10 @@ async fn hbweb_uses_config_sidecar_banner_as_show_background() {
     .await;
     assert_eq!(status, StatusCode::OK);
     // @rules.harbinger.media_artwork_ids — the show cover is id-addressed.
+    let banner = payload["show"]["banner"].as_str().unwrap();
+    assert!(banner.ends_with("/banner?group=1"));
+    let response = send(&fixture.app, Method::GET, banner, Body::empty()).await;
+    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap().as_ref(), b"banner bytes");
     assert!(payload["show"]["cover"]
         .as_str()
         .unwrap()
@@ -19230,6 +19238,111 @@ async fn photo_view_prev_next_follows_the_grid_sort_order() {
     );
 }
 
+#[tokio::test]
+async fn photo_view_filmstrip_uses_the_same_sorted_window() {
+    let fixture = photo_grid_fixture(
+        &["alpha.jpg", "beta.jpg", "gamma.jpg"],
+        &[1_704_067_200, 1_709_251_200, 1_714_521_600],
+    );
+    let (_, payload) = web_json_response(
+        &fixture.app,
+        &format!("/api/web/photo?id={}", crate::media_store::short_id("1-2")),
+    )
+    .await;
+    let strip = payload["filmstrip"].as_array().unwrap();
+    assert_eq!(
+        strip.len(),
+        3,
+        "the filmstrip must contain the sorted window: {payload}"
+    );
+    assert_eq!(strip[0]["id"], crate::media_store::short_id("1-1"));
+    assert_eq!(strip[1]["id"], crate::media_store::short_id("1-2"));
+    assert_eq!(strip[1]["active"], true);
+    assert_eq!(strip[2]["id"], crate::media_store::short_id("1-3"));
+    assert_eq!(
+        strip[0]["thumbUrl"],
+        format!(
+            "/api/artwork/media/{}/cover",
+            crate::media_store::short_id("1-1")
+        )
+    );
+}
+
+#[test]
+fn photo_viewer_uses_shared_media_info_panel() {
+    let view = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+    assert!(view.contains("bindCardActions()"));
+    assert!(view.contains("dataset.mediaInfo"));
+    assert!(view.contains("dataset.infoUrl"));
+    assert!(view.contains("media-info-panel"));
+    assert!(view.contains("dataset.map"));
+    assert!(!view.contains("photo-view-details"));
+    assert!(cards.contains("media-info-panel"));
+    assert!(cards.contains("renderMediaInfoMap"));
+    assert!(styles.contains("#media-info-panel"));
+    assert!(styles.contains("media-info-panel-in"));
+    assert!(styles.contains("media-info-panel-out"));
+}
+
+#[test]
+fn photo_viewer_fits_media_inside_the_stage() {
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+    assert!(styles.contains("position: absolute; inset: 12px"));
+    assert!(styles.contains("max-height: calc(100% - 24px)"));
+    assert!(styles.contains("object-fit: contain"));
+}
+
+#[test]
+fn photo_viewer_overlays_controls_and_remembers_filmstrip() {
+    let view = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let app = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+    assert!(view.contains("stage.append(header)"));
+    assert!(!view.contains("photo-view-stage-badge"));
+    assert!(!styles.contains(".photo-view-stage-badge"));
+    assert!(view.contains("photo-view-search"));
+    assert!(view.contains("photo-view-back"));
+    assert!(view.contains("ESC"));
+    assert!(view.contains("photo-view-back-esc"));
+    assert!(styles.contains("body.photo-mode .photo-view-back .kbd-hint { text-decoration: none; }"));
+    assert!(styles.contains("body.photo-mode .global-topbar-form { display: block;"));
+    assert!(styles.contains("opacity: 0; pointer-events: auto;"));
+    assert!(styles.contains("body.photo-mode.photo-controls-visible .global-topbar-form"));
+    assert!(styles.contains("body.photo-mode .global-topbar-form:hover"));
+    assert!(styles.contains("body.photo-mode .global-topbar-form:focus-within"));
+    assert!(styles.contains("body.photo-mode .global-topbar-form #global-media-search { background: rgba(10, 14, 22, .62);"));
+    assert!(view.contains("fullscreenButton.addEventListener(\"click\", toggleFullscreen)"));
+    assert!(view.contains("PHOTO_FILMSTRIP_STORAGE_KEY"));
+    assert!(view.contains("setPhotoFilmstripVisible(stripVisible)"));
+    assert!(view.contains("getPhotoFilmstripVisible()"));
+    assert!(app.contains("photo-mode"));
+    assert!(styles.contains("body.photo-mode .global-topbar-form"));
+    assert!(styles.contains("body.photo-mode .global-topbar"));
+    assert!(styles.contains("body.photo-mode .sidebar"));
+    assert!(styles.contains("body.photo-mode .app-shell > main { grid-column: 1 / -1; padding: 0; }"));
+    assert!(styles.contains("width: var(--hb-photo-nav-width)"));
+    assert!(styles.contains("body.photo-mode .photo-view-stage { height: 100vh;"));
+    assert!(styles.contains("body.photo-mode .photo-view-heading { display: none; }"));
+    assert!(styles.contains("body.photo-mode .photo-view-primary { position: relative; height: 100vh; }"));
+    assert!(styles.contains("body.photo-mode .photo-view-filmstrip { position: absolute;"));
+    assert!(styles.contains("body.photo-mode .photo-view-filmstrip { position: absolute; right: 0; bottom: 0; left: 0; z-index: 6; height: 5vh;"));
+    assert!(styles.contains("body.photo-mode .photo-view-actions .icon-btn"));
+    assert!(styles.contains("background: transparent;"));
+    assert!(view.contains("controls-hidden"));
+    assert!(view.contains("export function setPhotoControlsVisible"));
+    assert!(view.contains("bindPhotoControlEvents("));
+    assert!(!view.contains("primary.addEventListener(\"pointerenter\", showPhotoControls)"));
+    assert!(view.contains("cleanupPhotoControls()"));
+    assert!(view.contains("export function bindPhotoControlEvents"));
+    assert!(view.contains("window.addEventListener(\"scroll\", onScroll"));
+    assert!(styles.contains(".photo-view.controls-hidden .photo-view-actions"));
+    assert!(!styles.contains(".photo-view.controls-hidden .photo-view-filmstrip"));
+    assert!(styles.contains("#media-info-panel"));
+    assert!(styles.contains("body.photo-mode .photo-view .photo-view-stage:fullscreen { height: 100vh; }"));
+}
+
 // ---------------------------------------------------------------------------
 // Item view resolution: /api/web/item classifies an item and redirects to its
 // kind's endpoint, so the SPA opens one item with one request and no kind ever
@@ -19635,6 +19748,227 @@ async fn image_grid_marks_videos_with_a_play_badge() {
     assert_eq!(card["videoBadge"], true);
     assert_eq!(card["kind"], "media");
     assert!(card["href"].as_str().unwrap().starts_with("/?id="));
+}
+
+#[tokio::test]
+async fn image_library_video_shares_photo_browse_navigation() {
+    let image_fixture = fixture();
+    {
+        let mut config = image_fixture.config.lock().unwrap();
+        config.libraries[0].name = "Photos".to_owned();
+        config.libraries[0].kind = "images".to_owned();
+    }
+    let media_dir = image_fixture.root.join("media");
+    let mut items = Vec::new();
+    for (id, name, container, mime) in [
+        ("1-1", "alpha.jpg", "jpg", "image/jpeg"),
+        ("1-2", "clip.mp4", "mp4", "video/mp4"),
+        ("1-3", "gamma.jpg", "jpg", "image/jpeg"),
+    ] {
+        let path = media_dir.join(name);
+        std::fs::write(&path, b"fake-media-bytes").unwrap();
+        items.push(Media {
+            id: id.to_owned(),
+            title: name.to_owned(),
+            path,
+            size: 16,
+            container: container.to_owned(),
+            mime: mime.to_owned(),
+            metadata_revision: 0,
+            modified_at: 0,
+        });
+    }
+    *image_fixture.state.media.write().unwrap() = Arc::new(items);
+
+    let (status, payload) = web_json_response(
+        &image_fixture.app,
+        &format!("/api/web/watch?id={}", crate::media_store::short_id("1-2")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "watch payload: {payload}");
+    assert_eq!(
+        payload["navigation"]["prev"],
+        format!("/?id={}", crate::media_store::short_id("1-1"))
+    );
+    assert_eq!(
+        payload["navigation"]["next"],
+        format!("/?id={}", crate::media_store::short_id("1-3"))
+    );
+    assert!(payload["filmstrip"].as_array().is_some_and(|items| items.len() >= 3));
+
+    // Ordinary movie watch pages retain their original payload and seek keys.
+    let movie_fixture = fixture();
+    let (movie_status, movie_payload) =
+        web_json_response(&movie_fixture.app, &format!("/api/web/watch?id={}", demo_nav())).await;
+    assert_eq!(movie_status, StatusCode::OK);
+    assert!(movie_payload.get("navigation").is_none());
+
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    assert!(watch_js.contains("if (!navigation)"));
+    assert!(watch_js.contains("window.__mplexNavigate(href)"));
+    assert!(watch_js.contains("photo-view-info"));
+    assert!(watch_js.contains("photoDownloadLink"));
+    assert!(watch_js.contains("renderPhotoFilmstrip"));
+    assert!(watch_js.contains("getPhotoFilmstripVisible"));
+    assert!(watch_js.contains("photoNavArrow(\"prev\""));
+    assert!(watch_js.contains("photoNavArrow(\"next\""));
+}
+
+#[test]
+fn image_library_video_view_uses_photo_shell_and_play_overlay() {
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    // Image-library videos use the full-screen photo shell, not the movie
+    // watch grid's secondary rail. Ordinary watch pages keep that rail.
+    assert!(watch_js.contains("function renderImageLibraryVideo"));
+    assert!(watch_js.contains("json.library?.kind === \"images\""));
+    assert!(watch_js.contains("photo-view controls-hidden image-library-video-view"));
+    assert!(watch_js.contains("renderImageLibraryVideo(json, root, navigation, mid, markersJson);"));
+    assert!(watch_js.contains("image-library-video-play"));
+    assert!(watch_js.contains("centralPlayButton?.addEventListener"));
+    assert!(watch_js.contains("IMAGE_LIBRARY_PLAY_SVG"));
+    assert!(watch_js.contains("M6 1.6077v20.7846L24 12Z"));
+    assert!(watch_js.contains("rgba(15, 23, 42, .22)"));
+    assert!(photo_js.contains("export function photoNavArrow"));
+    assert!(photo_js.contains("export function photoBackLink"));
+    assert!(styles.contains("body.photo-mode .photo-view-player-card"));
+    assert!(styles.contains("rgba(255, 255, 255, .8)"));
+    assert!(styles.contains(".image-library-video-view.controls-hidden .photo-view-arrow"));
+    assert!(!styles.contains(".image-library-video-view .photo-view-arrow { bottom: 5vh; }"));
+    assert!(styles.contains("body.photo-mode .photo-view.is-filmstrip-visible .photo-view-stage:not(:fullscreen) { height: 95vh; }"));
+    assert!(styles.contains("view-transition-name: photo-media"));
+    assert!(watch_js.contains("btn-player-theater"));
+    assert!(watch_js.contains("#btn-player-theater\")?.remove()"));
+    assert!(watch_js.contains("requestFullscreen"));
+    assert!(watch_js.contains("photo-view-fullscreen"));
+    assert!(watch_js.contains("setPhotoControlsVisible(imageVideoView, !hidden)"));
+    assert!(watch_js.contains("fullscreenButton.addEventListener(\"click\""));
+    assert!(watch_js.contains("#btn-fullscreen\")?.remove()"));
+}
+
+#[test]
+fn fullscreen_viewers_escape_returns_to_library() {
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+
+    assert!(watch_js.contains("root.querySelector(\"#photo-view-back\")?.click()"));
+    assert!(photo_js.contains("backLink.click()"));
+}
+
+#[test]
+fn image_library_return_focus_loads_and_centers_current_item() {
+    let library_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/library.js"));
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let app_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+
+    assert!(photo_js.contains("photoBackLink(libraryId, mediaId)"));
+    assert!(photo_js.contains("focus=${encodeURIComponent(mediaId)}"));
+    assert!(watch_js.contains("photoBackLink(json.library?.id, mid)"));
+    assert!(library_js.contains("url.searchParams.get(\"focus\")"));
+    assert!(library_js.contains("card.scrollIntoView({ block: \"center\", inline: \"nearest\" })"));
+    assert!(library_js.contains("json.nextOffset != null || focusId"));
+    assert!(library_js.contains("restore: focusRestore"));
+    assert!(library_js.contains("setTimeout(resolve, 250)"));
+    assert!(app_js.contains("await viewScroll"));
+    assert!(app_js.contains("imageVideoStage"));
+    assert!(app_js.contains("root.querySelector(\".image-library-video-view\")"));
+}
+
+#[test]
+fn photo_viewer_shortcuts_use_question_mark_dialog() {
+    let cards_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+
+    assert!(cards_js.contains("export function showShortcutsDialog"));
+    assert!(cards_js.contains("photo-shortcuts-dialog"));
+    assert!(photo_js.contains("showShortcutsDialog(PHOTO_SHORTCUTS)"));
+    assert!(!photo_js.contains("photo-view-info-shortcuts"));
+    assert!(watch_js.contains("showShortcutsDialog(IMAGE_LIBRARY_SHORTCUTS)"));
+    assert!(photo_js.contains("event.key === \"?\""));
+    assert!(watch_js.contains("event.key === \"?\""));
+    assert!(photo_js.contains("document.querySelector(\"dialog[open]\")"));
+    assert!(watch_js.contains("document.querySelector(\"dialog[open]\")"));
+}
+
+#[test]
+fn photo_viewer_preloads_and_transitions_adjacent_media() {
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(photo_js.contains("preloadAdjacentPhotos"));
+    assert!(photo_js.contains("previousItem"));
+    assert!(photo_js.contains("nextItems"));
+    assert!(photo_js.contains("PHOTO_PRELOAD_AHEAD = 3"));
+    assert!(photo_js.contains("slice(nextStart, nextStart + PHOTO_PRELOAD_AHEAD)"));
+    assert!(photo_js.contains("photoPreloadCache"));
+    assert!(photo_js.contains("PHOTO_PRELOAD_CACHE_LIMIT"));
+    assert!(!photo_js.contains("adjacentPhotoPreloads = null"));
+    assert!(photo_js.contains("bindPhotoViewTransitions"));
+    assert!(watch_js.contains("preloadAdjacentPhotos"));
+    assert!(watch_js.contains("bindPhotoViewTransitions"));
+    assert!(photo_js.contains("startViewTransition"));
+    assert!(styles.contains("view-transition-name: photo-media"));
+    assert!(styles.contains("is-filmstrip-visible"));
+    assert!(styles.contains("height: 95vh"));
+}
+
+#[test]
+fn photo_viewer_controls_hide_on_scroll_and_ignore_stationary_pointer() {
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+
+    assert!(photo_js.contains("export function bindPhotoControlEvents"));
+    assert!(photo_js.contains("lastPointer.x === x && lastPointer.y === y"));
+    assert!(photo_js.contains("window.addEventListener(\"scroll\", onScroll"));
+    assert!(photo_js.contains("window.removeEventListener(\"scroll\", onScroll"));
+    assert!(photo_js.contains("surface.addEventListener(\"pointerenter\", onPointerEnter)"));
+    assert!(!photo_js.contains("surface.addEventListener(\"pointerenter\", show"));
+    assert!(watch_js.contains("bindPhotoControlEvents("));
+    assert!(watch_js.contains("if (imageVideoView) {"));
+}
+
+#[test]
+fn photo_viewer_info_controls_stay_right_clear_of_navigation() {
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let app_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(photo_js.contains("actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton)"));
+    assert!(photo_js.contains("header.append(backLink, heading, actions)"));
+    assert!(watch_js.contains("actions.append(searchButton, stripButton, fullscreenButton, downloadLink, infoButton)"));
+    assert!(watch_js.contains("header.append(photoBackLink(json.library?.id, mid), actions)"));
+    assert!(photo_js.contains("if (event.target.closest(\"button\")) return;"));
+    assert!(app_js.contains("event.target.closest(\"#photo-view button\")"));
+    assert!(styles.contains("--hb-photo-nav-width: 44px"));
+    assert!(styles.contains("margin-inline-end: var(--hb-photo-nav-width)"));
+    assert!(styles.contains("margin-inline-start: var(--hb-photo-nav-width)"));
+    assert!(styles.contains("width: var(--hb-photo-nav-width)"));
+    assert!(styles.contains("body.photo-mode .photo-view-info-button"));
+    assert!(styles.contains(".photo-view.controls-hidden .photo-view-info-button"));
+}
+
+#[test]
+fn photo_viewer_info_and_fullscreen_shortcuts_toggle_persistently() {
+    let photo_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let cards_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let app_js = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+
+    assert!(cards_js.contains("export function toggleMediaInfoDialog"));
+    assert!(cards_js.contains("if (dialog.open)"));
+    assert!(photo_js.contains("toggleMediaInfoDialog(infoButton)"));
+    assert!(watch_js.contains("toggleMediaInfoDialog(root.querySelector(\"#photo-view-info\"))"));
+    assert!(photo_js.contains("export async function togglePhotoFullscreen"));
+    assert!(photo_js.contains("document.documentElement"));
+    assert!(photo_js.contains("photo-fullscreen"));
+    assert!(watch_js.contains("togglePhotoFullscreen()"));
+    assert!(app_js.contains("syncPhotoFullscreen(photoMode)"));
 }
 
 #[tokio::test]
@@ -20346,6 +20680,190 @@ async fn photo_view_json_shows_gps_position_and_altitude() {
     assert_eq!(row("Position")["value"], "13.7276° N, 100.5323° E");
     assert_eq!(row("Altitude")["id"], "photo-exif-altitude");
     assert_eq!(row("Altitude")["value"], "-23 m");
+}
+
+#[test]
+fn blur_up_renderer_preserves_placeholder_and_ratio_contract() {
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let photo = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(cards.contains("export function createBlurUpImage"));
+    assert!(cards.contains("placeholder.loading = \"eager\""));
+    assert!(cards.contains("image.loading = lazy ? \"lazy\" : \"eager\""));
+    assert!(cards.contains("image.decoding = \"async\""));
+    assert!(cards.contains("frame.style.aspectRatio"));
+    assert!(cards.contains("if (image.complete)"));
+    assert!(cards.contains("frame.classList.add(\"is-loaded\")"));
+    assert!(cards.contains("placeholder.remove()"));
+    assert!(cards.contains("cover.querySelector(\".blur-up-image-full\")"));
+    assert!(cards.contains("image.closest(\".blur-up-image\")"));
+    assert!(photo.contains("createBlurUpImage({"));
+    assert!(photo.contains("fit: \"contain\""));
+    assert!(!photo.contains("id: \"photo-view-photo\""));
+    assert!(styles.contains(".blur-up-image-placeholder"));
+    assert!(styles.contains("filter: blur(14px)"));
+    assert!(styles.contains("transform: scale(1.08)"));
+    assert!(styles.contains(".blur-up-image.is-loaded .blur-up-image-full"));
+    assert!(styles.contains("aspect-ratio: 1 / 1"));
+}
+
+#[tokio::test]
+async fn photo_blur_up_json_contract() {
+    let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let nav_id = crate::media_store::short_id(&media.id);
+    let (status, payload) = web_json_response(
+        &fixture.app,
+        &format!("/api/web/photo?id={nav_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let placeholder = payload["photo"]["placeholderUrl"]
+        .as_str()
+        .expect("photo placeholder URL");
+    assert!(placeholder.starts_with(&format!("/api/artwork/media/{nav_id}/placeholder?v=")));
+    assert_eq!(payload["photo"]["width"], 4000);
+    assert_eq!(payload["photo"]["height"], 3000);
+    assert_eq!(
+        payload["photo"]["photoUrl"],
+        format!("/api/artwork/media/{nav_id}/photo")
+    );
+
+    let (status, grid) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let item = grid["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["key"] == nav_id)
+        .expect("photo card");
+    assert_eq!(item["kind"], "image");
+    assert_eq!(item["placeholderUrl"], placeholder);
+    assert_eq!(item["imageWidth"], 4000);
+    assert_eq!(item["imageHeight"], 3000);
+}
+
+#[tokio::test]
+async fn photo_placeholder_is_cached_avif_with_source_aspect() {
+    let ffmpeg_available = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok();
+    let ffprobe_available = std::process::Command::new("ffprobe")
+        .arg("-version")
+        .output()
+        .is_ok();
+    if !ffmpeg_available || !ffprobe_available {
+        eprintln!("skipping placeholder AVIF test because ffmpeg/ffprobe are unavailable");
+        return;
+    }
+
+    let (fixture, mut media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let source = fixture.root.join("media/placeholder.png");
+    let status = std::process::Command::new("ffmpeg")
+        .arg("-nostdin")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/logo.png"))
+        .arg("-vf")
+        .arg("scale=400:300")
+        .arg("-frames:v")
+        .arg("1")
+        .arg("-update")
+        .arg("1")
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not create the 4:3 test source");
+    let bytes = std::fs::read(&source).unwrap();
+    media.path = source.clone();
+    media.container = "png".to_owned();
+    media.mime = "image/png".to_owned();
+    media.size = bytes.len() as u64;
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+    let modified = std::fs::metadata(&source)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    fixture
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE image_info SET file_size = ?1, modified = ?2, width = 400, height = 300 WHERE media_key = ?3",
+            rusqlite::params![media.size as i64, modified, media.id],
+        )
+        .unwrap();
+
+    // Warm the derived cache explicitly; the route itself is now non-blocking
+    // on a cold miss and is covered by the timeout regression separately.
+    assert!(
+        crate::harbinger::images::image_placeholder(&fixture.state, &media)
+            .await
+            .is_some()
+    );
+    let nav_id = crate::media_store::short_id(&media.id);
+    let (_, payload) = web_json_response(
+        &fixture.app,
+        &format!("/api/web/photo?id={nav_id}"),
+    )
+    .await;
+    let placeholder = payload["photo"]["placeholderUrl"]
+        .as_str()
+        .expect("placeholder URL")
+        .to_owned();
+    let response = send(&fixture.app, Method::GET, &placeholder, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/avif"
+    );
+    let first = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let cache_path = crate::harbinger::images::image_placeholder_cache_path(&fixture.state, &media);
+    assert!(cache_path.is_file(), "placeholder was not cached");
+    let first_modified = std::fs::metadata(&cache_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let probe = std::process::Command::new("ffprobe")
+        .arg("-v")
+        .arg("error")
+        .arg("-select_streams")
+        .arg("v:0")
+        .arg("-show_entries")
+        .arg("stream=width,height")
+        .arg("-of")
+        .arg("json")
+        .arg(&cache_path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let probe: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let width = probe["streams"][0]["width"].as_u64().unwrap();
+    let height = probe["streams"][0]["height"].as_u64().unwrap();
+    assert!(width <= 32 && height <= 32, "placeholder is too large: {width}x{height}");
+    assert_eq!(width * 300, height * 400, "placeholder lost the 4:3 aspect ratio");
+
+    let response = send(&fixture.app, Method::GET, &placeholder, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let second = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(first, second, "cached placeholder bytes changed");
+    let second_modified = std::fs::metadata(&cache_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(first_modified, second_modified, "placeholder was regenerated");
 }
 
 #[tokio::test]
@@ -26277,4 +26795,522 @@ fn src_contains_no_server_rendered_app_views() {
     }
     html.sort();
     assert_eq!(html, vec!["auth.html".to_owned(), "index.html".to_owned()]);
+}
+
+#[test]
+fn photo_media_info_panel_restores_the_224610a_rail_and_map() {
+    let view = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(view.contains("dataset.photoExif"));
+    assert!(view.contains("dataset.photoChips"));
+    assert!(cards.contains("const renderPhotoViewerRail"));
+    assert!(cards.contains("fileTitle.textContent = \"File\""));
+    assert!(cards.contains("detailsHeading.textContent = \"Details\""));
+    assert!(cards.contains("appendPhotoExifRows(detailsSection"));
+    assert!(cards.contains("renderMediaInfoMap(parent, button, true, data?.map)"));
+    assert!(cards.contains("const appendAdditionalPhotoInfo"));
+    assert!(cards.contains("Additional EXIF"));
+    assert!(styles.contains("#media-info-panel-content .photo-view-info-section"));
+    assert!(styles.contains("#media-info-panel-content .photo-exif"));
+    assert!(styles.contains("#media-info-panel-content .photo-map"));
+    assert!(styles.contains("overflow-y: auto"));
+    assert!(styles.contains("media-info-panel-out"));
+    assert!(cards.contains("const photoViewer = button.dataset.photoExif !== undefined;"));
+    assert!(view.contains("syncPhotoFilmstrip"));
+    assert!(watch.contains("syncPhotoFilmstrip"));
+    assert!(styles.contains("photo-filmstrip-in"));
+    assert!(styles.contains("photo-filmstrip-out"));
+}
+
+#[test]
+fn image_library_video_uses_the_shared_rail_and_jk_navigation() {
+    let photo = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let api = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/harbinger/api.rs"));
+
+    assert!(photo.contains("key === \"j\""));
+    assert!(photo.contains("key === \"k\""));
+    assert!(watch.contains("key === \"j\""));
+    assert!(watch.contains("key === \"k\""));
+    assert!(watch.contains("dataset.mediaInfoRail"));
+    assert!(cards.contains("const mediaInfoRailData"));
+    assert!(cards.contains("appendMediaInfoObjectRows(details, value.Technical)"));
+    assert!(cards.contains("renderPhotoViewerRail(mediaInfoContent, button, railData)"));
+    assert!(cards.contains("appendAdditionalPhotoInfo(mediaInfoContent, value, button, railData.details)"));
+    assert!(api.contains("info[\"Map\"]"));
+}
+
+#[test]
+fn media_info_location_parses_ffprobe_iso6709() {
+    let info = serde_json::json!({
+        "format": {
+            "tags": {
+                "location-eng": "+10.8017+106.6847/",
+                "location": "+10.8017+106.6847/"
+            }
+        }
+    });
+    let (latitude, longitude) = super::api::media_info_location(&info).expect("video GPS location");
+    assert!((latitude - 10.8017).abs() < 0.00001);
+    assert!((longitude - 106.6847).abs() < 0.00001);
+}
+
+#[test]
+fn photo_viewer_idle_and_shortcut_navigation_hide_controls() {
+    let photo = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let watch = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(photo.contains("PHOTO_CONTROLS_IDLE_MS = 2500"));
+    assert!(photo.contains("setPhotoControlsVisible(view, false)"));
+    assert!(watch.contains("hidePlayerControls();"));
+    assert!(watch.contains("setPhotoControlsVisible(imageVideoView, false)"));
+    assert!(watch.contains("root.querySelector(\"#player-stage\")?.classList.add(\"controls-hidden\")"));
+    assert!(styles.contains("background: rgba(10, 14, 22, .62)"));
+    assert!(styles.contains("background: rgba(10, 14, 22, .78)"));
+}
+
+#[tokio::test]
+async fn web_info_for_image_library_video_includes_gps_map() {
+    let (fixture, mut media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let path = fixture.root.join("media/clip.mp4");
+    std::fs::write(&path, b"fake-video-bytes").unwrap();
+    media.path = path;
+    media.title = "clip.mp4".to_owned();
+    media.container = "mp4".to_owned();
+    media.mime = "video/mp4".to_owned();
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+    fixture.state.media_info.lock().unwrap().insert(
+        media.id.clone(),
+        serde_json::json!({
+            "format": {
+                "tags": {
+                    "location": "+10.8017+106.6847/"
+                }
+            },
+            "media": {
+                "track": [
+                    {"@type": "General", "Format": "Matroska"}
+                ]
+            }
+        }),
+    );
+
+    let (status, payload) = web_json_response(
+        &fixture.app,
+        &format!("/web/info?id={}", media.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["Map"]["latitude"], 10.8017);
+    assert_eq!(payload["Map"]["longitude"], 106.6847);
+    assert_eq!(
+        payload["Location"]["Position"],
+        "10.8017° N, 106.6847° E"
+    );
+}
+
+#[test]
+fn universal_blur_up_renderer_is_shared_by_every_artwork_view() {
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    assert!(cards.contains("requestedPlaceholderUrl ?? artworkPlaceholderUrl(src)"));
+    assert!(cards.contains("export function hydrateBlurUpImages"));
+    assert!(cards.contains("if (card.cover)"));
+
+    for (name, source) in [
+        ("home", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/home.js"))),
+        ("books", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/books.js"))),
+        ("audiobooks", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/audiobook.js"))),
+        ("photo", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"))),
+        ("show", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/show.js"))),
+        ("watch", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"))),
+    ] {
+        assert!(
+            source.contains("createBlurUpImage") || source.contains("data-blur-up"),
+            "{name} does not use the shared blur-up renderer"
+        );
+    }
+}
+
+#[tokio::test]
+async fn universal_blur_up_placeholder_serves_cached_movie_cover() {
+    let fixture = fixture();
+    let placeholder = fixture.root.join("media/.hbgr/thumbnail/placeholder.avif");
+    std::fs::create_dir_all(placeholder.parent().unwrap()).unwrap();
+    let bytes = [0xFF, 0xD8, 0xFF, 0xE0, b'A', b'V', b'I', b'F'];
+    std::fs::write(&placeholder, bytes).unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{}/cover?placeholder=1&full=1", demo_nav()),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(), bytes);
+}
+
+#[tokio::test]
+async fn universal_blur_up_placeholder_serves_cached_tv_episode_still() {
+    let fixture = tv_fixture();
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let root = fixture.root.join("media");
+    let still = super::tv_episode_artwork_path(&fixture.state, 1, &root, &media, true).unwrap();
+    std::fs::create_dir_all(still.parent().unwrap()).unwrap();
+    std::fs::write(&still, b"episode-still").unwrap();
+    let placeholder = crate::harbinger::cover_thumb::cover_placeholder_path(&still);
+    std::fs::create_dir_all(placeholder.parent().unwrap()).unwrap();
+    let bytes = [0xFF, 0xD8, 0xFF, 0xE0, b'T', b'V', b'A', b'F'];
+    std::fs::write(&placeholder, bytes).unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!(
+            "/api/artwork/episode/{}?placeholder=1",
+            crate::media_store::short_id(&media.id)
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(), bytes);
+}
+
+#[tokio::test]
+async fn universal_blur_up_placeholder_serves_cached_book_cover() {
+    let _guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = book_grid_fixture("universal-blur-books");
+    let books_dir = fixture.root.join("universal-blur-books");
+    let epub = books_dir.join("Author One/Book One.epub");
+
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.path == epub)
+        .cloned()
+        .expect("book missing");
+    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, &book);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(sidecar.join("cover.jpg"), b"book-cover").unwrap();
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.path == epub)
+        .cloned()
+        .expect("book missing after cover write");
+    assert!(book.cover_path.is_some());
+
+    let placeholder = sidecar.join("thumbnail/placeholder.avif");
+    std::fs::create_dir_all(placeholder.parent().unwrap()).unwrap();
+    let bytes = [0xFF, 0xD8, 0xFF, 0xE0, b'B', b'O', b'O', b'K'];
+    std::fs::write(&placeholder, bytes).unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{}/cover?placeholder=1&full=1", book.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(), bytes);
+}
+
+#[tokio::test]
+async fn universal_blur_up_placeholder_serves_cached_audiobook_cover() {
+    let _guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("universal-blur-audiobook");
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, &item);
+    let cover = crate::audiobookshelf::catalog::existing_cover(&item, &sidecar).unwrap();
+    let placeholder = crate::harbinger::cover_thumb::cover_placeholder_path_in(
+        &cover,
+        &sidecar.join("thumbnail"),
+    );
+    std::fs::create_dir_all(placeholder.parent().unwrap()).unwrap();
+    let bytes = [0xFF, 0xD8, 0xFF, 0xE0, b'A', b'B', b'S', b'F'];
+    std::fs::write(&placeholder, bytes).unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{}/cover?placeholder=1&full=1", item.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(), bytes);
+}
+
+#[test]
+fn spa_blur_up_cache_and_zero_scroll_restore_contracts() {
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let photo = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/photo.js"));
+    let library = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/library.js"));
+
+    assert!(cards.contains("const loadedArtwork = new Set()"));
+    assert!(cards.contains("loadedArtwork.has(src)"));
+    assert!(cards.contains("placeholderUrl && !alreadyLoaded"));
+    assert!(cards.contains("markArtworkLoaded(src)"));
+    assert!(photo.contains("preload.addEventListener(\"load\", markLoaded"));
+
+    assert!(library.contains("pos.y >= 0"));
+    assert!(library.contains("Math.max(0, Math.round(window.scrollY))"));
+    assert!(library.contains("const save = () =>"));
+    assert!(library.contains("let dirty = false"));
+    assert!(library.contains("if (dirty) save();"));
+}
+
+#[tokio::test]
+async fn universal_blur_up_book_placeholder_follows_cover_format() {
+    let _guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = book_grid_fixture("universal-blur-format-books");
+    let epub = fixture
+        .root
+        .join("universal-blur-format-books/Author One/Book One.epub");
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.path == epub)
+        .cloned()
+        .expect("book missing");
+    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, &book);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(sidecar.join("cover.jpg"), b"old-cover").unwrap();
+    let old_placeholder = sidecar.join("thumbnail/placeholder.avif");
+    std::fs::create_dir_all(old_placeholder.parent().unwrap()).unwrap();
+    std::fs::write(&old_placeholder, b"old-placeholder").unwrap();
+
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.path == epub)
+        .cloned()
+        .expect("book missing with JPEG cover");
+    assert!(book.cover_path.as_ref().is_some());
+
+    std::fs::remove_file(sidecar.join("cover.jpg")).unwrap();
+    std::fs::write(sidecar.join("cover.png"), b"new-cover").unwrap();
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.path == epub)
+        .cloned()
+        .expect("book missing with PNG cover");
+    assert_eq!(
+        book.cover_path
+            .as_ref()
+            .and_then(|path| path.extension())
+            .and_then(|extension| extension.to_str()),
+        Some("png")
+    );
+
+    let new_placeholder = sidecar.join("thumbnail/cover.png.placeholder.avif");
+    std::fs::write(&new_placeholder, b"new-placeholder").unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{}/cover?placeholder=1&full=1", book.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"new-placeholder"
+    );
+}
+
+#[tokio::test]
+async fn universal_blur_up_audiobook_placeholder_follows_cover_format() {
+    let _guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("universal-blur-format-audiobook");
+    let book_dir = fixture
+        .root
+        .join("universal-blur-format-audiobook/Author One/Book One");
+    std::fs::remove_file(book_dir.join("cover.png")).unwrap();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, &item);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(sidecar.join("cover.jpg"), b"old-cover").unwrap();
+    let old_placeholder = sidecar.join("thumbnail/placeholder.avif");
+    std::fs::create_dir_all(old_placeholder.parent().unwrap()).unwrap();
+    std::fs::write(&old_placeholder, b"old-placeholder").unwrap();
+
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    assert!(crate::audiobookshelf::catalog::existing_cover(&item, &sidecar).is_some());
+
+    std::fs::remove_file(sidecar.join("cover.jpg")).unwrap();
+    std::fs::write(sidecar.join("cover.png"), b"new-cover").unwrap();
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    let new_placeholder = sidecar.join("thumbnail/cover.png.placeholder.avif");
+    std::fs::write(&new_placeholder, b"new-placeholder").unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{}/cover?placeholder=1&full=1", item.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"new-placeholder"
+    );
+}
+
+#[test]
+fn photo_artwork_cache_keys_use_inventory_modified_at() {
+    let (fixture, mut media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    media.path = fixture.root.join("missing-source.jpg");
+    media.modified_at = 41;
+    let placeholder_first =
+        crate::harbinger::images::image_placeholder_cache_path(&fixture.state, &media);
+    let thumbnail_first = crate::harbinger::images::image_thumb_cache_path(
+        &fixture.state,
+        &media,
+        crate::harbinger::images::IMAGE_GRID_THUMB,
+    );
+
+    media.modified_at = 42;
+    let placeholder_second =
+        crate::harbinger::images::image_placeholder_cache_path(&fixture.state, &media);
+    let thumbnail_second = crate::harbinger::images::image_thumb_cache_path(
+        &fixture.state,
+        &media,
+        crate::harbinger::images::IMAGE_GRID_THUMB,
+    );
+
+    assert_ne!(placeholder_first, placeholder_second);
+    assert_ne!(thumbnail_first, thumbnail_second);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_photo_placeholder_does_not_wait_for_ffmpeg() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct EnvGuard(Option<std::ffi::OsString>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(value) = self.0.take() {
+                std::env::set_var("HARBINGER_FFMPEG", value);
+            } else {
+                std::env::remove_var("HARBINGER_FFMPEG");
+            }
+        }
+    }
+
+    let _env_guard = EnvGuard(std::env::var_os("HARBINGER_FFMPEG"));
+    let (fixture, mut media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let source = fixture.root.join("media/beach.jpg");
+    let marker = b"HBGR-BLUR-UP-BLOCK";
+    std::fs::write(&source, marker).unwrap();
+    media.size = marker.len() as u64;
+    media.modified_at = 123;
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+
+    let dir = fixture.root.join("fake-ffmpeg-bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("ffmpeg");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nsrc=\"\"; prev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-i\" ]; then src=\"$a\"; fi\n  prev=\"$a\"\ndone\nif grep -q HBGR-BLUR-UP-BLOCK \"$src\" 2>/dev/null; then\n  sleep 2\n  exit 1\nfi\nexec ffmpeg \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("HARBINGER_FFMPEG", &script);
+
+    let nav_id = crate::media_store::short_id(&media.id);
+    let response = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        send(
+            &fixture.app,
+            Method::GET,
+            &format!("/api/artwork/media/{nav_id}/placeholder?v=123"),
+            Body::empty(),
+        ),
+    )
+    .await
+    .expect("cold placeholder request waited for FFmpeg");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        marker
+    );
+}
+
+#[tokio::test]
+async fn photo_original_route_honors_placeholder_query() {
+    let (fixture, mut media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let original = b"original-photo";
+    std::fs::write(&media.path, original).unwrap();
+    media.size = original.len() as u64;
+    media.modified_at = 123;
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+
+    let cache_path = crate::harbinger::images::image_placeholder_cache_path(&fixture.state, &media);
+    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    std::fs::write(&cache_path, b"cached-placeholder").unwrap();
+    let nav_id = crate::media_store::short_id(&media.id);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{nav_id}/photo?placeholder=1"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"cached-placeholder"
+    );
+}
+
+#[test]
+fn blur_up_renderer_cleans_detached_placeholders_and_bounds_spa_cache() {
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    assert!(cards.contains("placeholder.parentNode === frame"));
+    assert!(cards.contains("const LOADED_ARTWORK_LIMIT = 256;"));
+    assert!(cards.contains("loadedArtwork.delete(loadedArtwork.values().next().value);"));
 }

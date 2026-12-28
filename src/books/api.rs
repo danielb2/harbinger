@@ -1014,6 +1014,30 @@ pub(crate) async fn book_cover_response(
     image_response(content_type, bytes, served_cache)
 }
 
+/// Serve the tiny blur-up placeholder for a book cover. Generation is
+/// scheduled in the background; while it is pending, the normal cover response
+/// (small thumbnail or full cover) is used instead of blocking the request.
+pub(crate) async fn book_cover_placeholder_response(
+    state: &crate::harbinger::AppState,
+    book: &super::catalog::Book,
+    versioned: bool,
+    full: bool,
+) -> Response {
+    let Some(path) = book.cover_path.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let sidecar = super::metadata::sidecar_dir(state, book);
+    let placeholder_path =
+        crate::harbinger::cover_thumb::cover_placeholder_path_in(path, &sidecar.join("thumbnail"));
+    if let Some(bytes) =
+        crate::harbinger::cover_thumb::cached_cover_placeholder_at(path, &placeholder_path).await
+    {
+        let cache_seconds = if versioned { 31_536_000 } else { 86_400 };
+        return image_response("image/avif", bytes, cache_seconds);
+    }
+    book_cover_response(state, book, versioned, full).await
+}
+
 pub(crate) async fn book_asset(
     State(state): State<AppState>,
     AxumPath((id, asset)): AxumPath<(String, String)>,

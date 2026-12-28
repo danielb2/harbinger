@@ -8127,6 +8127,53 @@ struct MediaInfo {
     show_id: Option<String>,
 }
 
+fn location_from_metadata(metadata: &isobmff::metadata::Metadata) -> Option<String> {
+    for item in &metadata.items {
+        match item {
+            isobmff::metadata::MetadataItem::Location(location) => {
+                return Some(location.as_str().to_owned());
+            }
+            isobmff::metadata::MetadataItem::Loci(loci) => {
+                let latitude = loci.latitude_degrees();
+                let longitude = loci.longitude_degrees();
+                let altitude = loci.altitude_metres();
+                return Some(format!("{latitude:+.6}{longitude:+.6}{altitude:+.6}/"));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Read QuickTime `©xyz` and 3GPP `loci` location boxes without spawning
+/// FFprobe. The resulting ISO-6709 string uses the same representation as
+/// FFprobe's `location` and `location-eng` tags.
+fn mp4_location(path: &std::path::Path) -> Option<String> {
+    use isobmff::driver::{DriverStep, FileReader};
+    use isobmff::ReaderConfig;
+
+    let file = std::fs::File::open(path).ok()?;
+    let limits = isobmff::Limits::for_profile(broadcast_core::Profile::Server);
+    let mut reader = FileReader::new(file, ReaderConfig::new(limits)).ok()?;
+    for _ in 0..64 {
+        match reader.step().ok()? {
+            DriverStep::Metadata(found) => {
+                for scope in std::iter::once(&found.movie)
+                    .chain(found.tracks.iter().map(|(_, metadata)| metadata))
+                {
+                    if let Some(location) = location_from_metadata(scope) {
+                        return Some(location);
+                    }
+                }
+                return None;
+            }
+            DriverStep::Done => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// In-process inspection cache: probing the same unchanged file repeatedly (a
 /// second scan pass, the frame-cover warm-up, an item opened twice) must not
 /// pay for ffprobe again. Entries are validated against the file's size and
@@ -8165,6 +8212,21 @@ pub(crate) async fn inspect_media(path: &std::path::Path) -> Option<serde_json::
         let mut json: serde_json::Value = serde_json::from_str(&report.to_json().ok()?).ok()?;
         if !report.menus.is_empty() {
             json["menus"] = serde_json::to_value(&report.menus).ok()?;
+        }
+        if inspect_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "mp4" | "mov" | "m4v" | "hevc"
+                )
+            })
+        {
+            if let Some(location) = mp4_location(&inspect_path) {
+                json["format"]["tags"]["location"] = serde_json::json!(location.clone());
+                json["format"]["tags"]["location-eng"] = serde_json::json!(location);
+            }
         }
         Some(json)
     })
@@ -8248,6 +8310,27 @@ mod media_info_language_tests {
             .map(|track| track["Language"].as_str())
             .collect();
         assert_eq!(languages, [Some("en"), Some("ja"), Some("kor")]);
+    }
+
+    #[test]
+    fn mp4_location_reads_three_gpp_loci() {
+        let longitude = (106.6927_f64 * 65536.0) as i32;
+        let latitude = (10.7834_f64 * 65536.0) as i32;
+        let mut loci_payload = vec![0; 6];
+        loci_payload.push(0);
+        loci_payload.push(0);
+        for value in [longitude, latitude, 0] {
+            loci_payload.extend_from_slice(&value.to_be_bytes());
+        }
+        loci_payload.extend_from_slice(b"earth\0");
+        loci_payload.push(0);
+        let loci = isobmff::metadata::Loci::parse_body(&loci_payload).unwrap();
+        let mut metadata = isobmff::metadata::Metadata::default();
+        metadata
+            .items
+            .push(isobmff::metadata::MetadataItem::Loci(loci));
+        let location = super::location_from_metadata(&metadata).expect("loci location");
+        assert_eq!(location, "+10.783386+106.692688+0.000000/");
     }
 }
 
@@ -10199,12 +10282,19 @@ pub(crate) async fn ensure_media_info(
     state: &AppState,
     media: &Media,
 ) -> Option<serde_json::Value> {
+    let has_raw_metadata = |info: &serde_json::Value| {
+        info.get("format").is_some() || info.get("media").is_some()
+    };
     if let Some(info) = cached_media_info(state, media).await {
-        return Some(info);
+        if has_raw_metadata(&info) {
+            return Some(info);
+        }
     }
     let _inspection = state.media_info_inspection_lock.lock().await;
     if let Some(info) = cached_media_info(state, media).await {
-        return Some(info);
+        if has_raw_metadata(&info) {
+            return Some(info);
+        }
     }
     inspect_and_store_media_info(state, media).await
 }

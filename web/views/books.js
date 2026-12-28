@@ -1,6 +1,6 @@
 // Book overview view — rendered client-side from GET /api/web/books/:library/:item.
 // Readers stay on the in-page HTML path (no view=overview in the URL).
-import { bindCardActions, esc, infoIconSvg } from "./cards.js";
+import { bindCardActions, createBlurUpImage, esc, infoIconSvg } from "./cards.js";
 
 function splitSeriesLabel(series) {
   const index = series.indexOf("#");
@@ -37,11 +37,16 @@ window.__harbingerRegisterView(
     coverBox.className = "overview-cover";
     coverBox.id = "overview-cover";
     if (json.cover) {
-      const img = document.createElement("img");
-      img.src = json.cover;
-      img.alt = `Cover for ${json.title}`;
-      img.id = "overview-cover-image";
-      coverBox.append(img);
+      coverBox.append(
+        createBlurUpImage({
+          id: "overview-cover-image",
+          src: json.cover,
+          alt: `Cover for ${json.title}`,
+          aspectRatio: "2 / 3",
+          lazy: false,
+          className: "overview-cover-blur-up",
+        }),
+      );
     } else {
       const placeholder = document.createElement("span");
       placeholder.className = "overview-cover-placeholder";

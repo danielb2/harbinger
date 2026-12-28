@@ -24,6 +24,200 @@ export const esc = (value) => {
 export const infoIconSvg = (size) =>
   `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 8h.01"/><path d="M12 12v4"/></svg>`;
 
+// Derive the placeholder request from any canonical artwork URL. Keeping the
+// original query flags preserves cover versions, TV group selection, and the
+// full-size source used by detail views.
+export function artworkPlaceholderUrl(src) {
+  if (!src) return "";
+  try {
+    const url = new URL(src, "http://harbinger.local");
+    url.searchParams.set("placeholder", "1");
+    return `${url.pathname}${url.search}`;
+  } catch (_) {
+    return "";
+  }
+}
+
+// Artwork already revealed during this SPA session must not replay its
+// placeholder animation on every back/forward render. A full document reload
+// resets this set, so blur-up still runs on the initial load.
+const loadedArtwork = new Set();
+const LOADED_ARTWORK_LIMIT = 256;
+
+export function markArtworkLoaded(src) {
+  if (!src) return;
+  // Set insertion order doubles as a small LRU: recently revealed artwork is
+  // retained for SPA replays, while long image-library sessions stay bounded.
+  loadedArtwork.delete(src);
+  loadedArtwork.add(src);
+  if (loadedArtwork.size > LOADED_ARTWORK_LIMIT) {
+    loadedArtwork.delete(loadedArtwork.values().next().value);
+  }
+}
+
+// Shared blur-up renderer for every card thumbnail and detail cover. When a
+// caller does not supply a placeholder explicitly, the canonical artwork URL
+// derives one. The placeholder is inserted first and eager-loaded; the full
+// image retains its existing id so viewer/WebGL integrations keep working.
+export function createBlurUpImage({
+  id,
+  src,
+  placeholderUrl: requestedPlaceholderUrl,
+  alt = "",
+  width = 0,
+  height = 0,
+  aspectRatio = "",
+  lazy = true,
+  fit = "cover",
+  className = "",
+}) {
+  const placeholderUrl = requestedPlaceholderUrl ?? artworkPlaceholderUrl(src);
+  const alreadyLoaded = loadedArtwork.has(src);
+  const frame = document.createElement("span");
+  frame.id = `${id}-frame`;
+  frame.className = `blur-up-image blur-up-fit-${fit} ${className}`.trim();
+  if (aspectRatio) frame.style.aspectRatio = aspectRatio;
+  else if (width > 0 && height > 0) frame.style.aspectRatio = `${width} / ${height}`;
+
+  const placeholder = document.createElement("img");
+  placeholder.id = `${id}-placeholder`;
+  placeholder.className = "blur-up-image-placeholder";
+  placeholder.alt = "";
+  placeholder.setAttribute("aria-hidden", "true");
+  placeholder.decoding = "async";
+  placeholder.loading = "eager";
+  if (placeholderUrl && !alreadyLoaded) {
+    frame.append(placeholder);
+  } else {
+    frame.classList.add("no-placeholder");
+  }
+
+  const image = document.createElement("img");
+  image.id = id;
+  image.className = "blur-up-image-full";
+  image.alt = alt;
+  image.loading = lazy ? "lazy" : "eager";
+  if (alreadyLoaded) image.loading = "eager";
+  image.decoding = "async";
+
+  const error = document.createElement("span");
+  error.id = `${id}-error`;
+  error.className = "blur-up-image-error";
+  error.textContent = "Image unavailable";
+  error.hidden = true;
+
+  let revealed = false;
+  let placeholderFailed = false;
+  let removeTimer = null;
+  const removePlaceholder = () => {
+    if (removeTimer !== null) {
+      clearTimeout(removeTimer);
+      removeTimer = null;
+    }
+    placeholder.remove();
+  };
+  const reveal = () => {
+    if (revealed || !image.complete || image.naturalWidth === 0) return;
+    revealed = true;
+    markArtworkLoaded(src);
+    frame.classList.add("is-loaded");
+    frame.classList.remove("is-error");
+    image.hidden = false;
+    error.hidden = true;
+    if (placeholder.parentNode === frame) {
+      // The frame may still be detached when a cached image reveals. Schedule
+      // removal now; it will run after the caller inserts the frame.
+      placeholder.addEventListener("transitionend", removePlaceholder, { once: true });
+      removeTimer = setTimeout(removePlaceholder, 350);
+    }
+  };
+  const fail = () => {
+    frame.classList.add("is-error");
+    image.hidden = true;
+    if (!placeholderUrl || placeholderFailed || !placeholder.isConnected) {
+      placeholder.hidden = true;
+    } else {
+      // Keep the tiny placeholder visible behind the explicit error message.
+      placeholder.hidden = false;
+    }
+    error.hidden = false;
+  };
+
+  image.addEventListener("load", reveal);
+  image.addEventListener("error", fail);
+  placeholder.addEventListener("error", () => {
+    placeholderFailed = true;
+    placeholder.hidden = true;
+    if (frame.classList.contains("is-error")) error.hidden = false;
+  });
+  if (placeholderUrl && !alreadyLoaded) placeholder.src = placeholderUrl;
+  frame.append(image, error);
+  if (src) image.src = src;
+  else fail();
+  // `complete` is true for cached loads as well as failures. Checking it here
+  // makes already-cached images reveal without waiting for another event.
+  if (image.complete) {
+    if (image.naturalWidth > 0) reveal();
+    else fail();
+  }
+  return frame;
+}
+
+export function mountBanner(host, url, view = host) {
+  if (!host || !url) return;
+  const banner = new Image();
+  banner.id = `${host.id}-banner`;
+  banner.alt = "";
+  banner.className = "detail-banner";
+  banner.onload = () => {
+    // The SPA reuses #app, but its watch view may already have been replaced.
+    if (!host.contains(view)) return;
+    host.classList.add("has-banner");
+    host.prepend(banner);
+  };
+  banner.src = url;
+}
+
+// Template-rendered views mark artwork with data-blur-up. Replace those images
+// with the same renderer used by DOM-created cards and detail covers. Existing
+// ids stay on the full image; generated ids include the item key and position
+// so repeated related artwork remains uniquely addressable.
+export function hydrateBlurUpImages(root = document) {
+  const images = [...root.querySelectorAll("img[data-blur-up]")];
+  images.forEach((image, index) => {
+    if (image.closest(".blur-up-image")) return;
+    const anchor = image.closest("a");
+    let hrefId = "";
+    if (anchor?.href) {
+      try {
+        hrefId = new URL(anchor.href, "http://harbinger.local").searchParams.get("id") || "";
+      } catch (_) {}
+    }
+    const itemKey =
+      image.dataset.blurUpId ||
+      image.dataset.mediaId ||
+      image.closest("[data-item-id]")?.dataset.itemId ||
+      image.closest("[data-episode-id]")?.dataset.episodeId ||
+      hrefId ||
+      anchor?.id ||
+      "artwork";
+    const id = image.id || `blur-up-${String(itemKey).replace(/[^a-zA-Z0-9_-]/g, "-")}-${index}`;
+    const frame = createBlurUpImage({
+      id,
+      src: image.getAttribute("src") || "",
+      placeholderUrl: image.dataset.placeholderUrl || undefined,
+      alt: image.alt,
+      width: Number(image.dataset.width) || 0,
+      height: Number(image.dataset.height) || 0,
+      aspectRatio: image.dataset.aspectRatio || "",
+      lazy: image.loading !== "eager",
+      fit: image.dataset.fit || "cover",
+      className: image.className,
+    });
+    image.replaceWith(frame);
+  });
+}
+
 // The empty-state copy for the continue-watching shelf, shared by the Home
 // shelf and the card actions that empty the grid after the last card leaves.
 export const CONTINUE_EMPTY_MESSAGE =
@@ -157,6 +351,42 @@ function ensureSharedDialogs() {
     <h2 id="media-info-heading">Media information</h2>
     <div id="media-info-content">Loading…</div>`;
   document.body.append(mediaInfo);
+  ensureMediaInfoPanel();
+}
+
+// Shared keyboard-shortcut dialog for the full-screen photo and video viewers.
+// The dialog is created once and reused; each view supplies only its own rows.
+export function showShortcutsDialog(rows) {
+  let dialog = document.getElementById("photo-shortcuts-dialog");
+  if (!dialog) {
+    dialog = document.createElement("dialog");
+    dialog.id = "photo-shortcuts-dialog";
+    dialog.className = "player-panel-dialog photo-shortcuts-dialog";
+    dialog.setAttribute("aria-labelledby", "photo-shortcuts-title");
+    dialog.innerHTML = `
+      <button type="button" class="player-panel-close" id="photo-shortcuts-close" aria-label="Close shortcuts" title="Close shortcuts">×</button>
+      <h2 id="photo-shortcuts-title">Keyboard shortcuts</h2>
+      <dl class="photo-exif" id="photo-shortcuts-list"></dl>`;
+    document.body.append(dialog);
+    dialog.querySelector("#photo-shortcuts-close").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) dialog.close();
+    });
+  }
+  const list = dialog.querySelector("#photo-shortcuts-list");
+  list.replaceChildren();
+  for (const row of rows) {
+    const rowElement = document.createElement("div");
+    rowElement.className = "photo-exif-row";
+    rowElement.id = row.id;
+    const term = document.createElement("dt");
+    term.textContent = row.label;
+    const description = document.createElement("dd");
+    description.textContent = row.value;
+    rowElement.append(term, description);
+    list.append(rowElement);
+  }
+  if (!dialog.open) dialog.showModal();
 }
 
 // ---------------------------------------------------------------------------
@@ -223,7 +453,21 @@ function cardElement(card) {
   cover.href = card.href || "#";
   cover.id = `media-card-cover-${card.key}`;
   if (card.cover) {
-    cover.innerHTML = `<img src="${esc(card.cover)}" alt="Cover for ${esc(card.title)}" loading="lazy">`;
+    const isSquare = card.kind === "image" || card.videoBadge;
+    cover.append(
+      createBlurUpImage({
+        id: card.kind === "image" ? `media-card-image-${card.key}` : `media-card-artwork-${card.key}`,
+        src: card.cover,
+        placeholderUrl: card.placeholderUrl,
+        alt: `Cover for ${card.title || "media"}`,
+        width: card.imageWidth,
+        height: card.imageHeight,
+        aspectRatio: isSquare ? "1 / 1" : "",
+        lazy: true,
+        fit: "cover",
+        className: "media-card-blur-up",
+      }),
+    );
   } else {
     const refreshing = card.backgroundWork === true;
     const aria = refreshing
@@ -381,6 +625,20 @@ function folderElement(folder) {
   link.innerHTML = `
     <div class="folder-preview" style="position:relative;display:grid;place-items:center;overflow:hidden;aspect-ratio:2/3;background:linear-gradient(135deg,#1e3a8a,#312e81 55%,#111827)">${previewHtml}</div>
     <div class="folder-info" data-media-count="${folder.mediaCount ?? 0}"><h2>${esc(folder.name)}</h2></div>`;
+  const folderCover = link.querySelector(".folder-cover");
+  if (folderCover) {
+    const mediaId = folder.cover?.match(/\/media\/([^/]+)/)?.[1] || "folder";
+    folderCover.replaceWith(
+      createBlurUpImage({
+        id: `folder-cover-${mediaId}`,
+        src: folder.cover,
+        alt: `Cover for ${folder.name}`,
+        aspectRatio: "2 / 3",
+        lazy: true,
+        className: "folder-cover",
+      }),
+    );
+  }
   return link;
 }
 
@@ -397,9 +655,86 @@ export function renderItems(container, items) {
 // ---------------------------------------------------------------------------
 
 let actionsBound = false;
+let mediaInfoOpener = null;
+let mediaInfoPanelLoader = null;
+let mediaInfoPanelTimer = null;
+const mediaInfoLoadSequences = new WeakMap();
+
+function ensureMediaInfoPanel() {
+  if (document.getElementById("media-info-panel")) return;
+  const panel = document.createElement("aside");
+  panel.id = "media-info-panel";
+  panel.className = "media-info-panel";
+  panel.setAttribute("aria-labelledby", "media-info-panel-heading");
+  panel.hidden = true;
+  panel.innerHTML = `
+    <div class="media-info-panel-header">
+      <h2 id="media-info-panel-heading">Media information</h2>
+      <button type="button" id="media-info-panel-close" aria-label="Close media information" title="Close">×</button>
+    </div>
+    <div id="media-info-panel-content">Loading…</div>`;
+  document.body.append(panel);
+}
+
+function openMediaInfoPanel(button) {
+  const panel = document.getElementById("media-info-panel");
+  const content = document.getElementById("media-info-panel-content");
+  if (!panel || !content) return;
+  if (mediaInfoPanelTimer !== null) {
+    clearTimeout(mediaInfoPanelTimer);
+    mediaInfoPanelTimer = null;
+  }
+  panel.hidden = false;
+  panel.classList.remove("is-closing");
+  panel.classList.add("is-open");
+  mediaInfoPanelLoader?.(button, content);
+}
+
+export function refreshMediaInfoPanel(button) {
+  const panel = document.getElementById("media-info-panel");
+  const content = document.getElementById("media-info-panel-content");
+  if (!panel || !content || panel.hidden || panel.classList.contains("is-closing")) return;
+  if (!button) {
+    closeMediaInfoPanel();
+    return;
+  }
+  openMediaInfoPanel(button);
+}
+
+function closeMediaInfoPanel() {
+  const panel = document.getElementById("media-info-panel");
+  if (!panel || panel.hidden) return;
+  panel.classList.remove("is-open");
+  panel.classList.add("is-closing");
+  mediaInfoPanelTimer = setTimeout(() => {
+    panel.hidden = true;
+    panel.classList.remove("is-closing");
+    mediaInfoPanelTimer = null;
+  }, 250);
+}
+
+export function toggleMediaInfoDialog(button) {
+  if (document.body.classList.contains("photo-mode")) {
+    ensureMediaInfoPanel();
+    if (!mediaInfoPanelLoader) bindCardActions();
+    const panel = document.getElementById("media-info-panel");
+    if (!panel) return;
+    if (!panel.hidden && !panel.classList.contains("is-closing")) closeMediaInfoPanel();
+    else openMediaInfoPanel(button);
+    return;
+  }
+  const dialog = document.getElementById("media-info-dialog");
+  if (!dialog) return;
+  if (dialog.open) {
+    dialog.close();
+    return;
+  }
+  mediaInfoOpener?.(button);
+}
 
 export function bindCardActions() {
   ensureSharedDialogs();
+  hydrateBlurUpImages(document);
   if (actionsBound) return;
   actionsBound = true;
 
@@ -424,6 +759,8 @@ export function bindCardActions() {
 
   const replaceBrokenCoverImage = (image) => {
     if (!(image instanceof HTMLImageElement) || !image.matches(".media-card-cover img")) return;
+    // Blur-up images own their placeholder and error fallback.
+    if (image.closest(".blur-up-image")) return;
     const placeholder = document.createElement("div");
     const title = image.alt.replace(/^Cover for /, "");
     const card = image.closest(".media-card");
@@ -443,6 +780,7 @@ export function bindCardActions() {
   };
   bindCardAction(document, "error", (event) => replaceBrokenCoverImage(event.target), true);
   document.querySelectorAll(".media-card-cover img").forEach((image) => {
+    if (image.closest(".blur-up-image")) return;
     if (image.complete && image.naturalWidth === 0) replaceBrokenCoverImage(image);
   });
 
@@ -493,17 +831,22 @@ export function bindCardActions() {
     }
     const cover = scope?.querySelector(".media-card-cover");
     if (!cover) return;
-    const image = cover.querySelector("img");
-    if (image) {
-      image.src = `${image.src.split("?")[0]}?v=${Date.now()}`;
-      return;
-    }
     const mediaId = scope.dataset.mediaId;
     if (!mediaId) return;
-    const replacement = document.createElement("img");
-    replacement.alt = `Cover for ${scope.querySelector(".media-card-title")?.textContent || "media"}`;
-    replacement.loading = "lazy";
-    replacement.src = `/api/artwork/media/${encodeURIComponent(mediaId)}/cover?v=${Date.now()}`;
+    const replacement = createBlurUpImage({
+      id: `media-card-artwork-${mediaId}`,
+      src: `/api/artwork/media/${encodeURIComponent(mediaId)}/cover?v=${Date.now()}`,
+      alt: `Cover for ${scope.querySelector(".media-card-title")?.textContent || "media"}`,
+      lazy: true,
+      className: "media-card-blur-up",
+    });
+    const existingArtwork =
+      cover.querySelector(".blur-up-image-full")?.closest(".blur-up-image") ||
+      cover.querySelector(".blur-up-image, img");
+    if (existingArtwork) {
+      existingArtwork.replaceWith(replacement);
+      return;
+    }
     const placeholder = cover.querySelector(".media-cover-placeholder");
     if (placeholder) placeholder.replaceWith(replacement);
     else cover.append(replacement);
@@ -1165,48 +1508,319 @@ export function bindCardActions() {
       addMediaInfoRow(parent, "", value);
     }
   };
-  const openMediaInfo = async (button) => {
-    if (!mediaInfoDialog || !mediaInfoContent) return;
+  const renderMediaInfoMap = (parent, button, photoViewer = false, mapValue = null) => {
+    let map = mapValue;
+    if (!map) {
+      try {
+        map = JSON.parse(button.dataset.map || "null");
+      } catch (_) {
+        return;
+      }
+    }
+    if (!map || map.latitude == null || map.longitude == null) return;
+    const latitude = Number(map.latitude);
+    const longitude = Number(map.longitude);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
+    const element = document.createElement("div");
+    element.className = "photo-map";
+    element.id = photoViewer ? "photo-view-map" : "media-info-map";
+    const title = document.createElement("div");
+    title.className = "photo-map-title";
+    title.id = photoViewer ? "photo-view-map-title" : "media-info-map-title";
+    title.textContent = "Taken here";
+    const frame = document.createElement("iframe");
+    frame.id = photoViewer ? "photo-view-map-frame" : "media-info-map-frame";
+    frame.title = "Photo location";
+    frame.loading = "lazy";
+    frame.referrerPolicy = "no-referrer-when-downgrade";
+    frame.src = `https://www.google.com/maps?q=${latitude},${longitude}&z=15&output=embed`;
+    element.append(title, frame);
+    if (!photoViewer) {
+      parent.append(element);
+      return;
+    }
+    const section = document.createElement("section");
+    section.className = "photo-view-info-section photo-map-section";
+    section.id = "photo-view-map-section";
+    const heading = document.createElement("h2");
+    heading.id = "photo-view-map-heading";
+    heading.textContent = "Map";
+    section.setAttribute("aria-labelledby", heading.id);
+    section.append(heading, element);
+    parent.append(section);
+  };
+  const parsePhotoRows = (value) => {
+    try {
+      const rows = JSON.parse(value || "[]");
+      return Array.isArray(rows) ? rows : [];
+    } catch (_) {
+      return [];
+    }
+  };
+  const appendPhotoExifRows = (parent, rows, id = "", rowIdPrefix = "photo-exif-row") => {
+    const exif = document.createElement("dl");
+    exif.className = "photo-exif";
+    if (id) exif.id = id;
+    for (const [index, row] of rows.entries()) {
+      const rowElement = document.createElement("div");
+      rowElement.className = "photo-exif-row";
+      rowElement.id = row.id || `${rowIdPrefix}-${index}`;
+      const term = document.createElement("dt");
+      term.textContent = row.label || "";
+      const description = document.createElement("dd");
+      description.textContent = row.value || "";
+      rowElement.append(term, description);
+      exif.append(rowElement);
+    }
+    parent.append(exif);
+  };
+  const renderPhotoViewerRail = (parent, button, data = null) => {
+    const chips = data?.chips ?? parsePhotoRows(button.dataset.photoChips);
+    const details = data?.details ?? parsePhotoRows(button.dataset.photoExif);
+    const fileSection = document.createElement("section");
+    fileSection.className = "photo-view-info-section";
+    fileSection.id = "photo-view-info-file";
+    const fileTitle = document.createElement("h2");
+    fileTitle.id = "photo-view-info-file-heading";
+    fileTitle.textContent = "File";
+    const chipsRow = document.createElement("div");
+    chipsRow.className = "photo-view-info-chips";
+    chipsRow.id = "photo-view-info-chips";
+    for (const chip of chips) {
+      const chipElement = document.createElement("span");
+      chipElement.id = chip.id;
+      chipElement.className = "meta-chip tabular-nums";
+      chipElement.textContent = chip.text || "";
+      chipsRow.append(chipElement);
+    }
+    fileSection.append(fileTitle, chipsRow);
+    parent.append(fileSection);
+
+    const detailsSection = document.createElement("section");
+    detailsSection.className = "photo-view-info-section";
+    detailsSection.id = "photo-view-info-details";
+    const detailsHeading = document.createElement("h2");
+    detailsHeading.id = "photo-view-info-details-heading";
+    detailsHeading.textContent = "Details";
+    detailsSection.append(detailsHeading);
+    appendPhotoExifRows(detailsSection, details, "photo-exif");
+    parent.append(detailsSection);
+
+    // The map belongs to the original rail, before any additional EXIF rows.
+    renderMediaInfoMap(parent, button, true, data?.map);
+  };
+  const formatMediaInfoSize = (bytes) => {
+    let value = Number(bytes);
+    if (!Number.isFinite(value) || value < 0) return "";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit += 1;
+    }
+    const formatted = unit === 0 || value >= 10 ? Math.round(value) : value.toFixed(1);
+    return `${formatted} ${units[unit]}`;
+  };
+  const appendMediaInfoObjectRows = (rows, value, prefix = "") => {
+    if (!value || typeof value !== "object") return;
+    for (const [key, item] of Object.entries(value)) {
+      const label = prefix ? `${prefix} / ${key}` : key;
+      if (Array.isArray(item)) {
+        item.forEach((entry, index) => {
+          const entryLabel = `${label} ${index + 1}`;
+          if (entry && typeof entry === "object") {
+            appendMediaInfoObjectRows(rows, entry, entryLabel);
+          } else {
+            rows.push({ label: entryLabel, value: String(entry ?? "") });
+          }
+        });
+      } else if (item && typeof item === "object") {
+        appendMediaInfoObjectRows(rows, item, label);
+      } else {
+        rows.push({ label, value: String(item ?? "") });
+      }
+    }
+  };
+  const mediaInfoMarkerRows = (button) => {
+    let markers = [];
+    try {
+      markers = JSON.parse(button.dataset.skipMarkers || "[]");
+    } catch (_) {}
+    if (!Array.isArray(markers) || markers.length === 0) {
+      return [{ label: "Markers", value: "None detected" }];
+    }
+    return markers.map((marker) => {
+      const kind = marker?.type === "credits" || marker?.type === "credit" ? "Credits" : "Introduction";
+      const timing = `${formatMarkerTime(marker?.startTimeOffset)}–${formatMarkerTime(marker?.endTimeOffset)}`;
+      const source = marker?.source === "introdb"
+        ? "Downloaded from TheIntroDB"
+        : marker?.source === "user"
+          ? "Manual"
+          : marker?.source === "detected"
+            ? "Generated locally"
+            : "";
+      return { label: kind, value: `${timing}${source ? ` · ${source}` : ""}` };
+    });
+  };
+  const mediaInfoRailData = (value, button) => {
+    const chips = [];
+    for (const [index, file] of (value.Files || []).entries()) {
+      const format = file.Format || file.Container;
+      if (format) {
+        chips.push({ id: `media-info-file-format-${index}`, text: String(format).toUpperCase() });
+      }
+      if (file.Size != null) {
+        chips.push({ id: `media-info-file-size-${index}`, text: formatMediaInfoSize(file.Size) });
+      }
+    }
+    const details = mediaInfoMarkerRows(button);
+    if (typeof value.Path === "string") details.unshift({ label: "Path", value: value.Path });
+    appendMediaInfoObjectRows(details, value.Technical);
+    return { chips, details, map: value.Map || null };
+  };
+  const appendAdditionalPhotoInfo = (parent, value, button, existingRows = []) => {
+    const existingLabels = new Set([
+      ...parsePhotoRows(button.dataset.photoExif).map((row) => row.label),
+      ...existingRows.map((row) => row.label),
+    ]);
+    const rows = [];
+    const appendRow = (row) => {
+      if (existingLabels.has(row.label)) return;
+      existingLabels.add(row.label);
+      rows.push(row);
+    };
+    for (const [label, item] of Object.entries(value?.Photo || {})) {
+      appendRow({ label, value: String(item ?? "") });
+    }
+    for (const [label, item] of Object.entries(value?.Location || {})) {
+      appendRow({ label, value: String(item ?? "") });
+    }
+    const technicalRows = [];
+    appendMediaInfoObjectRows(technicalRows, value?.Technical);
+    for (const row of technicalRows) appendRow(row);
+    if (!rows.length) return;
+    const section = document.createElement("section");
+    section.className = "photo-view-info-section media-info-additional-exif";
+    const heading = document.createElement("h2");
+    heading.textContent = "Additional EXIF";
+    section.append(heading);
+    appendPhotoExifRows(
+      section,
+      rows,
+      "media-info-additional-exif-list",
+      "media-info-additional-exif-row",
+    );
+    parent.append(section);
+  };
+  const appendPhotoInfoError = (parent) => {
+    const section = document.createElement("section");
+    section.className = "photo-view-info-section media-info-additional-exif";
+    const heading = document.createElement("h2");
+    heading.textContent = "Additional EXIF";
+    const row = document.createElement("div");
+    row.className = "photo-exif-row";
+    const description = document.createElement("dd");
+    description.textContent = "Media analysis could not be loaded.";
+    row.append(description);
+    section.append(heading, row);
+    parent.append(section);
+  };
+  const loadMediaInfo = async (button, mediaInfoContent) => {
+    const photoViewer = button.dataset.photoExif !== undefined;
+    const mediaInfoRail = button.dataset.mediaInfoRail !== undefined;
+    const railViewer = photoViewer || mediaInfoRail;
+    const loadSequence = (mediaInfoLoadSequences.get(mediaInfoContent) || 0) + 1;
+    mediaInfoLoadSequences.set(mediaInfoContent, loadSequence);
+    const isCurrent = () => mediaInfoLoadSequences.get(mediaInfoContent) === loadSequence;
     mediaInfoContent.replaceChildren();
-    const loading = document.createElement("div");
-    loading.className = "info-row";
-    loading.innerHTML = '<span class="info-key">File information</span><span class="info-value">Loading…</span>';
-    mediaInfoContent.append(loading);
-    mediaInfoDialog.showModal();
+    const panelHeading = document.getElementById("media-info-panel-heading");
+    if (panelHeading) panelHeading.textContent = railViewer ? "Information" : "Media information";
+    let loading = null;
+    if (photoViewer) {
+      // Render the 224610a rail immediately; the map must not depend on the
+      // additional technical-information request succeeding.
+      renderPhotoViewerRail(mediaInfoContent, button);
+    } else if (mediaInfoRail) {
+      renderPhotoViewerRail(mediaInfoContent, button, { chips: [], details: [] });
+    } else {
+      loading = document.createElement("div");
+      loading.className = "info-row";
+      loading.innerHTML = '<span class="info-key">File information</span><span class="info-value">Loading…</span>';
+      mediaInfoContent.append(loading);
+    }
     // Watch and photo pages carry the exact /web/info URL (data-info-url);
     // card buttons address the item through their dataset instead.
-    const itemId = button.dataset.itemId || button.closest(".media-card")?.dataset.itemId;
+    const itemId = button.dataset.itemId || button.closest?.(".media-card")?.dataset.itemId;
     const url = button.dataset.infoUrl || (itemId ? `/web/info?id=${encodeURIComponent(itemId)}` : "");
     if (!url) {
-      loading.querySelector(".info-value").textContent = "This item has no id yet.";
+      if (railViewer) appendPhotoInfoError(mediaInfoContent);
+      else if (loading) loading.querySelector(".info-value").textContent = "This item has no id yet.";
       return;
     }
     let response;
     try {
       response = await fetch(url, { cache: "no-store" });
+      if (!isCurrent()) return;
     } catch (_) {
-      loading.querySelector(".info-value").textContent = "Media analysis could not be loaded.";
+      if (!isCurrent()) return;
+      if (railViewer) appendPhotoInfoError(mediaInfoContent);
+      else if (loading) loading.querySelector(".info-value").textContent = "Media analysis could not be loaded.";
       return;
     }
     if (!response.ok) {
-      loading.querySelector(".info-value").textContent =
-        "No cached technical analysis found. Run Scan or Force refresh in Settings.";
+      if (railViewer) appendPhotoInfoError(mediaInfoContent);
+      else if (loading) {
+        loading.querySelector(".info-value").textContent =
+          "No cached technical analysis found. Run Scan or Force refresh in Settings.";
+      }
       return;
     }
     try {
       const value = await response.json();
-      mediaInfoContent.replaceChildren();
-      // Marker data is the first thing a TV/movie info dialog shows.
-      if (button.hasAttribute("data-skip-markers")) renderMarkerInfo(mediaInfoContent, button);
-      renderMediaInfoValue(mediaInfoContent, value);
+      if (!isCurrent()) return;
+      if (photoViewer) {
+        appendAdditionalPhotoInfo(mediaInfoContent, value, button);
+      } else if (mediaInfoRail) {
+        mediaInfoContent.replaceChildren();
+        const railData = mediaInfoRailData(value, button);
+        renderPhotoViewerRail(mediaInfoContent, button, railData);
+        appendAdditionalPhotoInfo(mediaInfoContent, value, button, railData.details);
+      } else {
+        mediaInfoContent.replaceChildren();
+        // Marker data is the first thing a TV/movie info dialog shows.
+        if (button.hasAttribute?.("data-skip-markers")) renderMarkerInfo(mediaInfoContent, button);
+        renderMediaInfoValue(mediaInfoContent, value);
+        renderMediaInfoMap(mediaInfoContent, button);
+      }
     } catch (_) {
-      mediaInfoContent.replaceChildren();
-      const row = document.createElement("div");
-      row.className = "info-row";
-      row.innerHTML = '<span class="info-key">File information</span><span class="info-value">Media analysis could not be loaded.</span>';
-      mediaInfoContent.append(row);
+      if (!isCurrent()) return;
+      if (railViewer) {
+        appendPhotoInfoError(mediaInfoContent);
+      } else {
+        mediaInfoContent.replaceChildren();
+        const row = document.createElement("div");
+        row.className = "info-row";
+        row.innerHTML = '<span class="info-key">File information</span><span class="info-value">Media analysis could not be loaded.</span>';
+        mediaInfoContent.append(row);
+      }
     }
   };
+  const openMediaInfo = async (button) => {
+    if (!mediaInfoDialog || !mediaInfoContent) return;
+    mediaInfoDialog.showModal();
+    await loadMediaInfo(button, mediaInfoContent);
+  };
+  mediaInfoOpener = openMediaInfo;
+  mediaInfoPanelLoader = loadMediaInfo;
+  bindCardAction(document.getElementById("media-info-panel-close"), "click", closeMediaInfoPanel);
+  bindCardAction(document, "keydown", (event) => {
+    if (event.key !== "Escape" || !document.body.classList.contains("photo-mode")) return;
+    const panel = document.getElementById("media-info-panel");
+    if (!panel || panel.hidden) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    closeMediaInfoPanel();
+  });
   bindCardAction(mediaInfoDialog, "keydown", (event) => {
     if (event.key === "Escape") mediaInfoDialog.close();
   });
@@ -1217,6 +1831,6 @@ export function bindCardActions() {
     const button = event.target.closest?.("[data-media-info]");
     if (!button) return;
     event.preventDefault();
-    openMediaInfo(button);
+    toggleMediaInfoDialog(button);
   });
 }

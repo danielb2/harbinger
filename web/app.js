@@ -10,7 +10,7 @@
 if (window.__harbingerSpaBooted) throw new Error("Harbinger app module loaded twice.");
 window.__harbingerSpaBooted = true;
 
-import { renderItems } from "./views/cards.js";
+import { refreshMediaInfoPanel, renderItems } from "./views/cards.js";
 
 const isTyping = target =>
   target instanceof Element && !!target.closest("input, textarea, select, [contenteditable='true']");
@@ -284,6 +284,13 @@ const bindTopbarSort = () => {
   });
 };
 
+const syncPhotoFullscreen = (photoMode) => {
+  if (photoMode || !document.body.classList.contains("photo-fullscreen")) return;
+  document.body.classList.remove("photo-fullscreen");
+  const exit = document.exitFullscreen?.();
+  exit?.catch(() => {});
+};
+
 const updateChrome = (url) => {
   const library = activeLibrary(url);
   document.querySelectorAll(".sidebar-library").forEach((link) => {
@@ -323,6 +330,14 @@ const updateChrome = (url) => {
   );
 
   const root = appRoot();
+  const photoMode = Boolean(root?.querySelector("#photo-view"));
+  document.body.classList.toggle("photo-mode", photoMode);
+  syncPhotoFullscreen(photoMode);
+  document.body.classList.toggle(
+    "photo-controls-visible",
+    photoMode && !root?.querySelector("#photo-view.controls-hidden"),
+  );
+  document.body.classList.remove("photo-search-open");
   const hasPlayer = Boolean(root?.querySelector(".player-card, video, audio"));
   document.body.classList.toggle("has-player", hasPlayer);
   // Theater mode is a video concept: the button stays hidden (and `t` is a
@@ -339,7 +354,8 @@ const updateChrome = (url) => {
   document.body.classList.toggle("reader-body", readerMode);
   document.querySelector("#mobile-drawer-backdrop")?.classList.remove("is-open");
   shellElement()?.classList.remove("mobile-drawer-open");
-  if (!hasPlayer || !hasVideo) {
+  const imageLibraryVideo = Boolean(root?.querySelector(".image-library-video-view"));
+  if (!hasPlayer || !hasVideo || imageLibraryVideo) {
     shellElement()?.classList.remove("theater-mode");
     document.body.classList.remove("theatre-mode");
   }
@@ -349,9 +365,11 @@ const updateChrome = (url) => {
 const renderNotFound = (url, push) => {
   const target = appRoot();
   if (!target) return;
+  syncPhotoFullscreen(false);
   target.className = "spa-view";
   // Leaving a reader page must not keep its locked-scroll body state.
   document.body.classList.remove("reader-mode", "reader-body");
+  document.body.classList.remove("photo-mode", "photo-search-open");
   target.innerHTML =
     '<section class="library" id="mplex-not-found"><h1 id="mplex-not-found-title">Not found</h1><p class="note" id="mplex-not-found-message">That media is no longer available. It may have been moved or deleted.</p><p><a class="ctrl-btn" id="mplex-not-found-home" data-spa-link href="/">Back to home</a></p></section>';
   document.title = "Not found · harbinger";
@@ -603,6 +621,7 @@ const navigate = async (
         { viewError: true },
       );
     }
+    refreshMediaInfoPanel(target.querySelector("#photo-view-info"));
     updateChrome(pageUrl);
     if (push) history.pushState({ scrollY: 0 }, "", pageUrl);
     // A rendered view may own the scroll position (grid previous-state
@@ -610,9 +629,15 @@ const navigate = async (
     const viewScroll = window.__mplexViewScroll;
     delete window.__mplexViewScroll;
     const scrollTop = viewScroll ?? options_scrollTop(restoreScroll, keepScroll, scrollY);
-    requestAnimationFrame(() =>
-      requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
-    );
+    if (typeof viewScroll?.then === "function") {
+      const resolvedScroll = await viewScroll;
+      if (sequence !== navigationSequence) return;
+      requestAnimationFrame(() => window.scrollTo(0, resolvedScroll));
+    } else {
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => window.scrollTo(0, scrollTop)),
+      );
+    }
     return;
   } catch (error) {
     if (timedOut && error?.name === "AbortError") {
@@ -688,6 +713,7 @@ window.addEventListener("click", (event) => {
   }
   const link = event.target.closest("a[href]");
   if (!link) return;
+  if (event.target.closest("#photo-view button")) return;
   if (link.target || link.hasAttribute("download") || link.hasAttribute("data-spa-native")) return;
   let url;
   try {
@@ -752,8 +778,14 @@ window.addEventListener("keydown", (event) => {
   const shell = () => document.querySelector(".app-shell");
   const setTheater = (active) => {
     const root = shell();
-    // Video only: theater is meaningless on audiobook pages.
+    // Video only: theater is meaningless on audiobook pages and redundant in
+    // the image library's full-screen photo-style viewer.
     if (!root || !root.querySelector("video")) return;
+    if (root.querySelector(".image-library-video-view")) {
+      root.classList.remove("theater-mode");
+      document.body.classList.remove("theatre-mode");
+      return;
+    }
     root.classList.toggle("theater-mode", active);
     document.body.classList.toggle("theatre-mode", active);
     root.querySelectorAll("article").forEach((article) => {
@@ -863,8 +895,13 @@ window.addEventListener("keydown", (event) => {
     }
     if (event.target.closest?.("[data-fullscreen]")) {
       event.preventDefault();
+      const fullscreenButton = event.target.closest("[data-fullscreen]");
+      const imageVideoStage = fullscreenButton
+        .closest(".image-library-video-view")
+        ?.querySelector("#player-stage");
       const card =
-        event.target.closest("[data-fullscreen]").closest(".player-card") ||
+        imageVideoStage ||
+        fullscreenButton.closest(".player-card") ||
         document.querySelector(".player-card");
       // A container cannot rotate the screen on mobile — only the <video>
       // element can — so route through the mobile-aware toggle.
@@ -888,7 +925,7 @@ window.addEventListener("keydown", (event) => {
       return;
     }
     if (isTyping(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
-    if (String(event.key).toLowerCase() === "t") {
+    if (String(event.key).toLowerCase() === "t" && !document.querySelector(".image-library-video-view")) {
       event.preventDefault();
       window.__mplexToggleTheater();
     }

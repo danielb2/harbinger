@@ -172,3 +172,107 @@ fn media_inspection_stays_out_of_render_and_in_detection() {
         "detection must write technical metadata to durable sidecars"
     );
 }
+
+#[test]
+fn photo_info_panel_has_a_map_section_before_additional_exif() {
+    let cards = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/web/views/cards.js"
+    ));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(cards.contains("section.id = \"photo-view-map-section\";"));
+    assert!(cards.contains("heading.textContent = \"Map\";"));
+    assert!(cards.contains("section.append(heading, element);"));
+
+    let rail = cards
+        .split("const renderPhotoViewerRail")
+        .nth(1)
+        .unwrap()
+        .split("const formatMediaInfoSize")
+        .next()
+        .unwrap();
+    let details = rail.find("parent.append(detailsSection);").unwrap();
+    let map = rail
+        .find("renderMediaInfoMap(parent, button, true, data?.map);")
+        .unwrap();
+    assert!(
+        details < map,
+        "the photo map must follow the Information details"
+    );
+
+    let loader = cards
+        .split("const loadMediaInfo")
+        .nth(1)
+        .unwrap()
+        .split("const openMediaInfo")
+        .next()
+        .unwrap();
+    let render = loader
+        .find("renderPhotoViewerRail(mediaInfoContent, button);")
+        .unwrap();
+    let additional = loader
+        .find("appendAdditionalPhotoInfo(mediaInfoContent, value, button);")
+        .unwrap();
+    assert!(
+        render < additional,
+        "Additional EXIF must be appended after the map"
+    );
+    assert!(styles.contains("#media-info-panel-content .photo-map-section .photo-map"));
+}
+
+#[test]
+fn image_library_info_panel_refreshes_for_photo_and_video_navigation() {
+    let app = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let watch = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/watch.js"));
+
+    assert!(cards.contains("export function refreshMediaInfoPanel"));
+    assert!(cards.contains("mediaInfoLoadSequences"));
+    assert!(cards.contains("isCurrent()"));
+    assert!(watch.contains("infoButton.dataset.map = JSON.stringify(json.watch.map);"));
+
+    let render = app
+        .find("await renderedView.renderer(json, pageUrl, target);")
+        .unwrap();
+    let refresh = app
+        .find("refreshMediaInfoPanel(target.querySelector(\"#photo-view-info\"));")
+        .unwrap();
+    assert!(
+        render < refresh,
+        "the open info panel must reload after each SPA view render"
+    );
+}
+
+#[tokio::test]
+async fn image_library_video_watch_payload_seeds_gps_map() {
+    let (fixture, mut media) =
+        super::photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let path = fixture.root.join("media/clip.mp4");
+    std::fs::write(&path, b"fake-video-bytes").unwrap();
+    media.path = path;
+    media.title = "clip.mp4".to_owned();
+    media.container = "mp4".to_owned();
+    media.mime = "video/mp4".to_owned();
+    *fixture.state.media.write().unwrap() = std::sync::Arc::new(vec![media.clone()]);
+    fixture.state.media_info.lock().unwrap().insert(
+        media.id.clone(),
+        serde_json::json!({
+            "format": {
+                "tags": {
+                    "location": "+10.8017+106.6847/"
+                }
+            }
+        }),
+    );
+
+    let nav_id = crate::media_store::short_id(&media.id);
+    let (status, payload) = super::web_json_response(
+        &fixture.app,
+        &format!("/api/web/watch?id={nav_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["watch"]["map"]["latitude"], 10.8017);
+    assert_eq!(payload["watch"]["map"]["longitude"], 106.6847);
+}

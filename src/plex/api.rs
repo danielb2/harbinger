@@ -9891,6 +9891,7 @@ async fn plex_tv_group_artwork(
     filename: &str,
     cache_seconds: u32,
     prefer_thumbnail: bool,
+    placeholder: bool,
 ) -> Option<Response> {
     if !matches!(filename, "cover.jpg" | "banner.jpg") {
         return None;
@@ -9949,17 +9950,25 @@ async fn plex_tv_group_artwork(
         let season_directory = tv_season_directory(&show_directory, season, &representative.path);
         let path = season_directory.join(".hbgr").join(filename);
         if let Ok(bytes) = tokio::fs::read(&path).await {
+            if placeholder {
+                if let Some(placeholder_bytes) =
+                    crate::harbinger::cover_thumb::cached_cover_placeholder(&path).await
+                {
+                    return Some(image_response("image/avif", placeholder_bytes, cache_seconds));
+                }
+            }
             return Some(image_response("image/jpeg", bytes, cache_seconds));
         }
     }
     Some(
-        Box::pin(plex_artwork_with_cache(
+        Box::pin(plex_artwork_with_options(
             state,
             &representative.id,
             filename,
             cache_seconds,
             prefer_thumbnail,
             true,
+            placeholder,
         ))
         .await,
     )
@@ -9983,8 +9992,48 @@ pub(crate) async fn plex_artwork_with_cache(
     prefer_thumbnail: bool,
     group_artwork: bool,
 ) -> Response {
-    if let Some(response) =
-        plex_tv_group_artwork(state, id, filename, cache_seconds, prefer_thumbnail).await
+    plex_artwork_with_options(
+        state,
+        id,
+        filename,
+        cache_seconds,
+        prefer_thumbnail,
+        group_artwork,
+        false,
+    )
+    .await
+}
+
+/// Tiny blur-up placeholder for any Plex-resolved artwork source. A cache miss
+/// schedules generation and falls through to the normal artwork response.
+pub(crate) async fn plex_artwork_placeholder(
+    state: &AppState,
+    id: &str,
+    filename: &str,
+    group_artwork: bool,
+    full: bool,
+) -> Response {
+    plex_artwork_with_options(state, id, filename, 0, !full, group_artwork, true).await
+}
+
+async fn plex_artwork_with_options(
+    state: &AppState,
+    id: &str,
+    filename: &str,
+    cache_seconds: u32,
+    prefer_thumbnail: bool,
+    group_artwork: bool,
+    placeholder: bool,
+) -> Response {
+    if let Some(response) = plex_tv_group_artwork(
+        state,
+        id,
+        filename,
+        cache_seconds,
+        prefer_thumbnail,
+        placeholder,
+    )
+    .await
     {
         return response;
     }
@@ -10016,6 +10065,15 @@ pub(crate) async fn plex_artwork_with_cache(
     if crate::harbinger::images::is_image_library(&library.kind)
         && crate::harbinger::images::is_image_item(&media.path)
     {
+        if placeholder {
+            if let Some(bytes) =
+                crate::harbinger::images::cached_image_placeholder(state, &media).await
+            {
+                return image_response("image/avif", bytes, cache_seconds);
+            }
+            crate::harbinger::images::schedule_image_grid_thumb(state, &media);
+            return plex_photo_artwork_with_thumbnail_policy(&state, &media, filename, false).await;
+        }
         return plex_photo_artwork(&state, &media, filename).await;
     }
     let config_mode = state
@@ -10040,6 +10098,13 @@ pub(crate) async fn plex_artwork_with_cache(
             !config_mode,
         ) {
             if let Ok(bytes) = tokio::fs::read(&still).await {
+                if placeholder {
+                    if let Some(placeholder_bytes) =
+                        crate::harbinger::cover_thumb::cached_cover_placeholder(&still).await
+                    {
+                        return image_response("image/avif", placeholder_bytes, cache_seconds);
+                    }
+                }
                 return image_response("image/jpeg", bytes, cache_seconds);
             }
         }
@@ -10116,6 +10181,13 @@ pub(crate) async fn plex_artwork_with_cache(
     };
     for artwork in &artwork_paths {
         if let Ok(bytes) = tokio::fs::read(artwork).await {
+            if placeholder {
+                if let Some(placeholder_bytes) =
+                    crate::harbinger::cover_thumb::cached_cover_placeholder(artwork).await
+                {
+                    return image_response("image/avif", placeholder_bytes, cache_seconds);
+                }
+            }
             if prefer_thumbnail && filename == "cover.jpg" {
                 // A cover exists: serve its small AVIF beside it and never a
                 // frame grab. While the AVIF is still generating, answer with
@@ -10148,8 +10220,30 @@ pub(crate) async fn plex_artwork_with_cache(
     if filename == "cover.jpg"
         && !crate::harbinger::library_artwork_work_active(state, library_id - 1)
     {
-        if let Ok(bytes) = tokio::fs::read(plex_frame_cover_cache_path(state, &media)).await {
+        let frame_path = plex_frame_cover_cache_path(state, &media);
+        if let Ok(bytes) = tokio::fs::read(&frame_path).await {
+            if placeholder {
+                let placeholder_path = frame_path.with_extension("avif");
+                if let Some(placeholder_bytes) = crate::harbinger::cover_thumb::cached_cover_placeholder_at(
+                    &frame_path,
+                    &placeholder_path,
+                )
+                .await
+                {
+                    return image_response("image/avif", placeholder_bytes, cache_seconds);
+                }
+            }
             return image_response("image/jpeg", bytes, cache_seconds);
+        }
+        if placeholder {
+            // The video itself is a valid FFmpeg input for a tiny first-frame
+            // placeholder. Schedule it without waiting for the larger frame
+            // cover, which is generated independently below.
+            let placeholder_path = frame_path.with_extension("avif");
+            crate::harbinger::cover_thumb::ensure_cover_placeholder_at_background(
+                media.path.clone(),
+                placeholder_path,
+            );
         }
         let grab_state = state.clone();
         let grab_media = media.clone();
@@ -10170,11 +10264,27 @@ pub(crate) async fn plex_artwork_with_cache(
 /// the `art` URL serves the original file straight from the media folder —
 /// no second copy of the image is ever created
 /// (`@rules.plex.photos_library`).
-pub(crate) async fn plex_photo_artwork(state: &AppState, media: &Media, filename: &str) -> Response {
-    if filename == "cover.jpg" {
-        if let Some(bytes) =
-            crate::harbinger::images::image_thumb(state, media, crate::harbinger::images::IMAGE_GRID_THUMB)
-                .await
+pub(crate) async fn plex_photo_artwork(
+    state: &AppState,
+    media: &Media,
+    filename: &str,
+) -> Response {
+    plex_photo_artwork_with_thumbnail_policy(state, media, filename, true).await
+}
+
+async fn plex_photo_artwork_with_thumbnail_policy(
+    state: &AppState,
+    media: &Media,
+    filename: &str,
+    prefer_thumbnail: bool,
+) -> Response {
+    if prefer_thumbnail && filename == "cover.jpg" {
+        if let Some(bytes) = crate::harbinger::images::image_thumb(
+            state,
+            media,
+            crate::harbinger::images::IMAGE_GRID_THUMB,
+        )
+        .await
         {
             return image_response("image/avif", bytes, 300);
         }

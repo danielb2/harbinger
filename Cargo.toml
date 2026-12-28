@@ -38,6 +38,8 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 vuio-media-info = "0.1.8"
+isobmff = "0.2.3"
+broadcast-core = "0.1"
 bytes = "1"
 matroska-demuxer = "0.8.1"
 mp4 = "0.14"

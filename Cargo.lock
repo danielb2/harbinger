@@ -342,6 +342,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "broadcast-core"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93598d05db5bcc2eb6d436d1655d86a3b908c2c04273d4d1b29739812587440e"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "broadcast-hls"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1342,6 +1351,7 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
+ "broadcast-core",
  "bytes",
  "chrono",
  "clap",
@@ -1353,6 +1363,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "imagesize",
+ "isobmff",
  "isolang",
  "kamadak-exif",
  "libc",
@@ -1791,6 +1802,17 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "isobmff"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "218ad021428a387a62e379ea0a3e638a39b4f9e7d3852348bfff78353ac7c315"
+dependencies = [
+ "broadcast-core",
+ "serde",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "isolang"
