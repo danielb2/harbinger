@@ -42,12 +42,13 @@ export function artworkPlaceholderUrl(src) {
 // placeholder animation on every back/forward render. A full document reload
 // resets this set, so blur-up still runs on the initial load.
 const loadedArtwork = new Set();
-const LOADED_ARTWORK_LIMIT = 256;
+const LOADED_ARTWORK_LIMIT = 4096;
 
 export function markArtworkLoaded(src) {
   if (!src) return;
-  // Set insertion order doubles as a small LRU: recently revealed artwork is
-  // retained for SPA replays, while long image-library sessions stay bounded.
+  // Set insertion order doubles as an LRU: recently revealed artwork is retained
+  // for SPA replays. The bound is large enough for full catalog sessions while
+  // keeping long image-library sessions bounded.
   loadedArtwork.delete(src);
   loadedArtwork.add(src);
   if (loadedArtwork.size > LOADED_ARTWORK_LIMIT) {
@@ -57,11 +58,13 @@ export function markArtworkLoaded(src) {
 
 // Shared blur-up renderer for every card thumbnail and detail cover. When a
 // caller does not supply a placeholder explicitly, the canonical artwork URL
-// derives one. The placeholder is inserted first and eager-loaded; the full
-// image retains its existing id so viewer/WebGL integrations keep working.
+// derives one. The placeholder is inserted only when the full image is not
+// already available from the SPA or browser cache; the full image retains its
+// existing id so viewer/WebGL integrations keep working.
 export function createBlurUpImage({
   id,
   src,
+  cacheKey = src,
   placeholderUrl: requestedPlaceholderUrl,
   alt = "",
   width = 0,
@@ -72,7 +75,7 @@ export function createBlurUpImage({
   className = "",
 }) {
   const placeholderUrl = requestedPlaceholderUrl ?? artworkPlaceholderUrl(src);
-  const alreadyLoaded = loadedArtwork.has(src);
+  const alreadyLoaded = loadedArtwork.has(cacheKey);
   const frame = document.createElement("span");
   frame.id = `${id}-frame`;
   frame.className = `blur-up-image blur-up-fit-${fit} ${className}`.trim();
@@ -86,11 +89,8 @@ export function createBlurUpImage({
   placeholder.setAttribute("aria-hidden", "true");
   placeholder.decoding = "async";
   placeholder.loading = "eager";
-  if (placeholderUrl && !alreadyLoaded) {
-    frame.append(placeholder);
-  } else {
-    frame.classList.add("no-placeholder");
-  }
+  // Placeholder insertion is deferred until the full image has had a chance
+  // to report a browser-cached load.
 
   const image = document.createElement("img");
   image.id = id;
@@ -119,7 +119,7 @@ export function createBlurUpImage({
   const reveal = () => {
     if (revealed || !image.complete || image.naturalWidth === 0) return;
     revealed = true;
-    markArtworkLoaded(src);
+    markArtworkLoaded(cacheKey);
     frame.classList.add("is-loaded");
     frame.classList.remove("is-error");
     image.hidden = false;
@@ -150,10 +150,17 @@ export function createBlurUpImage({
     placeholder.hidden = true;
     if (frame.classList.contains("is-error")) error.hidden = false;
   });
-  if (placeholderUrl && !alreadyLoaded) placeholder.src = placeholderUrl;
-  frame.append(image, error);
   if (src) image.src = src;
-  else fail();
+  const cachedInBrowser = image.complete && image.naturalWidth > 0;
+  if (cachedInBrowser) image.loading = "eager";
+  if (placeholderUrl && !alreadyLoaded && !cachedInBrowser) {
+    placeholder.src = placeholderUrl;
+    frame.append(placeholder);
+  } else {
+    frame.classList.add("no-placeholder");
+  }
+  frame.append(image, error);
+  if (!src) fail();
   // `complete` is true for cached loads as well as failures. Checking it here
   // makes already-cached images reveal without waiting for another event.
   if (image.complete) {
@@ -403,6 +410,13 @@ function progressMarkup(progress) {
     </div>`;
 }
 
+// TV grid cards and Home episode cards can address different episodes while
+// `group=1` serves the same show poster. The server supplies the stable show
+// identity as artworkCacheKey; artwork URLs themselves stay unchanged.
+function cardArtworkCacheKey(card) {
+  return card.artworkCacheKey || card.cover || "";
+}
+
 function cardClass(card) {
   switch (card.kind) {
     case "tv":
@@ -458,6 +472,7 @@ function cardElement(card) {
       createBlurUpImage({
         id: card.kind === "image" ? `media-card-image-${card.key}` : `media-card-artwork-${card.key}`,
         src: card.cover,
+        cacheKey: cardArtworkCacheKey(card),
         placeholderUrl: card.placeholderUrl,
         alt: `Cover for ${card.title || "media"}`,
         width: card.imageWidth,
@@ -642,12 +657,75 @@ function folderElement(folder) {
   return link;
 }
 
+const mediaCardLayoutObservers = new WeakMap();
+const mediaCardLayoutStyles = new WeakMap();
+const mediaCardLayoutFrames = new WeakMap();
+
+// Home shelves and library grids share one card geometry. The grid's auto-fill
+// calculation is mirrored here so a horizontal shelf uses exactly the same
+// card width instead of maintaining a second fixed-size layout.
+export function syncMediaCardLayout(container) {
+  if (!container?.matches(".library, .shelf-track")) return null;
+  const isShelf = container.classList.contains("shelf-track");
+  const availableWidth = isShelf
+    ? container.parentElement?.clientWidth || container.clientWidth
+    : container.clientWidth;
+  if (!availableWidth) return null;
+  const styles = getComputedStyle(container);
+  const minWidth = Number.parseFloat(styles.getPropertyValue("--media-card-min-width")) || 140;
+  const gap = Number.parseFloat(styles.columnGap) || 0;
+  const columns = Math.max(1, Math.floor((availableWidth + gap) / (minWidth + gap)));
+  const cardWidth = Math.max(minWidth, (availableWidth - (columns - 1) * gap) / columns);
+  const previous = mediaCardLayoutStyles.get(container);
+  if (
+    previous?.columns !== columns ||
+    previous.gap !== gap ||
+    previous.cardWidth !== cardWidth ||
+    previous.minWidth !== minWidth
+  ) {
+    container.style.setProperty("--media-card-width", `${cardWidth}px`);
+    if (!isShelf) {
+      container.style.gridTemplateColumns = `repeat(${columns}, ${cardWidth}px)`;
+    }
+    mediaCardLayoutStyles.set(container, { columns, gap, cardWidth, minWidth });
+  }
+  return { columns, gap, cardWidth };
+}
+
+export function observeMediaCardLayout(container) {
+  if (!container?.classList.contains("library") || mediaCardLayoutObservers.has(container)) return;
+  if (typeof ResizeObserver === "undefined") return;
+  const observer = new ResizeObserver(() => {
+    const pending = mediaCardLayoutFrames.get(container);
+    if (pending !== undefined) cancelAnimationFrame(pending);
+    mediaCardLayoutFrames.set(
+      container,
+      requestAnimationFrame(() => {
+        mediaCardLayoutFrames.delete(container);
+        syncMediaCardLayout(container);
+      }),
+    );
+  });
+  observer.observe(container);
+  mediaCardLayoutObservers.set(container, observer);
+}
+
+export function cleanupMediaCardLayout(container) {
+  mediaCardLayoutObservers.get(container)?.disconnect();
+  mediaCardLayoutObservers.delete(container);
+  const pending = mediaCardLayoutFrames.get(container);
+  if (pending !== undefined) cancelAnimationFrame(pending);
+  mediaCardLayoutFrames.delete(container);
+}
+
 // Renders a mixed list of cards/folders from the /api/web/* item arrays.
 export function renderItems(container, items) {
   for (const item of items || []) {
     if (item.kind === "folder") container.append(folderElement(item));
     else container.append(cardElement(item));
   }
+  syncMediaCardLayout(container);
+  observeMediaCardLayout(container);
 }
 
 // ---------------------------------------------------------------------------

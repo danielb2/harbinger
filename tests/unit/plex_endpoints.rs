@@ -20743,6 +20743,50 @@ async fn photo_blur_up_json_contract() {
     assert_eq!(item["imageHeight"], 3000);
 }
 
+#[test]
+fn home_shelves_use_the_shared_library_card_layout() {
+    let home = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/home.js"));
+    let library = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/library.js"));
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    let styles = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/styles.css"));
+
+    assert!(home.contains("renderItems(track, items)"));
+    assert!(home.contains("syncMediaCardLayout(track)"));
+    assert!(library.contains("syncMediaCardLayout(grid)"));
+    assert!(cards.contains("export function syncMediaCardLayout"));
+    assert!(styles.contains(".library, .shelf-track { --media-card-min-width: 140px; }"));
+    assert!(styles.contains("--shelf-card: var(--media-card-width, 168px)"));
+    assert!(!styles.contains("--shelf-card: 132px"));
+}
+
+#[tokio::test]
+async fn home_and_library_share_photo_artwork_and_blur_up_urls() {
+    let (fixture, media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let nav_id = crate::media_store::short_id(&media.id);
+
+    let (status, home) = web_json_response(&fixture.app, "/api/web/home").await;
+    assert_eq!(status, StatusCode::OK);
+    let home_item = home["recentlyAdded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["key"] == nav_id)
+        .expect("photo on the Home recently-added shelf");
+
+    let (status, grid) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let library_item = grid["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["key"] == nav_id)
+        .expect("photo in the image library grid");
+
+    for field in ["kind", "cover", "placeholderUrl", "imageWidth", "imageHeight"] {
+        assert_eq!(home_item[field], library_item[field], "mismatched {field}");
+    }
+}
+
 #[tokio::test]
 async fn photo_placeholder_is_cached_avif_with_source_aspect() {
     let ffmpeg_available = std::process::Command::new("ffmpeg")
@@ -27062,9 +27106,9 @@ fn spa_blur_up_cache_and_zero_scroll_restore_contracts() {
     let library = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/library.js"));
 
     assert!(cards.contains("const loadedArtwork = new Set()"));
-    assert!(cards.contains("loadedArtwork.has(src)"));
+    assert!(cards.contains("loadedArtwork.has(cacheKey)"));
     assert!(cards.contains("placeholderUrl && !alreadyLoaded"));
-    assert!(cards.contains("markArtworkLoaded(src)"));
+    assert!(cards.contains("markArtworkLoaded(cacheKey)"));
     assert!(photo.contains("preload.addEventListener(\"load\", markLoaded"));
 
     assert!(library.contains("pos.y >= 0"));
@@ -27072,6 +27116,62 @@ fn spa_blur_up_cache_and_zero_scroll_restore_contracts() {
     assert!(library.contains("const save = () =>"));
     assert!(library.contains("let dirty = false"));
     assert!(library.contains("if (dirty) save();"));
+}
+
+#[test]
+fn blur_up_skips_placeholder_for_browser_cached_artwork() {
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+
+    let source_index = cards.find("if (src) image.src = src;").unwrap();
+    let cache_index = cards
+        .find("const cachedInBrowser = image.complete && image.naturalWidth > 0;")
+        .unwrap();
+    let placeholder_index = cards
+        .find("if (placeholderUrl && !alreadyLoaded && !cachedInBrowser)")
+        .unwrap();
+    assert!(source_index < cache_index && cache_index < placeholder_index);
+    assert!(cards.contains("if (cachedInBrowser) image.loading = \"eager\";"));
+}
+
+#[tokio::test]
+async fn tv_cards_share_show_artwork_reveal_cache_key() {
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    assert!(cards.contains("card.artworkCacheKey"));
+    assert!(cards.contains("cacheKey: cardArtworkCacheKey(card)"));
+    assert!(cards.contains("cacheKey = src"));
+
+    let fixture = tv_fixture();
+    let cover_dir = fixture.root.join("media/Example Show/.hbgr");
+    std::fs::create_dir_all(&cover_dir).unwrap();
+    std::fs::write(cover_dir.join("cover.jpg"), b"show-cover").unwrap();
+
+    let (status, grid) = web_json_response(&fixture.app, "/api/web/library?library=0").await;
+    assert_eq!(status, StatusCode::OK);
+    let show_card = &grid["items"][0];
+    let show_cache_key = show_card["artworkCacheKey"]
+        .as_str()
+        .expect("show artwork cache key");
+
+    let (status, home) = web_json_response(&fixture.app, "/api/web/home").await;
+    assert_eq!(status, StatusCode::OK);
+    let episode_cards = home["recentlyAdded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|card| card["kind"] == "tv")
+        .collect::<Vec<_>>();
+    assert_eq!(episode_cards.len(), 2);
+    for card in episode_cards {
+        assert_eq!(card["artworkCacheKey"].as_str(), Some(show_cache_key));
+    }
+
+    let fan_cache_keys = home["libraries"][0]["artwork"]["cacheKeys"]
+        .as_array()
+        .expect("fan artwork cache keys");
+    assert!(!fan_cache_keys.is_empty());
+    for cache_key in fan_cache_keys {
+        assert_eq!(cache_key.as_str(), Some(show_cache_key));
+    }
 }
 
 #[tokio::test]
@@ -27311,6 +27411,6 @@ async fn photo_original_route_honors_placeholder_query() {
 fn blur_up_renderer_cleans_detached_placeholders_and_bounds_spa_cache() {
     let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
     assert!(cards.contains("placeholder.parentNode === frame"));
-    assert!(cards.contains("const LOADED_ARTWORK_LIMIT = 256;"));
+    assert!(cards.contains("const LOADED_ARTWORK_LIMIT = 4096;"));
     assert!(cards.contains("loadedArtwork.delete(loadedArtwork.values().next().value);"));
 }

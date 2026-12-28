@@ -4682,11 +4682,23 @@ fn search_media_matches<'a>(
 /// work (`@rules.harbinger.no_request_storms`).
 pub(crate) const HOME_LIBRARY_COVERS: usize = 3;
 
+pub(crate) struct LibraryArtwork {
+    pub(crate) covers: Vec<String>,
+    pub(crate) cache_keys: Vec<String>,
+}
+
+impl LibraryArtwork {
+    fn new(covers: Vec<String>) -> Self {
+        let cache_keys = covers.clone();
+        Self { covers, cache_keys }
+    }
+}
+
 pub(crate) async fn library_artwork(
     state: &AppState,
     library: &ConfigLibrary,
     index: usize,
-) -> Option<Vec<String>> {
+) -> Option<LibraryArtwork> {
     let media_index = media_snapshot(state);
     let in_library = |media: &Media| media_in_library(media, library);
     // Books and audiobooks live in their own catalogs, not the media
@@ -4697,7 +4709,7 @@ pub(crate) async fn library_artwork(
         let Some(catalog) = crate::books::catalog::Catalog::cached(state) else {
             return None;
         };
-        return Some(
+        return Some(LibraryArtwork::new(
             catalog
                 .books
                 .iter()
@@ -4705,13 +4717,13 @@ pub(crate) async fn library_artwork(
                 .take(HOME_LIBRARY_COVERS)
                 .filter_map(|book| book.cover_url())
                 .collect(),
-        );
+        ));
     }
     if crate::harbinger::is_audiobook_library(&library.kind) {
         let Some(catalog) = crate::audiobookshelf::catalog::Catalog::cached(state) else {
             return None;
         };
-        return Some(
+        return Some(LibraryArtwork::new(
             catalog
                 .libraries
                 .iter()
@@ -4728,20 +4740,20 @@ pub(crate) async fn library_artwork(
                         .collect()
                 })
                 .unwrap_or_default(),
-        );
+        ));
     }
     if crate::harbinger::images::is_image_library(&library.kind) || library.kind == "other" {
         // Photos have no sidecar covers: their generated per-item
         // thumbnails (the same route the grid scrolls through) are the
         // library's art. "Other" libraries carry no metadata at all.
-        return Some(
+        return Some(LibraryArtwork::new(
             media_index
                 .iter()
                 .filter(|media| in_library(media))
                 .take(HOME_LIBRARY_COVERS)
                 .map(|media| media_cover_url(&media.id))
                 .collect(),
-        );
+        ));
     }
     let root = library.folders.first()?;
     let config_mode = state
@@ -4750,6 +4762,7 @@ pub(crate) async fn library_artwork(
         .ok()
         .is_some_and(|config| config.metadata_storage == "config");
     let mut covers = Vec::new();
+    let mut cache_keys = Vec::new();
     for media in media_index.iter().filter(|media| in_library(media)) {
         if covers.len() >= HOME_LIBRARY_COVERS {
             break;
@@ -4772,14 +4785,21 @@ pub(crate) async fn library_artwork(
         };
         // The item id resolves the same group sidecar through
         // /api/artwork/media/<mid>/<kind> (@rules.harbinger.media_artwork_ids).
-        covers.push(if library.kind == "tv" {
+        let cover = if library.kind == "tv" {
             group_artwork_url(&media.id, "cover")
         } else {
             media_cover_url(&media.id)
-        });
+        };
+        let cache_key = if library.kind == "tv" {
+            tv_show_id(index + 1, root, media)
+        } else {
+            cover.clone()
+        };
+        covers.push(cover);
+        cache_keys.push(cache_key);
         let _ = cover_path;
     }
-    Some(covers)
+    Some(LibraryArtwork { covers, cache_keys })
 }
 
 pub(crate) fn library_page_bounds(total: usize, offset: usize) -> (std::ops::Range<usize>, bool) {
@@ -7068,20 +7088,24 @@ pub(crate) fn image_response(
 /// the card, the page URL, and the page's ID chip agree
 /// (@rules.harbinger.media_artwork_ids). The show page still accepts episode
 /// ids, which is the fallback when the show folder cannot be derived.
-fn tv_show_href(
-    folder_query: &str,
-    section: usize,
-    root: &std::path::Path,
-    media: &Media,
-) -> String {
-    let show_id = crate::harbinger::metadata_records::show_directory_for_media(root, &media.path)
+fn tv_show_id(section: usize, root: &std::path::Path, media: &Media) -> String {
+    crate::harbinger::metadata_records::show_directory_for_media(root, &media.path)
         .and_then(|show_directory| {
             let relative = show_directory.strip_prefix(root).ok()?;
             Some(crate::harbinger::metadata_records::show_id_for(
                 section, relative,
             ))
         })
-        .unwrap_or_else(|| crate::media_store::short_id(&media.id));
+        .unwrap_or_else(|| crate::media_store::short_id(&media.id))
+}
+
+fn tv_show_href(
+    folder_query: &str,
+    section: usize,
+    root: &std::path::Path,
+    media: &Media,
+) -> String {
+    let show_id = tv_show_id(section, root, media);
     format!("/?{folder_query}id={}&view=show", url_encode(&show_id))
 }
 
@@ -8244,6 +8268,11 @@ pub(crate) fn media_card_json(
         } else {
             media_cover_url(&media.id)
         },
+        "artworkCacheKey": if tv {
+            Some(tv_show_id(library_index + 1, root, media))
+        } else {
+            None
+        },
         // While this library's artwork work is running, cover-less cards say
         // "refreshing" instead of "unavailable" (client placeholder text).
         "backgroundWork": crate::harbinger::library_artwork_work_active(state, library_index),
@@ -8349,6 +8378,7 @@ fn show_card_json(
         // A TV show's card is the show's poster, not the representative
         // episode's still.
         "cover": group_artwork_url(&representative.id, "cover"),
+        "artworkCacheKey": tv_show_id(library_index + 1, source_root, representative),
         "progress": progress,
         "watched": unwatched == 0 && !show.episodes.is_empty(),
         "unwatched": unwatched,
@@ -8625,9 +8655,13 @@ pub(crate) async fn api_web_home(
         }
         let artwork = library_artwork(&state, library, index)
             .await
-            .map(|covers| {
-                let banner = covers.first().cloned();
-                serde_json::json!({ "covers": covers, "banner": banner })
+            .map(|artwork| {
+                let banner = artwork.covers.first().cloned();
+                serde_json::json!({
+                    "covers": artwork.covers,
+                    "cacheKeys": artwork.cache_keys,
+                    "banner": banner,
+                })
             })
             .unwrap_or(serde_json::Value::Null);
         libraries.push(serde_json::json!({

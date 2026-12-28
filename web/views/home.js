@@ -1,5 +1,11 @@
 // Home view — rendered client-side from GET /api/web/home.
-import { renderItems, bindCardActions, createBlurUpImage, CONTINUE_EMPTY_MESSAGE } from "./cards.js";
+import {
+  renderItems,
+  bindCardActions,
+  createBlurUpImage,
+  syncMediaCardLayout,
+  CONTINUE_EMPTY_MESSAGE,
+} from "./cards.js";
 
 function libraryCard(library) {
   const card = document.createElement("a");
@@ -20,6 +26,7 @@ function libraryCard(library) {
   note.textContent = `${library.label} · ${library.folders} folder${library.folders === 1 ? "" : "s"}`;
   label.append(title, note);
   const covers = (library.artwork && library.artwork.covers) || [];
+  const cacheKeys = (library.artwork && library.artwork.cacheKeys) || [];
   if (covers.length) {
     // Up to three thumbnails layered like a hand of cards (the middle/front
     // cover on top), fixed size so every library card tiles uniformly.
@@ -30,6 +37,7 @@ function libraryCard(library) {
         createBlurUpImage({
           id: `home-library-art-${library.id}-${index}`,
           src,
+          cacheKey: cacheKeys[index],
           alt: index === 0 ? `Cover art for ${library.name}` : "",
           lazy: true,
           className: "library-fan-img",
@@ -114,12 +122,10 @@ function shelf(title, sectionId, items, emptyMessage) {
     syncArrows();
   };
   const measure = () => {
-    const first = track.firstElementChild;
-    const second = first ? first.nextElementSibling : null;
-    state.step = second ? second.offsetLeft - first.offsetLeft : first ? first.offsetWidth : 0;
-    if (!state.step) return;
-    const gap = state.step - first.offsetWidth;
-    state.visible = Math.max(1, Math.floor((section.clientWidth + gap) / state.step));
+    const layout = syncMediaCardLayout(track);
+    if (!layout?.cardWidth) return;
+    state.step = layout.cardWidth + layout.gap;
+    state.visible = layout.columns;
     state.page = Math.min(state.page, pageCount() - 1);
     apply(false);
   };

@@ -455,14 +455,17 @@ a { color: #93c5fd; }
 .shelf-nav:hover:not(:disabled) { border-color: var(--hb-border-strong); background: var(--hb-bg-hover); }
 .shelf-nav:disabled { opacity: .35; cursor: default; }
 .shelf-nav[hidden] { display: none; }
+/* Home shelves and library grids share the same card measurements. The shared
+   renderer in cards.js calculates --media-card-width from these values. */
+.library, .shelf-track { --media-card-min-width: 140px; }
 /* A shelf is one horizontal row that slides its overflow in and out. The
    overflow is clipped to the shelf (screen) width horizontally, while vertical
    overflow stays visible so a card menu dropdown is never clipped
    (@rules.harbinger.home_shelf_limits). */
 .section.shelf { overflow-x: clip; }
-.shelf-track { --shelf-card: 168px; display: flex; flex-wrap: nowrap; gap: 1rem; transition: transform .45s cubic-bezier(.22, .61, .36, 1); will-change: transform; }
+.shelf-track { --shelf-card: var(--media-card-width, 168px); display: flex; flex-wrap: nowrap; gap: 1rem; transition: transform .45s cubic-bezier(.22, .61, .36, 1); will-change: transform; }
 .shelf-track > .media-card, .shelf-track > .folder-card { flex: 0 0 var(--shelf-card); min-width: 0; }
-@media (max-width: 640px) { .shelf-track { --shelf-card: 132px; gap: .7rem; } }
+@media (max-width: 640px) { .shelf-track { gap: .7rem; } }
 .library-sort-bar { display: flex; align-items: center; gap: .5rem; margin: 0 0 .9rem; color: #9ca3af; }
 .library-sort-bar select { padding: .45rem .65rem; border: 1px solid #374151; border-radius: .4rem; color: #f9fafb; background: #111827; font: inherit; }
 .library-sort-bar label { font-size: .8rem; }

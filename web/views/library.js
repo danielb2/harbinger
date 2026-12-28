@@ -2,7 +2,13 @@
 // Watch pages, readers, overviews, and detail views 404 on this endpoint and
 // render through their own view modules.
 // Sorting lives in the top navbar (@rules.harbinger.library_sort_topbar).
-import { renderItems, bindCardActions } from "./cards.js";
+import {
+  renderItems,
+  bindCardActions,
+  syncMediaCardLayout,
+  observeMediaCardLayout,
+  cleanupMediaCardLayout,
+} from "./cards.js";
 
 // ---------------------------------------------------------------------------
 // Grid scroll memory
@@ -507,6 +513,9 @@ window.__harbingerRegisterView(
       root.replaceChildren();
       bindCardActions();
       root.append(hit.layout);
+      const grid = hit.layout.querySelector(".library");
+      syncMediaCardLayout(grid);
+      observeMediaCardLayout(grid);
       document.title = hit.title;
       hit.infinite?.reattach();
       const stopSaving = makeScrollSaver(url, hit);
@@ -518,6 +527,7 @@ window.__harbingerRegisterView(
       // listeners (scroll saver, rail) are released on the next view.
       window.__harbingerViewCleanup = () => {
         stopSaving();
+        cleanupMediaCardLayout(grid);
         railCleanup?.();
       };
       // Hand the scroll position to the navigation core (it runs after this
@@ -561,6 +571,8 @@ window.__harbingerRegisterView(
     }
     layout.append(grid);
     root.append(layout);
+    syncMediaCardLayout(grid);
+    observeMediaCardLayout(grid);
     document.title = `${json.library.name} · harbinger`;
     // The grid's fetch identity: exactly the query the user had (library +
     // folder + sort). Every paged fetch and timeline jump on this view
@@ -611,6 +623,7 @@ window.__harbingerRegisterView(
     const baseCleanup = () => {
       stopSaving();
       infinite?.cleanup();
+      cleanupMediaCardLayout(grid);
       if (preparingTimer) clearTimeout(preparingTimer);
     };
     window.__harbingerViewCleanup = baseCleanup;
