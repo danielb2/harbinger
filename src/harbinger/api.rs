@@ -5484,11 +5484,11 @@ pub(crate) async fn web_media_artwork(
     let placeholder = kind == "placeholder" || query.placeholder.is_some();
     // Photo originals and their dedicated blur-up placeholders resolve before
     // the filename switch; neither uses stored cover artwork.
-    if kind == "photo" {
-        return web_photo_original(&state, &id, versioned).await;
-    }
     if placeholder && web_photo_media(&state, &id).is_some() {
         return web_photo_placeholder(&state, &id, versioned).await;
+    }
+    if kind == "photo" {
+        return web_photo_original(&state, &id, versioned).await;
     }
     let filename = match kind.as_str() {
         "cover" | "placeholder" => "cover.jpg",
@@ -5636,7 +5636,7 @@ pub(crate) async fn web_photo_placeholder(
     let Some(media) = web_photo_media(state, id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if let Some(bytes) = crate::harbinger::images::image_placeholder(state, &media).await {
+    if let Some(bytes) = crate::harbinger::images::cached_image_placeholder(state, &media).await {
         return image_response(
             "image/avif",
             bytes,
@@ -5953,7 +5953,10 @@ pub(crate) async fn audiobook_item_cover_placeholder(
     let Some(cover) = crate::audiobookshelf::catalog::existing_cover(item, &sidecar) else {
         return audiobook_item_cover(state, library_index, item, versioned, full).await;
     };
-    let placeholder_path = sidecar.join("thumbnail").join("placeholder.avif");
+    let placeholder_path = crate::harbinger::cover_thumb::cover_placeholder_path_in(
+        &cover,
+        &sidecar.join("thumbnail"),
+    );
     if let Some(bytes) =
         crate::harbinger::cover_thumb::cached_cover_placeholder_at(&cover, &placeholder_path).await
     {
@@ -7026,7 +7029,7 @@ fn photo_placeholder_url(media: &Media) -> String {
     item_artwork_url_with_version(
         &media.id,
         "placeholder",
-        Some(crate::harbinger::media_modified_at(media) as i64),
+        Some(media.modified_at as i64),
     )
 }
 

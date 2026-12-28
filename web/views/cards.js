@@ -42,9 +42,17 @@ export function artworkPlaceholderUrl(src) {
 // placeholder animation on every back/forward render. A full document reload
 // resets this set, so blur-up still runs on the initial load.
 const loadedArtwork = new Set();
+const LOADED_ARTWORK_LIMIT = 256;
 
 export function markArtworkLoaded(src) {
-  if (src) loadedArtwork.add(src);
+  if (!src) return;
+  // Set insertion order doubles as a small LRU: recently revealed artwork is
+  // retained for SPA replays, while long image-library sessions stay bounded.
+  loadedArtwork.delete(src);
+  loadedArtwork.add(src);
+  if (loadedArtwork.size > LOADED_ARTWORK_LIMIT) {
+    loadedArtwork.delete(loadedArtwork.values().next().value);
+  }
 }
 
 // Shared blur-up renderer for every card thumbnail and detail cover. When a
@@ -116,7 +124,9 @@ export function createBlurUpImage({
     frame.classList.remove("is-error");
     image.hidden = false;
     error.hidden = true;
-    if (placeholder.isConnected) {
+    if (placeholder.parentNode === frame) {
+      // The frame may still be detached when a cached image reveals. Schedule
+      // removal now; it will run after the caller inserts the frame.
       placeholder.addEventListener("transitionend", removePlaceholder, { once: true });
       removeTimer = setTimeout(removePlaceholder, 350);
     }

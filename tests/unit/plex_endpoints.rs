@@ -20800,6 +20800,13 @@ async fn photo_placeholder_is_cached_avif_with_source_aspect() {
         )
         .unwrap();
 
+    // Warm the derived cache explicitly; the route itself is now non-blocking
+    // on a cold miss and is covered by the timeout regression separately.
+    assert!(
+        crate::harbinger::images::image_placeholder(&fixture.state, &media)
+            .await
+            .is_some()
+    );
     let nav_id = crate::media_store::short_id(&media.id);
     let (_, payload) = web_json_response(
         &fixture.app,
@@ -27027,7 +27034,11 @@ async fn universal_blur_up_placeholder_serves_cached_audiobook_cover() {
     let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
     let item = catalog.libraries[0].items[0].clone();
     let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, &item);
-    let placeholder = sidecar.join("thumbnail/placeholder.avif");
+    let cover = crate::audiobookshelf::catalog::existing_cover(&item, &sidecar).unwrap();
+    let placeholder = crate::harbinger::cover_thumb::cover_placeholder_path_in(
+        &cover,
+        &sidecar.join("thumbnail"),
+    );
     std::fs::create_dir_all(placeholder.parent().unwrap()).unwrap();
     let bytes = [0xFF, 0xD8, 0xFF, 0xE0, b'A', b'B', b'S', b'F'];
     std::fs::write(&placeholder, bytes).unwrap();
@@ -27061,4 +27072,245 @@ fn spa_blur_up_cache_and_zero_scroll_restore_contracts() {
     assert!(library.contains("const save = () =>"));
     assert!(library.contains("let dirty = false"));
     assert!(library.contains("if (dirty) save();"));
+}
+
+#[tokio::test]
+async fn universal_blur_up_book_placeholder_follows_cover_format() {
+    let _guard = BOOK_TEST_LOCK.lock().await;
+    let fixture = book_grid_fixture("universal-blur-format-books");
+    let epub = fixture
+        .root
+        .join("universal-blur-format-books/Author One/Book One.epub");
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.path == epub)
+        .cloned()
+        .expect("book missing");
+    let sidecar = crate::books::metadata::sidecar_dir(&fixture.state, &book);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(sidecar.join("cover.jpg"), b"old-cover").unwrap();
+    let old_placeholder = sidecar.join("thumbnail/placeholder.avif");
+    std::fs::create_dir_all(old_placeholder.parent().unwrap()).unwrap();
+    std::fs::write(&old_placeholder, b"old-placeholder").unwrap();
+
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.path == epub)
+        .cloned()
+        .expect("book missing with JPEG cover");
+    assert!(book.cover_path.as_ref().is_some());
+
+    std::fs::remove_file(sidecar.join("cover.jpg")).unwrap();
+    std::fs::write(sidecar.join("cover.png"), b"new-cover").unwrap();
+    crate::books::catalog::clear_cache();
+    let catalog = crate::books::catalog::prime(&fixture.state);
+    let book = catalog
+        .books
+        .iter()
+        .find(|book| book.path == epub)
+        .cloned()
+        .expect("book missing with PNG cover");
+    assert_eq!(
+        book.cover_path
+            .as_ref()
+            .and_then(|path| path.extension())
+            .and_then(|extension| extension.to_str()),
+        Some("png")
+    );
+
+    let new_placeholder = sidecar.join("thumbnail/cover.png.placeholder.avif");
+    std::fs::write(&new_placeholder, b"new-placeholder").unwrap();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{}/cover?placeholder=1&full=1", book.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"new-placeholder"
+    );
+}
+
+#[tokio::test]
+async fn universal_blur_up_audiobook_placeholder_follows_cover_format() {
+    let _guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("universal-blur-format-audiobook");
+    let book_dir = fixture
+        .root
+        .join("universal-blur-format-audiobook/Author One/Book One");
+    std::fs::remove_file(book_dir.join("cover.png")).unwrap();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, &item);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(sidecar.join("cover.jpg"), b"old-cover").unwrap();
+    let old_placeholder = sidecar.join("thumbnail/placeholder.avif");
+    std::fs::create_dir_all(old_placeholder.parent().unwrap()).unwrap();
+    std::fs::write(&old_placeholder, b"old-placeholder").unwrap();
+
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    assert!(crate::audiobookshelf::catalog::existing_cover(&item, &sidecar).is_some());
+
+    std::fs::remove_file(sidecar.join("cover.jpg")).unwrap();
+    std::fs::write(sidecar.join("cover.png"), b"new-cover").unwrap();
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    let new_placeholder = sidecar.join("thumbnail/cover.png.placeholder.avif");
+    std::fs::write(&new_placeholder, b"new-placeholder").unwrap();
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{}/cover?placeholder=1&full=1", item.id),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"new-placeholder"
+    );
+}
+
+#[test]
+fn photo_artwork_cache_keys_use_inventory_modified_at() {
+    let (fixture, mut media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    media.path = fixture.root.join("missing-source.jpg");
+    media.modified_at = 41;
+    let placeholder_first =
+        crate::harbinger::images::image_placeholder_cache_path(&fixture.state, &media);
+    let thumbnail_first = crate::harbinger::images::image_thumb_cache_path(
+        &fixture.state,
+        &media,
+        crate::harbinger::images::IMAGE_GRID_THUMB,
+    );
+
+    media.modified_at = 42;
+    let placeholder_second =
+        crate::harbinger::images::image_placeholder_cache_path(&fixture.state, &media);
+    let thumbnail_second = crate::harbinger::images::image_thumb_cache_path(
+        &fixture.state,
+        &media,
+        crate::harbinger::images::IMAGE_GRID_THUMB,
+    );
+
+    assert_ne!(placeholder_first, placeholder_second);
+    assert_ne!(thumbnail_first, thumbnail_second);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_photo_placeholder_does_not_wait_for_ffmpeg() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct EnvGuard(Option<std::ffi::OsString>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(value) = self.0.take() {
+                std::env::set_var("HARBINGER_FFMPEG", value);
+            } else {
+                std::env::remove_var("HARBINGER_FFMPEG");
+            }
+        }
+    }
+
+    let _env_guard = EnvGuard(std::env::var_os("HARBINGER_FFMPEG"));
+    let (fixture, mut media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let source = fixture.root.join("media/beach.jpg");
+    let marker = b"HBGR-BLUR-UP-BLOCK";
+    std::fs::write(&source, marker).unwrap();
+    media.size = marker.len() as u64;
+    media.modified_at = 123;
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+
+    let dir = fixture.root.join("fake-ffmpeg-bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("ffmpeg");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nsrc=\"\"; prev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-i\" ]; then src=\"$a\"; fi\n  prev=\"$a\"\ndone\nif grep -q HBGR-BLUR-UP-BLOCK \"$src\" 2>/dev/null; then\n  sleep 2\n  exit 1\nfi\nexec ffmpeg \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("HARBINGER_FFMPEG", &script);
+
+    let nav_id = crate::media_store::short_id(&media.id);
+    let response = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        send(
+            &fixture.app,
+            Method::GET,
+            &format!("/api/artwork/media/{nav_id}/placeholder?v=123"),
+            Body::empty(),
+        ),
+    )
+    .await
+    .expect("cold placeholder request waited for FFmpeg");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        marker
+    );
+}
+
+#[tokio::test]
+async fn photo_original_route_honors_placeholder_query() {
+    let (fixture, mut media) = photo_fixture_with_exif(serde_json::json!({}), 1_718_000_000);
+    let original = b"original-photo";
+    std::fs::write(&media.path, original).unwrap();
+    media.size = original.len() as u64;
+    media.modified_at = 123;
+    *fixture.state.media.write().unwrap() = Arc::new(vec![media.clone()]);
+
+    let cache_path = crate::harbinger::images::image_placeholder_cache_path(&fixture.state, &media);
+    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    std::fs::write(&cache_path, b"cached-placeholder").unwrap();
+    let nav_id = crate::media_store::short_id(&media.id);
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/artwork/media/{nav_id}/photo?placeholder=1"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/avif");
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"cached-placeholder"
+    );
+}
+
+#[test]
+fn blur_up_renderer_cleans_detached_placeholders_and_bounds_spa_cache() {
+    let cards = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/cards.js"));
+    assert!(cards.contains("placeholder.parentNode === frame"));
+    assert!(cards.contains("const LOADED_ARTWORK_LIMIT = 256;"));
+    assert!(cards.contains("loadedArtwork.delete(loadedArtwork.values().next().value);"));
 }

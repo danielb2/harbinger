@@ -71,17 +71,25 @@ pub(crate) fn cover_thumb_path(cover_source: &Path) -> PathBuf {
     thumbnail_directory(cover_source).join("cover.avif")
 }
 
-/// The tiny blur-up placeholder stored beside a cover source file:
-/// `<cover dir>/thumbnail/placeholder.avif`.
-pub(crate) fn cover_placeholder_path(cover_source: &Path) -> PathBuf {
-    let dir = thumbnail_directory(cover_source);
+/// The tiny blur-up placeholder stored in `directory`, using the same
+/// extension-specific filename as the beside-the-cover cache. Keeping the
+/// directory explicit lets books and audiobooks retain their managed sidecar
+/// location instead of writing into a read-only media folder.
+pub(crate) fn cover_placeholder_path_in(cover_source: &Path, directory: &Path) -> PathBuf {
     // Sidecar episode stills share one directory per season.
     if let Some(name) = cover_source.file_name().filter(|name| *name != "cover.jpg") {
         let mut filename = name.to_owned();
         filename.push(".placeholder.avif");
-        return dir.join(filename);
+        return directory.join(filename);
     }
-    dir.join("placeholder.avif")
+    directory.join("placeholder.avif")
+}
+
+/// The tiny blur-up placeholder stored beside a cover source file:
+/// `<cover dir>/thumbnail/placeholder.avif` for `cover.jpg`, or an
+/// extension-specific sibling for other cover formats.
+pub(crate) fn cover_placeholder_path(cover_source: &Path) -> PathBuf {
+    cover_placeholder_path_in(cover_source, &thumbnail_directory(cover_source))
 }
 
 fn cover_thumb_lock(path: &Path) -> Option<Arc<tokio::sync::Mutex<()>>> {

@@ -10067,10 +10067,12 @@ async fn plex_artwork_with_options(
     {
         if placeholder {
             if let Some(bytes) =
-                crate::harbinger::images::image_placeholder(state, &media).await
+                crate::harbinger::images::cached_image_placeholder(state, &media).await
             {
                 return image_response("image/avif", bytes, cache_seconds);
             }
+            crate::harbinger::images::schedule_image_grid_thumb(state, &media);
+            return plex_photo_artwork_with_thumbnail_policy(&state, &media, filename, false).await;
         }
         return plex_photo_artwork(&state, &media, filename).await;
     }
@@ -10262,11 +10264,27 @@ async fn plex_artwork_with_options(
 /// the `art` URL serves the original file straight from the media folder —
 /// no second copy of the image is ever created
 /// (`@rules.plex.photos_library`).
-pub(crate) async fn plex_photo_artwork(state: &AppState, media: &Media, filename: &str) -> Response {
-    if filename == "cover.jpg" {
-        if let Some(bytes) =
-            crate::harbinger::images::image_thumb(state, media, crate::harbinger::images::IMAGE_GRID_THUMB)
-                .await
+pub(crate) async fn plex_photo_artwork(
+    state: &AppState,
+    media: &Media,
+    filename: &str,
+) -> Response {
+    plex_photo_artwork_with_thumbnail_policy(state, media, filename, true).await
+}
+
+async fn plex_photo_artwork_with_thumbnail_policy(
+    state: &AppState,
+    media: &Media,
+    filename: &str,
+    prefer_thumbnail: bool,
+) -> Response {
+    if prefer_thumbnail && filename == "cover.jpg" {
+        if let Some(bytes) = crate::harbinger::images::image_thumb(
+            state,
+            media,
+            crate::harbinger::images::IMAGE_GRID_THUMB,
+        )
+        .await
         {
             return image_response("image/avif", bytes, 300);
         }

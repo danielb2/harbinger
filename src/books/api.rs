@@ -1027,7 +1027,8 @@ pub(crate) async fn book_cover_placeholder_response(
         return StatusCode::NOT_FOUND.into_response();
     };
     let sidecar = super::metadata::sidecar_dir(state, book);
-    let placeholder_path = sidecar.join("thumbnail").join("placeholder.avif");
+    let placeholder_path =
+        crate::harbinger::cover_thumb::cover_placeholder_path_in(path, &sidecar.join("thumbnail"));
     if let Some(bytes) =
         crate::harbinger::cover_thumb::cached_cover_placeholder_at(path, &placeholder_path).await
     {

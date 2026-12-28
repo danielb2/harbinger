@@ -834,6 +834,7 @@ pub(crate) fn spawn_image_indexing(
             let path = item.path.clone();
             let id = item.id.clone();
             let size = item.size;
+            let modified_at = item.modified_at;
             handles.push(tokio::spawn(async move {
                 let media = Media {
                     id,
@@ -843,7 +844,7 @@ pub(crate) fn spawn_image_indexing(
                     container: String::new(),
                     mime: String::new(),
                     metadata_revision: 0,
-                    modified_at: 0,
+                    modified_at,
                 };
                 // Cheap up-to-date check first: a file whose size and
                 // modification time still match its index row is already
@@ -958,11 +959,20 @@ static IMAGE_THUMBNAIL_LOCKS: std::sync::OnceLock<
 /// so a replaced file is re-attempted automatically.
 static IMAGE_THUMBNAIL_FAILURES: std::sync::OnceLock<std::sync::Mutex<HashSet<PathBuf>>> =
     std::sync::OnceLock::new();
+/// One background generation task per derived cache path. Request handlers
+/// use this to coalesce cold placeholder/thumbnail work without spawning an
+/// unbounded queue of equivalent tasks.
+static IMAGE_DERIVATIVE_PENDING: std::sync::OnceLock<std::sync::Mutex<HashSet<PathBuf>>> =
+    std::sync::OnceLock::new();
 
 /// Generated thumbnails are AVIF: one format for every consumer (web grid,
 /// Plex cover, Immich), so each photo caches to exactly one file per size.
 /// Every modern browser and the supported clients decode AVIF natively.
-fn image_thumb_cache_path(state: &AppState, media: &Media, max_dimension: u32) -> PathBuf {
+pub(crate) fn image_thumb_cache_path(
+    state: &AppState,
+    media: &Media,
+    max_dimension: u32,
+) -> PathBuf {
     let config_dir = state
         .config_path
         .parent()
@@ -975,10 +985,7 @@ fn image_thumb_cache_path(state: &AppState, media: &Media, max_dimension: u32) -
         // v3: thumbnails are center-cropped to a square to match the
         // 1:1 photo tiles (v2 files were full-aspect and half-discarded).
         "photo:v3:{}:{}:{}:{}",
-        media.id,
-        media.size,
-        media_modified_at(media),
-        max_dimension
+        media.id, media.size, media.modified_at, max_dimension
     ));
     let cache_key = crate::media_store::short_id(&format!("{:x}", digest));
     crate::media_store::object_dir(config_dir, "config", Path::new(""), &media.id)
@@ -1008,9 +1015,7 @@ pub(crate) fn image_placeholder_cache_path(state: &AppState, media: &Media) -> P
         .unwrap_or_else(|| Path::new("config"));
     let digest = sha2::Sha256::digest(format!(
         "photo-placeholder:v1:{}:{}:{}",
-        media.id,
-        media.size,
-        media_modified_at(media),
+        media.id, media.size, media.modified_at,
     ));
     let cache_key = crate::media_store::short_id(&format!("{:x}", digest));
     crate::media_store::object_dir(config_dir, "config", Path::new(""), &media.id)
@@ -1179,6 +1184,69 @@ pub(crate) async fn image_placeholder(
         true,
     )
     .await
+}
+
+/// Schedule one derived-image encode without making the caller wait for it.
+/// The pending set is keyed by the exact cache path, so concurrent requests
+/// for the same source/version share one background task.
+fn schedule_image_thumb_at(
+    media: Media,
+    cache_path: PathBuf,
+    max_dimension: u32,
+    source_aspect: bool,
+) {
+    if image_thumb_failure_is_memoized(&cache_path) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let should_spawn = {
+        let pending = IMAGE_DERIVATIVE_PENDING.get_or_init(Default::default);
+        let Ok(mut pending) = pending.lock() else {
+            return;
+        };
+        pending.insert(cache_path.clone())
+    };
+    if !should_spawn {
+        return;
+    }
+    handle.spawn(async move {
+        let _ = image_thumb_at(&media, cache_path.clone(), max_dimension, source_aspect).await;
+        if let Ok(mut pending) = IMAGE_DERIVATIVE_PENDING
+            .get_or_init(Default::default)
+            .lock()
+        {
+            pending.remove(&cache_path);
+        }
+    });
+}
+
+/// Read a cached placeholder or schedule its generation in the background.
+/// A miss returns `None` immediately; callers can serve the original while
+/// the tiny AVIF is being produced.
+pub(crate) async fn cached_image_placeholder(state: &AppState, media: &Media) -> Option<Vec<u8>> {
+    let cache_path = image_placeholder_cache_path(state, media);
+    if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+        return Some(bytes);
+    }
+    if image_thumb_failure_is_memoized(&cache_path) {
+        return None;
+    }
+    schedule_image_thumb_at(
+        media.clone(),
+        cache_path,
+        IMAGE_PLACEHOLDER_MAX_DIMENSION,
+        true,
+    );
+    None
+}
+
+/// Schedule the grid thumbnail used by Plex photo cover fallbacks without
+/// blocking the artwork request.
+pub(crate) fn schedule_image_grid_thumb(state: &AppState, media: &Media) {
+    let cache_path = image_thumb_cache_path(state, media, IMAGE_GRID_THUMB);
+    schedule_image_thumb_at(media.clone(), cache_path, IMAGE_GRID_THUMB, false);
 }
 
 fn release_image_thumb_lock(cache_path: &Path, lock: &Arc<tokio::sync::Mutex<()>>) {
