@@ -27559,3 +27559,21 @@ fn blur_up_renderer_cleans_detached_placeholders_and_bounds_spa_cache() {
     assert!(cards.contains("const LOADED_ARTWORK_LIMIT = 4096;"));
     assert!(cards.contains("loadedArtwork.delete(loadedArtwork.values().next().value);"));
 }
+
+#[test]
+fn navbar_search_results_close_and_open_their_own_library() {
+    let app = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.js"));
+
+    assert!(app.contains("link.closest(\"#global-media-search-results\")"));
+    assert!(app.contains("link.closest(\".media-card\")?.dataset.library"));
+    assert!(app.contains("activeLibrary(new URL(location.href))"));
+    assert!(app.contains("currentLibrary !== null"));
+    assert!(app.contains("!link.closest(\".media-card-related\")"));
+    assert!(app.contains("targetUrl.searchParams.set(\"library\", library);"));
+    assert!(app.contains("input.value = \"\";"));
+    assert!(app.contains("window.__mplexHideGlobalSearchResults?.();"));
+    assert!(app.contains("window.__mplexHideGlobalSearchResults = hideResults;"));
+    assert!(app.contains("navigate(targetUrl.href, { push: true });"));
+    assert!(app.contains("clearTimeout(searchTimer);"));
+    assert!(app.contains("searchRequest += 1;"));
+}

@@ -715,18 +715,39 @@ window.addEventListener("click", (event) => {
   if (!link) return;
   if (event.target.closest("#photo-view button")) return;
   if (link.target || link.hasAttribute("download") || link.hasAttribute("data-spa-native")) return;
-  let url;
+  let targetUrl;
   try {
-    url = new URL(link.href, location.href);
+    targetUrl = new URL(link.href, location.href);
   } catch (_) {
     return;
   }
-  if (url.hash && url.pathname === location.pathname && url.search === location.search) return;
-  if (!isUiUrl(url)) return;
+  if (targetUrl.hash && targetUrl.pathname === location.pathname && targetUrl.search === location.search) return;
+  if (!isUiUrl(targetUrl)) return;
+  if (link.closest("#global-media-search-results")) {
+    const library = link.closest(".media-card")?.dataset.library;
+    const currentLibrary = activeLibrary(new URL(location.href));
+    if (
+      currentLibrary !== null &&
+      library !== undefined &&
+      !link.closest(".media-card-related") &&
+      !targetUrl.searchParams.has("library")
+    ) {
+      // A library-origin navbar search jumps to the result's library. Home-
+      // origin searches and cross-references keep their own context.
+      targetUrl.searchParams.set("library", library);
+    }
+    const input = document.querySelector("#global-media-search");
+    if (input) {
+      input.value = "";
+      input.blur();
+    }
+    document.querySelector("#global-search-clear")?.classList.remove("is-visible");
+    window.__mplexHideGlobalSearchResults?.();
+  }
   // The library-context inheritance lives in navigate(), so every navigation
   // path inherits alike (@rules.harbinger.library_context_nav).
   event.preventDefault();
-  navigate(url.href, { push: true });
+  navigate(targetUrl.href, { push: true });
 });
 
 window.addEventListener("submit", (event) => {
@@ -975,12 +996,15 @@ window.addEventListener("keydown", (event) => {
     let searchTimer;
     let searchRequest = 0;
     const hideResults = () => {
+      clearTimeout(searchTimer);
+      searchRequest += 1;
       const results = document.querySelector("#global-media-search-results");
       if (!results) return;
       results.hidden = true;
       results.replaceChildren();
       document.querySelector("#global-media-search")?.setAttribute("aria-expanded", "false");
     };
+    window.__mplexHideGlobalSearchResults = hideResults;
     document.addEventListener("input", (event) => {
       const input = event.target.closest?.("#global-media-search");
       if (!input) return;
