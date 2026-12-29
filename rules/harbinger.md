@@ -52,6 +52,11 @@
 - interactive_priority: web and Plex requests must never wait on library scans, metadata or artwork refresh, marker detection, or other background work. Missing artwork or metadata returns a fallback immediately, while refresh work is scheduled, coalesced, and bounded. Background jobs must not hold the shared SQLite connection or configuration lock across filesystem, process, or network I/O.
   - Verify: hold a background scan lock during an artwork request and confirm it still returns promptly; run a large-library scan while browsing and confirm the logs do not show repeated per-page scan starts, dashboard phases advance separately, and requests stay responsive; code review shows no request handler awaits a scan lock or starts full-library matching from a render path, and no database guard spans file, FFmpeg, or network work.
 
+## dependencies
+
+- no_dangling_dependencies: Cargo manifests must not retain unused direct dependencies or dangling package-specific profile blocks. When removing a dependency, remove its `[profile.dev.package.<name>]` block and remove companion dependencies that become orphaned; do not leave unused libraries behind.
+  - Verify: after every dependency edit, `cargo check` emits no `unused_dependencies` warnings, the dependency graph contains no removed crate or orphaned companions, and no `[profile.dev.package.*]` block remains for a removed dependency.
+
 ## verification
 
 - runtime_log_check: before reporting a task complete, triage the running server's logs through its MCP log query (`server_logs` — error and warn levels, plus the request traces): every error, and every warning the change could plausibly cause, must be fixed or explicitly justified as known-benign (for example `http_response` latency warnings while the thumbnail cache is warming). The MCP query is the interface; `output.log` is only the wire-format stream that `hl` renders in the terminal. The log file seeded at startup keeps a crash that predates the current process queryable. If the change was never exercised against the running server, say so instead of claiming the log is clean, and name the exact action the user must take to produce a fresh trace.
