@@ -2486,6 +2486,7 @@ pub(crate) async fn update_preferences(
     } else {
         None
     };
+    crate::plex::api::invalidate_all_section_metadata(&state);
     let location = match copied {
         Some(count) => format!("/settings?metadata_status=Copied%20{count}%20metadata%20items"),
         None if new_storage != previous_storage => {
@@ -3184,7 +3185,7 @@ pub(crate) async fn tv_match_select(
     }
     if config.metadata_storage == "media" {
         if let Err(error) =
-            store_metadata_sidecar(&root, &media_directory, &title, &media_items[0], &metadata)
+            store_metadata_sidecar(&state, &root, &media_directory, &title, &media_items[0], &metadata)
                 .await
         {
             warn!(library = %library.name, title = %title, error = %error, "Fix-match metadata could not be saved");
@@ -3350,7 +3351,7 @@ pub(crate) async fn scan_media_metadata(
         return settings_error("Could not write matched metadata to the config-folder sidecar");
     }
     if sidecar_mode
-        && store_metadata_sidecar(root, &group_path, &title, &media, result)
+        && store_metadata_sidecar(&state, root, &group_path, &title, &media, result)
             .await
             .is_err()
     {
@@ -3591,6 +3592,7 @@ pub(crate) async fn create_library(
     if sync_config_libraries(&connection, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    crate::plex::api::invalidate_all_section_metadata(&state);
     settings_action_response(
         &headers,
         &format!(
@@ -3641,6 +3643,7 @@ pub(crate) async fn add_library_folder(
     if sync_config_libraries(&connection, &config).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    crate::plex::api::invalidate_all_section_metadata(&state);
     settings_action_response(
         &headers,
         &format!("/settings?library_open={}", form.library_id),
@@ -3704,6 +3707,7 @@ pub(crate) async fn remove_library_folder(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     *config = updated_config;
+    crate::plex::api::invalidate_all_section_metadata(&state);
     settings_action_response(
         &headers,
         &format!("/settings?library_open={}", form.library_id),
@@ -3800,6 +3804,7 @@ pub(crate) async fn edit_library_folder(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     *config = updated_config;
+    crate::plex::api::invalidate_all_section_metadata(&state);
     settings_action_response(
         &headers,
         &format!("/settings?library_open={}", form.library_id),
@@ -3860,6 +3865,7 @@ pub(crate) async fn rename_library(
     if updated.is_err() || update_library_catalog_timestamp(&connection).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    crate::plex::api::invalidate_all_section_metadata(&state);
     settings_action_response(&headers, "/settings?library_renamed=true")
 }
 
@@ -3879,7 +3885,9 @@ fn sync_library_catalog_after_save(
             .map_err(|_| ())?;
     }
     sync_config_libraries(&connection, config).map_err(|_| ())?;
-    update_library_catalog_timestamp(&connection).map_err(|_| ())
+    update_library_catalog_timestamp(&connection).map_err(|_| ())?;
+    crate::plex::api::invalidate_all_section_metadata(state);
+    Ok(())
 }
 
 pub(crate) async fn save_library_settings(
@@ -4244,6 +4252,7 @@ pub(crate) async fn delete_library(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     *config = updated_config;
+    crate::plex::api::invalidate_all_section_metadata(&state);
     settings_action_response(&headers, "/settings")
 }
 
@@ -4684,7 +4693,7 @@ struct SearchMatch<'a> {
 fn search_media_matches<'a>(
     canonical_paths: &HashMap<std::path::PathBuf, std::path::PathBuf>,
     libraries: &'a [ConfigLibrary],
-    metadata_by_library: &'a [HashMap<String, serde_json::Value>],
+    metadata_by_library: &'a [Arc<HashMap<String, serde_json::Value>>],
     media_index: &'a [Media],
     needle: &str,
     seen_paths: &mut std::collections::HashSet<std::path::PathBuf>,
@@ -8791,7 +8800,7 @@ async fn web_api_search_results(
     state: &AppState,
     config: &Config,
     media_index: &[Media],
-    metadata_by_library: &[HashMap<String, serde_json::Value>],
+    metadata_by_library: &[Arc<HashMap<String, serde_json::Value>>],
     user_id: &str,
     query: &str,
 ) -> Vec<serde_json::Value> {
@@ -8877,7 +8886,7 @@ pub(crate) async fn api_web_home(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let media_index = media_snapshot(&state);
-    let metadata_by_library: Vec<HashMap<String, serde_json::Value>> = config
+    let metadata_by_library: Vec<Arc<HashMap<String, serde_json::Value>>> = config
         .libraries
         .iter()
         .enumerate()

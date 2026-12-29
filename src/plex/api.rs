@@ -4876,7 +4876,339 @@ pub(crate) fn plex_rating(metadata: &serde_json::Value) -> Option<f64> {
         .and_then(serde_json::Value::as_f64)
 }
 
+type SectionMetadata = HashMap<String, serde_json::Value>;
+type SectionMetadataKey = (PathBuf, usize);
+
+#[derive(Clone)]
+struct SectionProgressSnapshot {
+    base: Arc<SectionMetadata>,
+    snapshot: Arc<SectionMetadata>,
+    progress_stamp: u64,
+}
+
+#[derive(Default)]
+struct SectionMetadataCaches {
+    caches: HashMap<
+        SectionMetadataKey,
+        Arc<crate::catalog_cache::CatalogCache<SectionMetadata>>,
+    >,
+    progress: HashMap<SectionMetadataKey, SectionProgressSnapshot>,
+    #[cfg(test)]
+    test_enabled: HashSet<SectionMetadataKey>,
+}
+
+static SECTION_METADATA_CACHES: OnceLock<Mutex<SectionMetadataCaches>> = OnceLock::new();
+static SECTION_PROGRESS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn section_progress_lock() -> &'static Mutex<()> {
+    SECTION_PROGRESS_LOCK.get_or_init(Default::default)
+}
+
+fn section_metadata_caches() -> &'static Mutex<SectionMetadataCaches> {
+    SECTION_METADATA_CACHES.get_or_init(Default::default)
+}
+
+fn section_metadata_key(state: &AppState, section: usize) -> SectionMetadataKey {
+    (state.config_path.as_ref().clone(), section)
+}
+
+fn section_metadata_cache_if_exists(
+    state: &AppState,
+    section: usize,
+) -> Option<(
+    Arc<crate::catalog_cache::CatalogCache<SectionMetadata>>,
+    String,
+    SectionMetadataKey,
+)> {
+    let cache_key = section_metadata_key(state, section);
+    let cache = section_metadata_caches()
+        .lock()
+        .ok()?
+        .caches
+        .get(&cache_key)
+        .cloned()?;
+    Some((cache, section.to_string(), cache_key))
+}
+
+fn section_metadata_cache(
+    state: &AppState,
+    section: usize,
+) -> Option<(
+    Arc<crate::catalog_cache::CatalogCache<SectionMetadata>>,
+    String,
+    SectionMetadataKey,
+)> {
+    let cache_key = section_metadata_key(state, section);
+    let cache = section_metadata_caches()
+        .lock()
+        .ok()?
+        .caches
+        .entry(cache_key.clone())
+        .or_insert_with(|| {
+            crate::catalog_cache::CatalogCache::new(
+                Duration::from_secs(300),
+                crate::catalog_cache::REQUEST_BUDGET,
+            )
+        })
+        .clone();
+    Some((cache, section.to_string(), cache_key))
+}
+
+fn section_snapshot_with_progress(
+    state: &AppState,
+    section: usize,
+    base: Arc<SectionMetadata>,
+    progress: SectionProgress,
+) -> Arc<SectionMetadata> {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return base;
+    };
+    let Some(library) = config.libraries.get(section.saturating_sub(1)).cloned() else {
+        return base;
+    };
+    let media_index = media_snapshot(state);
+    let mut snapshot = (*base).clone();
+    apply_section_progress(&library, &media_index, &mut snapshot, &progress);
+    Arc::new(snapshot)
+}
+
+fn store_section_progress_snapshot(
+    cache_key: &SectionMetadataKey,
+    base: Arc<SectionMetadata>,
+    snapshot: Arc<SectionMetadata>,
+    progress_stamp: u64,
+) {
+    if let Ok(mut caches) = section_metadata_caches().lock() {
+        caches.progress.insert(
+            cache_key.clone(),
+            SectionProgressSnapshot {
+                base,
+                snapshot,
+                progress_stamp,
+            },
+        );
+    }
+}
+
+fn section_snapshot_with_progress_cached(
+    state: &AppState,
+    section: usize,
+    cache_key: &SectionMetadataKey,
+    base: Arc<SectionMetadata>,
+) -> Arc<SectionMetadata> {
+    let _progress_guard = section_progress_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let existing = section_metadata_caches()
+        .lock()
+        .ok()
+        .and_then(|caches| caches.progress.get(cache_key).cloned());
+    let Some((progress, stamp)) = read_section_progress(state) else {
+        return existing
+            .map(|entry| entry.snapshot)
+            .unwrap_or(base);
+    };
+    if let Some(entry) = existing {
+        if Arc::ptr_eq(&entry.base, &base) && entry.progress_stamp == stamp {
+            return entry.snapshot;
+        }
+    }
+    let snapshot = section_snapshot_with_progress(state, section, base.clone(), progress);
+    store_section_progress_snapshot(cache_key, base, snapshot.clone(), stamp);
+    snapshot
+}
+
+fn section_metadata_build(
+    state: AppState,
+    section: usize,
+) -> impl std::future::Future<Output = Arc<SectionMetadata>> + Send {
+    async move {
+        let metadata = tokio::task::spawn_blocking(move || {
+            build_section_metadata(&state, section)
+        })
+        .await
+        .unwrap_or_default();
+        Arc::new(metadata)
+    }
+}
+
+fn schedule_section_metadata_refresh(state: &AppState, section: usize) {
+    let Some((cache, key, _)) = section_metadata_cache(state, section) else {
+        return;
+    };
+    let build_state = state.clone();
+    cache.refresh_in_background(key, move || {
+        section_metadata_build(build_state, section)
+    });
+}
+
+/// Invalidate one section while retaining its last snapshot for immediate
+/// stale-while-revalidate responses.
+pub(crate) fn invalidate_section_metadata(state: &AppState, section: usize) {
+    if let Some((cache, _, _)) = section_metadata_cache_if_exists(state, section) {
+        cache.invalidate();
+    }
+}
+
+pub(crate) fn invalidate_section_metadata_for_media(state: &AppState, media_key: &str) {
+    let Some(section) = media_key
+        .split('-')
+        .next()
+        .and_then(|section| section.parse::<usize>().ok())
+    else {
+        return;
+    };
+    invalidate_section_metadata(state, section);
+}
+
+/// Configuration and library-folder changes can affect every section.
+pub(crate) fn invalidate_all_section_metadata(state: &AppState) {
+    let config_path = state.config_path.as_ref().clone();
+    let caches = {
+        let Ok(guard) = section_metadata_caches().lock() else {
+            return;
+        };
+        guard
+            .caches
+            .iter()
+            .filter(|(key, _)| key.0.as_path() == config_path.as_path())
+            .map(|(_, cache)| cache.clone())
+            .collect::<Vec<_>>()
+    };
+    for cache in caches {
+        cache.invalidate();
+    }
+}
+
+/// Warm one section without making a request wait for the filesystem pass.
+pub(crate) fn refresh_section_metadata(state: &AppState, section: usize) {
+    #[cfg(not(test))]
+    schedule_section_metadata_refresh(state, section);
+    #[cfg(test)]
+    {
+        let cache_key = section_metadata_key(state, section);
+        let enabled = section_metadata_caches()
+            .lock()
+            .map(|caches| caches.test_enabled.contains(&cache_key))
+            .unwrap_or(false);
+        if enabled {
+            schedule_section_metadata_refresh(state, section);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn prime_section_metadata(state: &AppState, section: usize) {
+    let Some((cache, key, cache_key)) = section_metadata_cache(state, section) else {
+        return;
+    };
+    let base = Arc::new(build_section_metadata(state, section));
+    cache.invalidate();
+    cache.store(&key, base.clone());
+    if let Ok(mut caches) = section_metadata_caches().lock() {
+        caches.test_enabled.insert(cache_key.clone());
+    }
+    let _ = section_snapshot_with_progress_cached(state, section, &cache_key, base);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_section_metadata_cache(state: &AppState) {
+    let config_path = state.config_path.as_ref().clone();
+    if let Ok(mut caches) = section_metadata_caches().lock() {
+        let keys = caches
+            .caches
+            .keys()
+            .chain(caches.progress.keys())
+            .filter(|key| key.0.as_path() == config_path.as_path())
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some(cache) = caches.caches.remove(&key) {
+                cache.clear();
+            }
+            caches.progress.remove(&key);
+            caches.test_enabled.remove(&key);
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn plex_section_metadata_production(
+    state: &AppState,
+    section: usize,
+) -> Arc<SectionMetadata> {
+    let Some((cache, key, cache_key)) = section_metadata_cache(state, section) else {
+        return Arc::new(HashMap::new());
+    };
+    if let Some((base, needs_refresh)) = cache.lookup(&key) {
+        if needs_refresh {
+            schedule_section_metadata_refresh(state, section);
+        }
+        return section_snapshot_with_progress_cached(state, section, &cache_key, base);
+    }
+    schedule_section_metadata_refresh(state, section);
+    Arc::new(HashMap::new())
+}
+
+#[cfg(test)]
+fn plex_section_metadata_test(
+    state: &AppState,
+    section: usize,
+) -> Arc<SectionMetadata> {
+    let Some((cache, key, cache_key)) = section_metadata_cache_if_exists(state, section) else {
+        let base = Arc::new(build_section_metadata(state, section));
+        let Some((progress, _)) = read_section_progress(state) else {
+            return base;
+        };
+        return section_snapshot_with_progress(state, section, base, progress);
+    };
+    if let Some((base, needs_refresh)) = cache.lookup(&key) {
+        let enabled = section_metadata_caches()
+            .lock()
+            .map(|caches| caches.test_enabled.contains(&cache_key))
+            .unwrap_or(false);
+        if needs_refresh && enabled {
+            let base = Arc::new(build_section_metadata(state, section));
+            cache.invalidate();
+            cache.store(&key, base.clone());
+            return section_snapshot_with_progress_cached(state, section, &cache_key, base);
+        }
+        if needs_refresh {
+            schedule_section_metadata_refresh(state, section);
+        }
+        return section_snapshot_with_progress_cached(state, section, &cache_key, base);
+    }
+    let enabled = section_metadata_caches()
+        .lock()
+        .map(|caches| caches.test_enabled.contains(&cache_key))
+        .unwrap_or(false);
+    if enabled {
+        let base = Arc::new(build_section_metadata(state, section));
+        cache.invalidate();
+        cache.store(&key, base.clone());
+        return section_snapshot_with_progress_cached(state, section, &cache_key, base);
+    }
+    let base = Arc::new(build_section_metadata(state, section));
+    let Some((progress, _)) = read_section_progress(state) else {
+        return base;
+    };
+    section_snapshot_with_progress(state, section, base, progress)
+}
+
+/// Shared Plex/web metadata snapshot. Production cold and stale entries are
+/// answered immediately while one bounded build runs on the blocking pool.
+/// Tests opt into the same cache explicitly with `prime_section_metadata`.
 pub(crate) fn plex_section_metadata(
+    state: &AppState,
+    section: usize,
+) -> Arc<SectionMetadata> {
+    #[cfg(not(test))]
+    return plex_section_metadata_production(state, section);
+    #[cfg(test)]
+    return plex_section_metadata_test(state, section);
+}
+
+fn build_section_metadata(
     state: &AppState,
     section: usize,
 ) -> HashMap<String, serde_json::Value> {
@@ -5028,7 +5360,15 @@ pub(crate) fn plex_section_metadata(
         };
         metadata.insert(media.id.clone(), item);
     }
-    if let Ok(connection) = state.db.lock() {
+    metadata
+}
+
+type SectionProgress = HashMap<String, (i64, Option<i64>, bool, i64)>;
+
+fn read_section_progress(state: &AppState) -> Option<(SectionProgress, u64)> {
+    let mut progress = HashMap::new();
+    let connection = state.db.try_lock().ok()?;
+    {
         if let Ok(mut statement) = connection.prepare(
             "SELECT media_key, position_ms, duration_ms, watched, updated_at FROM watch_progress WHERE user_id = ?1 AND (hidden_from_continue = 0 OR watched = 1)",
         ) {
@@ -5041,50 +5381,80 @@ pub(crate) fn plex_section_metadata(
                     row.get::<_, i64>(4)?,
                 ))
             }) {
-                let progress = rows
+                progress = rows
                     .filter_map(Result::ok)
                     .map(|(path, position, duration, watched, updated_at)| {
                         (path, (position, duration, watched, updated_at))
                     })
                     .collect::<HashMap<_, _>>();
-                for media in media_index
-                    .iter()
-                    .filter(|media| media_in_library(media, &library))
-                {
-                    let Some(root) = library
-                        .folders
-                        .iter()
-                        .find(|folder| media.path.starts_with(folder))
-                    else {
-                        continue;
-                    };
-                    let Some(path) = media.path.strip_prefix(root).ok() else {
-                        continue;
-                    };
-                    let Some((position, duration, watched, updated_at)) =
-                        progress.get(path.to_string_lossy().as_ref())
-                    else {
-                        continue;
-                    };
-                    let item = metadata
-                        .entry(media.id.clone())
-                        .or_insert_with(|| serde_json::json!({}));
-                    if let Some(object) = item.as_object_mut() {
-                        object.insert("mplex_view_offset".to_owned(), serde_json::json!(position));
-                        object.insert("mplex_view_count".to_owned(), serde_json::json!(i64::from(*watched)));
-                        object.insert(
-                            "mplex_last_viewed_at".to_owned(),
-                            serde_json::json!(if *watched { *updated_at } else { 0 }),
-                        );
-                        if let Some(duration) = duration {
-                            object.insert("mplex_duration".to_owned(), serde_json::json!(duration));
-                        }
-                    }
-                }
             }
         }
     }
-    metadata
+
+    // Hash the complete progress rows, not just their timestamps: position
+    // saves within one second must still refresh the cached overlay.
+    let mut stamp = 0_u64;
+    let mut rows = progress.iter().collect::<Vec<_>>();
+    rows.sort_by(|(left, _), (right, _)| left.cmp(right));
+    for (path, (position, duration, watched, updated_at)) in rows {
+        for byte in path.as_bytes() {
+            stamp = stamp
+                .wrapping_mul(1_099_511_628_211)
+                .wrapping_add(*byte as u64);
+        }
+        for value in [
+            path.len() as u64,
+            *position as u64,
+            duration.unwrap_or_default() as u64,
+            u64::from(*watched),
+            *updated_at as u64,
+        ] {
+            stamp = stamp.wrapping_mul(1_099_511_628_211).wrapping_add(value);
+        }
+    }
+    Some((progress, stamp))
+}
+
+fn apply_section_progress(
+    library: &ConfigLibrary,
+    media_index: &[Media],
+    metadata: &mut HashMap<String, serde_json::Value>,
+    progress: &SectionProgress,
+) {
+    for media in media_index
+        .iter()
+        .filter(|media| media_in_library(media, library))
+    {
+        let Some(root) = library
+            .folders
+            .iter()
+            .find(|folder| media.path.starts_with(folder))
+        else {
+            continue;
+        };
+        let Some(path) = media.path.strip_prefix(root).ok() else {
+            continue;
+        };
+        let Some((position, duration, watched, updated_at)) =
+            progress.get(path.to_string_lossy().as_ref())
+        else {
+            continue;
+        };
+        let item = metadata
+            .entry(media.id.clone())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(object) = item.as_object_mut() {
+            object.insert("mplex_view_offset".to_owned(), serde_json::json!(position));
+            object.insert("mplex_view_count".to_owned(), serde_json::json!(i64::from(*watched)));
+            object.insert(
+                "mplex_last_viewed_at".to_owned(),
+                serde_json::json!(if *watched { *updated_at } else { 0 }),
+            );
+            if let Some(duration) = duration {
+                object.insert("mplex_duration".to_owned(), serde_json::json!(duration));
+            }
+        }
+    }
 }
 
 pub(crate) fn plex_genre_tokens(metadata: Option<&serde_json::Value>) -> BTreeSet<String> {

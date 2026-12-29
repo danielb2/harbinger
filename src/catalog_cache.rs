@@ -19,7 +19,10 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 
 /// How long a cold request waits for a build before answering "still warming".
@@ -57,6 +60,9 @@ pub(crate) struct CatalogCache<T> {
     /// parallel — so one library's slow scan can never starve another
     /// library's refresh the way a single global lock would.
     key_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Invalidations advance this epoch so an older build cannot overwrite a
+    /// newer invalidated entry when it finishes.
+    epoch: AtomicU64,
 }
 
 impl<T> CatalogCache<T> {
@@ -66,6 +72,7 @@ impl<T> CatalogCache<T> {
             budget,
             entry: Mutex::new(None),
             key_locks: Mutex::new(HashMap::new()),
+            epoch: AtomicU64::new(0),
         })
     }
 }
@@ -107,6 +114,7 @@ impl<T: Send + Sync + 'static> CatalogCache<T> {
     /// Mark the stored entry stale without dropping it, so the next request is
     /// served the old catalog immediately while a rebuild runs.
     pub(crate) fn invalidate(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut slot) = self.entry.lock() {
             if let Some(entry) = slot.as_mut() {
                 entry.stale = true;
@@ -119,6 +127,7 @@ impl<T: Send + Sync + 'static> CatalogCache<T> {
     /// in-flight rebuild.
     #[cfg(test)]
     pub(crate) fn clear(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut slot) = self.entry.lock() {
             *slot = None;
         }
@@ -144,8 +153,11 @@ impl<T: Send + Sync + 'static> CatalogCache<T> {
         if let Some((catalog, false)) = self.lookup(&key) {
             return catalog;
         }
+        let epoch = self.epoch.load(Ordering::SeqCst);
         let catalog = build().await;
-        self.store(&key, catalog.clone());
+        if self.epoch.load(Ordering::SeqCst) == epoch {
+            self.store(&key, catalog.clone());
+        }
         catalog
     }
 
@@ -304,6 +316,34 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let after = cache.clone().serve(key.clone(), || std::future::ready(Arc::new(999u32))).await;
         assert_eq!(after.map(|c| *c), Some(2));
+    }
+
+    #[tokio::test]
+    async fn invalidation_during_build_prevents_stale_store() {
+        let cache = cache(10);
+        let key = "k".to_owned();
+        cache.store(&key, Arc::new(1));
+        cache.invalidate();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let build_started = started.clone();
+        let build_release = release.clone();
+        cache.clone().refresh_in_background(key.clone(), move || async move {
+            build_started.notify_one();
+            build_release.notified().await;
+            Arc::new(2u32)
+        });
+        started.notified().await;
+
+        // A newer invalidation lands while the first build is still reading.
+        cache.invalidate();
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (catalog, needs_refresh) = cache.lookup(&key).expect("stale entry remains");
+        assert_eq!(*catalog, 1, "the older build overwrote a newer invalidation");
+        assert!(needs_refresh, "the invalidated entry must be rebuilt");
     }
 
     #[tokio::test]

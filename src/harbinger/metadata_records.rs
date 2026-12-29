@@ -710,7 +710,11 @@ pub(crate) fn write_show_record(
             }
         }
     }
-    write_show_record_unlocked(&path, &record)
+    let result = write_show_record_unlocked(&path, &record);
+    if result.is_ok() {
+        crate::plex::api::invalidate_section_metadata(state, section);
+    }
+    result
 }
 
 pub(crate) fn write_episode_record(
@@ -725,7 +729,11 @@ pub(crate) fn write_episode_record(
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory)?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(record)?)
+    let result = std::fs::write(path, serde_json::to_vec_pretty(record)?);
+    if result.is_ok() {
+        crate::plex::api::invalidate_section_metadata(state, section);
+    }
+    result
 }
 
 /// The season's skip-detection fingerprint from the show record. Reading the
@@ -781,7 +789,11 @@ pub(crate) fn write_season_fingerprint(
         ShowRecord::new(show_id_for(section, show_relative), show_title.to_owned())
     };
     record.ensure_season(season).fingerprint = Some(fingerprint.clone());
-    write_show_record_unlocked(&path, &record)
+    let result = write_show_record_unlocked(&path, &record);
+    if result.is_ok() {
+        crate::plex::api::invalidate_section_metadata(state, section);
+    }
+    result
 }
 
 /// Every season fingerprint stored for a show, ordered by season number, for

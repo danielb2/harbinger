@@ -5910,6 +5910,92 @@ async fn marker_grouping_uses_the_same_episode_resolver_as_the_library() {
 }
 
 #[tokio::test]
+async fn section_metadata_reuses_warm_records_and_refreshes_after_writes() {
+    let fixture = tv_fixture();
+    crate::plex::api::clear_section_metadata_cache(&fixture.state);
+    let root = fixture.root.join("media");
+    let show_directory = root.join("Example Show");
+    let media = fixture.state.media.read().unwrap()[0].clone();
+    let mut show = super::metadata_records::ShowRecord::new(
+        super::metadata_records::show_id_for(1, std::path::Path::new("Example Show")),
+        "Example Show".to_owned(),
+    );
+    show.ensure_episode(1, 1).title = Some("Pilot".to_owned());
+    super::metadata_records::write_show_record(
+        &fixture.state,
+        1,
+        &root,
+        &show_directory,
+        &show,
+    )
+    .unwrap();
+    let mut episode = super::metadata_records::EpisodeRecord {
+        version: super::metadata_records::RECORD_VERSION,
+        show_id: show.show_id.clone(),
+        season: 1,
+        number: 1,
+        overrides: Some(super::metadata_records::EpisodeOverrides {
+            title: Some("Custom Pilot".to_owned()),
+            overview: None,
+        }),
+        technical: None,
+    };
+    super::metadata_records::write_episode_record(&fixture.state, 1, &root, &media, &episode)
+        .unwrap();
+    crate::plex::api::prime_section_metadata(&fixture.state, 1);
+
+    let first = super::plex_section_metadata(&fixture.state, 1);
+    assert_eq!(
+        first[&media.id]["mplex_episode_metadata"]["name"],
+        "Custom Pilot"
+    );
+
+    let episode_path = super::metadata_records::episode_record_path(&fixture.state, 1, &root, &media)
+        .unwrap();
+    std::fs::remove_file(&episode_path).unwrap();
+    let warm = super::plex_section_metadata(&fixture.state, 1);
+    assert_eq!(
+        warm[&media.id]["mplex_episode_metadata"]["name"],
+        "Custom Pilot",
+        "a warm section render must not reread episode sidecars"
+    );
+
+    episode.overrides.as_mut().unwrap().title = Some("Updated Pilot".to_owned());
+    super::metadata_records::write_episode_record(&fixture.state, 1, &root, &media, &episode)
+        .unwrap();
+    let refreshed = super::plex_section_metadata(&fixture.state, 1);
+    assert_eq!(
+        refreshed[&media.id]["mplex_episode_metadata"]["name"],
+        "Updated Pilot",
+        "writing an episode record must invalidate the section snapshot"
+    );
+
+    std::fs::remove_file(show_directory.join(".hbgr/show.json")).unwrap();
+    std::fs::remove_file(&episode_path).unwrap();
+    {
+        let db = fixture.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO watch_progress (user_id, media_key, position_ms, duration_ms, watched, hidden_from_continue, updated_at) VALUES ('admin', ?1, 1234, 5000, 0, 0, 1)",
+            ["Example Show/Season 01/Example.Show.S01E01.Pilot.mkv"],
+        )
+        .unwrap();
+    }
+    let with_progress = super::plex_section_metadata(&fixture.state, 1);
+    assert_eq!(with_progress[&media.id]["mplex_view_offset"], 1234);
+    {
+        let db = fixture.db.lock().unwrap();
+        db.execute(
+            "UPDATE watch_progress SET position_ms = 2345, updated_at = 2 WHERE user_id = 'admin' AND media_key = ?1",
+            ["Example Show/Season 01/Example.Show.S01E01.Pilot.mkv"],
+        )
+        .unwrap();
+    }
+    let with_new_progress = super::plex_section_metadata(&fixture.state, 1);
+    assert_eq!(with_new_progress[&media.id]["mplex_view_offset"], 2345);
+    crate::plex::api::clear_section_metadata_cache(&fixture.state);
+}
+
+#[tokio::test]
 async fn new_tv_episode_inherits_the_show_record_match() {
     let fixture = tv_fixture();
     fixture.config.lock().unwrap().metadata_storage = "config".to_owned();
@@ -9857,6 +9943,7 @@ async fn show_sidecar_stores_show_metadata_without_a_representative_episode_path
         "number_of_episodes": 22
     });
     super::store_metadata_sidecar(
+        &fixture.state,
         &folder,
         &show_directory,
         "Tales of the Gold Monkey",

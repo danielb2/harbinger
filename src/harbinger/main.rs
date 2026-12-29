@@ -1821,6 +1821,28 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
             let _ = crate::audiobookshelf::catalog::Catalog::load_async(&audiobooks_state).await;
         });
     });
+    // Build Plex/web section snapshots off the request path. Each section has
+    // its own coalesced build, so a large library never blocks another one.
+    let section_prewarm_state = state.clone();
+    let section_prewarm_task = tokio::spawn(async move {
+        let sections = section_prewarm_state
+            .config
+            .lock()
+            .ok()
+            .map(|config| {
+                config
+                    .libraries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, library)| matches!(library.kind.as_str(), "movie" | "tv"))
+                    .map(|(index, _)| index + 1)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for section in sections {
+            crate::plex::api::refresh_section_metadata(&section_prewarm_state, section);
+        }
+    });
     let metrics_task = tokio::spawn(metrics::run_sampler(state.metrics.clone()));
     // Background watchdog: logs any request still in flight past the stall
     // threshold so a wedged request is captured in the act with full context.
@@ -2172,6 +2194,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     }
     inventory_scan_task.abort();
     catalog_prewarm_task.abort();
+    section_prewarm_task.abort();
     metrics_task.abort();
     stall_watchdog_task.abort();
     remux_cleanup_task.abort();
@@ -3395,6 +3418,10 @@ pub(crate) async fn scan_library_inventory(
             .map_err(|error| format!("Could not save library scan time: {error}"))?;
     }
     drop(_scan_guard);
+    if matches!(library.kind.as_str(), "tv" | "movie") {
+        crate::plex::api::invalidate_section_metadata(&state, library_id + 1);
+        crate::plex::api::refresh_section_metadata(&state, library_id + 1);
+    }
     if crate::harbinger::images::is_image_library(&library.kind) {
         if let Err(error) = crate::harbinger::images::reconcile_sync_assets(&state) {
             warn!(library = %library.name, %error, "image sync reconcile failed");
@@ -3540,6 +3567,7 @@ pub(crate) async fn scan_library_inventory(
         if !assets_only {
             info!(library = %library.name, status = response.status().as_u16(), "automatic metadata detection finished");
         }
+        crate::plex::api::refresh_section_metadata(&state, library_id + 1);
     }
     if matches!(library.kind.as_str(), "tv" | "movie") {
         let detection_state = state.clone();
@@ -6717,6 +6745,7 @@ pub(crate) async fn scan_library_metadata_locked(
                     if sidecar_mode {
                         if !metadata_sidecar_info_path(&group_path).is_file()
                             && store_metadata_sidecar(
+                                &state,
                                 folder,
                                 &group_path,
                                 &group_title,
@@ -6845,6 +6874,7 @@ pub(crate) async fn scan_library_metadata_locked(
             if sidecar_mode {
                 let representative = &group[0];
                 if store_metadata_sidecar(
+                    &state,
                     folder,
                     &group_path,
                     &group_title,
@@ -7288,7 +7318,7 @@ async fn refresh_matched_metadata(
     }
     let refreshed = merge_tv_show_details(&metadata, &details);
     if sidecar_mode {
-        store_metadata_sidecar(folder, group_path, group_title, &group[0], &refreshed)
+        store_metadata_sidecar(state, folder, group_path, group_title, &group[0], &refreshed)
             .await
             .map_err(|_| "Could not save refreshed metadata sidecar".to_owned())?;
     } else {
@@ -7644,9 +7674,13 @@ fn write_config_metadata(state: &AppState, media_key: &str, metadata: &serde_jso
         technical,
         show_id: metadata.get("id").map(|id| id.to_string()),
     };
-    serde_json::to_vec_pretty(&info)
+    let written = serde_json::to_vec_pretty(&info)
         .ok()
-        .is_some_and(|contents| std::fs::write(path, contents).is_ok())
+        .is_some_and(|contents| std::fs::write(path, contents).is_ok());
+    if written {
+        crate::plex::api::invalidate_section_metadata_for_media(state, media_key);
+    }
+    written
 }
 
 /// True when any translatable embedded text track still lacks a language —
@@ -8204,6 +8238,7 @@ fn clean_episode_title(value: &str) -> Option<String> {
 }
 
 async fn store_metadata_sidecar(
+    state: &AppState,
     folder: &PathBuf,
     group_path: &std::path::Path,
     title: &str,
@@ -8257,7 +8292,13 @@ async fn store_metadata_sidecar(
         show_id,
     };
     let contents = serde_json::to_string_pretty(&info).map_err(std::io::Error::other)?;
-    tokio::fs::write(directory.join("data.json"), contents).await
+    let result = tokio::fs::write(directory.join("data.json"), contents).await;
+    if result.is_ok() {
+        if let Some((section, _)) = media_library(state, media) {
+            crate::plex::api::invalidate_section_metadata(state, section);
+        }
+    }
+    result
 }
 
 #[derive(Serialize)]
