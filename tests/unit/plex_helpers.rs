@@ -1594,6 +1594,23 @@ fn startup_banner_spells_harbinger() {
 }
 
 #[test]
+fn startup_core_banner_prioritizes_harbinger_web_ui() {
+    let web_address = "127.0.0.1:4826".parse().unwrap();
+    let plex_address = "127.0.0.1:32400".parse().unwrap();
+    let banner = super::startup_core_banner("127.0.0.1", Some(plex_address), web_address);
+    assert_eq!(
+        banner,
+        "Harbinger web UI: http://127.0.0.1:4826/\nHarbinger Plex API: http://127.0.0.1:32400/\n"
+    );
+
+    let disabled = super::startup_core_banner("127.0.0.1", None, web_address);
+    assert_eq!(
+        disabled,
+        "Harbinger web UI: http://127.0.0.1:4826/\nHarbinger Plex API is disabled\n"
+    );
+}
+
+#[test]
 fn configured_voice_languages_choose_the_default_plex_audio_track() {
     let media = Media {
         id: "1-9".to_owned(),

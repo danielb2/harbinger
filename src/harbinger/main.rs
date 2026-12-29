@@ -1980,19 +1980,7 @@ async fn run_server(args: Args) -> Result<RunOutcome, Box<dyn std::error::Error>
     } else {
         format!("{}", web_address.ip())
     };
-    let mut banner = String::new();
-    if let Some(address) = plex_address {
-        banner.push_str(&format!(
-            "harbinger Plex API: http://{host}:{}/\n",
-            address.port()
-        ));
-    } else {
-        banner.push_str("Harbinger Plex API is disabled\n");
-    }
-    banner.push_str(&format!(
-        "Harbinger web UI: http://{host}:{}/\n",
-        web_address.port()
-    ));
+    let mut banner = startup_core_banner(&host, plex_address, web_address);
     if abs_disabled {
         banner.push_str("Harbinger Audiobookshelf API is disabled\n");
     } else {
@@ -2639,6 +2627,23 @@ fn gdm_message(prefix: &str, machine_identifier: &str, port: u16, name: &str) ->
         "{prefix}\r\nContent-Type: plex/media-server\r\nResource-Identifier: {machine_identifier}\r\nName: {name}\r\nPort: {port}\r\nUpdated-At: {updated_at}\r\nVersion: {version}\r\n\r\n",
         version = crate::plex::PMS_VERSION
     )
+}
+
+fn startup_core_banner(
+    host: &str,
+    plex_address: Option<SocketAddr>,
+    web_address: SocketAddr,
+) -> String {
+    let mut banner = format!("Harbinger web UI: http://{host}:{}/\n", web_address.port());
+    if let Some(address) = plex_address {
+        banner.push_str(&format!(
+            "Harbinger Plex API: http://{host}:{}/\n",
+            address.port()
+        ));
+    } else {
+        banner.push_str("Harbinger Plex API is disabled\n");
+    }
+    banner
 }
 
 fn startup_banner() -> &'static str {
