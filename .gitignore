@@ -12,8 +12,8 @@ plans/
 *.html
 !web/index.html
 !web/auth.html
-*.mhtml
-*.txt
-*.png
+/*.mhtml
+/*.txt
+/*.png
 session-*.md
 .sbxenv.yaml
