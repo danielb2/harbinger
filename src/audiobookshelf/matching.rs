@@ -31,10 +31,22 @@ pub(crate) async fn match_library(
     else {
         return 0;
     };
+    // Routine scans enrich only items without stored metadata. A manual or
+    // forced scan also retries automatic fallback-provider matches so Audible
+    // can replace them; explicit manual matches always remain untouched.
     let pending = catalog_library
         .items
         .iter()
-        .filter(|item| !item.metadata_present)
+        .filter(|item| {
+            !item.metadata_present
+                || (force
+                    && !item.metadata.match_manual
+                    && item
+                        .metadata
+                        .match_provider
+                        .as_deref()
+                        .is_some_and(|provider| provider != providers::Provider::Audible.key()))
+        })
         .cloned()
         .collect::<Vec<_>>();
     if pending.is_empty() {
@@ -63,7 +75,23 @@ pub(crate) async fn match_library(
             continue;
         }
         if let Some(book) = find_match(&client, item).await {
-            if persist_match(&client, state, library_index, item, &book, false, false).await {
+            // Automatic matches fill in missing artwork without replacing a
+            // folder cover or a cover already stored in the item sidecar.
+            // Manual matches and wholesale re-matches keep their explicit
+            // overwrite behavior in `persist_match`.
+            let overwrite_cover =
+                item.cover_path.is_none() && scanner::stored_cover(&sidecar).is_none();
+            if persist_match(
+                &client,
+                state,
+                library_index,
+                item,
+                &book,
+                overwrite_cover,
+                false,
+            )
+            .await
+            {
                 matched += 1;
                 tracing::info!(tag = "match",
                     library = %library.name,

@@ -28069,3 +28069,182 @@ fn navbar_search_results_close_and_open_their_own_library() {
     assert!(app.contains("clearTimeout(searchTimer);"));
     assert!(app.contains("searchRequest += 1;"));
 }
+
+#[tokio::test]
+async fn forced_audiobook_scan_upgrades_itunes_and_downloads_missing_cover() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("audiobooks-forced-audible-cover");
+    let _guard = provider_mock_context().await;
+    let book_dir = fixture
+        .root
+        .join("audiobooks-forced-audible-cover/Author One/Book One");
+    std::fs::remove_file(book_dir.join("cover.png")).unwrap();
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    let library = fixture.config.lock().unwrap().libraries[0].clone();
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, &item);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    std::fs::write(
+        sidecar.join("metadata.json"),
+        serde_json::json!({
+            "title": "Book One",
+            "authors": ["Author One"],
+            "matchProvider": "itunes",
+            "matchProviderId": "111",
+            "matchManual": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/1.0/catalog/products"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "products": [{
+                    "asin": "B0FORCE1",
+                    "title": "Book One",
+                    "authors": [{ "name": "Author One" }],
+                    "runtime_length_min": 300,
+                    "release_date": "2024-01-01T00:00:00Z"
+                }]
+            })),
+        )
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/books/B0FORCE1"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "asin": "B0FORCE1",
+                "title": "Book One",
+                "authors": [{ "name": "Author One" }],
+                "runtimeLengthMin": 300,
+                "image": format!("{}/cover.jpg", server.uri())
+            })),
+        )
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/cover.jpg"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+            vec![
+                0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01,
+            ],
+            "image/jpeg",
+        ))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.audible.com", &server.uri());
+    crate::net::set_test_url_override("https://api.audnex.us", &server.uri());
+    crate::net::set_test_url_override("https://api.audiobookcovers.com", &server.uri());
+
+    let matched =
+        crate::audiobookshelf::matching::match_library(&fixture.state, 0, &library, true).await;
+    assert_eq!(matched, 1);
+
+    let metadata: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sidecar.join("metadata.json")).unwrap())
+            .unwrap();
+    assert_eq!(metadata["matchProvider"], "audible");
+    assert_eq!(metadata["matchProviderId"], "B0FORCE1");
+    assert_eq!(metadata["matchManual"], false);
+    assert_eq!(metadata["coverKept"], false);
+    let cover = crate::audiobookshelf::scanner::stored_cover(&sidecar)
+        .expect("the automatic match should store the provider cover");
+    assert!(
+        std::fs::read(cover)
+            .unwrap()
+            .starts_with(&[0xFF, 0xD8, 0xFF])
+    );
+}
+
+#[tokio::test]
+async fn forced_audiobook_scan_preserves_manual_matches_and_folder_covers() {
+    let _audiobook_guard = AUDIOBOOK_TEST_LOCK.lock().await;
+    let fixture = audiobook_web_fixture("audiobooks-forced-preserve-cover");
+    let book_dir = fixture
+        .root
+        .join("audiobooks-forced-preserve-cover/Author One/Book One");
+    let catalog = crate::audiobookshelf::catalog::Catalog::load(&fixture.state);
+    let item = catalog.libraries[0].items[0].clone();
+    let library = fixture.config.lock().unwrap().libraries[0].clone();
+    let sidecar = crate::audiobookshelf::catalog::item_sidecar_dir(&fixture.state, 0, &item);
+    std::fs::create_dir_all(&sidecar).unwrap();
+    let write_match = |manual: bool| {
+        std::fs::write(
+            sidecar.join("metadata.json"),
+            serde_json::json!({
+                "title": "Book One",
+                "authors": ["Author One"],
+                "matchProvider": "itunes",
+                "matchProviderId": "111",
+                "matchManual": manual
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_match(true);
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let matched =
+        crate::audiobookshelf::matching::match_library(&fixture.state, 0, &library, true).await;
+    assert_eq!(matched, 0);
+    let metadata: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sidecar.join("metadata.json")).unwrap())
+            .unwrap();
+    assert_eq!(metadata["matchProvider"], "itunes");
+    assert_eq!(metadata["matchManual"], true);
+    assert!(!sidecar.join("match.json").exists());
+
+    write_match(false);
+    crate::audiobookshelf::catalog::Catalog::clear_cache();
+    let _guard = provider_mock_context().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/1.0/catalog/products"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "products": [{
+                    "asin": "B0FORCE2",
+                    "title": "Book One",
+                    "authors": [{ "name": "Author One" }],
+                    "runtime_length_min": 300
+                }]
+            })),
+        )
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/books/B0FORCE2"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "asin": "B0FORCE2",
+                "title": "Book One",
+                "authors": [{ "name": "Author One" }],
+                "runtimeLengthMin": 300,
+                "image": format!("{}/cover.jpg", server.uri())
+            })),
+        )
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.audible.com", &server.uri());
+    crate::net::set_test_url_override("https://api.audnex.us", &server.uri());
+    crate::net::set_test_url_override("https://api.audiobookcovers.com", &server.uri());
+
+    let matched =
+        crate::audiobookshelf::matching::match_library(&fixture.state, 0, &library, true).await;
+    assert_eq!(matched, 1);
+    let metadata: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sidecar.join("metadata.json")).unwrap())
+            .unwrap();
+    assert_eq!(metadata["matchProvider"], "audible");
+    assert_eq!(metadata["coverKept"], true);
+    assert_eq!(
+        std::fs::read(book_dir.join("cover.png")).unwrap(),
+        b"cover-bytes"
+    );
+}
