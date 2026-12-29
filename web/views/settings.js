@@ -428,7 +428,7 @@ function metadataSection(json) {
     </label>`;
   const tokenStatus = json.tmdbTokenSaved
     ? `<p class="credential-status is-saved" id="tmdb-token-status"><span class="status-dot" id="tmdb-token-dot"></span>TMDB token is saved. Leave the field blank to keep it, or enter a new token to replace it.</p>`
-    : `<p class="credential-status" id="tmdb-token-status">No TMDB token is saved. Add one to scan libraries for metadata.</p>`;
+    : `<div class="credential-status" id="tmdb-token-status"><span class="status-dot" id="tmdb-token-setup-dot"></span><div class="tmdb-setup-guide" id="tmdb-setup-guide"><p id="tmdb-setup-intro">No TMDB token is saved. Follow these steps to add one:</p><ol id="tmdb-setup-steps"><li id="tmdb-setup-step-open">Open <a id="tmdb-api-settings-link" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">TMDB API settings</a> in a desktop browser.</li><li id="tmdb-setup-step-copy">Copy your API Read Access Token.</li><li id="tmdb-setup-step-paste">Paste it into the TMDB bearer token field above, then choose Save metadata. Harbinger will validate the token before storing it.</li></ol></div></div>`;
   return `
     <details id="sec-metadata" data-section="metadata" class="hb-accordion">
       <summary class="hb-accordion-summary" id="metadata-summary">

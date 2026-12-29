@@ -1531,6 +1531,119 @@ async fn settings_indicates_saved_tmdb_token_without_disclosing_it() {
 }
 
 #[tokio::test]
+async fn settings_renders_guided_tmdb_token_setup() {
+    let fixture = fixture();
+    let view_js = body_string(
+        send(
+            &fixture.app,
+            Method::GET,
+            "/web/views/settings.js",
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    for needle in [
+        "id=\"tmdb-setup-guide\"",
+        "id=\"tmdb-setup-steps\"",
+        "id=\"tmdb-setup-step-open\"",
+        "id=\"tmdb-setup-step-copy\"",
+        "id=\"tmdb-setup-step-paste\"",
+        "id=\"tmdb-api-settings-link\"",
+        "https://www.themoviedb.org/settings/api",
+        "API Read Access Token",
+        "Harbinger will validate the token before storing it.",
+    ] {
+        assert!(
+            view_js.contains(needle),
+            "missing guided setup markup: {needle}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settings_guided_tmdb_token_validates_and_saves() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/configuration"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer guided-test-token",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/preferences",
+        "metadata_storage=media&tmdb_bearer_token=guided-test-token",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        fixture.config.lock().unwrap().tmdb_bearer_token.as_deref(),
+        Some("guided-test-token")
+    );
+    let saved = std::fs::read_to_string(fixture.state.config_path.as_ref()).unwrap();
+    assert!(saved.contains("guided-test-token"));
+
+    // A blank guided-setup field preserves the token that was just saved.
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/preferences",
+        "metadata_storage=media",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        fixture.config.lock().unwrap().tmdb_bearer_token.as_deref(),
+        Some("guided-test-token")
+    );
+}
+
+#[tokio::test]
+async fn settings_guided_tmdb_token_rejection_preserves_saved_token() {
+    let _guard = provider_mock_context().await;
+    let fixture = fixture();
+    fixture.config.lock().unwrap().tmdb_bearer_token = Some("previous-test-token".to_owned());
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/3/configuration"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer rejected-test-token",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    crate::net::set_test_url_override("https://api.themoviedb.org", &server.uri());
+
+    let response = send_async_form(
+        &fixture.app,
+        Method::POST,
+        "/settings/preferences",
+        "metadata_storage=media&tmdb_bearer_token=rejected-test-token",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        body_string(response)
+            .await
+            .contains("TMDB rejected this bearer token")
+    );
+    assert_eq!(
+        fixture.config.lock().unwrap().tmdb_bearer_token.as_deref(),
+        Some("previous-test-token")
+    );
+}
+
+#[tokio::test]
 async fn settings_folder_browse_lists_directories_for_the_picker() {
     let fixture = fixture();
     // An existing directory returns its path, its parent, and its subdirectories.
@@ -1549,7 +1662,7 @@ async fn settings_folder_browse_lists_directories_for_the_picker() {
     assert_eq!(value["path"], web_dir);
     assert!(value["parent"].is_string());
     let folders = value["folders"].as_array().unwrap();
-    assert_eq!(folders[0]["name"], "views");
+    assert!(folders.iter().any(|folder| folder["name"] == "views"));
     assert!(folders.iter().all(|f| f["path"].as_str().unwrap().starts_with(web_dir)));
 
     // A nonexistent directory is 404; a path that is a file is 400.

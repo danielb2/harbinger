@@ -710,6 +710,11 @@ a { color: #93c5fd; }
 .settings-page .status-dot { width: .58rem; height: .58rem; border-radius: 50%; background: #4ade80; box-shadow: 0 0 0 .24rem rgba(74, 222, 128, .13); }
 .settings-page .credential-status { display: flex; align-items: center; gap: .65rem; margin: -.35rem 0 0; color: #9aa8bf; font-size: .82rem; line-height: 1.55; }
 .settings-page .credential-status.is-saved { color: #bdebd1; }
+.settings-page #tmdb-token-status { align-items: flex-start; }
+.settings-page #tmdb-token-setup-dot { flex: 0 0 auto; margin-top: .35rem; }
+.settings-page .tmdb-setup-guide { display: grid; max-width: 34rem; min-width: 0; gap: .45rem; }
+.settings-page .tmdb-setup-guide p, .settings-page .tmdb-setup-guide ol { margin: 0; }
+.settings-page .tmdb-setup-guide ol { display: grid; gap: .3rem; padding-left: 1.25rem; }
 .settings-page .action-row { display: flex; flex-wrap: wrap; gap: .65rem; margin-top: 1rem; }
 .settings-page .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 .settings-page .empty-state { margin: 0; padding: 1rem; border: 1px dashed #35445b; border-radius: .7rem; color: #9aa8bf; text-align: center; }
