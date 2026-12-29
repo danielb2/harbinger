@@ -207,7 +207,12 @@ fn end_marker_detection_group(key: &str) {
 }
 
 #[derive(Parser, Debug, Clone)]
+#[command(version, disable_version_flag = true)]
 struct Args {
+    /// Print version
+    #[arg(short = 'v', long = "version", action = clap::ArgAction::Version)]
+    version: (),
+
     /// Config directory, or a path to config.toml (default: ./config).
     #[arg(long, value_name = "DIRECTORY")]
     config: Option<PathBuf>,

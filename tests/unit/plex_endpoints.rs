@@ -25842,6 +25842,17 @@ fn cli_flags_set_the_web_port_and_disable_the_compatibility_apis() {
 }
 
 #[test]
+fn cli_version_flags_display_the_package_version() {
+    use clap::Parser as _;
+    for flag in ["--version", "-v"] {
+        let error = super::Args::try_parse_from(["harbinger", flag])
+            .expect_err("the version flag should display the package version");
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(error.to_string().contains(env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[test]
 fn config_defaults_keep_every_service_on_and_the_documented_ports() {
     let config: super::Config = toml::from_str("").unwrap();
     assert!(config.plex_enabled);
