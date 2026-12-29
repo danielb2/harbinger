@@ -21483,6 +21483,14 @@ async fn photo_blur_up_json_contract() {
 }
 
 #[test]
+fn home_continue_series_is_hidden_without_a_next_book() {
+    let home = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/home.js"));
+    assert!(home.contains("const continueSeries = json.continueSeries || [];"));
+    assert!(home.contains("...(continueSeries.length"));
+    assert!(home.contains("home-series-section"));
+}
+
+#[test]
 fn home_shelves_use_the_shared_library_card_layout() {
     let home = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/home.js"));
     let library = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/views/library.js"));

@@ -203,13 +203,18 @@ window.__harbingerRegisterView(
       main.append(section);
     }
 
+    const continueSeries = json.continueSeries || [];
     main.append(
       shelf("Continue watching", "home-continue-section", json.continueWatching || [],
         CONTINUE_EMPTY_MESSAGE),
       shelf("Continue listening", "home-listening-section", json.continueListening || [],
         "Nothing to resume yet. Start listening to an audiobook and it will appear here."),
-      shelf("Continue series", "home-series-section", json.continueSeries || [],
-        "Finish an audiobook in a series and the next book will appear here."),
+      ...(continueSeries.length
+        ? [
+            shelf("Continue series", "home-series-section", continueSeries,
+              "Finish an audiobook in a series and the next book will appear here."),
+          ]
+        : []),
       shelf("Continue reading", "home-reading-section", json.continueReading || [],
         "Nothing to resume yet. Start a book and it will appear here."),
       shelf("Recently added", "home-recent-section", json.recentlyAdded || [],
