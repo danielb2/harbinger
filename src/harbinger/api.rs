@@ -10672,7 +10672,8 @@ pub(crate) async fn api_web_watch(
     let markers = watch_markers_value(&s, &media);
     let artwork = item_cover_full_url(&media.id);
     let stream_url = web_stream_url(&media.id);
-    let web_transcode = crate::harbinger::web_transcode::needs_web_transcode(&media.container);
+    let web_transcode =
+        crate::harbinger::web_transcode::needs_web_transcode(&media.container, watch_info.as_ref());
     let hls_url = web_transcode.then(|| format!("/web/hls?id={media_id}"));
     let info_url = web_info_url(&media.id);
     let rail = watch_rail_json(

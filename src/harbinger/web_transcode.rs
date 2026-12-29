@@ -15,14 +15,42 @@ use super::transcode::{
 };
 use super::{AppState, Media};
 
-/// Containers the built-in web player cannot demux; they are streamed as HLS
-/// transcoded segments. The Plex surface serves the original directly when the
-/// client can direct-play it.
-pub(crate) fn needs_web_transcode(container: &str) -> bool {
-    matches!(
+/// Containers and audio codecs the built-in web player cannot play directly;
+/// they are streamed as HLS transcoded segments. The Plex surface serves the
+/// original directly when the client can direct-play it.
+pub(crate) fn needs_web_transcode(container: &str, info: Option<&serde_json::Value>) -> bool {
+    if matches!(
         container.to_ascii_lowercase().as_str(),
         "avi" | "flv" | "wmv"
-    )
+    ) {
+        return true;
+    }
+    let Some(info) = info else {
+        return false;
+    };
+    super::technical_tracks(info)
+        .iter()
+        .filter(|track| super::technical_text(track, "@type") == Some("Audio"))
+        .any(|track| {
+            let codec = super::technical_text(track, "Format")
+                .or_else(|| super::technical_text(track, "CodecID"))
+                .unwrap_or_default();
+            !browser_audio_codec_supported(codec)
+        })
+}
+
+fn browser_audio_codec_supported(codec: &str) -> bool {
+    let codec = codec.to_ascii_lowercase();
+    let codec = codec.strip_prefix("a_").unwrap_or(&codec);
+    let codec = codec.replace('-', "").replace('_', "").replace(' ', "");
+    codec == "aac"
+        || codec.starts_with("aac/")
+        || codec.starts_with("mp4a")
+        || codec == "mp3"
+        || codec == "mpeg/l3"
+        || codec == "opus"
+        || codec == "vorbis"
+        || codec == "flac"
 }
 
 /// `GET /web/hls?id=<mid>` (playlist) or `...&segment=N` (one segment).
@@ -31,8 +59,11 @@ pub(crate) async fn hls_response(
     media: &Media,
     segment: Option<usize>,
 ) -> Response {
-    if !needs_web_transcode(&media.container) {
-        return StatusCode::NOT_FOUND.into_response();
+    if !needs_web_transcode(&media.container, None) {
+        let info = super::media_info_for(state, media).await;
+        if !needs_web_transcode(&media.container, info.as_ref()) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
     }
     match segment {
         Some(index) => segment_response(state, media, index).await,
@@ -115,11 +146,35 @@ mod tests {
     #[test]
     fn web_transcode_covers_the_non_browser_containers() {
         for container in ["avi", "AVI", "flv", "wmv"] {
-            assert!(needs_web_transcode(container), "{container}");
+            assert!(needs_web_transcode(container, None), "{container}");
         }
         for container in ["mp4", "m4v", "mkv", "webm", ""] {
-            assert!(!needs_web_transcode(container), "{container}");
+            assert!(!needs_web_transcode(container, None), "{container}");
         }
+    }
+
+    #[test]
+    fn web_transcode_covers_browser_incompatible_audio_codecs() {
+        let audio_info = |codec: &str| serde_json::json!({"media": {"track": [{"@type": "Audio", "CodecID": codec}]}});
+        for codec in ["A_AC3", "A_EAC3", "A_DTS", "A_TRUEHD", "A_PCM/INT/LIT"] {
+            let info = audio_info(codec);
+            assert!(needs_web_transcode("mkv", Some(&info)), "{codec}");
+        }
+        for codec in [
+            "A_AAC",
+            "A_MPEG/L3",
+            "A_OPUS",
+            "A_VORBIS",
+            "A_FLAC",
+            "mp4a-40-2",
+        ] {
+            let info = audio_info(codec);
+            assert!(!needs_web_transcode("mkv", Some(&info)), "{codec}");
+        }
+        let format_info =
+            serde_json::json!({"media": {"track": [{"@type": "Audio", "Format": "AC-3"}]}});
+        assert!(needs_web_transcode("mkv", Some(&format_info)));
+        assert!(!needs_web_transcode("mkv", None));
     }
 
     #[test]

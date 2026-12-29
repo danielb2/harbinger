@@ -719,6 +719,47 @@ async fn web_watch_streams_legacy_containers_as_hls_segments() {
 }
 
 #[tokio::test]
+async fn web_watch_uses_hls_for_ac3_audio_in_mkv() {
+    let fixture = fixture();
+    let sidecar = fixture.root.join("media/.hbgr/data.json");
+    std::fs::write(
+        &sidecar,
+        serde_json::to_vec(&serde_json::json!({
+            "technical": {"media": {"track": [
+                {"@type": "General", "Duration": "9"},
+                {"@type": "Audio", "CodecID": "A_AC3", "Format": "AC-3"}
+            ]}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let nav = demo_nav();
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/api/web/watch?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200_000).await.unwrap()).unwrap();
+    assert_eq!(payload["player"]["webTranscode"], true);
+    assert_eq!(payload["player"]["hlsUrl"], format!("/web/hls?id={nav}"));
+
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &format!("/web/hls?id={nav}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let playlist = body_string(response).await;
+    assert!(playlist.starts_with("#EXTM3U\n"), "{playlist}");
+}
+
+#[tokio::test]
 async fn web_page_does_not_await_media_inspection() {
     let fixture = fixture();
     fixture.state.media_info.lock().unwrap().clear();
